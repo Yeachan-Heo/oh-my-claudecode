@@ -5,7 +5,8 @@
  *
  * Settings come from the environment: OMC_RAFT_PROFILE (the agent profile slug, required), and the switch OMC_RAFT=1.
  * Wakes arrive as the sender "raft-bridge", which the sender gate refuses by default: the owner allows it with
- * OMC_RAFT_ALLOWED_USERS=raft-bridge, otherwise no wake reaches a pane.
+ * OMC_RAFT_ALLOWED_USERS=raft-bridge. A wake reaches a pane only through a reply route for platform "raft", chat "wake"
+ * and allowFrom "raft-bridge", and only when the reply listener runs with OMC_REPLY_ROUTES=1.
  * The wake protocol and the bridge invocation follow plugins/platforms/raft/adapter.py in hermes-agent (MIT).
  */
 
@@ -149,6 +150,8 @@ async function handleWake(
     sender: "Raft Bridge",
     messageId: wakeId(payload),
     text: RAFT_WAKE_NOTICE,
+    // A wake is always meant for the agent, so it counts as a mention in a route that waits for one.
+    replyToBot: true,
   });
   reply(res, 202, { ok: true });
 }

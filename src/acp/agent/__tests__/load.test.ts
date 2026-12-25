@@ -109,6 +109,38 @@ describe('session/load (06.4)', () => {
     await restarted.close();
   });
 
+  it('does not replay meta and background notification entries of the transcript', async () => {
+    const cwd = workdir();
+    const projectDir = join(configDir, 'projects', encodeProjectPath(cwd));
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${SDK_SESSION}.jsonl`),
+      [
+        { type: 'user', message: { role: 'user', content: 'question' } },
+        { type: 'user', isMeta: true, message: { role: 'user', content: 'meta text' } },
+        {
+          type: 'user',
+          origin: { kind: 'task-notification' },
+          message: { role: 'user', content: '<task-notification>background done</task-notification>' },
+        },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n',
+    );
+    const first = await startSession(cwd);
+    await first.agent.request('session/prompt', { sessionId: first.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    await first.agent.close();
+
+    const restarted = new AgentHarness(ENV);
+    await restarted.request('session/load', { sessionId: first.sessionId, cwd, mcpServers: [] });
+
+    const replayed = restarted.updates();
+    expect(replayed.filter((update) => update.sessionUpdate === 'user_message_chunk')).toEqual([
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'question' } },
+    ]);
+    expect(replayed).toContainEqual({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } });
+    await restarted.close();
+  });
+
   it('replays a tool result with is_error as a failed tool call', async () => {
     const cwd = workdir();
     const projectDir = join(configDir, 'projects', encodeProjectPath(cwd));

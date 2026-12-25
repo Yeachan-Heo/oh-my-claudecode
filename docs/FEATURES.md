@@ -297,6 +297,22 @@ All state is persisted to `.omc/state/autopilot-state.json` and includes:
 
 ---
 
+## Egress Tunnel over SSH
+
+An opt-in way for a remote host to reach HTTPS through this machine when its own route is unreliable. `omc egress-tunnel` runs a proxy that listens on `127.0.0.1` only, and keeps an SSH reverse forward from the remote host to that proxy. Off unless `OMC_EGRESS_TUNNEL=1` is set.
+
+```bash
+OMC_EGRESS_TUNNEL=1 omc egress-tunnel --ssh-host runtime-host --local-port 18080 --remote-port 18080
+```
+
+The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote host, which then sends its HTTPS requests to its own loopback port. The ssh alias is a config alias; an alias that starts with a dash is refused before ssh runs.
+
+The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
+
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. The proxy has no authentication. Any process on the remote host that can reach the forwarded port can send traffic out through this machine, so use the tunnel only with a remote account you trust.
+
+`--cleanup-stale-listener` runs after an exit and ends an `sshd` or `sshd-session` process of the same user that still holds the remote port. It checks the port with `ss` (or `nc`), finds the holder with `lsof` as the remote account, and retries that lookup with `sudo -n` when the account cannot see it. It never ends another user's process. The remote host needs `lsof`; without it the cleanup exits with code 68. When the port is busy and the holder cannot be found, the log reads `busy-pid-unknown` with a hint, not `none`; end that sshd-session by hand (`sudo ss -tlnp` on the remote host shows it).
+
 ## See Also
 
 - [CHANGELOG.md](../CHANGELOG.md) - Version history
@@ -460,6 +476,46 @@ The file engine runs without `OMC_*` variables and without credential variables:
 - Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
 - The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 - Needs `ffmpeg` and a built `dist/`.
+
+## Meetings
+
+Off by default. A meeting keeps a transcript of spoken lines and running notes, and can be joined from the terminal or from Discord. Everything needs `OMC_MEETINGS=1`.
+
+### Switches
+
+- `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset. The channel runs only inside the reply listener daemon, so it needs replies enabled (`OMC_REPLY_ENABLED=true`, or `enabled` in the notification config file) and tmux or Herdr; without them nothing starts. A daemon that is already running does not read new switches, so restart it after you change them. Speech recognition needs `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` (see [Speech recognition](#speech-recognition)): without one, each utterance is lost. Errors of the channel go to the daemon log (`reply-listener.log`). Each voice connection gets its own meeting id, which `/vc join` and `/vc status` report and the daemon log records; `omc meet transcript list` lists the meetings, and `omc meet transcript status <id>` shows the lines of one.
+- `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
+- `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
+- `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
+
+The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error. `@discordjs/voice` needs Node 22.12 or newer: install it with `npm install @discordjs/voice@0.19.2` in the OMC package directory.
+
+### Speech recognition
+
+The Discord voice channel turns each utterance into text with a recognizer you configure. When both are set, `OMC_VOICE_STT_CMD` is used.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. Run without a shell, without `OMC_*` and credential variables. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_LANG` | `en` | Language sent to the `OMC_VOICE_STT_URL` endpoint. |
+
+### Commands
+
+- `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
+- `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
+- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended. A Discord voice meeting is ended when its connection leaves or is dropped, after the lines queued before that are written. Stopping the daemon ends it at once instead and drops the lines not yet recognised; the log counts them.
+- `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
+- `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
+- `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
+- `omc meet slack-huddle <url>`: joins a Slack huddle in the browser profile of a dedicated account, with the microphone muted.
+- In Discord, `/vc join`, `/vc leave` and `/vc status` act on the voice channel of the server. Only the users in the Discord allow-list of the notification config may run them.
+
+### Where the data is
+
+Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
 ## Jev Task-Size Configuration
 

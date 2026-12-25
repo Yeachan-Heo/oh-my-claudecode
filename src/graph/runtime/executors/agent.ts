@@ -100,7 +100,11 @@ function truncate(text: string): string {
 export class AgentNodeExecutor implements NodeExecutor {
   readonly kinds = ["agent"] as const;
 
-  constructor(private readonly queryImpl?: AgentQueryImpl) {}
+  /** The working directory of the agent: the process working directory unless given. */
+  constructor(
+    private readonly queryImpl?: AgentQueryImpl,
+    private readonly cwd: string = process.cwd(),
+  ) {}
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const node = context.node;
@@ -157,7 +161,7 @@ export class AgentNodeExecutor implements NodeExecutor {
           prompt,
           options: {
             abortController,
-            cwd: process.cwd(),
+            cwd: this.cwd,
             env: childEnv(buildAgentEnv(idempotencyKey)),
             tools: [...READ_ONLY_AGENT_TOOLS],
             permissionMode: "dontAsk",

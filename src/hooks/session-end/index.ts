@@ -17,7 +17,7 @@ import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepar
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
-import { teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot, type TeamLeaderTransitionMarker } from './team-leader-transition.js';
+import { readPendingTransitionMarker, readTransitionMarkerText, releaseHandedOverPredecessors, teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
   AGENT_YIELD_DIRS,
@@ -671,6 +671,22 @@ export function cleanupModeStates(directory: string, sessionId?: string): { file
 }
 
 /**
+ * Removes the mission state file of this session (state/sessions/<id>/mission-state.json). It belongs to the ending
+ * session alone, so the attention queue stops listing its missions. The shared file is cleaned by cleanupMissionState.
+ */
+export function cleanupSessionMissionState(directory: string, sessionId: string): boolean {
+  try {
+    const sessionPath = resolveSessionStatePaths('mission-state', sessionId, directory).sessionScoped;
+    if (!fs.existsSync(sessionPath)) return false;
+    fs.rmSync(sessionPath, { force: true });
+    return true;
+  } catch {
+    // Best-effort, as the other cleanups of the session end.
+    return false;
+  }
+}
+
+/**
  * Clean up mission-state.json entries belonging to this session.
  * Without this, the HUD keeps showing stale mode/mission info after session end.
  *
@@ -760,18 +776,31 @@ function extractManifestOwnerSessionId(value: unknown): string | null {
 }
 
 export async function findSessionOwnedTeams(directory: string, sessionId: string): Promise<string[]> {
-  const teamNames = new Set<string>();
-  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, sessionId);
-  const stateTeamName = canClearStateForSession(teamState, sessionId)
-    ? extractTeamNameFromState(teamState)
-    : null;
-  if (stateTeamName) {
-    teamNames.add(stateTeamName);
-  }
+  return (await scanSessionOwnedTeams(directory, sessionId)).teamNames;
+}
 
+/**
+ * The team that this session's mode state names, counted only when that team's directory exists.
+ * A native /team leaves state that names a team with no directory; production creates the directory on reservation.
+ * Every path that turns this state into a team name goes through here, so the rule is defined once.
+ */
+function sessionStateTeamName(directory: string, sessionId: string): string | null {
+  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, sessionId);
+  const name = canClearStateForSession(teamState, sessionId) ? extractTeamNameFromState(teamState) : null;
+  if (!name) return null;
+  const teamDir = path.join(getOmcRoot(directory), 'state', 'team', name);
+  return fs.statSync(teamDir, { throwIfNoEntry: false })?.isDirectory() ? name : null;
+}
+
+/** The teams that name this session as leader, and the teams whose config is unreadable and not matched by the manifest. */
+async function scanSessionOwnedTeams(directory: string, sessionId: string): Promise<{ teamNames: string[]; unreadable: string[] }> {
+  const teamNames = new Set<string>();
+  const unreadable: string[] = [];
+  const stateTeamName = sessionStateTeamName(directory, sessionId);
+  if (stateTeamName) teamNames.add(stateTeamName);
   const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
   if (!fs.existsSync(teamRoot)) {
-    return [...teamNames];
+    return { teamNames: [...teamNames], unreadable };
   }
 
   const { teamReadManifest, teamReadConfig } = await import('../../team/team-ops.js');
@@ -781,6 +810,7 @@ export async function findSessionOwnedTeams(directory: string, sessionId: string
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const teamName = entry.name;
+      let configReadable = true;
       try {
         const config = await teamReadConfig(teamName, directory);
         if (extractConfigOwnerSessionId(config) === sessionId) {
@@ -789,30 +819,34 @@ export async function findSessionOwnedTeams(directory: string, sessionId: string
         }
       } catch {
         // Continue with manifest scan when config is unreadable.
+        configReadable = false;
       }
       try {
         const manifest = await teamReadManifest(teamName, directory);
         if (extractManifestOwnerSessionId(manifest) === sessionId) {
           teamNames.add(teamName);
+          continue;
         }
       } catch {
         // Ignore malformed team state and continue scanning.
       }
+      // An unreadable config may name this session as leader: the team cannot be ruled out.
+      if (!configReadable) unreadable.push(teamName);
     }
   } catch {
     // Best-effort only — session end must not fail because team discovery failed.
   }
 
-  return [...teamNames];
+  return { teamNames: [...teamNames], unreadable };
 }
 
 // /clear and /resume end the leader session, and a new session continues the same workflow in the same pane: a team of this leader keeps running.
 const TEAM_KEEPING_SESSION_END_REASONS = new Set(['clear', 'resume']);
 
 // The marker is written by the SessionEnd hook of a /clear or /resume (team-leader-transition.ts). The SessionStart of the successor
-// session hands the team over. A marker older than this does not act.
-const TEAM_TRANSITION_MAX_AGE_MS = 30 * 60_000;
-// A SessionStart that finds teams of another leader but no marker waits this long in total for the SessionEnd of its host.
+// session hands the teams over; each end in the marker expires TEAM_TRANSITION_MAX_AGE_MS after it was recorded (that module).
+// A SessionStart that finds teams of another leader waits this long in total for the SessionEnd of its host to write the marker,
+// or to change a marker left by a hand-over that failed: the SessionEnd records its marker first, before anything else.
 const TEAM_TRANSITION_MARKER_WAIT_MS = 500;
 const TEAM_TRANSITION_MARKER_POLL_MS = 50;
 
@@ -821,7 +855,7 @@ const TEAM_TRANSITION_MARKER_POLL_MS = 50;
  * this host, its start identity and its age are current. A consumed marker acts at most once; a marker that cannot be checked
  * because the host start probe failed stays for a later SessionStart.
  */
-async function hasTeamLedByOtherSession(directory: string, sessionId: string): Promise<boolean> {
+async function hasTeamLedByOtherSession(directory: string, sessionId: string, namedLeaders: readonly string[]): Promise<boolean> {
   const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
   if (!fs.existsSync(teamRoot)) return false;
   const { teamReadConfig } = await import('../../team/team-ops.js');
@@ -829,7 +863,7 @@ async function hasTeamLedByOtherSession(directory: string, sessionId: string): P
     if (!entry.isDirectory()) continue;
     try {
       const owner = extractConfigOwnerSessionId(await teamReadConfig(entry.name, directory));
-      if (typeof owner === 'string' && owner !== sessionId) return true;
+      if (typeof owner === 'string' && owner !== sessionId && !namedLeaders.includes(owner)) return true;
     } catch {
       // An unreadable team is not a hand-over candidate.
     }
@@ -837,9 +871,9 @@ async function hasTeamLedByOtherSession(directory: string, sessionId: string): P
   return false;
 }
 
-async function waitForTransitionMarker(markerPath: string): Promise<void> {
+async function waitForTransitionMarkerChange(markerPath: string, before: string | null): Promise<void> {
   const deadline = Date.now() + TEAM_TRANSITION_MARKER_WAIT_MS;
-  for (let remaining = deadline - Date.now(); remaining > 0 && !fs.existsSync(markerPath); remaining = deadline - Date.now()) {
+  for (let remaining = deadline - Date.now(); remaining > 0 && readTransitionMarkerText(markerPath) === before; remaining = deadline - Date.now()) {
     await new Promise((resolve) => setTimeout(resolve, Math.min(TEAM_TRANSITION_MARKER_POLL_MS, remaining)));
   }
 }
@@ -849,36 +883,45 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   const root = teamTransitionRoot(directory);
   const hostPid = teamTransitionHostPid();
   const markerPath = teamTransitionMarkerPath(root, hostPid);
-  if (!fs.existsSync(markerPath)) {
-    // Nothing to hand over unless a team of another leader exists; only then can the SessionEnd of the host still be writing.
-    if (!(await hasTeamLedByOtherSession(root, sessionId))) return [];
-    await waitForTransitionMarker(markerPath);
-    if (!fs.existsSync(markerPath)) return [];
-  }
-  // The probe comes before the marker is read and removed: a probe that fails keeps the marker for a later SessionStart of this host.
+  // The probe comes first: a probe that fails keeps the marker for a later SessionStart of this host.
   const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
   if (!hostStartedAt) return [];
-  let parsed: unknown = null;
-  try { parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')); } catch { parsed = null; }
-  fs.rmSync(markerPath, { force: true });
-  const marker = parsed as Partial<TeamLeaderTransitionMarker> | null;
-  if (!marker || marker.schema_version !== 1 || marker.reason !== source
-    || typeof marker.session_id !== 'string' || marker.session_id === sessionId
-    || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt
-    || typeof marker.created_at !== 'string') return [];
-  const ageMs = Date.now() - Date.parse(marker.created_at);
-  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > TEAM_TRANSITION_MAX_AGE_MS) return [];
+  const markerBefore = readTransitionMarkerText(markerPath);
+  const namedLeaders = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt)?.sessions.map((end) => end.session_id) ?? [];
+  // A team led by a session the marker does not name may belong to a SessionEnd of this host that is still writing the marker.
+  if (await hasTeamLedByOtherSession(root, sessionId, namedLeaders)) await waitForTransitionMarkerChange(markerPath, markerBefore);
+  if (!fs.existsSync(markerPath)) return [];
+  const marker = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt);
+  if (!marker) {
+    fs.rmSync(markerPath, { force: true });
+    return [];
+  }
+  // A marker of the other reason is not this hand-over's to consume; it stays for the SessionStart it names or expires by age.
+  if (marker.reason !== source) return [];
 
-  const predecessorSessionId = marker.session_id;
+  // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
+  // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
+  const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
-  for (const teamName of await findSessionOwnedTeams(root, predecessorSessionId)) {
-    try {
-      if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId)) moved.push(teamName);
-    } catch {
-      // The team keeps its previous owner; that owner's cleanup preserves it on a keeping reason.
+  let complete = true;
+  for (const predecessorSessionId of predecessors) {
+    if (predecessorSessionId === sessionId) continue;
+    const { teamNames, unreadable } = await scanSessionOwnedTeams(root, predecessorSessionId);
+    for (const teamName of unreadable) {
+      complete = false;
+      process.stderr.write(`[omc] team ${teamName}: config is unreadable, so whether session ${predecessorSessionId} leads it is unknown; the marker stays for the next SessionStart of this host.\n`);
+    }
+    for (const teamName of teamNames) {
+      try {
+        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId)) moved.push(teamName);
+      } catch (error) {
+        complete = false;
+        process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);
+      }
     }
   }
+  if (complete) releaseHandedOverPredecessors(markerPath, hostPid, hostStartedAt, new Set(predecessors));
   return moved;
 }
 
@@ -1057,15 +1100,6 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
-/**
- * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
- * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
- * the foreground hook saw in the durable payload counts as well as the environment of this process.
- */
-function endsOffRecord(directory: string, sessionId: string): boolean {
-  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
-}
-
 /** The presence reading the worker recorded for this job; undefined when no switch needed one. */
 function sessionEndPresence(directory: string, sessionId: string): PresenceReading | undefined {
   return readSessionEndJob(directory, sessionId)?.presence;
@@ -1076,6 +1110,15 @@ function sessionEndProfileName(presence: PresenceReading | undefined): string | 
   const explicit = process.env.OMC_NOTIFY_PROFILE;
   if (explicit || !presenceProfilesConfigured() || !presence) return explicit;
   return presenceProfileForState(presence.state);
+}
+
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory: string, sessionId: string): boolean {
+  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
 }
 
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
@@ -1124,6 +1167,8 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   const removed = cleanupTransientState(directory, sessionId);
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
+  // Only with OMC_ATTENTION=1: without it an ended session would drop out of omc mission-board at once.
+  if (process.env.OMC_ATTENTION === '1') cleanupSessionMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
   // The main thread's file edit claims of this session end with it (OMC_FILE_LOCKS=1). Best-effort: the lease ends them otherwise.
   try {
@@ -1131,6 +1176,7 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   } catch { /* the lease ends the claim */ }
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
+  // The literal name keeps this read in the OMC_* inventory, which scans src/ for literal reads.
   if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
@@ -1147,10 +1193,7 @@ export async function prepareSessionEndWorkerInput(directory: string, input: Ses
 
 /** Foreground path: only durable local state and worker launch; deferred adapters are worker-owned. */
 function buildDurableSessionEndPayload(directory: string, input: SessionEndInput, metrics: SessionMetrics): Record<string, unknown> {
-  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, input.session_id);
-  const teamName = teamState && canClearStateForSession(teamState, input.session_id)
-    ? extractTeamNameFromState(teamState)
-    : undefined;
+  const teamName = sessionStateTeamName(directory, input.session_id);
   // Keep only routing identifiers and booleans: credentials remain in the inherited worker environment.
   return {
     transcriptPath: input.transcript_path,

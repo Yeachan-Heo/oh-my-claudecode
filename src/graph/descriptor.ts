@@ -342,6 +342,30 @@ function validateOutgoingContracts(
       }
       continue;
     }
+    if (node.kind === "gate") {
+      const fixedEdges = edges.filter((edge) => edge.kind === "fixed");
+      const gateFailedEdges = edges.filter(
+        (edge) => edge.kind === "conditional" && edge.route === "gate_failed",
+      );
+      if (
+        fixedEdges.length !== 1 ||
+        gateFailedEdges.length > 1 ||
+        fixedEdges.length + gateFailedEdges.length !== edges.length
+      ) {
+        issues.push(
+          `gate node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route gate_failed`,
+        );
+      }
+      // A gate result creates its next activation without the join's branch accounting (applyGateResult), so an edge into a join is refused.
+      for (const edge of edges) {
+        if (nodes.get(edge.to)?.kind === "join") {
+          issues.push(
+            `gate node ${node.id} must not point at join ${edge.to}: a gate result would skip the join's branch accounting`,
+          );
+        }
+      }
+      continue;
+    }
     if (node.kind === "join") {
       if (edges.length !== 1 || edges[0].kind !== "fixed") {
         issues.push(
@@ -483,10 +507,10 @@ function validateWhenConditions(
         issues.push(
           `node ${node.id} when references unknown node ${referenced}`,
         );
-      } else if (nodes.get(referenced)?.kind === "join") {
-        // A join resolves without evidence, summary or route, so its product is 0 on every fact.
+      } else if (nodes.get(referenced)?.kind === "join" || nodes.get(referenced)?.kind === "gate") {
+        // A join resolves without evidence, summary or route, and a gate records no product: both are 0 on every fact.
         issues.push(
-          `node ${node.id} when references join node ${referenced}, which has no product`,
+          `node ${node.id} when references ${nodes.get(referenced)?.kind} node ${referenced}, which has no product`,
         );
       } else if (
         referenced === node.id ||
@@ -779,8 +803,15 @@ export function validateGraphDescriptor(
 ): GraphDescriptor {
   const issues: string[] = [];
 
+
   for (const node of descriptor.nodes) {
     if (node.kind === "human-ask") validateHumanAskNode(node, issues);
+    // A timer wait that is longer than the deadline could never end before it.
+    if (node.kind === "gate" && node.gate.type === "timer" && node.gate.wait_ms > node.timeout_ms) {
+      issues.push(
+        `gate node ${node.id} timer wait_ms ${node.gate.wait_ms} exceeds timeout_ms ${node.timeout_ms}; raise timeout_ms to at least wait_ms`,
+      );
+    }
   }
 
   const repeatedNodeIds = duplicates(descriptor.nodes.map((node) => node.id));
@@ -929,19 +960,20 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
 }
 
 /**
- * The switch gates creating a graph with a human-ask node (draft parse and seal). Reading a
+ * The switch gates creating a graph with a human-ask or gate node (draft parse and seal). Reading a
  * stored run does not need it: `omc graph status` and `gc` must classify a suspended run
  * whatever the shell exports.
  */
 function requireWaitsSwitch(descriptor: GraphDescriptor): void {
-  if (
-    descriptor.nodes.some((node) => node.kind === "human-ask") &&
-    process.env.OMC_GRAPH_WAITS !== "1"
-  ) {
-    throw new GraphDescriptorValidationError([
-      "human-ask nodes require OMC_GRAPH_WAITS=1",
-    ]);
+  if (process.env.OMC_GRAPH_WAITS === "1") return;
+  const issues: string[] = [];
+  if (descriptor.nodes.some((node) => node.kind === "human-ask")) {
+    issues.push("human-ask nodes require OMC_GRAPH_WAITS=1");
   }
+  if (descriptor.nodes.some((node) => node.kind === "gate")) {
+    issues.push("gate nodes require OMC_GRAPH_WAITS=1");
+  }
+  if (issues.length > 0) throw new GraphDescriptorValidationError(issues);
 }
 
 /**

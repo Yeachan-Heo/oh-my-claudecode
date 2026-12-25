@@ -80,13 +80,20 @@ const PLATFORM_SWITCHES: Record<CronPlatform, string> = {
   slack: 'OMC_SLACK',
   webhook: 'OMC_WEBHOOK',
 };
+/** Job platform -> the notification platform ids it covers. A bot is the same chat as its webhook and shares its OMC_<ID> switch (escalation.ts:205-206). */
+const PLATFORM_TARGETS: Record<CronPlatform, readonly string[]> = {
+  telegram: ['telegram'],
+  discord: ['discord', 'discord-bot'],
+  slack: ['slack', 'slack-bot'],
+  webhook: ['webhook'],
+};
 
 type ScriptCheck = { ok: true; relPath: string; interpreter: string } | { ok: false; reason: string };
 type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string };
 
 const refuse = (message: string): CronResult => ({ exitCode: 1, message });
 
-function defaultCronEnv(): CronEnv {
+export function defaultCronEnv(): CronEnv {
   return {
     runner: defaultIntakeRunner,
     platform: process.platform,
@@ -268,8 +275,11 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   return { kind: 'output', text: truncateUtf8(stdout, MAX_OUTPUT_BYTES) };
 }
 
-/** Send through notify with exactly the job's platforms switched on. */
-async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<boolean> {
+/**
+ * Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output.
+ * Returns the job's platforms that did not confirm delivery; an empty list means every one of them did.
+ */
+async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<CronPlatform[]> {
   const saved = new Map<string, string | undefined>();
   for (const [platform, switchName] of Object.entries(PLATFORM_SWITCHES)) {
     saved.set(switchName, process.env[switchName]);
@@ -286,8 +296,13 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<b
       cronOutput: text,
       tmuxPaneId: '',
       tmuxSession: '',
+      platforms: job.platforms.flatMap((platform) => PLATFORM_TARGETS[platform]),
     });
-    return result?.anySuccess === true;
+    // A platform is delivered when every variant it dispatched confirmed; a variant that was not dispatched is not counted.
+    return job.platforms.filter((platform) => {
+      const sent = result?.results.filter((r) => PLATFORM_TARGETS[platform].includes(r.platform)) ?? [];
+      return sent.length === 0 || sent.some((r) => !r.success);
+    });
   } finally {
     for (const [switchName, value] of saved) {
       if (value === undefined) delete process.env[switchName];
@@ -426,10 +441,12 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
     saveLastOutput(cwd, job.name, outcome.text);
     return { exitCode: 0, message: '' };
   }
-  if (await deliverNotify(job, cwd, outcome.text)) return { exitCode: 0, message: '' };
+  // Delivered only when every platform of the job confirmed it. The run is not retried, so the platforms that did confirm are not sent again.
+  const undelivered = await deliverNotify(job, cwd, outcome.text);
+  if (undelivered.length === 0) return { exitCode: 0, message: '' };
 
   const file = saveLastOutput(cwd, job.name, outcome.text);
-  return refuse(`cron ${job.name}: no notification platform delivered; output saved to ${file}`);
+  return refuse(`cron ${job.name}: not delivered to ${undelivered.join(', ')}; output saved to ${file}`);
 }
 
 function report(result: CronResult): void {

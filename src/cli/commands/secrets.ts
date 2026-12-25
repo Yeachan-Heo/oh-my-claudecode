@@ -2,8 +2,8 @@
  * `omc secrets check`: plain-text notification secrets in the user's config file.
  *
  * Reads .omc-config.json in the Claude config directory and reports the JSON path of every non-empty botToken,
- * webhookUrl, appToken or appSecret under `notifications`, `notificationProfiles` and the legacy `stopHookCallbacks`
- * block. Values are never printed. With --helper
+ * webhookUrl, appToken, appSecret or signingSecret, the webhook url and its credential headers, under `notifications`,
+ * `notificationProfiles` and the legacy `stopHookCallbacks` block. Values are never printed. With --helper
  * the secrets helper is run once and any status other than ok is an error. Exit codes: 0 clean, 1 plain text found,
  * 2 error.
  */
@@ -11,9 +11,11 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { loadSecretsHelper } from '../../notifications/secrets-helper.js';
+import { HOOK_BUDGET_MS, loadSecretsHelper } from '../../notifications/secrets-helper.js';
 
-const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret']);
+const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret', 'signingSecret']);
+// The webhook headers that carry a credential. Other headers (Content-Type, User-Agent) are not secrets.
+const CREDENTIAL_HEADER = /authorization|token|key|secret|signature/i;
 
 export interface SecretsCheckOptions {
   json?: boolean;
@@ -26,12 +28,22 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isFilled(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function findPlainSecrets(value: unknown, path: string, out: string[]): void {
   if (!isObject(value)) return;
+  const inWebhook = path.endsWith('.webhook');
   for (const [key, child] of Object.entries(value)) {
     const childPath = `${path}.${key}`;
-    if (SECRET_KEYS.has(key) && typeof child === 'string' && child.trim() !== '') out.push(childPath);
-    else findPlainSecrets(child, childPath, out);
+    if (SECRET_KEYS.has(key) && isFilled(child)) out.push(childPath);
+    else if (inWebhook && key === 'url' && isFilled(child)) out.push(childPath);
+    else if (inWebhook && key === 'headers' && isObject(child)) {
+      for (const [name, header] of Object.entries(child)) {
+        if (isFilled(header) && CREDENTIAL_HEADER.test(name)) out.push(`${childPath}.${name}`);
+      }
+    } else findPlainSecrets(child, childPath, out);
   }
 }
 
@@ -64,8 +76,16 @@ function readConfig(): Record<string, unknown> | null {
 export function secretsCheckCommand(options: SecretsCheckOptions): number {
   try {
     if (options.helper) {
+      const started = Date.now();
       const { status } = loadSecretsHelper(Number.POSITIVE_INFINITY);
       if (status !== 'ok') throw new SecretsCheckError(`secrets helper ${status}`);
+      // Hooks stop the helper at HOOK_BUDGET_MS and run without its values, so a slower helper is an error here too.
+      const elapsed = Date.now() - started;
+      if (elapsed > HOOK_BUDGET_MS) {
+        throw new SecretsCheckError(
+          `secrets helper took ${(elapsed / 1000).toFixed(1)} s; hooks stop it at ${HOOK_BUDGET_MS / 1000} s and run without its values`,
+        );
+      }
     }
     const raw = readConfig();
     const findings = raw ? plainSecretPaths(raw) : [];
@@ -75,6 +95,9 @@ export function secretsCheckCommand(options: SecretsCheckOptions): number {
       console.log('secrets check: no plain-text notification secret found');
     } else {
       for (const path of findings) console.log(`plain-text secret: ${path}`);
+      if (findings.some((path) => path.includes('.webhook.'))) {
+        console.log('The secrets helper does not supply webhook addresses or headers, so a webhook cannot move them out of the config file.');
+      }
     }
     return findings.length === 0 ? 0 : 1;
   } catch (error) {

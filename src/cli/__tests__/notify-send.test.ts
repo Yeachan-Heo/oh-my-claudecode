@@ -47,6 +47,12 @@ import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
 import { issuePairingCode, pairingPaths } from "../../notifications/platforms/pairing.js";
 import { registerPlatform } from "../../notifications/platforms/registry.js";
 
+// The handoff gate is deterministic here: a machine without a readable screen lock would otherwise send instead of holding.
+vi.mock("../../lib/presence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/presence.js")>();
+  return { ...actual, readScreenLock: () => ({ state: "unlocked" as const }) };
+});
+
 const config: NotificationConfig = {
   enabled: true,
   telegram: { enabled: true, botToken: "123456:ABC", chatId: "-1001" },
@@ -427,7 +433,7 @@ describe("notifyCommand", () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");
     try {
-      const { code } = issuePairingCode("pair-chat", "alice", paths);
+      const { code } = issuePairingCode("pair-chat", "alice", paths)!;
 
       await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
 

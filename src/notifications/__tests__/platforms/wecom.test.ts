@@ -339,6 +339,16 @@ describe("WeCom send", () => {
     expect(result.success).toBe(false);
   });
 
+  it("bounds the token request and every send request by one deadline", async () => {
+    const fetchImpl = fakeFetch();
+    const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+    await adapter.send({ ...payload, message: "x".repeat(5000) });
+    const signals = fetchImpl.mock.calls.map(([, init]) => (init as RequestInit | undefined)?.signal);
+    expect(signals).toHaveLength(4);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(new Set(signals).size).toBe(1);
+  });
+
   it("splits by UTF-8 bytes without cutting a character", () => {
     const parts = splitUtf8("é".repeat(1500), 2048);
     expect(parts.every((part) => Buffer.byteLength(part, "utf8") <= 2048)).toBe(true);

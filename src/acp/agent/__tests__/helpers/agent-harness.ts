@@ -4,7 +4,7 @@
  */
 import { PassThrough } from 'node:stream';
 import { expect } from 'vitest';
-import { runAcpAgent } from '../../protocol.js';
+import { type AcpAgentIo, runAcpAgent } from '../../protocol.js';
 
 export type Message = Record<string, any>;
 
@@ -18,9 +18,9 @@ export class AgentHarness {
   private nextId = 100;
   private readonly handlers = new Map<string, (params: any) => unknown>();
 
-  constructor(env: NodeJS.ProcessEnv = {}) {
+  constructor(env: NodeJS.ProcessEnv = {}, settings: Pick<AcpAgentIo, 'profile' | 'graph'> = {}) {
     this.output.on('data', (chunk: Buffer) => this.onChunk(chunk));
-    this.done = runAcpAgent({ input: this.input, output: this.output, env });
+    this.done = runAcpAgent({ input: this.input, output: this.output, env, ...settings });
     this.done.catch(() => undefined);
   }
 
@@ -84,7 +84,9 @@ export class AgentHarness {
 }
 
 export async function waitFor<T>(find: () => T | undefined, label: string): Promise<T> {
-  for (let attempt = 0; attempt < 1000; attempt++) {
+  // The first session of a file loads the whole session factory, which takes over 5 s on a busy runner. Below testTimeout (30 s).
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
     const found = find();
     if (found !== undefined) return found;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -109,8 +111,16 @@ export interface QueryControl {
   readonly inputEnded: boolean;
   /** Permission modes the agent set with setPermissionMode(). */
   modes: string[];
+  /** Model ids the agent set with setModel(). */
+  models: string[];
+  /** Thinking budgets the agent set with setMaxThinkingTokens(); null restores the SDK default. */
+  thinking: Array<number | null>;
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
+  /** Set once the prompt input has ended (the agent closed the conversation). */
+  inputClosed: boolean;
+  /** When set, interrupt() fails with this error, as an SDK process that already exited does. */
+  interruptError?: Error;
   /** Resolves when finishTool() is called, so a test can hold a tool call open. */
   readonly toolDone: Promise<void>;
   finishTool(): void;
@@ -162,7 +172,10 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
       return inputEnded;
     },
     modes: [],
+    models: [],
+    thinking: [],
     interrupted,
+    inputClosed: false,
     toolDone,
     finishTool,
     takeQueued: () => inbox.splice(0).map(userText),
@@ -180,17 +193,25 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     for (;;) {
       while (inbox.length === 0 && !inputEnded) await new Promise<void>((resolve) => (wakeReader = resolve));
       const message = inbox.shift();
-      if (message === undefined) return;
+      if (message === undefined) break;
       yield* respond(userText(message), control);
     }
+    control.inputClosed = true;
   }
   return Object.assign(run(), {
     interrupt: async () => {
       control.interruptCalls += 1;
       release();
+      if (control.interruptError !== undefined) throw control.interruptError;
     },
     setPermissionMode: async (mode: string) => {
       control.modes.push(mode);
+    },
+    setModel: async (model?: string) => {
+      control.models.push(model ?? '');
+    },
+    setMaxThinkingTokens: async (tokens: number | null) => {
+      control.thinking.push(tokens);
     },
   });
 }
@@ -209,6 +230,11 @@ export function resultMessage(
   overrides: Message = {},
 ): Message {
   return { type: 'result', subtype, session_id: sessionId, is_error: false, result: '', ...overrides };
+}
+
+/** The SDK's system/init message: it lists the slash commands the session offers. */
+export function systemInit(sessionId: string, slashCommands: string[]): Message {
+  return { type: 'system', subtype: 'init', session_id: sessionId, slash_commands: slashCommands };
 }
 
 export function expectNoError(response: Message): void {

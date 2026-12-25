@@ -195,27 +195,21 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     expect(readState()).toMatchObject({ blocks: 1 });
   });
 
-  it('writes no state and gives the same Stop output while the switch is off', () => {
+  it('creates no state while the switch is off', () => {
     resetState();
-    promptHook('turn-10', 'add caching to the API', 'plan', false);
-    toolHook('turn-10', 'Read', {}, false);
-    expect(planTurnFiles(stateDir)).toEqual([]);
-    expect(stopHook('turn-10', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    promptHook('turn-11', 'add caching to the API', 'plan', false);
     expect(planTurnFiles(stateDir)).toEqual([]);
   });
 
-  it('with the switch turned off after a state was written, the tool and Stop hooks leave that state alone and do not block', () => {
+  it('leaves a state from a switch-on run untouched and gives no block while the switch is off', () => {
     resetState();
-    promptHook('turn-11', 'add caching to the API');
+    promptHook('turn-10', 'add caching to the API');
     const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
-
-    toolHook('turn-11', 'Read', {}, false);
+    toolHook('turn-10', 'Read', {}, false);
     expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
-    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    expect(stopHook('turn-10', {}, 'plan', false)).toEqual({ suppressOutput: true });
     expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
-
-    // Control: the same state with the switch on blocks the Stop.
-    expect(isBlock(stopHook('turn-11'))).toBe(true);
+    expect(isBlock(stopHook('turn-10'))).toBe(true);
   });
 
   it('does not block a Stop with the switch off when a state from an earlier enabled prompt exists, and leaves that state unchanged', () => {
@@ -233,6 +227,28 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     for (const value of ['true', '0']) {
       expect(stopHook('turn-12', {}, 'plan', value), value).toEqual({ suppressOutput: true });
     }
+    expect(readState()).toMatchObject({ blocks: 0 });
+  });
+
+  it('with the switch turned off after a state was written, the tool and Stop hooks leave that state alone and do not block', () => {
+    resetState();
+    promptHook('turn-11', 'add caching to the API');
+    const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
+
+    toolHook('turn-11', 'Read', {}, false);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+
+    // Control: the same state with the switch on blocks the Stop.
+    expect(isBlock(stopHook('turn-11'))).toBe(true);
+  });
+
+  it('gives no block with the switch off although a state file of an earlier run with the switch on is still there', () => {
+    resetState();
+    promptHook('turn-11', 'add caching to the API');
+    expect(readState()).toMatchObject({ prompt_id: 'turn-11', blocks: 0 });
+    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
     expect(readState()).toMatchObject({ blocks: 0 });
   });
 

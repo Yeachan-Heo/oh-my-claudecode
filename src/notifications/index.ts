@@ -147,7 +147,7 @@ import {
   type PresenceReading,
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
-import { platformAdapter } from "./platforms/registry.js";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
 // session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
 // directory: a console line would be lost there.
@@ -166,11 +166,13 @@ async function registerReplyMessage(
   payload: NotificationPayload,
   platform: SessionMapping["platform"],
   messageId: string,
+  threadId?: string,
 ): Promise<void> {
   const { registerMessage } = await import("./session-registry.js");
   registerMessage({
     platform,
     messageId,
+    threadId,
     sessionId: payload.sessionId,
     tmuxPaneId: payload.tmuxPaneId ?? "",
     tmuxSessionName: payload.tmuxSession || "",
@@ -272,6 +274,7 @@ export async function notify(
     if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
       return null;
     }
+
     // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
     let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
     // A hook-less notification has no shared budget: each source keeps its own timeout (PowerShell 5 s).
@@ -418,6 +421,7 @@ export async function notify(
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
           "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
+          ...platformAdapters().filter((adapter) => isAdapterActivated(adapter.id)).map((adapter) => adapter.id),
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -461,7 +465,7 @@ export async function notify(
             r.messageId &&
             (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
           ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
+            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
           }
         }
       } catch {

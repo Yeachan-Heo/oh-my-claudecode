@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDingtalkAdapter, DINGTALK_ROBOT_TOPIC } from "../../platforms/dingtalk.js";
 import { decideAdapterMessage, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
 import type { InboundMessage } from "../../inbound-router.js";
@@ -18,6 +21,17 @@ const payload: NotificationPayload = {
 };
 
 const SESSION_WEBHOOK = "https://oapi.example/robot/session";
+
+let omcHome = "";
+beforeEach(() => {
+  // The reply target is written under OMC_HOME; each test gets its own directory.
+  omcHome = mkdtempSync(join(homedir(), "omc-dingtalk-test-"));
+  vi.stubEnv("OMC_HOME", omcHome);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(omcHome, { recursive: true, force: true });
+});
 
 interface FakeEvent {
   data?: unknown;
@@ -148,10 +162,54 @@ describe("DingTalk Stream adapter", () => {
     expect(reply).toBeDefined();
     expect(reply?.init?.method).toBe("POST");
     expect((reply?.init?.headers as Record<string, string>)["x-acs-dingtalk-access-token"]).toBe("at-1");
+    expect(reply?.init?.signal).toBeInstanceOf(AbortSignal);
     expect(JSON.parse(String(reply?.init?.body))).toEqual({ msgtype: "text", text: { content: "done" } });
 
     controller.abort();
     await running;
+  });
+
+  it("sends a hook notification through an adapter that never received the message", async () => {
+    sockets.length = 0;
+    const listenerCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const listener = createDingtalkAdapter({
+      env,
+      fetchImpl: fakeFetch(listenerCalls),
+      webSocketImpl: FakeSocket as never,
+      sleep: async () => {},
+    });
+    const controller = new AbortController();
+    const running = listener.startInbound!(() => {}, controller.signal, () => {});
+    await until(() => sockets.length === 1);
+    sockets[0].emit("message", { data: robotFrame("m6", "hello") });
+    await until(() => sockets[0].sent.length === 1);
+
+    // A hook is a separate process: its adapter instance never sees the message, only the state file.
+    const hookCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const hook = createDingtalkAdapter({ env, fetchImpl: fakeFetch(hookCalls) });
+    const result = await hook.send(payload);
+    expect(result).toEqual({ platform: "dingtalk", success: true });
+    expect(hookCalls.some((call) => call.url === SESSION_WEBHOOK)).toBe(true);
+
+    controller.abort();
+    await running;
+  });
+
+  it("warns at start when OMC_DINGTALK_ALLOWED_USERS lists no sender", async () => {
+    sockets.length = 0;
+    const logs: string[] = [];
+    const adapter = createDingtalkAdapter({
+      env: { ...env, OMC_DINGTALK_ALLOWED_USERS: "" },
+      fetchImpl: fakeFetch([]),
+      webSocketImpl: FakeSocket as never,
+      sleep: async () => {},
+    });
+    const controller = new AbortController();
+    const running = adapter.startInbound!(() => {}, controller.signal, (line) => logs.push(line));
+    await until(() => sockets.length === 1);
+    controller.abort();
+    await running;
+    expect(logs.some((line) => line.startsWith("WARN: OMC_DINGTALK_ALLOWED_USERS is empty"))).toBe(true);
   });
 
   it("does not send before a conversation has messaged this process", async () => {

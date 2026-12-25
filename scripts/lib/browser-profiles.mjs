@@ -12,7 +12,7 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
-import { findOnPath } from './browser-detect.mjs';
+import { detectBrowser, findOnPath, isExecutableFile } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -29,9 +29,16 @@ const USERINFO = /(\/\/)([^/?#\s]*@)/g;
 
 const USER_CONFIG = 'claude-omc/config.jsonc';
 
+function optionalPath(value, name, key) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`browser.profiles.${name}.${key} must be a non-empty path`);
+  return value;
+}
+
 /**
- * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl or auto-accept dialogs:
- * those reach the user's own logged-in browser or skip the page's prompts, and a cloned repository must not decide that.
+ * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl, auto-accept dialogs, or name
+ * a storageState or an executablePath: those reach the user's own logged-in browser, skip the page's prompts or start a
+ * program, and a cloned repository must not decide that.
  */
 function normalizeProfile(name, raw, source) {
   if (!PROFILE_NAME.test(name)) throw new Error(`Invalid browser profile name: ${name}`);
@@ -47,6 +54,11 @@ function normalizeProfile(name, raw, source) {
   }
   if (source === 'project' && raw.cdpUrl !== undefined) {
     throw new Error(`browser.profiles.${name}.cdpUrl is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+  }
+  for (const key of ['storageState', 'executablePath']) {
+    if (source === 'project' && raw[key] !== undefined) {
+      throw new Error(`browser.profiles.${name}.${key} is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+    }
   }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
@@ -77,6 +89,8 @@ function normalizeProfile(name, raw, source) {
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
     cdpUrl: mode === 'attach' ? raw.cdpUrl : undefined,
+    storageState: optionalPath(raw.storageState, name, 'storageState'),
+    executablePath: optionalPath(raw.executablePath, name, 'executablePath'),
   };
 }
 
@@ -154,6 +168,8 @@ export function resolveNpx({
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
   const args = ['-y', `@playwright/mcp@${pin}`, '--cdp-endpoint', wsEndpoint];
   if (profile.allowedOrigins.length > 0) args.push('--allowed-origins', profile.allowedOrigins.join(';'));
+  if (profile.storageState) args.push('--isolated', '--storage-state', profile.storageState);
+  if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
 }
 
@@ -356,6 +372,16 @@ export async function findFreePort({
     if (!exclude.has(port) && (await isPortFree(port, host))) return port;
   }
   throw new Error(`no free port in ${start}-${start + count - 1}`);
+}
+
+/**
+ * The browser a managed profile starts, as { name, path }: its executablePath when it names one, otherwise the one
+ * detectBrowser finds. Throws when that file is not executable or no browser is found.
+ */
+export function profileExecutable(profile, env = process.env) {
+  if (profile.executablePath === undefined) return detectBrowser({ env });
+  if (!isExecutableFile(profile.executablePath)) throw new Error(`executablePath is not an executable file: ${profile.executablePath}`);
+  return { name: 'executablePath', path: profile.executablePath };
 }
 
 /** Warnings that do not block a run. */

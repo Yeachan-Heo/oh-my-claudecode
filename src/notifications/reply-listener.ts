@@ -71,16 +71,19 @@ import {
   InboundBatcher,
   resolveRoute,
   type InboundMessage,
+  type RouteMatch,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
-import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import {
-  isAdapterActivated,
-  platformAdapter,
-  platformAdapters,
-  type InboundHandler,
-  type PromptOutcome,
-} from "./platforms/registry.js";
+  adapterMessageKey,
+  bindMessageToAdapter,
+  decideAdapterMessage,
+  MessageDeduper,
+  recordAdapterMessage,
+  senderAllowed,
+  type AdapterMessageOutcome,
+} from "./platforms/inbound.js";
+import { isAdapterActivated, platformAdapter, platformAdapters, type InboundDisposition, type InboundHandler, type PromptOutcome } from "./platforms/registry.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -112,7 +115,9 @@ import {
 } from "./telegram-voice.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -176,6 +181,9 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  // Same notify state root as `omc notify pair approve`, which resolves it from these variables.
+  "XDG_STATE_HOME",
+  "OMC_HOME",
   "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
@@ -713,6 +721,181 @@ export function routeInbound(
   return true;
 }
 
+/** A match whose route's session has a pane: the only kind of match a message is accepted into. */
+type PanedMatch = RouteMatch & { paneId: string };
+
+function hasPane(match: RouteMatch): match is PanedMatch {
+  return match.paneId !== null;
+}
+
+/**
+ * The disposition of a message accepted into a route with a pane. Only a session route names its session: the latest
+ * registry entry of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry
+ * to match by pane.
+ */
+export function routeDisposition(match: PanedMatch): InboundDisposition {
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
+}
+
+/** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
+const adapterDeduper = new MessageDeduper();
+
+/**
+ * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
+ * to `handle` (handleAdapterMessage in the daemon). The loops run until `signal` aborts.
+ */
+export function startAdapterInbound(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  handle: (
+    message: InboundMessage,
+    config: ReplyListenerDaemonConfig,
+    state: ReplyListenerState,
+    rateLimiter: RateLimiter,
+  ) => Promise<InboundDisposition> = handleAdapterMessage,
+): void {
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    const onMessage: InboundHandler = adapter.durableInbound
+      ? durableInbound(ingress)
+      : (message) => {
+          // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
+          return handle(message, config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+            return { accepted: false };
+          });
+        };
+    adapter
+      .startInbound(
+        (message) => onMessage(bindMessageToAdapter(message, adapter.id)),
+        signal,
+        log,
+      )
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+}
+
+/**
+ * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
+ * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
+ */
+async function handleAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<InboundDisposition> {
+  return (await runAdapterMessage(message, config, state, rateLimiter)).disposition;
+}
+
+/** As handleAdapterMessage, and also reports the outcome that settles the message in the deduper and queue. */
+async function runAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
+  const decision = decideAdapterMessage(message, {
+    routes: config.routes ?? [],
+    allowed: (platform, senderId) => senderAllowed(platform, senderId),
+    firstSeen: (platform, messageId) => !adapterDeduper.pending(adapterMessageKey(platform, messageId)),
+    lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
+    paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
+  });
+  if (decision.action === "drop" && decision.reason === "duplicate") {
+    return { outcome: "handled", disposition: { accepted: false } };
+  }
+  // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
+  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  let result: AdapterActionResult;
+  try {
+    result = await actOnAdapterDecision(message, decision, config, state, rateLimiter);
+  } catch (error) {
+    recordAdapterMessage(adapterDeduper, message, "failed");
+    throw error;
+  }
+  recordAdapterMessage(adapterDeduper, message, result.outcome);
+  return result;
+}
+
+/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
+interface AdapterActionResult {
+  outcome: AdapterMessageOutcome;
+  disposition: InboundDisposition;
+}
+
+/** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
+async function actOnAdapterDecision(
+  message: InboundMessage,
+  decision: ReturnType<typeof decideAdapterMessage>,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
+  let outcome: AdapterMessageOutcome = "handled";
+  let disposition: InboundDisposition = { accepted: false };
+  switch (decision.action) {
+    case "drop":
+      log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
+      if (decision.reason === "sender-not-allowed") {
+        const adapter = platformAdapter(message.platform);
+        if (adapter) {
+          requestPairing(adapter, message.senderId).catch((error) => {
+            log(`WARN: ${message.platform} pairing request failed: ${String(error)}`);
+          });
+        }
+      }
+      break;
+    case "none":
+      log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
+      break;
+    case "route": {
+      const { match } = decision;
+      if (!routeInbound(message, config, null)) {
+        log(`WARN: ${message.platform} route ${match.key} was not queued`);
+        outcome = "failed";
+        break;
+      }
+      // routeInbound logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
+      if (!hasPane(match)) break;
+      // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
+      if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
+      break;
+    }
+    case "reply": {
+      const { mapping } = decision;
+      if (mapping.approvalRef) {
+        disposition = { accepted: true, sessionId: mapping.sessionId };
+        if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
+          log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        }
+        break;
+      }
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        state.errors++;
+        outcome = "failed";
+        break;
+      }
+      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      if (success) {
+        state.messagesInjected++;
+        disposition = { accepted: true, sessionId: mapping.sessionId };
+      } else {
+        state.errors++;
+        outcome = "failed";
+      }
+      writeDaemonState(state);
+      break;
+    }
+  }
+  return { outcome, disposition };
+}
+
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
 function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
   return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
@@ -772,67 +955,6 @@ function discordSentAt(id: string): number {
 function routeCutoff(cutoffAt: string | null | undefined): number | null {
   if (!cutoffAt) return null;
   return Date.parse(cutoffAt);
-}
-
-/** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
-const adapterDeduper = new MessageDeduper();
-
-/**
- * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
- * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
- */
-async function handleAdapterMessage(
-  message: InboundMessage,
-  config: ReplyListenerDaemonConfig,
-  state: ReplyListenerState,
-  rateLimiter: RateLimiter,
-): Promise<PromptOutcome | "failed"> {
-  const decision = decideAdapterMessage(message, {
-    routes: config.routes ?? [],
-    allowed: (platform, senderId) => senderAllowed(platform, senderId),
-    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
-    lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
-    paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
-  });
-  switch (decision.action) {
-    case "drop":
-      log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
-      if (decision.reason === "sender-not-allowed") {
-        const adapter = platformAdapter(message.platform);
-        if (adapter) {
-          requestPairing(adapter, message.senderId).catch((error) => {
-            log(`WARN: ${message.platform} pairing request failed: ${String(error)}`);
-          });
-        }
-      }
-      return "dropped";
-    case "none":
-      log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
-      return "dropped";
-    case "route": {
-      const queued = routeInbound(message, config, null);
-      if (!queued) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
-      return queued ? "delivered" : "failed";
-    }
-    case "reply": {
-      const { mapping } = decision;
-      if (mapping.approvalRef) {
-        const decided = handleApprovalReply(mapping.approvalRef, message.text, message.platform) !== null;
-        if (!decided) log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
-        return decided ? "delivered" : "dropped";
-      }
-      if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
-        state.errors++;
-        return "failed";
-      }
-      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
-      if (success) state.messagesInjected++;
-      else state.errors++;
-      writeDaemonState(state);
-      return success ? "delivered" : "failed";
-    }
-  }
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {
@@ -1394,11 +1516,14 @@ async function injectReplyOutcome(
   mapping: SessionMapping | undefined,
   sendText: (paneId: string, text: string) => PaneSendOutcome,
 ): Promise<PaneSendOutcome> {
+  const interrupt = replyStopEnabled() && isStopCommand(text);
+  const sendInterrupt = async (): Promise<PaneSendOutcome> =>
+    (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
+
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
-  const interrupt = replyStopEnabled() && isStopCommand(text);
   if (isHerdrPaneId(paneId)) {
-    if (interrupt) return (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
+    if (interrupt) return sendInterrupt();
     return (await injectReplyIntoHerdrPane(paneId, text, platform, config, mapping))
       ? "delivered"
       : "not_attempted";
@@ -1415,7 +1540,7 @@ async function injectReplyOutcome(
     return "not_attempted";
   }
 
-  if (interrupt) return (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
+  if (interrupt) return sendInterrupt();
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
@@ -1440,7 +1565,7 @@ async function injectReplyOutcome(
 }
 
 /**
- * Deliver one reply to the pane of its session. True when the reply reached the pane.
+ * Deliver one reply to the pane of its session; true when it reached the pane.
  * @internal Exported for testing only.
  */
 export async function injectReply(
@@ -1487,8 +1612,7 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  msg: { id: string },
-  text: string,
+  msg: { id: string; content?: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
@@ -1519,7 +1643,7 @@ async function acknowledgeDiscordInjection(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          content: `${mentionPrefix}${replyConfirmationText(text)}`,
+          content: `${mentionPrefix}${replyConfirmationText(msg.content ?? "")}`,
           message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
@@ -1599,7 +1723,7 @@ async function acknowledgeIngress(
   payload: IngressPayload,
 ): Promise<void> {
   if (payload.platform === "discord") {
-    await acknowledgeDiscordInjection(config, { id: payload.messageRef }, payload.text);
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef, content: payload.text });
   } else if (payload.platform === "telegram") {
     await acknowledgeTelegramInjection(config, Number(payload.messageRef), payload.text);
   } else if (config.slackBotToken && config.slackChannelId) {
@@ -1632,8 +1756,15 @@ async function drainAdapterInbound(
 ): Promise<DeliveryOutcome> {
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return "delivered";
-  const outcome = await handleAdapterMessage(message, config, state, rateLimiter);
-  if (outcome === "failed") return "retry";
+  let result: AdapterActionResult;
+  try {
+    result = await runAdapterMessage(message, config, state, rateLimiter);
+  } catch (error) {
+    log(`ERROR: ${message.platform} message failed: ${String(error)}`);
+    return "retry";
+  }
+  if (result.outcome === "failed") return "retry";
+  const outcome: PromptOutcome = result.disposition.accepted ? "delivered" : "dropped";
   if (adapter?.onPromptSettled) {
     try {
       await adapter.onPromptSettled(message, outcome);
@@ -1766,6 +1897,9 @@ async function discordBotAccountId(token: string): Promise<string> {
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
+/** Voice channel of the meetings feature; null unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. */
+let discordVoice: DiscordVoiceSession | null = null;
+
 /**
  * Poll Discord for new replies and inject them.
  */
@@ -1830,7 +1964,7 @@ export async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string; username?: string };
+      author: { id: string; username?: string; bot?: boolean };
       content: string;
       message_reference?: { message_id: string };
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
@@ -1982,7 +2116,7 @@ export async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeDiscordInjection(config, msg, msg.content);
+        await acknowledgeDiscordInjection(config, msg);
       } else {
         state.errors++;
       }
@@ -2199,6 +2333,7 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
+
         await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
@@ -2578,8 +2713,35 @@ export async function recordDaemonStartIdentity(
 /**
  * Main daemon polling loop
  */
+/**
+ * Starts the Discord voice channel when both switches are on and a bot token is set. Resolves with the session, or with
+ * null when the channel stays off or fails to start. A start failure is logged and never ends the poll loop. The
+ * channel's own log lines (speech recognition, /vc) go to the same log, not to the stderr of the detached daemon.
+ */
+export async function startDiscordVoiceChannel(
+  discordBotToken: string | undefined,
+  authorizedDiscordUserIds: string[],
+  env: NodeJS.ProcessEnv,
+  logMessage: (message: string) => void,
+): Promise<DiscordVoiceSession | null> {
+  if (!discordBotToken || env.OMC_MEETINGS !== "1" || env.OMC_DISCORD_VOICE !== "1") return null;
+  try {
+    const { discordVoiceEnabled, discordVoiceConfigFromEnv, productionDeps, startDiscordVoice } = await import("../meetings/discord-voice.js");
+    if (!discordVoiceEnabled()) return null;
+    return await startDiscordVoice(discordVoiceConfigFromEnv(env, authorizedDiscordUserIds, discordBotToken), {
+      ...productionDeps(),
+      log: (message: string) => logMessage(redactTokens(message)),
+    });
+  } catch (e: unknown) {
+    logMessage(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+    return null;
+  }
+}
+
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
@@ -2595,6 +2757,12 @@ async function pollLoop(): Promise<void> {
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
+
+  // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
+  startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
+    discordVoice = session;
+    if (session) log("Discord voice channel started");
+  });
 
   // Start Slack Socket Mode listener if configured
   let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
@@ -2765,31 +2933,15 @@ async function pollLoop(): Promise<void> {
 
   // Chat adapters that take input (platforms/): each runs until shutdown.
   const adapterAbort = new AbortController();
-  const storeInbound = durableInbound(ingress);
-  for (const adapter of platformAdapters()) {
-    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
-    const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => storeInbound(bindMessageToAdapter(message, adapter.id))
-      : (message) => {
-          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
-            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
-          });
-        };
-    adapter
-      .startInbound(
-        onMessage,
-        adapterAbort.signal,
-        log,
-      )
-      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
-    log(`${adapter.id} adapter listener started`);
-  }
+  startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
   // Graceful shutdown handlers
   const shutdown = () => {
     adapterAbort.abort();
     log("Shutdown signal received");
     state.isRunning = false;
+    discordVoice?.stop();
+    discordVoice = null;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;
@@ -2823,6 +2975,7 @@ async function pollLoop(): Promise<void> {
   const durableInboundActive = platformAdapters().some(
     (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
   );
+
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();

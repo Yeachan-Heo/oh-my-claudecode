@@ -95,6 +95,8 @@ export interface SessionMapping {
   tmuxSessionName: string;
   event: string;
   createdAt: string; // ISO timestamp
+  /** Chat thread the message started (Google Chat): a reply in that thread is a reply to the message. */
+  threadId?: string;
   projectPath?: string;
   /** AskUserQuestion metadata used to target the Other/free-text field for mobile replies. */
   askUserQuestionOptionCount?: number;
@@ -403,14 +405,14 @@ function readAllMappingsUnsafe(): SessionMapping[] {
 }
 
 /**
- * Look up a mapping by platform and message ID.
+ * Look up a mapping by platform and message ID, or by thread ID: a chat reply in a thread names the thread.
  * Returns the most recent entry when duplicates exist (last match in append-ordered JSONL).
  */
 export function lookupByMessageId(platform: string, messageId: string): SessionMapping | null {
   const mappings = loadAllMappings();
 
   // Use findLast so that the most recently appended entry wins when duplicates exist.
-  return mappings.findLast(m => m.platform === platform && m.messageId === messageId) ?? null;
+  return mappings.findLast(m => m.platform === platform && (m.messageId === messageId || m.threadId === messageId)) ?? null;
 }
 
 /**

@@ -13,7 +13,7 @@ Use only when the user explicitly asks for an external review of a finished bran
 
 - Work on a feature branch (not the default branch). All changes are committed. Name the base branch.
 - `omc extragoal review` refuses with exit 2 when any of this fails. Do not work around the refusal.
-- Not supported on Windows yet: the whole prompt is one command-line argument, and the Windows limit is about 32 000 characters.
+- Windows: the prompt reaches the reviewer on stdin, so the Windows command-line limit (about 32 000 characters) does not apply.
 
 ## Stage 1: review
 

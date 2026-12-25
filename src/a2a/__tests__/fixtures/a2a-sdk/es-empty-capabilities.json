@@ -1,0 +1,35 @@
+{
+  "name": "Probe Agent",
+  "description": "Probe card, ünïcode ✓",
+  "supportedInterfaces": [
+    {
+      "url": "https://probe.example/a2a/v1",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "version": "1.0.0",
+  "capabilities": {},
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "skills": [
+    {
+      "id": "ping",
+      "name": "Ping",
+      "description": "Answers PONG",
+      "tags": [
+        "probe"
+      ]
+    }
+  ],
+  "signatures": [
+    {
+      "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InByb2JlLWVzIiwidHlwIjoiSk9TRSJ9",
+      "signature": "uqPqjJe--sbx9__NDmaAVibUr8PztWt0hJdaUFfCMeia2HDPzhSUax0api6dYl3w8qR5RysBN2tXIhH5gNLhtg"
+    }
+  ]
+}

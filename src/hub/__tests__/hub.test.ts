@@ -219,6 +219,21 @@ describe('omc hub serve startup', () => {
   });
 });
 
+describe('hub Host header', () => {
+  it('accepts every loopback address in the Host header, the same set --host accepts', async () => {
+    const { port } = await start({ OMC_HUB: '1' });
+    const reply = await send(port, 'GET', '/api/sessions', { host: `127.0.0.2:${port}` });
+    expect(reply.body).not.toContain('host_not_allowed');
+  });
+
+  it('refuses a Host header that is neither loopback nor the public URL host', async () => {
+    const { port } = await start({ OMC_HUB: '1' });
+    const reply = await send(port, 'GET', '/api/sessions', { host: `evil.example:${port}` });
+    expect(reply.status).toBe(403);
+    expect(reply.body).toContain('host_not_allowed');
+  });
+});
+
 describe('hub read API', () => {
   it('refuses a request without the secret and accepts the bearer secret', async () => {
     const { port, backend } = await start({}, { secret: SECRET });

@@ -13,7 +13,6 @@ hardenWindowsExeSearch();
 
 // The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
 if (emailSourceEnabled(process.env)) registerEmailSource();
-
 registerInboxSource();
 
 async function main(): Promise<void> {

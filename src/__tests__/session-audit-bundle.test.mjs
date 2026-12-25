@@ -52,6 +52,7 @@ function run(args, { env = {}, cwd = work } = {}) {
   const base = { ...process.env, CLAUDE_CONFIG_DIR: cfg, HOME: root, NODE_ENV: 'test' };
   delete base.OMC_STATE_DIR;
   delete base.CLAUDE_PLUGIN_ROOT;
+  delete base.OMC_PRIVATE_TAGS;
   return spawnSync(process.execPath, [BUNDLE, ...args], { encoding: 'utf8', cwd, env: { ...base, ...env }, timeout: 60000 });
 }
 
@@ -169,6 +170,35 @@ describe('session audit bundle', () => {
     const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
     expect(bundle.workspace.untracked.map((entry) => textOf(entry.path))).toContain('reports/result.md');
     expect(bundle.workspace.untracked.map((entry) => textOf(entry.content))).toContain('SIBLING_REPORT_BODY\n');
+  });
+
+  it('drops private tags and their text from the bundle only with OMC_PRIVATE_TAGS=1', () => {
+    const sid = 'sess-private';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Deploy <private>secret plan</private> now.' } }),
+    ].join('\n') + '\n');
+    const on = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-on'), OMC_PRIVATE_TAGS: '1' } });
+    expect(on.status, on.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(on.stdout).bundlePath, 'utf8')).not.toContain('secret plan');
+    const off = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-off') } });
+    expect(off.status, off.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(off.stdout).bundlePath, 'utf8')).toContain('secret plan');
+  });
+
+  it('drops private tags from a Bash result in the bundle only with OMC_PRIVATE_TAGS=1', () => {
+    const sid = 'sess-private-result';
+    writeSessionTranscript(sid, [
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(1), message: { id: 'msg_bash', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'cat config' } }], usage: { input_tokens: 1, output_tokens: 1 } } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bash', content: 'visible line <private>result secret</private> after' }] } }),
+    ].join('\n') + '\n');
+    const on = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-result-on'), OMC_PRIVATE_TAGS: '1' } });
+    expect(on.status, on.stderr).toBe(0);
+    const onBundle = readFileSync(JSON.parse(on.stdout).bundlePath, 'utf8');
+    expect(onBundle).toContain('visible line');
+    expect(onBundle).not.toContain('result secret');
+    const off = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-result-off') } });
+    expect(off.status, off.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(off.stdout).bundlePath, 'utf8')).toContain('result secret');
   });
 
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
@@ -615,6 +645,20 @@ describe('session audit bundle', () => {
     expect(bundle.taskNotifications).toHaveLength(1);
     expect(textOf(bundle.taskNotifications[0].text)).toContain('<task-id>bg1</task-id>');
     expect(textOf(bundle.taskNotifications[0].text)).toContain('Background agent finished.');
+  });
+
+  it('takes a task notification from its origin alone: a record without the envelope is evidence, not a user request', () => {
+    const sid = 'sess-notify-origin';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Pierwsza prosba.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), origin: { kind: 'task-notification' }, message: { role: 'user', content: 'Background agent finished without an envelope.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: 'Druga prosba.' } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-notify-origin') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.userRequests.map((q) => textOf(q.text))).toEqual(['Pierwsza prosba.', 'Druga prosba.']);
+    expect(bundle.taskNotifications.map((n) => textOf(n.text))).toEqual(['Background agent finished without an envelope.']);
   });
 
   it('keeps a system notice whose envelope follows a long preface out of user requests and in the evidence', () => {

@@ -52,6 +52,15 @@ afterAll(() => {
   rmSync(work, { recursive: true, force: true });
 });
 
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe('debug session', () => {
   it('opens against the adapter, and talks to it through its client', async () => {
     const session = await DebugSession.open(spec);
@@ -381,22 +390,20 @@ describe('debug session', () => {
     expect(session.frames).toEqual([]);
   });
 
-  it('reconciles a client that closed before the session is constructed', async () => {
-    // Run open() inside the callback: the child error on nextTick then fires before open resumes.
-    const session = await new Promise<DebugSession>((resolve, reject) => {
-      setImmediate(() => {
-        DebugSession.open({
-          name: 'missing-adapter',
-          command: join(work, 'missing-adapter'),
-          args: [],
-          cwd: work,
-          connectMode: 'stdio',
-        }).then(resolve, reject);
-      });
-    });
+  it('rejects open for an adapter that cannot start, with the spawn reason, and builds no session', async () => {
+    // The spawn error fires on nextTick. open must reject with it once; an unhandled rejection would fail the run.
+    await expect(
+      DebugSession.open({
+        name: 'missing-adapter',
+        command: join(work, 'missing-adapter'),
+        args: [],
+        cwd: work,
+        connectMode: 'stdio',
+      }),
+    ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
 
-    expect(session.client.isClosed).toBe(true);
-    expect(session.state).toBe('terminated');
+    assertNoLiveSession();
+    expect(currentSession()).toBeNull();
   });
 
   it('does not leave a rejected fire-and-forget disposal unhandled', async () => {
@@ -613,6 +620,27 @@ describe('debug session', () => {
 
     expect(request).toHaveBeenCalledWith('disconnect', { terminateDebuggee: terminate }, expect.any(Number));
     await expect(request.mock.results[0]?.value).resolves.toEqual({});
+    expect(session.client.isClosed).toBe(true);
+  });
+
+  it('closes the adapter process when the host process exits, for a server with no shutdown hook', async () => {
+    // --keep-alive: the adapter ignores the end of its stdin, so only the kill in dispose can end it.
+    const pidFile = join(work, 'exit-hook.pid');
+    const keepAlive: DapSpawnSpec = { ...spec, args: [...spec.args, '--keep-alive'] };
+    const before = new Set(process.listeners('exit'));
+    process.env.FAKE_DAP_PID_FILE = pidFile;
+    const session = await DebugSession.open(keepAlive).finally(() => {
+      delete process.env.FAKE_DAP_PID_FILE;
+    });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(processAlive(pid)).toBe(true);
+
+    const added = process.listeners('exit').filter((listener) => !before.has(listener));
+    expect(added).toHaveLength(1);
+    (added[0] as (code: number) => void)(0);
+
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false));
     expect(session.client.isClosed).toBe(true);
   });
 
