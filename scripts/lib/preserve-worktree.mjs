@@ -165,6 +165,7 @@ function makeContext({ budgetMs, maxBytes }) {
     bytes: 0,
     reasons: new Set(),
     skip: new Set(),
+    ignored: () => false,
     overBudget: () => Date.now() > deadline,
   };
   return ctx;
@@ -217,6 +218,7 @@ function inventory(root, rels, ctx) {
   const entries = [];
   for (const rel of rels) walkInto(root, rel, entries, ctx);
   for (const entry of entries) {
+    entry.ignored = ctx.ignored(entry.path);
     if (entry.type === 'symlink') {
       entry.sha256 = sha256(entry.target);
       entry.copyable = true;
@@ -224,9 +226,11 @@ function inventory(root, rels, ctx) {
       if (ctx.overBudget()) {
         ctx.reasons.add('budget');
         entry.reason = 'budget';
+        if (entry.ignored) ctx.reasons.add('ignored-omitted');
       } else if (ctx.bytes + entry.size > ctx.maxBytes) {
         ctx.reasons.add('max-bytes');
         entry.reason = 'max-bytes';
+        if (entry.ignored) ctx.reasons.add('ignored-omitted');
       } else {
         entry.sha256 = sha256(readFileSync(entry.abs));
         entry.copyable = true;
@@ -257,13 +261,14 @@ function copyEntries(entries, srcRoot, destRoot, ctx) {
 }
 
 function manifestEntries(entries) {
-  return entries.map(({ path, type, size, sha256: hash, copied, reason }) => ({
+  return entries.map(({ path, type, size, sha256: hash, copied, reason, ignored }) => ({
     path,
     type,
     ...(size === undefined ? {} : { size }),
     ...(hash === undefined ? {} : { sha256: hash }),
     copied: copied === true,
     ...(reason === undefined ? {} : { reason }),
+    ...(ignored ? { ignored: true } : {}),
   }));
 }
 
@@ -321,6 +326,27 @@ function untrackedPaths(dir) {
     .filter((path) => path !== '' && path !== '.omc' && !path.startsWith('.omc/'));
 }
 
+// Every path git lists as ignored, without the trailing slash of an ignored directory.
+function ignoredPathSet(dir) {
+  return new Set(
+    runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
+      .toString('utf8')
+      .split('\0')
+      .filter((path) => path !== '')
+      .map((path) => path.replace(/\/$/, '')),
+  );
+}
+
+// True when path, or a directory above it, is in ignored.
+function ignoredBy(ignored, path) {
+  for (let rel = path; ; ) {
+    if (ignored.has(rel)) return true;
+    const cut = rel.lastIndexOf('/');
+    if (cut < 0) return false;
+    rel = rel.slice(0, cut);
+  }
+}
+
 // The ignored directories whose last name is in names, as paths relative to the root. git lists an ignored directory once, with a trailing slash.
 function ignoredDirsNamed(dir, names) {
   return runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
@@ -339,7 +365,12 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
   const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
+  const ignored = cleanArgs ? ignoredPathSet(dir) : new Set();
+  const isIgnored = (path) => ignoredBy(ignored, path);
+  ctx.ignored = isIgnored;
   const listed = (cleanArgs ? removable : untrackedPaths(dir)).filter((path) => !underSkipped(path));
+  // Untracked paths are copied first: when the byte limit or the time budget runs out, the ignored files are the ones left out.
+  const ordered = [...listed.filter((path) => !isIgnored(path)), ...listed.filter(isIgnored)];
   if (status.length === 0 && listed.length === 0) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [], skipped });
   }
@@ -352,7 +383,7 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   else diff = runGit(dir, ['diff', 'HEAD', '--binary']);
   const diffSha256 = diff === null ? null : sha256(diff);
 
-  const entries = inventory(dir, listed, ctx);
+  const entries = inventory(dir, ordered, ctx);
   const dedupKey = sha256(
     JSON.stringify({
       head,
