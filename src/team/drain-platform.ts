@@ -1,0 +1,431 @@
+import { spawnSync as nodeSpawnSync } from 'node:child_process';
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
+  realpathSync, statSync, unlinkSync,
+} from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
+import { checkoutFile, commonDir, parseBatchRefs, sameFile, type PinBudget } from './drain-batch.js';
+
+const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
+
+export const DARWIN_CAPTURE_BUDGET_MS = 250;
+export const RESERVATION_ENV = 'OMC_DRAIN_RESERVATION';
+
+export interface PlatformProbeOptions {
+  platform?: NodeJS.Platform;
+  spawnSync?: typeof nodeSpawnSync;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  now?: () => number;
+  budgetMs?: number;
+  probeTimeoutMs?: number;
+  psTimeoutMs?: number;
+}
+
+export interface TrackedWriter { pid: number; start: string; group?: number }
+
+function hasReservationMarker(pid: string, scratch: string): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/environ`).includes(Buffer.from(`${RESERVATION_ENV}=${scratch}\0`));
+  } catch {
+    return false;
+  }
+}
+
+// Linux allocates PIDs upwards, so a command's descendants have PIDs above the
+// command's own PID. Scanning only that window keeps finish() independent of the
+// number of host processes. Returns undefined when a full scan is required.
+const RECENT_PID_SCAN_LIMIT = 4096;
+export function pidScanRange(since: number, lastPid: number | undefined): string[] | undefined {
+  if (lastPid === undefined || !Number.isSafeInteger(since) || since <= 0) return undefined;
+  // A PID below the command's own PID means the counter wrapped since it started.
+  if (lastPid < since || lastPid - since > RECENT_PID_SCAN_LIMIT) return undefined;
+  const ids: string[] = [];
+  for (let pid = since; pid <= lastPid; pid++) ids.push(String(pid));
+  return ids;
+}
+
+// /proc/loadavg field 5 is the most recently allocated PID.
+function lastAllocatedPid(): number | undefined {
+  try {
+    const pid = Number(readFileSync('/proc/loadavg', 'utf8').trim().split(/\s+/)[4]);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function markerPattern(scratch: string): RegExp {
+  const escaped = scratch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)${RESERVATION_ENV}=${escaped}(?:\\s|$)`);
+}
+
+function trackedDarwinWriters(scratch: string, probes: PlatformProbeOptions): TrackedWriter[] {
+  const spawn = probes.spawnSync ?? nodeSpawnSync;
+  const writers: TrackedWriter[] = [];
+  try {
+    const ps = spawn('ps', ['-eww', '-axo', 'pid=,pgid=,stat=,command='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      timeout: probes.psTimeoutMs ?? DARWIN_CAPTURE_BUDGET_MS,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (ps.status !== 0 || !ps.stdout) return writers;
+    const marker = markerPattern(scratch);
+    for (const line of ps.stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (!match || match[3].startsWith('Z') || !marker.test(match[4])) continue;
+      writers.push({ pid: Number(match[1]), start: '', group: Number(match[2]) });
+    }
+  } catch { /* Never prevent cancellation. */ }
+  return writers;
+}
+
+// Reservation-marked shells and helpers can launch Git later; process names
+// such as bash or sleep must not hide them from termination.
+export function trackedWriters(scratch: string, since?: number, probes: PlatformProbeOptions = {}): TrackedWriter[] {
+  const platform = probes.platform ?? process.platform;
+  if (platform === 'darwin') return trackedDarwinWriters(scratch, probes);
+  if (platform !== 'linux') return [];
+  const writers: TrackedWriter[] = [];
+  try {
+    const ids = (since === undefined ? undefined : pidScanRange(since, lastAllocatedPid())) ??
+      readdirSync('/proc');
+    for (const id of ids) {
+      if (!/^\d+$/.test(id)) continue;
+      try {
+        if (!hasReservationMarker(id, scratch)) continue;
+        const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (fields[0] === 'Z') continue;
+        writers.push({ pid: Number(id), start: fields[19] });
+      } catch { /* Processes may exit or deny inspection. */ }
+    }
+  } catch { /* Never prevent cancellation. */ }
+  return writers;
+}
+
+export function signalTrackedWriters(
+  scratch: string, signal: NodeJS.Signals, group?: number, probes: PlatformProbeOptions = {},
+): void {
+  const platform = probes.platform ?? process.platform;
+  const kill = probes.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+  for (const writer of trackedWriters(scratch, undefined, probes)) {
+    try {
+      if (platform === 'darwin') {
+        // Group members already received the group signal. A second TERM can
+        // interrupt a trap handler that is exec'ing a replacement writer.
+        if (group !== undefined && writer.group === group) continue;
+        kill(writer.pid, signal);
+        continue;
+      }
+      if (platform !== 'linux') continue;
+      const stat = readFileSync(`/proc/${writer.pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (group && Number(fields[2]) === group) continue;
+      if (fields[0] !== 'Z' && fields[19] === writer.start) kill(writer.pid, signal);
+    } catch { /* The writer exited or its pid was recycled. */ }
+  }
+}
+
+function isOpenLockPath(path: string): boolean {
+  return ROOT_OPEN_LOCKS.has(path) ||
+    /^(?:worktrees\/[^/]+\/)?(?:index|(?:logs\/)?(?:HEAD|refs\/.+))\.lock$/.test(path);
+}
+
+function openLockPin(scratch: string, path: string): string {
+  if (ROOT_OPEN_LOCKS.has(path)) return join(scratch, path);
+  if (/^(?:worktrees\/[^/]+\/)?index\.lock$/.test(path)) return join(scratch, dirname(path), 'open-index.lock');
+  return join(scratch, 'open', path);
+}
+
+function pinOpenLock(scratch: string, lock: string, path: string): void {
+  const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+  if (!target?.isFile() || !target.ino) return;
+  const pin = openLockPin(scratch, path);
+  mkdirSync(dirname(pin), { recursive: true });
+  if (sameFile(pin, lock)) return;
+  if (existsSync(pin)) unlinkSync(pin);
+  linkSync(lock, pin);
+  const pinned = lstatSync(pin, { bigint: true });
+  if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+}
+
+function captureDarwinOpenLocks(scratch: string, group: number, probes: PlatformProbeOptions): void {
+  const spawn = probes.spawnSync ?? nodeSpawnSync;
+  const now = probes.now ?? Date.now;
+  const deadline = now() + Math.max(0, probes.budgetMs ?? DARWIN_CAPTURE_BUDGET_MS);
+  const probeLimit = probes.probeTimeoutMs ?? 2000;
+  const timeLeft = () => Math.max(1, Math.min(probeLimit, deadline - now()));
+  try {
+    const common = realpathSync(commonDir(dirname(scratch)));
+    const ps = spawn('ps', ['-axo', 'pid=,pgid=,comm='], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: timeLeft(), windowsHide: true,
+    });
+    if (ps.status !== 0 || !ps.stdout) return;
+    for (const line of ps.stdout.split('\n')) {
+      if (now() >= deadline) return;
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+      if (!match || Number(match[2]) !== group || basename(match[3]) !== 'git') continue;
+      if (now() >= deadline) return;
+      const lsof = spawn('/usr/sbin/lsof', ['-nP', '-p', match[1], '-F', 'pafni'], {
+        encoding: 'utf8', timeout: timeLeft(), windowsHide: true,
+      });
+      if (lsof.status !== 0 && !lsof.stdout) continue;
+      let mode = '';
+      let name = '';
+      let inode = '';
+      const flush = () => {
+        if ((mode.includes('w') || mode.includes('u')) && name.startsWith(common + sep)) {
+          const path = name.slice(common.length + 1);
+          if (isOpenLockPath(path) && checkoutFile(common, path) === name) {
+            try {
+              const target = lstatSync(name, { bigint: true, throwIfNoEntry: false });
+              if (target?.isFile() && target.ino && (!inode || BigInt(inode) === target.ino)) {
+                pinOpenLock(scratch, name, path);
+              }
+            } catch { /* One descriptor can close while others still need pinning. */ }
+          }
+        }
+        mode = '';
+        name = '';
+        inode = '';
+      };
+      for (const field of lsof.stdout.split('\n')) {
+        const kind = field[0];
+        const value = field.slice(1);
+        if (kind === 'f') flush();
+        else if (kind === 'a') mode = value;
+        else if (kind === 'n') name = value;
+        else if (kind === 'i') inode = value;
+      }
+      flush();
+    }
+  } catch { /* Never prevent cancellation or remove an unverifiable lock. */ }
+}
+
+// Fetch during pack transfer and nested add during filtering hold locks
+// before any hook can pin them. Require a writable descriptor in our Git group.
+export function captureOpenLocks(scratch: string, group: number, probes: PlatformProbeOptions = {}): void {
+  const platform = probes.platform ?? process.platform;
+  if (platform === 'darwin') {
+    captureDarwinOpenLocks(scratch, group, probes);
+    return;
+  }
+  if (platform !== 'linux') return;
+  try {
+    const common = realpathSync(commonDir(dirname(scratch)));
+    for (const id of readdirSync('/proc')) {
+      if (!/^\d+$/.test(id)) continue;
+      const proc = `/proc/${id}`;
+      try {
+        const stat = readFileSync(`${proc}/stat`, 'utf8');
+        if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group &&
+            !readFileSync(`${proc}/environ`).includes(Buffer.from(`${RESERVATION_ENV}=${scratch}\0`))) continue;
+        for (const fd of readdirSync(`${proc}/fd`)) {
+          try {
+            // Discover linked indexes from descriptors without scanning every worktree.
+            const lock = readlinkSync(`${proc}/fd/${fd}`);
+            if (!lock.startsWith(common + sep)) continue;
+            const path = lock.slice(common.length + 1);
+            // Reflog expiry, shallow fetch and pack-refs hold locks before hooks.
+            if (!isOpenLockPath(path)) continue;
+            if (checkoutFile(common, path) !== lock) continue;
+            const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+            if (!target?.isFile() || !target.ino) continue;
+            const open = statSync(`${proc}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
+            if (open?.ino !== target.ino || open.dev !== target.dev) continue;
+            const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
+            if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
+            pinOpenLock(scratch, lock, path);
+          } catch {
+            // One descriptor can close while others still need pinning.
+          }
+        }
+      } catch {
+        // Processes may exit or deny inspection.
+      }
+    }
+  } catch {
+    // Never prevent cancellation or remove an unverifiable lock.
+  }
+}
+
+function procDescendants(root: number): number[] {
+  const pids: number[] = [];
+  const pending = [root];
+  while (pending.length > 0 && pids.length < 256) {
+    const pid = pending.pop()!;
+    pids.push(pid);
+    try {
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const children = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim();
+        if (!children) continue;
+        for (const child of children.split(/\s+/)) {
+          const id = Number(child);
+          if (Number.isSafeInteger(id) && id > 0) pending.push(id);
+        }
+      }
+    } catch { /* The process may have exited. */ }
+  }
+  return pids;
+}
+
+interface GitInvocation {
+  command: string;
+  args: string[];
+  globalArgs: string[];
+  configs: string[];
+}
+
+function parseGitInvocation(argv: string[]): GitInvocation | undefined {
+  const globalArgs: string[] = [];
+  const configs: string[] = [];
+  for (let index = 1; index < argv.length;) {
+    const arg = argv[index];
+    if (arg === '-c' || arg === '-C' || arg === '--git-dir' || arg === '--work-tree' ||
+        arg === '--namespace' || arg === '--config-env' || arg === '--super-prefix' || arg === '--exec-path') {
+      const value = argv[index + 1];
+      if (value === undefined) return undefined;
+      globalArgs.push(arg, value);
+      if (arg === '-c') configs.push(value);
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      globalArgs.push(arg);
+      index++;
+      continue;
+    }
+    return { command: arg, args: argv.slice(index + 1), globalArgs, configs };
+  }
+  return undefined;
+}
+
+function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; deleteMode: boolean; positional: string[] } {
+  let stdin = false;
+  let nul = false;
+  let deleteMode = false;
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '-d') deleteMode = true;
+    else if (arg === '-m') index++;
+    else if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
+    else if (arg === '--stdin') stdin = true;
+    else if (arg === '-z') nul = true;
+    else if (arg.startsWith('-')) continue;
+    else positional.push(arg);
+  }
+  return { stdin, nul, deleteMode, positional };
+}
+
+function resolveRevision(pid: number, globalArgs: string[], revision: string): string | undefined {
+  let executable: string;
+  let cwd: string;
+  try {
+    executable = readlinkSync(`/proc/${pid}/exe`);
+    cwd = readlinkSync(`/proc/${pid}/cwd`);
+  } catch {
+    return undefined;
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  try {
+    for (const entry of readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) {
+      const separator = entry.indexOf('=');
+      if (separator <= 0) continue;
+      const key = entry.slice(0, separator);
+      if (key === 'GIT_DIR' || key === 'GIT_COMMON_DIR' || key === 'GIT_WORK_TREE' ||
+          key === 'GIT_OBJECT_DIRECTORY' || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES') {
+        env[key] = entry.slice(separator + 1);
+      }
+    }
+  } catch { /* Use the drain environment. */ }
+  const result = nodeSpawnSync(executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
+    cwd, env, encoding: 'utf8', timeout: 500, windowsHide: true,
+  });
+  const oid = result.status === 0 ? result.stdout.trim() : '';
+  return /^[0-9a-fA-F]{40,64}$/.test(oid) ? oid.toLowerCase() : undefined;
+}
+
+function lockMatches(lock: string, expected: string): boolean {
+  try {
+    const raw = readFileSync(lock, 'utf8');
+    return raw === expected || raw === expected + '\n';
+  } catch {
+    return false;
+  }
+}
+
+// A child can override core.hooksPath with -c and bypass the proxy hook.
+// Pin its active ref locks once the reservation-marked Git command proves
+// ownership by its own arguments and the lock's contents.
+export function captureActiveGitLocks(
+  scratch: string, leaderRef: string, deadline: number, budget: PinBudget, rootPid?: number,
+): void {
+  if (process.platform !== 'linux') return;
+  let common: string;
+  try {
+    common = commonDir(dirname(scratch));
+  } catch {
+    return;
+  }
+  const pids = rootPid ? procDescendants(rootPid) : trackedWriters(scratch).map(writer => writer.pid);
+  const pin = (name: string, expected: string) => {
+    if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
+    if (Date.now() >= deadline) return;
+    const lock = checkoutFile(common, name + '.lock');
+    if (!lock) return;
+    const lockStat = lstatSync(lock, { throwIfNoEntry: false });
+    if (!lockStat?.isFile()) return;
+    const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
+    if (existsSync(target)) {
+      if (!sameFile(lock, target)) return;
+      return;
+    }
+    if (!lockMatches(lock, expected)) return;
+    mkdirSync(dirname(target), { recursive: true });
+    if (sameFile(lock, target)) return;
+    try {
+      linkSync(lock, target);
+      budget.pins++;
+    } catch { /* Never pin a lock that vanished or changed. */ }
+  };
+  for (const pid of pids) {
+    if (Date.now() >= deadline) return;
+    let argv: string[];
+    try {
+      argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    } catch {
+      continue;
+    }
+    if (argv.at(-1) === '') argv.pop();
+    if (argv.length === 0 || !/^git(?:\.exe)?$/.test(basename(argv[0]))) continue;
+    const invocation = parseGitInvocation(argv);
+    if (!invocation || invocation.command !== 'update-ref') continue;
+    if (!invocation.configs.some(value => /^core\.hookspath=/i.test(value))) continue;
+    const { stdin, nul, deleteMode, positional } = parseUpdateRefArgs(invocation.args);
+    if (stdin) {
+      try {
+        const input = readlinkSync(`/proc/${pid}/fd/0`);
+        if (input.startsWith('pipe:') || input.startsWith('socket:') || input.includes(' (deleted)')) continue;
+        for (const [name, expected] of parseBatchRefs(readFileSync(input, 'utf8'), nul ? 'nul' : 'text')) {
+          pin(name, expected);
+        }
+      } catch { /* stdin may be unreadable. */ }
+      continue;
+    }
+    const name = positional[0];
+    const value = deleteMode ? '' : positional[1];
+    if (!name || value === undefined) continue;
+    if (value === '' || /^0+$/.test(value)) {
+      pin(name, '');
+    } else if (/^[0-9a-fA-F]{40,64}$/.test(value)) {
+      pin(name, value.toLowerCase());
+    } else {
+      const resolved = resolveRevision(pid, invocation.globalArgs, value);
+      if (resolved) pin(name, resolved);
+    }
+  }
+}
+

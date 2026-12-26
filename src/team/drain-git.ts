@@ -1,0 +1,524 @@
+import { installDrainHooks, operationRefs } from './drain-hook-proxy.js';
+import { exited, registerWriter, reservationExited } from './drain-process.js';
+import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
+import { releaseNestedIndex } from './drain-nested-index.js';
+import {
+  captureActiveGitLocks, captureOpenLocks, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
+} from './drain-platform.js';
+export { pidScanRange };
+import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
+import {
+  DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, countPins, hasBatchIntents,
+  hasPendingBatches, releaseRefPins, remaining, sameFile,
+} from './drain-batch.js';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { hostname, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { shellQuote } from './tmux-session.js';
+import { startWindowsDrainGit } from './windows-drain-git.js';
+import { killProcessTree } from '../platform/process-utils.js';
+
+export { DrainTimeout };
+export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
+
+function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | undefined, deadline: number): void {
+  // An interrupted drain from a private Git directory may still have its
+  // split-index backing files there. New drains use the worktree's own files.
+  for (const entry of readdirSync(scratch, { withFileTypes: true })) {
+    remaining(deadline);
+    if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
+    const target = join(dir, entry.name);
+    if (!existsSync(target)) linkSync(join(scratch, entry.name), target);
+  }
+  const journal = join(scratch, 'checkout.json');
+  if (existsSync(journal)) {
+    const { base, candidates } = JSON.parse(readFileSync(journal, 'utf8'));
+    const merger = activeMerger ?? dirname(resolve(dir, readFileSync(join(dir, 'gitdir'), 'utf8').trimEnd()));
+    if (!recoverCheckout(scratch, merger, base, candidates, activeMerger ? 100 : 5000, deadline)) {
+      // Leave the journal and private index intact for the next restart.
+      throw new Error('Cannot verify interrupted checkout index');
+    }
+  }
+  renameSync(join(scratch, 'index'), join(dir, 'index'));
+}
+
+// The exclusive link to our owner record reserves Git's index.lock name.
+function releaseReservation(scratch: string, leaderLock?: string, deadline = Infinity): void {
+  const owner = join(scratch, 'owner');
+  const lock = join(dirname(scratch), 'index.lock');
+  if (sameFile(owner, lock)) {
+    if (leaderLock) {
+      releaseNestedIndex(scratch, commonDir(dirname(scratch)));
+      releaseRefPins(scratch, deadline);
+      remaining(deadline);
+      for (const name of ['packed-refs.new', 'packed-refs.lock', 'shallow.lock']) {
+        const path = join(commonDir(dirname(scratch)), name);
+        if (sameFile(join(scratch, name), path)) unlinkSync(path);
+      }
+      if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
+      const common = commonDir(dirname(scratch));
+      releaseRefPins(scratch, deadline, realpathSync(common), 'open');
+      const mainIndexLock = join(common, 'index.lock');
+      if (sameFile(join(scratch, 'open-index.lock'), mainIndexLock)) unlinkSync(mainIndexLock);
+      releaseRefPins(join(scratch, 'main'), deadline, common);
+      const releasePseudo = (pins: string, dir: string, prefix = '') => {
+        for (const name of operationRefs) {
+          const path = join(dir, name + '.lock');
+          if (sameFile(join(pins, prefix + name + '-pin'), path)) unlinkSync(path);
+        }
+      };
+      releasePseudo(scratch, dirname(scratch));
+      releasePseudo(scratch, common, 'common-');
+      const worktrees = join(scratch, 'worktrees');
+      if (lstatSync(worktrees, { throwIfNoEntry: false })?.isDirectory()) {
+        for (const entry of readdirSync(worktrees, { withFileTypes: true })) {
+          remaining(deadline);
+          if (!entry.isDirectory()) continue;
+          const pins = join(worktrees, entry.name);
+          const dir = join(common, 'worktrees', entry.name);
+          const indexLock = checkoutFile(common, `worktrees/${entry.name}/index.lock`);
+          if (indexLock) releaseNestedIndex(pins, dir);
+          if (indexLock && sameFile(join(pins, 'open-index.lock'), indexLock)) unlinkSync(indexLock);
+          releaseRefPins(pins, deadline, dir);
+          releasePseudo(pins, dir);
+        }
+      }
+    }
+    unlinkSync(lock);
+  }
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+export function recoverDrainReservation(dir: string, leaderRef: string, deadline = Infinity): void {
+  const lock = join(dir, 'index.lock');
+  const stat = lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink < 2 || stat.size > 1024) return;
+  try {
+    const owner = JSON.parse(readFileSync(lock, 'utf8'));
+    const { host, name } = owner;
+    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name)) return;
+    const scratch = join(dir, name);
+    if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
+    if (!sameFile(join(scratch, 'deferred'), lock) && !reservationExited(owner)) return;
+    // Reservation-marked writers, including detached setsid children, can
+    // outlive both the runtime and its original process group.
+    if (trackedWriters(scratch).length > 0) return;
+    // A detached POSIX group or the Windows Job host can outlive the runtime.
+    const child = join(scratch, 'git-pid');
+    const prior = readdirSync(scratch).find(name => name.startsWith('recovering-'));
+    if (prior) {
+      const match = /^recovering-(\d+)(?:\.([\w-]+))?$/.exec(prior);
+      if (!match || !reservationExited({
+        pid: Number(match[1]),
+        process_started_at: match[2] && Buffer.from(match[2], 'base64url').toString(),
+      })) return;
+    }
+    const source = prior ? join(scratch, prior) : child;
+    if (!reservationExited(JSON.parse(readFileSync(source, 'utf8')), process.platform !== 'win32')) return;
+    // Rename atomically elects one restart without destroying the Git PID.
+    // A later restart can take over if this process dies during pin cleanup.
+    const identity = currentStrictProcessStartIdentity();
+    const suffix = identity ? '.' + Buffer.from(identity).toString('base64url') : '';
+    const claim = join(scratch, `recovering-${process.pid}${suffix}`);
+    renameSync(source, claim);
+    try {
+      remaining(deadline);
+      const budget = { pins: 0, exhausted: false };
+      captureBatches(scratch, leaderRef, deadline, budget, true);
+      captureBatchIntents(scratch, leaderRef, deadline, budget, true);
+      if (budget.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) throw new DrainTimeout();
+      if (Date.now() >= deadline && (budget.pins > 4096 || countPins(scratch) > 4096)) throw new DrainTimeout();
+      if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir, undefined, deadline);
+      releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'), deadline);
+    } catch (error) {
+      renameSync(claim, child); // Allow a retry in this same runtime.
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof DrainTimeout) throw error;
+    // An unrecognized lock or an unverifiable owner is never ours to remove.
+  }
+}
+
+// A cancelled smudge can leave new files on disk before Git installs the
+// index. Move those paths out of the way, retaining any concurrent edits.
+function setAsideCheckout(merger: string, additions: string[], deadline: number): void {
+  let saved: string | undefined;
+  for (const name of additions) {
+    remaining(deadline);
+    const path = checkoutFile(merger, name);
+    if (!path) continue;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() && !stat?.isSymbolicLink()) continue;
+    saved ??= mkdtempSync(merger + '-interrupted-');
+    const target = join(saved, name);
+    mkdirSync(dirname(target), { recursive: true });
+    renameSync(path, target);
+  }
+  if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
+}
+
+function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[], timeout: number, deadline: number): boolean {
+  // Refreshing stat data may rewrite the index before checkout. For sets too
+  // large for Windows argv, query additions relative to the verified base.
+  const query = Buffer.byteLength(candidates.join('\0')) + candidates.length * 3 < 24_000
+    ? ['--literal-pathspecs', 'ls-files', '-z', '--', ...candidates]
+    : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, '--'];
+  const files = spawnSync('git', ['-c', 'core.fsmonitor=false', ...query], {
+    cwd: merger, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_INDEX_FILE: join(scratch, 'index') },
+    encoding: 'utf8', windowsHide: true, timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (files.error || files.status !== 0) return false;
+  const tracked = new Set(files.stdout.split('\0'));
+  setAsideCheckout(merger, candidates.filter(name => !tracked.has(name)), deadline);
+  return true;
+}
+
+/** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
+export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
+  const automaticTrace2 = /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '');
+  // Use a real file instead of /dev/null: MSYS shell path conversion turns
+  // /dev/null into the reserved device name 'nul', which Git warns about.
+  const trace2Target = join(tmpdir(), `omc-drain-trace2-${process.pid}-${randomUUID()}.log`);
+  // Git appends to this file. Reset it before every child so a long drain
+  // never accumulates trace output across commands.
+  const resetTrace2Target = () => {
+    try {
+      rmSync(trace2Target, { force: true });
+    } catch {
+      // Trace output is diagnostic only; never block drain progress on it.
+    }
+  };
+  const env = {
+    ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    // Trace2 exports the actual command hierarchy to reference hooks.
+    GIT_TRACE2: automaticTrace2 ? trace2Target : process.env.GIT_TRACE2,
+    OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
+  };
+  let leaderLock: string | undefined;
+  let scratch: string | undefined;
+  let additions: string[] = [];
+  let checkoutBase = '';
+  let active: ChildProcessWithoutNullStreams | undefined;
+  let finishTimeout: (() => void) | undefined;
+  let unverifiedGroup = false;
+  let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
+  let expired = false;
+  let terminationDeadline = Infinity;
+  const cleanup = { pins: 0, exhausted: false };
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<'drain-timeout'>(resolve => {
+    timer = setTimeout(() => {
+      expired = true;
+      if (windows) {
+        void windows.stop().then(() => resolve('drain-timeout'));
+        return;
+      }
+      if (!active?.pid) return resolve('drain-timeout');
+      const child = active;
+      const pid = active.pid;
+      if (scratch) {
+        captureOpenLocks(scratch, pid);
+        captureActiveGitLocks(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid);
+      }
+      // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
+      // so finish the group even when Git exits before the escalation timer.
+      const force = () => {
+        // TERM handlers can start new writers during the grace period.
+        if (scratch) {
+          const settleDeadline = Math.max(deadline, Date.now() + 250);
+          captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
+          captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, false);
+          captureOpenLocks(scratch, pid);
+          captureActiveGitLocks(scratch, leaderRef, settleDeadline, cleanup, pid);
+        }
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          // The detached group may already be gone. Never signal a recycled PID.
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }
+        if (scratch) signalTrackedWriters(scratch, 'SIGKILL', pid);
+      };
+      if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
+      else force();
+      if (scratch) signalTrackedWriters(scratch, 'SIGTERM', pid);
+      // An overdue finish retry can run before an overdue escalation. Only
+      // start the reap window once SIGKILL has actually been dispatched.
+      const escalation = setTimeout(() => {
+        force();
+        terminationDeadline = Date.now() + 50;
+      }, 50);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finishTimeout = () => {
+        clearTimeout(escalation);
+        resolve('drain-timeout');
+      };
+    }, Math.max(0, deadline - Date.now()));
+    timer.unref();
+  });
+
+  async function run(cwd: string, args: string[], input?: string, proxy?: ReturnType<typeof installDrainHooks>): Promise<string> {
+    if (expired || Date.now() >= deadline) throw new DrainTimeout();
+    resetTrace2Target();
+    const indexDir = cwd === mergerPath ? scratch : undefined;
+    // Keep the real Git directory for conditional settings. Only the index is private.
+    // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
+    const argv = ['-c', 'maintenance.auto=false'];
+    if (indexDir) argv.push('-c', 'submodule.recurse=false');
+    // A rejecting hook can enable a new monitor. Neither diagnosis nor
+    // rollback should call it while handling the original failure.
+    if (['diff', 'diff-index', 'diff-files', 'status'].includes(args[0]) ||
+        (args[0] === 'merge' && args[1] === '--abort')) argv.push('-c', 'core.fsmonitor=false');
+    if (proxy) argv.push('-c', 'include.path=' + proxy.scope);
+    // Both the legacy conflict preview and checkout recovery can list more
+    // paths than the runners' bounded stdout. Git commands run serially.
+    const paths = indexDir && args[0] === 'diff' && ['--name-only', '--name-status'].includes(args[1])
+      ? join(indexDir, 'diff-paths') : undefined;
+    if (paths) argv.push('diff', `--output=${paths.split(sep).join('/')}`, ...args.slice(1));
+    else argv.push(...args);
+    try {
+      const { status, stdout } = process.platform === 'win32'
+        ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir, scratch)
+        : await runPosix(cwd, argv, input, indexDir, proxy?.bin, proxy ? scratch : indexDir);
+      if (cleanup.exhausted || Date.now() >= deadline) throw new DrainTimeout();
+      if (status !== 0) {
+        throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
+      }
+      return (paths ? readFileSync(paths, 'utf8') : stdout).trimEnd();
+    } catch (err) {
+      if (expired) throw new DrainTimeout();
+      throw err;
+    }
+  }
+
+  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string, transportBin?: string, registration?: string) {
+    return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
+      // Register the detached group before Git can write. If the runtime
+      // died before registration, do not start work after a restart took over.
+      // The shell execs Git in place and passes every Git argument verbatim.
+      // Local fetch strips Git config overrides before launching upload-pack.
+      // Put the scoped writer shim ahead of Git's own PATH prefix, keeping
+      // the real exec directory available for installed transport helpers.
+      const launch = `read -r ready && [ "$ready" = registered ] || exit 1
+${transportBin ? `export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
+export PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
+export GIT_EXEC_PATH=${shellQuote(transportBin)}` : ''}
+exec git "$@"`;
+      // Worker audits use their real index, but their filters can still write refs.
+      const childEnv = scratch ? { ...env, [RESERVATION_ENV]: scratch } : env;
+      const child = spawn(registration ? '/bin/sh' : 'git', registration
+        ? ['-c', launch, 'omc-drain', ...args]
+        : args, {
+        cwd, windowsHide: true, detached: true,
+        env: indexDir ? { ...childEnv, GIT_INDEX_FILE: join(indexDir, 'index') } : childEnv,
+      });
+      active = child;
+      let stdout = '';
+      let overflow = false;
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        if (stdout.length + chunk.length > 1024 * 1024) overflow = true;
+        else if (!overflow) stdout += chunk;
+      });
+      child.stderr.resume();
+      let failure: Error | undefined;
+      child.once('error', err => { failure = err; });
+      child.stdin.on('error', err => { failure = err; });
+      try {
+        if (registration && child.pid) {
+          registerWriter(registration, child.pid);
+          child.stdin.write('registered\n');
+        }
+        child.stdin.end(input);
+      } catch (err) {
+        failure = err as Error;
+        child.stdin.end();
+      }
+      // Redirected hook children can survive close. Keep the group registered
+      // (including git-pid for restart) until no writer can still be running.
+      const finish = (status: number | null) => {
+        const writersAlive = Boolean((child.pid && !exited(child.pid, true)) ||
+          (scratch && trackedWriters(scratch, child.pid).length > 0));
+        if (writersAlive) {
+          if (Date.now() < terminationDeadline) {
+            setTimeout(() => finish(status), 10);
+            return;
+          }
+          unverifiedGroup = true;
+        }
+        active = undefined;
+        finishTimeout?.();
+        if (failure) return reject(failure);
+        if (overflow) return reject(new Error(`git ${args[0]} output too large`));
+        resolve({ status, stdout });
+      };
+      child.once('close', finish);
+    });
+  }
+
+  async function prepareCheckout(leaderSha: string, tree: string | undefined, workerSha: string): Promise<void> {
+    if (!scratch) return;
+    // A configured strategy (e.g. resolve) may keep worker paths which
+    // merge-tree relocated under a directory rename.
+    const candidates = new Set<string>();
+    for (const tip of tree ? [tree, workerSha] : [workerSha]) {
+      const names = await run(mergerPath, [
+        'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tip, '--',
+      ]);
+      for (const name of names.split('\0')) {
+        if (Date.now() >= deadline) throw new DrainTimeout();
+        if (name) candidates.add(name);
+      }
+    }
+    if (!tree) await addDirectoryRenameCandidates(run, mergerPath, leaderSha, workerSha, candidates, deadline);
+    await addSubtreeCandidates(run, mergerPath, leaderRef, leaderSha, workerSha, candidates, deadline);
+    checkoutBase = leaderSha;
+    additions = [...candidates];
+  }
+
+  function emptyDirectoryTree(path: string): boolean {
+    if (Date.now() >= deadline) throw new DrainTimeout();
+    return readdirSync(path, { withFileTypes: true }).every(entry =>
+      entry.isDirectory() && emptyDirectoryTree(join(path, entry.name)));
+  }
+
+  const git: DrainGit = async (cwd, ...args) => {
+    const audit = args[0] === 'status';
+    if (!scratch && (audit || (cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')))) {
+      const dir = await run(mergerPath, ['rev-parse', '--absolute-git-dir']);
+      const common = commonDir(dir);
+      recoverDrainReservation(dir, leaderRef, deadline);
+      remaining(deadline);
+      const temp = mkdtempSync(join(dir, 'omc-drain-'));
+      try {
+        const owner = join(temp, 'owner');
+        const process_started_at = windows?.runtimeStart ?? currentStrictProcessStartIdentity();
+        writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, process_started_at, name: basename(temp) }));
+        registerWriter(temp, windows?.pid ?? process.pid, windows ? windows.hostStart : process_started_at);
+        linkSync(owner, join(dir, 'index.lock'));
+        // Recovery must never publish a copy interrupted by a runtime crash.
+        copyFileSync(join(dir, 'index'), join(temp, 'index.lock'));
+        renameSync(join(temp, 'index.lock'), join(temp, 'index'));
+        leaderLock = join(common, leaderRef + '.lock');
+        scratch = temp;
+      } catch (err) {
+        releaseReservation(temp);
+        throw err;
+      }
+      // A drain that hit its limit mid-merge leaves MERGE_HEAD in the reused merger.
+      if (existsSync(join(dir, 'MERGE_HEAD'))) {
+        try {
+          await git(mergerPath, 'merge', '--abort');
+        } catch (err) {
+          if (err instanceof DrainTimeout) throw err;
+        }
+      }
+    }
+    if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files', 'diff'].includes(args[0])))) {
+      return run(cwd, args);
+    }
+
+    // Index hooks, preview drivers and diagnostic diff clean filters can launch ref writers. A prior command can change the hook directory
+    // or install new hooks in place, so the proxy belongs to one Git invocation.
+    const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
+    const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock, trace2Target);
+    const indexDir = scratch;
+    const invoke = async () => {
+      const batches = setInterval(() => {
+        // TERM handlers and closing hooks can publish late batches during the grace period.
+        const settleDeadline = expired ? Math.max(deadline, Date.now() + 250) : deadline;
+        captureBatches(indexDir, leaderRef, settleDeadline, cleanup, expired);
+        try {
+          captureActiveGitLocks(indexDir, leaderRef, settleDeadline, cleanup, active?.pid);
+        } catch { /* Best-effort scan for a child that bypassed the proxy hooks. */ }
+      }, 10);
+      try {
+        return await run(cwd, args, undefined, proxy);
+      } finally {
+        clearInterval(batches);
+      }
+    };
+    if (args[0] === 'merge' && args[1] === '--no-ff') {
+      const replaceable = additions.filter(name => {
+        if (Date.now() >= deadline) throw new DrainTimeout();
+        const path = checkoutFile(cwd, name);
+        if (!path) return false;
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        // Git can replace a tree containing directories only, but not user files.
+        return !stat || (stat.isDirectory() && emptyDirectoryTree(path));
+      });
+      if (replaceable.length) {
+        const journal = join(indexDir, 'checkout.json');
+        writeFileSync(journal + '.tmp', JSON.stringify({ base: checkoutBase, candidates: replaceable }));
+        renameSync(journal + '.tmp', journal);
+        try {
+          return await invoke();
+        } finally {
+          if (!expired) unlinkSync(journal);
+        }
+      }
+    }
+    return invoke();
+  };
+
+  async function dispose(): Promise<void> {
+    clearTimeout(timer);
+    if (windows) await windows.stop();
+    resetTrace2Target();
+    if (!scratch || active) return;
+    // A writer killed with the group can remain visible briefly after SIGKILL.
+    // Wait for it to disappear so a loaded host does not keep the reservation.
+    if (unverifiedGroup) {
+      for (let i = 0; i < 50 && trackedWriters(scratch).length > 0; i++) {
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+      }
+      if (trackedWriters(scratch).length > 0) return;
+    }
+    try {
+      const dir = dirname(scratch);
+      if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      // Settle residual handoffs with a bounded cleanup budget. Keep their
+      // metadata when the budget expires so restart recovery can resume.
+      const hadPending = hasPendingBatches(scratch);
+      const hadIntents = hasBatchIntents(scratch);
+      const hadBatchWork = hadPending || hadIntents;
+      if (hadBatchWork) {
+        const settleDeadline = Date.now() + 250;
+        if (hadPending) captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
+        if (hadIntents) captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, true);
+      }
+      if (cleanup.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) {
+        linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+        return;
+      }
+      // Large batches can take longer to unlink than the entire reap window.
+      // Leave ownership intact for restart rather than walking the pin tree
+      // after the shutdown deadline. Small batches still release immediately.
+      if (Date.now() >= deadline && (cleanup.pins > 4096 || countPins(scratch) > 4096)) {
+        linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+        return;
+      }
+      // Bound the whole journal walk, not just the Git index probe.
+      recoverDrainIndex(scratch, dir, mergerPath, Date.now() + 200);
+      // Closing a Windows Job also kills redirected writers after Git exits normally.
+      releaseReservation(scratch, expired || windows || cleanup.exhausted || hadBatchWork ? leaderLock : undefined);
+    } catch (error) {
+      try {
+        const owner = join(scratch, 'owner');
+        if (sameFile(owner, join(dirname(scratch), 'index.lock'))) linkSync(owner, join(scratch, 'deferred'));
+      } catch (deferError) {
+        console.warn('[team/merge-orchestrator] Cannot defer drain recovery:', deferError);
+      }
+      console.warn('[team/merge-orchestrator] Drain reservation cleanup failed:', error);
+    }
+  }
+
+  return { deadline, git, run, timeout, prepareCheckout, dispose };
+}

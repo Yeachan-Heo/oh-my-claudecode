@@ -1,0 +1,498 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+
+import { createMergeFixture } from './helpers/merge-fixture.js';
+import type { OrchestratorConfig } from '../merge-orchestrator.js';
+import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { captureBatchIntents } from '../drain-batch.js';
+
+describe('Team drain Git batch recovery', () => {
+  const { setup, cleanup, git, installGitHook } = createMergeFixture();
+  let config: OrchestratorConfig;
+
+  beforeEach(async () => {
+    ({ config } = await setup());
+  });
+  afterEach(cleanup);
+
+  it.skipIf(process.platform !== 'linux')('defers reservation cleanup when proxy-style pins exceed the shutdown budget', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'uncounted-pins-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const template = join(repoRoot, 'pins-template');
+    const many = join(template, 'refs/heads/many');
+    mkdirSync(many, { recursive: true });
+    for (let index = 0; index < 4100; index++) writeFileSync(join(many, `${index}.lock`), '');
+    const ready = join(repoRoot, 'pins-ready');
+    vi.stubEnv('PIN_TEMPLATE', template);
+    vi.stubEnv('PIN_READY', ready);
+    installGitHook('post-index-change', [
+      'scratch="$OMC_DRAIN_RESERVATION"',
+      '[ -n "$scratch" ] || exit 1',
+      'cp -a "$PIN_TEMPLATE/." "$scratch/" || exit 1',
+      'touch "$PIN_READY"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(ready)).toBe(true);
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    expect(readdirSync(join(reservation, 'refs/heads/many')).filter(name => name.endsWith('.lock'))).toHaveLength(4100);
+  }, 20000);
+
+  it.skipIf(process.platform !== 'linux')('settles a pending batch handoff after timeout before releasing recovery', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'handoff-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const count = 4200;
+    const locks = join(common, 'refs/heads/handoff');
+    mkdirSync(locks, { recursive: true });
+    const names = Array.from({ length: count }, (_, index) => `refs/heads/handoff/${index}`);
+    for (const name of names) writeFileSync(join(common, name + '.lock'), '');
+    const template = join(repoRoot, 'handoff-batch');
+    writeFileSync(template, names.map(name => `${'0'.repeat(40)} ${sha} ${name}\n`).join(''));
+    vi.stubEnv('HANDOFF_BATCH', template);
+    installGitHook('post-index-change', [
+      'trap "" TERM',
+      'scratch="$OMC_DRAIN_RESERVATION"',
+      '[ -n "$scratch" ] || exit 1',
+      ': > "$scratch/transaction-$$.writer"',
+      'cp "$HANDOFF_BATCH" "$scratch/transaction-$$.pending" || exit 1',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(count);
+
+    recoverDrainReservation(dir, leaderRef);
+
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    git(repoRoot, 'update-ref', 'refs/heads/handoff/0', sha);
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/handoff/0')).toBe(sha);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('bounds pending handoff settlement and resumes from preserved metadata', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'bounded-handoff-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const count = 20000;
+    const locks = join(common, 'refs/heads/bounded');
+    mkdirSync(locks, { recursive: true });
+    const names = Array.from({ length: count }, (_, index) => `refs/heads/bounded/${index}`);
+    for (const name of names) writeFileSync(join(common, name + '.lock'), '');
+    const template = join(repoRoot, 'bounded-batch');
+    writeFileSync(template, names.map(name => `${'0'.repeat(40)} ${sha} ${name}\n`).join(''));
+    vi.stubEnv('BOUNDED_BATCH', template);
+    installGitHook('post-index-change', [
+      "trap 'scratch=\"$OMC_DRAIN_RESERVATION\"; if [ -n \"$scratch\" ]; then : > \"$scratch/transaction-$$.writer\"; cp \"$BOUNDED_BATCH\" \"$scratch/transaction-$$.pending\"; fi; trap \"\" TERM; sleep 60' TERM",
+      'sleep 60 & wait',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1200, merger, leaderRef);
+    let elapsed = 0;
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      const started = Date.now();
+      await runner.dispose();
+      elapsed = Date.now() - started;
+    }
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    // Settlement stops at its cleanup budget and keeps the handoff resumable.
+    expect(readdirSync(reservation).some(name => /^transaction-\d+\.pending$/.test(name))).toBe(true);
+    expect(elapsed).toBeLessThan(1000);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(count);
+
+    recoverDrainReservation(dir, leaderRef);
+
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    git(repoRoot, 'update-ref', 'refs/heads/bounded/0', sha);
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/bounded/0')).toBe(sha);
+  }, 60000);
+
+  it.skipIf(process.platform !== 'linux')('pins locks acquired before a batch reaches reference-transaction prepared', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'prelock-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const count = 5000;
+    const names = Array.from({ length: count }, (_, index) => `refs/heads/prelock/${String(index).padStart(5, '0')}`);
+    const locks = join(common, 'refs/heads/prelock');
+    mkdirSync(locks, { recursive: true });
+    const template = join(repoRoot, 'prelock-batch');
+    writeFileSync(template, names.map(name => `create ${name} ${sha}\n`).join(''));
+    vi.stubEnv('PRELOCK_BATCH', template);
+    vi.stubEnv('PRELOCK_LOCK', join(locks, '00000.lock'));
+    const hook = installGitHook('post-index-change', [
+      'trap "" TERM',
+      'git update-ref --stdin < "$PRELOCK_BATCH" >/dev/null 2>&1 &',
+      'while [ ! -e "$PRELOCK_LOCK" ]; do :; done',
+      'touch "$0.ready"',
+      'kill -STOP 0',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(hook + '.ready')).toBe(true);
+      expect(readdirSync(locks).some(name => name.endsWith('.lock'))).toBe(true);
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/prelock')).toBe('');
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    if (existsSync(indexLock)) recoverDrainReservation(dir, leaderRef);
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/prelock')).toBe('');
+    git(repoRoot, 'update-ref', names[0], sha);
+    expect(git(repoRoot, 'rev-parse', names[0])).toBe(sha);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('retains reservation ownership while a detached marked writer is alive', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'detached-recovery-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/detached-recovery';
+    const lock = join(common, ref + '.lock');
+    const hook = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] || exit 0',
+      'cat >/dev/null',
+      'touch "$0.ready"',
+      'sleep 60',
+    ].join('\n'));
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const indexLock = join(dir, 'index.lock');
+    const pin = join(scratch, 'refs/heads/detached-recovery.lock');
+    const ownerPid = spawnSync('git', ['--version']).pid!;
+    mkdirSync(join(scratch, 'refs/heads'), { recursive: true });
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: ownerPid, name }));
+    linkSync(join(scratch, 'owner'), indexLock);
+    writeFileSync(join(scratch, 'git-pid'), String(ownerPid));
+    const detached = spawn('git', ['update-ref', ref, 'HEAD'], {
+      cwd: repoRoot, detached: true, stdio: 'ignore',
+      env: { ...process.env, OMC_DRAIN_RESERVATION: scratch },
+    });
+    const closed = new Promise<void>(resolve => detached.once('close', () => resolve()));
+    const killGroup = () => {
+      if (!detached.pid) return;
+      try { process.kill(-detached.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(hook + '.ready')).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      linkSync(lock, pin);
+
+      recoverDrainReservation(dir, leaderRef);
+
+      expect(existsSync(indexLock)).toBe(true);
+      expect(existsSync(scratch)).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(pin)).toBe(true);
+
+      killGroup();
+      await closed;
+      await vi.waitFor(() => {
+        recoverDrainReservation(dir, leaderRef);
+        expect(existsSync(indexLock)).toBe(false);
+      }, { timeout: 3000, interval: 25 });
+      expect(existsSync(scratch)).toBe(false);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      killGroup();
+      installGitHook('reference-transaction', 'cat >/dev/null');
+    }
+  }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('cleans a pending handoff during normal reservation disposal', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'small-handoff-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const lock = join(common, 'refs/heads/small.lock');
+    writeFileSync(lock, '');
+    const runner = createDrainGit(Date.now() + 10000, merger, leaderRef);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      // Published after the command, so its 10 ms poll cannot acknowledge the batch and leave the lock to a live writer.
+      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+      const reservation = join(dir, JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name);
+      writeFileSync(join(reservation, 'transaction-1.writer'), '');
+      writeFileSync(join(reservation, 'transaction-1.pending'), `${'0'.repeat(40)} ${sha} refs/heads/small\n`);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
+  }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('preserves a foreign lock after a failed update-ref leaves an intent', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'foreign-intent-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const foreignHooks = join(repoRoot, 'foreign-hooks');
+    const ready = join(repoRoot, 'foreign.ready');
+    const go = join(repoRoot, 'foreign.go');
+    const batch = join(repoRoot, 'race-batch');
+    const prelocks = join(common, 'refs/heads/prelock');
+    const firstLock = join(prelocks, '00000.lock');
+    mkdirSync(foreignHooks, { recursive: true });
+    mkdirSync(prelocks, { recursive: true });
+    writeFileSync(join(foreignHooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'cat >/dev/null',
+      'touch "$FOREIGN_READY"',
+      'sleep 60',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const names = Array.from({ length: 5000 }, (_, index) => `refs/heads/prelock/${String(index).padStart(5, '0')}`);
+    writeFileSync(batch, names.map(name => `create ${name} ${sha}\n`).join('') + `create refs/heads/race ${sha}\n`);
+    const lock = join(common, 'refs/heads/race.lock');
+    vi.stubEnv('RACE_BATCH', batch);
+    vi.stubEnv('RACE_FIRST_LOCK', firstLock);
+    vi.stubEnv('FOREIGN_GO', go);
+    vi.stubEnv('FOREIGN_READY', ready);
+    installGitHook('post-index-change', [
+      'git update-ref --stdin < "$RACE_BATCH" >/dev/null 2>&1 &',
+      'our=$!',
+      'while [ ! -e "$RACE_FIRST_LOCK" ]; do :; done',
+      'touch "$FOREIGN_GO"',
+      'while [ ! -e "$FOREIGN_READY" ]; do :; done',
+      'wait "$our" || :',
+    ].join('\n'));
+    const foreign = spawn('sh', [
+      '-c',
+      'while [ ! -e "$FOREIGN_GO" ]; do sleep 0.01; done; exec "$REAL_GIT" -c core.hooksPath="$FOREIGN_HOOKS" update-ref refs/heads/race "$FOREIGN_SHA"',
+    ], {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        REAL_GIT: realGit,
+        FOREIGN_HOOKS: foreignHooks,
+        FOREIGN_GO: go,
+        FOREIGN_READY: ready,
+        FOREIGN_SHA: sha,
+      },
+    });
+    const closed = new Promise<void>(resolve => foreign.once('close', () => resolve()));
+    const killForeign = () => {
+      if (!foreign.pid) return;
+      try { process.kill(-foreign.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    const runner = createDrainGit(Date.now() + 10000, merger, leaderRef);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      expect(existsSync(lock)).toBe(true);
+      const inode = statSync(lock, { bigint: true }).ino;
+      const indexLock = join(dir, 'index.lock');
+      expect(existsSync(indexLock)).toBe(true);
+      const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+      expect(readdirSync(reservation).some(name => /^transaction-\d+\.input$/.test(name))).toBe(false);
+
+      await runner.dispose();
+
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(inode);
+    } finally {
+      await runner.dispose().catch(() => undefined);
+      killForeign();
+      await closed;
+    }
+  }, 20000);
+
+  it.skipIf(process.platform !== 'linux')('preserves a foreign lock when recovering a stale intent', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'stale-intent-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const foreignHooks = join(repoRoot, 'foreign-hooks');
+    const ready = join(repoRoot, 'foreign.ready');
+    mkdirSync(foreignHooks, { recursive: true });
+    writeFileSync(join(foreignHooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'cat >/dev/null',
+      'touch "$FOREIGN_READY"',
+      'sleep 60',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const name = 'omc-drain-ABC124';
+    const scratch = join(dir, name);
+    const indexLock = join(dir, 'index.lock');
+    const ownerPid = spawnSync('git', ['--version']).pid!;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: ownerPid, name }));
+    linkSync(join(scratch, 'owner'), indexLock);
+    writeFileSync(join(scratch, 'git-pid'), String(ownerPid));
+    writeFileSync(join(scratch, 'transaction-999999.input.prefix'), '');
+    writeFileSync(join(scratch, 'transaction-999999.input.start'), String((BigInt(Date.now()) - 60000n) * 1000000n));
+    writeFileSync(join(scratch, 'transaction-999999.input'), `create refs/heads/stale-race ${sha}\n`);
+    const lock = join(common, 'refs/heads/stale-race.lock');
+    const foreign = spawn(realGit, [
+      '-c', `core.hooksPath=${foreignHooks}`,
+      'update-ref', 'refs/heads/stale-race', sha,
+    ], {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, FOREIGN_READY: ready },
+    });
+    const closed = new Promise<void>(resolve => foreign.once('close', () => resolve()));
+    const killForeign = () => {
+      if (!foreign.pid) return;
+      try { process.kill(-foreign.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(ready)).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const inode = statSync(lock, { bigint: true }).ino;
+
+      recoverDrainReservation(dir, leaderRef);
+
+      expect(existsSync(join(dir, 'index.lock'))).toBe(false);
+      expect(existsSync(scratch)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(inode);
+    } finally {
+      killForeign();
+      await closed;
+    }
+  }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('captures NUL batch locks acquired before reference preparation', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'nul-batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const names = Array.from({ length: 5000 }, (_, index) => `refs/heads/nul-prelock/${String(index).padStart(5, '0')}`);
+    const locks = join(common, 'refs/heads/nul-prelock');
+    const batch = join(repoRoot, 'nul-batch');
+    writeFileSync(batch, names.map(name => `create ${name}\0${sha}\0`).join(''));
+    vi.stubEnv('NUL_BATCH', batch);
+    vi.stubEnv('NUL_LOCK', join(common, names[0] + '.lock'));
+    const hook = installGitHook('post-index-change', [
+      'trap "" TERM',
+      'git update-ref --stdin -z < "$NUL_BATCH" >/dev/null 2>&1 &',
+      'while [ ! -e "$NUL_LOCK" ]; do :; done',
+      'touch "$0.ready"',
+      'kill -STOP 0',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(hook + '.ready')).toBe(true);
+      expect(existsSync(join(dir, 'index.lock'))).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    if (existsSync(indexLock)) recoverDrainReservation(dir, leaderRef);
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    git(repoRoot, 'update-ref', names[0], sha);
+    expect(git(repoRoot, 'rev-parse', names[0])).toBe(sha);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('captures NUL and delete batch intents with verified lock contents', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'intent-format-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-PROBE');
+    mkdirSync(scratch);
+    const refs = join(common, 'refs/heads');
+    mkdirSync(refs, { recursive: true });
+    const locks: Array<[string, string]> = [
+      ['nul-update', sha], ['nul-create', sha], ['nul-delete', ''], ['text-delete', ''],
+    ];
+    for (const [name, content] of locks) writeFileSync(join(refs, name + '.lock'), content);
+    const packedLock = join(common, 'packed-refs.lock');
+    writeFileSync(packedLock, '');
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    const writeIntent = (id: number, content: string, format: string) => {
+      const intent = join(scratch, `transaction-${id}.input`);
+      writeFileSync(intent, content);
+      writeFileSync(intent + '.prefix', '');
+      writeFileSync(intent + '.format', format);
+      writeFileSync(intent + '.start', '0');
+      writeFileSync(intent + '.owner', `${process.pid} ${start}`);
+    };
+    writeIntent(1, `update refs/heads/nul-update\0${sha}\0\0create refs/heads/nul-create\0${sha}\0delete refs/heads/nul-delete\0\0`, 'nul');
+    writeIntent(2, 'delete refs/heads/text-delete\n', 'text');
+
+    const budget = { pins: 0, exhausted: false };
+    captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
+
+    for (const [name] of locks) {
+      const lock = join(refs, name + '.lock');
+      const pin = join(scratch, 'refs/heads', name + '.lock');
+      expect(existsSync(pin), name).toBe(true);
+      expect(statSync(pin).ino).toBe(statSync(lock).ino);
+    }
+    expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(true);
+    expect(statSync(join(scratch, 'packed-refs.lock')).ino).toBe(statSync(packedLock).ino);
+    expect(readdirSync(scratch).filter(name => /\.input(?:\.|$)/.test(name))).toEqual([]);
+    expect(budget.pins).toBe(5);
+  });
+});

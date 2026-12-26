@@ -3,8 +3,37 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS, previewDrainMerge } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+
+describe('previewDrainMerge', () => {
+  const fatal = Object.assign(new Error('merge-tree failed'), { status: 128 });
+  function gitWithFailedPreview(version: string, driver = 'unspecified') {
+    return async (_cwd: string, command: string, ...args: string[]) => {
+      if (command === 'merge-tree') throw fatal;
+      if (command === '--version') return `git version ${version}`;
+      if (command === 'merge-base') return 'base';
+      if (command === 'diff') return `shared.txt\n${args.at(-1)}.txt`;
+      if (command === 'check-attr') return `shared.txt\0merge\0${driver}\0`;
+      throw new Error(`unexpected ${command}`);
+    };
+  }
+
+  it('checks overlapping files when Git 2.34 treats --write-tree as an unknown revision', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.34.1')))
+      .resolves.toEqual({ conflicts: ['shared.txt'] });
+  });
+
+  it('defers named merge drivers to the actual merge on Git 2.34', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.34.1', 'keep-leader')))
+      .resolves.toEqual({ conflicts: [] });
+  });
+
+  it('propagates fatal merge-tree failures on Git with --write-tree support', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.38.0')))
+      .rejects.toBe(fatal);
+  });
+});
 
 describe('merge-coordinator', () => {
   let repoDir: string;
@@ -227,6 +256,25 @@ describe('merge-coordinator', () => {
 
       expect(result.success).toBe(false);
       expect(existsSync(mergeHead)).toBe(true);
+    });
+    it('returns undefined when checkout hooks move the pinned worker branch', () => {
+      const main = getMainBranch();
+      const initial = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      execFileSync('git', ['checkout', '-q', '-b', 'pinned-worker'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'worker.txt'), 'worker\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'worker commit'], { cwd: repoDir, stdio: 'pipe' });
+      const workerSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      const hook = join(repoDir, '.git', 'hooks', 'post-checkout');
+      writeFileSync(hook, `#!/bin/sh\n[ "$3" = 1 ] || exit 0\ngit update-ref refs/heads/pinned-worker ${initial}\n`, { mode: 0o755 });
+      const result = mergeWorkerBranch('pinned-worker', main, repoDir, {
+        leaderSha: initial,
+        workerSha,
+        canMerge: () => true,
+      });
+      expect(result).toBeUndefined();
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim()).toBe(initial);
+      expect(existsSync(join(repoDir, 'worker.txt'))).toBe(false);
     });
   });
 
