@@ -145,9 +145,11 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const envelopes = parseEnvelopeList(
     await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
   );
+  // In inject mode the trigger sends the mail it owns; the source sends the rest, so one mail reaches the session once.
+  let owned = new Set<number>();
   if (poll.trigger !== undefined) {
     try {
-      await runTriggerPoll(poll.trigger, envelopes, poll.run);
+      owned = await runTriggerPoll(poll.trigger, envelopes, poll.run);
     } catch (error) {
       poll.log(`mail trigger failed: ${errorMessage(error)}`);
     }
@@ -160,7 +162,7 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const fresh = envelopes.filter((envelope) => envelope.id > state.lastId).sort((a, b) => a.id - b.id);
   for (const envelope of fresh) {
     try {
-      await handleEnvelope(envelope, poll);
+      if (!owned.has(envelope.id)) await handleEnvelope(envelope, poll);
       readFailures.delete(envelope.id);
     } catch (error) {
       if (!(error instanceof ReadFailed)) {
@@ -325,6 +327,7 @@ function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailT
     stateDir,
     config: triggerConfig,
     emit: ctx.emit,
+    remember: (chatId, thread) => threads.set(chatId, thread),
     notify: notifyOwner,
     log,
   };

@@ -4,9 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
-import { runHimalaya } from '../../mcp/sources/email.js';
+import { ChannelGate } from '../../mcp/channel-gate.js';
+import { type EmailConfig, pollMailbox, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
-import { mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, type MailTrigger } from '../trigger.js';
+import {
+  acceptPush,
+  mailStateDir,
+  mailWebhookRoute,
+  readTriggerConfig,
+  resumePendingPushes,
+  runTriggerPoll,
+  type MailTrigger,
+} from '../trigger.js';
 import { cursorFile, readCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
@@ -31,6 +40,7 @@ mkdir -p "$FAKE_CLAUDE_DIR/runs"
 run=$(mktemp -d "$FAKE_CLAUDE_DIR/runs/run.XXXXXX")
 printf '%s\\0' "$@" > "$run/argv"
 cat > "$run/stdin"
+if [ -f "$FAKE_CLAUDE_DIR/slow" ]; then sleep 1; fi
 echo "reply from the stub"
 `;
 
@@ -63,10 +73,14 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void
   }
 }
 
-async function mailboxPoll(root: string, trigger: MailTrigger, entries: Array<{ id: number; uidValidity?: number }>): Promise<void> {
+async function mailboxPoll(
+  root: string,
+  trigger: MailTrigger,
+  entries: Array<{ id: number; uidValidity?: number }>,
+): Promise<Set<number>> {
   writeFileSync(join(root, 'envelopes.json'), listing(entries));
   const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
-  await runTriggerPoll(trigger, envelopes, runHimalaya);
+  return runTriggerPoll(trigger, envelopes, runHimalaya);
 }
 
 describe('mail trigger', () => {
@@ -76,7 +90,8 @@ describe('mail trigger', () => {
   let savedConfigDir: string | undefined;
   let trigger: MailTrigger;
   let notified: string[];
-  let emitted: Array<{ content: string; eventId?: string; sender?: string }>;
+  let emitted: Array<{ content: string; eventId?: string; sender?: string; meta?: Record<string, string | number> }>;
+  let remembered: Array<{ chatId: string; to: string }>;
   let logged: string[];
 
   const writeMessage = (id: number, headers: string[], body: string) =>
@@ -100,6 +115,7 @@ describe('mail trigger', () => {
     vi.mocked(authenticate).mockResolvedValue({ dmarc: false } as unknown as AuthenticateResult);
     notified = [];
     emitted = [];
+    remembered = [];
     logged = [];
     trigger = {
       account: ACCOUNT,
@@ -110,13 +126,15 @@ describe('mail trigger', () => {
         deliver: false,
       },
       emit: async (event) => {
-        emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+        emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender, meta: event.meta });
         return true;
       },
+      remember: (chatId, thread) => remembered.push({ chatId, to: thread.to }),
       notify: async (text) => {
         notified.push(text);
       },
       log: (line) => logged.push(line),
+      retryDelaysMs: [],
     };
   });
 
@@ -209,14 +227,151 @@ describe('mail trigger', () => {
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0].sender).toBe('szef@firma.pl');
-    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid).toBe(1);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toMatchObject({ lastUid: 2, deferred: [{ uid: 2 }] });
 
     accept = true;
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
 
     expect(emitted).toHaveLength(2);
     expect(emitted[1].sender).toBe('szef@firma.pl');
-    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid).toBe(2);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.deferred).toBeUndefined();
+  });
+
+  it('in inject mode the trigger owns the mail it sends: the chat id is the Message-ID and the thread is remembered', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <m-2@firma.pl>', fresh()], 'Hi.');
+    const owned = await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+
+    expect([...owned]).toEqual([2]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].meta).toEqual({ email_id: 2, chat_id: '<m-2@firma.pl>' });
+    expect(remembered).toEqual([{ chatId: '<m-2@firma.pl>', to: 'szef@firma.pl' }]);
+  });
+
+  it('a sender the real channel gate refuses does not hold back a later allowed mail, and is delivered once the gate takes it', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = {
+      ...trigger.config,
+      delivery: 'inject',
+      admit: { ...trigger.config.admit, allowedSenders: ['szef@firma.pl', 'bob@firma.pl'] },
+    };
+    const allowed = new Set(['email:szef@firma.pl']);
+    const gate = new ChannelGate(allowed);
+    trigger.emit = async (event) => {
+      emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      return gate.admit('email', false, event.sender);
+    };
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: bob@firma.pl', fresh()], 'Od Boba.');
+    writeMessage(3, ['From: szef@firma.pl', fresh()], 'Od szefa.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+
+    expect(emitted.map((event) => event.sender)).toEqual(['bob@firma.pl', 'szef@firma.pl']);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toMatchObject({ lastUid: 3, deferred: [{ uid: 2 }] });
+    expect(logged.some((line) => line.includes('kept for the next poll'))).toBe(true);
+
+    allowed.add('email:bob@firma.pl');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+
+    expect(emitted).toHaveLength(3);
+    expect(emitted[2].sender).toBe('bob@firma.pl');
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.deferred).toBeUndefined();
+  });
+
+  it('pollMailbox sends an inject mail once: the trigger sends it and the source skips it', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    const gate = new ChannelGate(new Set(['email:szef@firma.pl']));
+    const sent: Array<{ eventId?: string; sender?: string; meta?: Record<string, string | number> }> = [];
+    const emit = async (event: { content: string; eventId?: string; sender?: string; meta?: Record<string, string | number> }) => {
+      if (!gate.admit('email', false, event.sender)) return false;
+      sent.push({ eventId: event.eventId, sender: event.sender, meta: event.meta });
+      return true;
+    };
+    trigger.emit = emit;
+    const config: EmailConfig = { address: ACCOUNT, pollMs: 1000, authservId: undefined, trustFrom: true, skipAttachments: true };
+    const poll = (entries: Array<{ id: number }>) => {
+      writeFileSync(join(root, 'envelopes.json'), listing(entries));
+      return pollMailbox({ config, omcRoot: root, run: runHimalaya, emit, log: (line) => logged.push(line), trigger });
+    };
+    await poll([{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <m-2@firma.pl>', fresh()], 'Hi.');
+    await poll([{ id: 1 }, { id: 2 }]);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ sender: 'szef@firma.pl', meta: { email_id: 2, chat_id: '<m-2@firma.pl>' } });
+    expect(sent[0].eventId).toBe(`mail:${ACCOUNT}:7:2`);
+    expect(remembered).toEqual([{ chatId: '<m-2@firma.pl>', to: 'szef@firma.pl' }]);
+  });
+
+  it('a repeated push while its isolated run is in flight starts no second run and sends no second reply', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    writeFileSync(join(root, 'slow'), '');
+    const raw = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh()], 'Zrób kopię z gmaila.');
+    const body = { messages: [{ id: 'g-flight', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw }] };
+    const pushSeen = (): string[] => {
+      try {
+        return (JSON.parse(readFileSync(join(trigger.stateDir, 'push', `${ACCOUNT}.json`), 'utf8')) as { seen: string[] }).seen;
+      } catch {
+        return [];
+      }
+    };
+    expect(await acceptPush(trigger, body)).toEqual({ status: 202 });
+    await waitFor(() => runsOf(root).length === 1);
+    expect(await acceptPush(trigger, body)).toEqual({ status: 202 });
+    await waitFor(() => pushSeen().includes(`mail:${ACCOUNT}:push:g-flight`));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(runsOf(root)).toHaveLength(1);
+    expect(notified).toHaveLength(0);
+    expect(await acceptPush(trigger, body)).toEqual({ status: 200 });
+  });
+
+  it('retries a push the session refused, in the running process, and sends it once it is taken', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    trigger.retryDelaysMs = [0];
+    let calls = 0;
+    trigger.emit = async (event) => {
+      emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      calls += 1;
+      return calls > 1;
+    };
+    const raw = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh()], 'Zrób kopię po odmowie.');
+    const body = { messages: [{ id: 'g-retry', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw }] };
+    expect(await acceptPush(trigger, body)).toEqual({ status: 202 });
+    await waitFor(() => emitted.length === 2 && calls === 2);
+    await waitFor(() => {
+      try {
+        return (JSON.parse(readFileSync(join(trigger.stateDir, 'push', `${ACCOUNT}.json`), 'utf8')) as { seen: string[] }).seen.includes(`mail:${ACCOUNT}:push:g-retry`);
+      } catch {
+        return false;
+      }
+    });
+    expect(logged.some((line) => line.includes('kept pending'))).toBe(true);
+    expect(emitted.every((event) => event.sender === 'szef@firma.pl')).toBe(true);
+  });
+
+  it('resumes a push accepted before a restart, and does not age it again from the restart', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    const raw = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh(100)], 'Zrób kopię po restarcie.');
+    const key = `mail:${ACCOUNT}:push:g-restart`;
+    mkdirSync(join(trigger.stateDir, 'push'), { recursive: true });
+    writeFileSync(
+      join(trigger.stateDir, 'push', `${ACCOUNT}.json`),
+      JSON.stringify({
+        seen: [],
+        pending: [{ key, message: { id: 'g-restart', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw }, at: NOW - 99 * 60_000 }],
+      }),
+    );
+    await resumePendingPushes(trigger);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].sender).toBe('szef@firma.pl');
+    expect(logged.some((line) => line.includes('message-too-old'))).toBe(false);
   });
 
   it('reads the trigger config file and refuses an unknown trust level', () => {
@@ -259,6 +414,7 @@ describe('mail trigger', () => {
       const accepted = await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers });
       expect(accepted.status).toBe(202);
       await waitFor(() => runsOf(root).length === 1);
+      await waitFor(() => readFileSync(join(trigger.stateDir, 'push', `${ACCOUNT}.json`), 'utf8').includes('push:g-1'));
 
       const again = await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers });
       expect(again.status).toBe(200);

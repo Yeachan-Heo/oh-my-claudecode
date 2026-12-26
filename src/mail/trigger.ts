@@ -15,13 +15,23 @@ import type { NotificationPayload, NotificationResult } from '../notifications/t
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { admitMail, type AdmitConfig, type TrustLevel } from './admit.js';
 import { cursorFile, markHandled, planPoll, readCursor, SEEN_LIMIT, writeCursor, writeJsonFile, type MailCursor } from './cursor.js';
-import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
+import { mailEnvelopeText, mailPrompt, replyPath, runIsolated } from './isolated.js';
 
 type RunHimalaya = (args: readonly string[]) => Promise<string>;
+type MailHeaders = ReturnType<typeof parseMessage>['headers'];
 
 const TRUST_LEVELS: readonly TrustLevel[] = ['unverified', 'asserted', 'verified'];
 const SAFE_ACCOUNT = /^[a-z0-9._+-]+@[a-z0-9.-]+$/;
 const MAX_PUSH_MESSAGES = 20;
+
+/**
+ * The waits before the second, third and fourth attempt of a push that the session did not take. A push that is still
+ * pending after them stays in the state file: a relay retry or a restart delivers it.
+ */
+export const PUSH_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 600_000];
+
+/** Mail ids whose push runs in this process, a run holds its id through its retries. A repeat of one is not started again. */
+const pushInFlight = new Set<string>();
 
 export interface TriggerConfig {
   admit: AdmitConfig;
@@ -33,6 +43,14 @@ export interface TriggerConfig {
   ingress?: { port: number; token: string };
 }
 
+/** The thread of a mail that the session took: a reply to its chat id goes to the sender, in the thread of the mail. */
+export interface MailThread {
+  to: string;
+  subject: string;
+  messageId: string | undefined;
+  references: string;
+}
+
 export interface MailTrigger {
   /** Lowercase address of the mailbox. It names the cursor file. */
   account: string;
@@ -40,8 +58,12 @@ export interface MailTrigger {
   stateDir: string;
   config: TriggerConfig;
   emit: (event: ChannelEvent) => Promise<boolean>;
+  /** Keeps the thread of a mail that the session took, so a reply to its chat id reaches the sender. */
+  remember: (chatId: string, thread: MailThread) => void;
   notify: (text: string) => Promise<void>;
   log: (line: string) => void;
+  /** The waits before each retry of a push. Absent: PUSH_RETRY_DELAYS_MS. */
+  retryDelaysMs?: readonly number[];
 }
 
 export function mailStateDir(): string {
@@ -101,68 +123,153 @@ function readIngress(value: unknown): TriggerConfig['ingress'] {
   return { port, token: ingress.token };
 }
 
+/** How one mail ended. `refused` is an admitted mail that the channel gate did not take: it stays deferred. */
+type MailOutcome = 'dropped' | 'delivered' | 'refused' | 'failed';
+
 /**
- * One pass over the envelopes of a poll. The cursor moves past each mail after it is handled, and a failed mail is logged
- * and skipped, so one bad mail does not hold the mailbox.
+ * One pass over the envelopes of a poll. Returns the UIDs that the trigger owns in inject mode, the mail the session took
+ * or is still owed: the mailbox source does not send those again. The cursor moves past each mail after it is handled. A
+ * mail that the channel gate refuses is deferred and retried on the next polls, so it does not hold back later mail; a
+ * failed mail is logged and skipped, so one bad mail does not hold the mailbox.
  */
 export async function runTriggerPoll(
   trigger: MailTrigger,
   envelopes: readonly EmailEnvelope[],
   run: RunHimalaya,
-): Promise<void> {
+): Promise<Set<number>> {
   assertSafeAccount(trigger.account);
-  await withAccountLock(trigger.account, async () => {
+  return withAccountLock(trigger.account, async () => {
+    const owned = new Set<number>();
     const file = cursorFile(trigger.stateDir, trigger.account);
     const stored = readCursor(file);
     const plan = planPoll(envelopes, stored, trigger.account);
-    if (plan.base !== stored) writeCursor(file, plan.base);
+    if (plan.base !== stored) {
+      if (stored?.deferred?.length) trigger.log(`${stored.deferred.length} deferred mail dropped: UIDVALIDITY changed`);
+      writeCursor(file, plan.base);
+    }
     let cursor: MailCursor = plan.base;
+    const now = Date.now();
+    for (const item of plan.base.deferred ?? []) {
+      let outcome: MailOutcome = 'refused';
+      if (now - item.since > trigger.config.admit.maxAgeMinutes * 60_000) {
+        trigger.log(`mail ${item.uid} dropped: the channel gate refused it for longer than maxAgeMinutes`);
+        outcome = 'dropped';
+      } else {
+        try {
+          outcome = await handleMail(trigger, run, item.uid, item.key);
+        } catch (error) {
+          trigger.log(`mail ${item.uid} failed: ${errorMessage(error)}`);
+        }
+      }
+      if (outcome !== 'refused') cursor = withoutDeferred(cursor, item.key);
+      writeCursor(file, cursor);
+    }
     for (const item of plan.fresh) {
-      let handled = true;
+      let outcome: MailOutcome = 'failed';
       try {
-        handled = await handleMail(trigger, run, item.uid, item.key);
+        outcome = await handleMail(trigger, run, item.uid, item.key);
       } catch (error) {
         trigger.log(`mail ${item.uid} failed: ${errorMessage(error)}`);
       }
-      if (!handled) {
-        trigger.log(`mail ${item.uid} kept for the next poll`);
-        break;
+      if (trigger.config.delivery === 'inject' && (outcome === 'delivered' || outcome === 'refused')) owned.add(item.uid);
+      if (outcome === 'refused') {
+        trigger.log(`mail ${item.uid} kept for the next poll: the channel gate refused it`);
+        cursor = { ...cursor, deferred: [...(cursor.deferred ?? []), { uid: item.uid, key: item.key, since: Date.now() }] };
       }
       cursor = markHandled(cursor, item);
       writeCursor(file, cursor);
     }
+    // A deferred mail is owned until it is delivered or dropped, so the source does not send it while the trigger retries.
+    if (trigger.config.delivery === 'inject') for (const item of cursor.deferred ?? []) owned.add(item.uid);
+    return owned;
   });
 }
 
+function withoutDeferred(cursor: MailCursor, key: string): MailCursor {
+  const deferred = (cursor.deferred ?? []).filter((item) => item.key !== key);
+  const { deferred: _deferred, ...rest } = cursor;
+  return deferred.length > 0 ? { ...rest, deferred } : rest;
+}
+
 /** Admits one mail by its UID and delivers it. The account lock holds until an isolated run ends. */
-async function handleMail(trigger: MailTrigger, run: RunHimalaya, uid: number, key: string): Promise<boolean> {
+async function handleMail(trigger: MailTrigger, run: RunHimalaya, uid: number, key: string): Promise<MailOutcome> {
   const raw = await run(['message', 'export', String(uid), '--full']);
   const decision = await admitMail(raw, trigger.config.admit, Date.now());
   if (!decision.admitted) {
     trigger.log(`mail ${uid} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-    return true;
+    return 'dropped';
   }
-  const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-  return deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key, decision.sender);
+  const message = parseMessage(raw);
+  const delivered = await deliverMail(trigger, {
+    envelope: mailEnvelopeText({
+      from: decision.sender,
+      subject: headerValue(message.headers, 'subject') ?? '',
+      body: bodyText(raw),
+    }),
+    key,
+    sender: decision.sender,
+    ...replyTarget(message.headers, decision.sender, `email-${uid}`),
+    meta: { email_id: uid },
+  });
+  return delivered ? 'delivered' : 'refused';
 }
 
-/** Hands one admitted mail, already wrapped in the envelope, to the configured delivery. False when the gate refuses it. */
-export async function deliverMail(trigger: MailTrigger, envelope: string, key: string, sender: string): Promise<boolean> {
+/** The chat id that a reply answers: the Message-ID of the mail, or the fallback id, and the thread of the mail. */
+function replyTarget(headers: MailHeaders, sender: string, fallbackChatId: string): { chatId: string; thread: MailThread } {
+  const messageId = headerValue(headers, 'message-id');
+  return {
+    chatId: messageId ?? fallbackChatId,
+    thread: {
+      to: sender,
+      subject: headerValue(headers, 'subject') ?? '',
+      messageId,
+      references: headerValue(headers, 'references') ?? '',
+    },
+  };
+}
+
+/** One admitted mail, ready for its delivery. */
+export interface MailDelivery {
+  /** The envelope text of the mail, as claude or the session reads it. */
+  envelope: string;
+  key: string;
+  sender: string;
+  chatId: string;
+  thread: MailThread;
+  meta: Record<string, string | number>;
+}
+
+/**
+ * Hands one admitted mail to the configured delivery. Inject: the session takes it with its chat id, and false means the
+ * channel gate refused it. Isolated: one claude run answers it, and a run whose reply file exists is not repeated, so a
+ * retry after a failed notify does not run claude again.
+ */
+export async function deliverMail(trigger: MailTrigger, delivery: MailDelivery): Promise<boolean> {
   if (trigger.config.delivery === 'inject') {
     let accepted = false;
     try {
-      accepted = await trigger.emit({ content: redactTokens(envelope), eventId: key, sender });
+      accepted = await trigger.emit({
+        content: redactTokens(delivery.envelope),
+        eventId: delivery.key,
+        sender: delivery.sender,
+        meta: { ...delivery.meta, chat_id: delivery.chatId },
+      });
     } catch (error) {
-      trigger.log(`${key} emit failed: ${errorMessage(error)}`);
+      trigger.log(`${delivery.key} emit failed: ${errorMessage(error)}`);
     }
     if (!accepted) {
-      trigger.log(`${key} refused by the channel gate: list email:${sender} in OMC_CHANNEL_ALLOWED_SENDERS`);
+      trigger.log(`${delivery.key} refused by the channel gate: list email:${delivery.sender} in OMC_CHANNEL_ALLOWED_SENDERS`);
+      return false;
     }
-    return accepted;
+    trigger.remember(delivery.chatId, delivery.thread);
+    return true;
   }
-  const file = await runIsolated({ key, prompt: mailPrompt(envelope), outDir: join(trigger.stateDir, 'out') });
+  const outDir = join(trigger.stateDir, 'out');
+  if (!existsSync(replyPath(outDir, delivery.key))) {
+    await runIsolated({ key: delivery.key, prompt: mailPrompt(delivery.envelope), outDir });
+  }
   if (trigger.config.deliver) {
-    await trigger.notify(redactTokens(readFileSync(file, 'utf8').trimEnd()));
+    await trigger.notify(redactTokens(readFileSync(replyPath(outDir, delivery.key), 'utf8').trimEnd()));
   }
   return true;
 }
@@ -197,9 +304,11 @@ interface PushMessage {
   raw: string | undefined;
 }
 
+/** A push that was accepted and not yet settled. `at` is the acceptance time, which the admission of the mail uses. */
 interface PendingPush {
   key: string;
   message: PushMessage;
+  at: number;
 }
 
 interface PushState {
@@ -221,21 +330,25 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     return { status: 400 };
   }
   assertSafeAccount(trigger.account);
-  const fresh = await withAccountLock(trigger.account, async () => {
+  const open = await withAccountLock(trigger.account, async () => {
     const file = pushSeenFile(trigger.stateDir, trigger.account);
     const state = readPushState(file);
-    const items: PendingPush[] = [];
+    const entries: PendingPush[] = [];
     for (const message of messages) {
       const key = `mail:${trigger.account}:push:${message.id}`;
       if (state.seen.includes(key)) continue;
-      if (!state.pending.some((entry) => entry.key === key)) state.pending.push({ key, message });
-      items.push({ key, message });
+      let entry = state.pending.find((pending) => pending.key === key);
+      if (entry === undefined) {
+        entry = { key, message, at: Date.now() };
+        state.pending.push(entry);
+      }
+      entries.push(entry);
     }
-    if (items.length > 0) writeJsonFile(file, { seen: state.seen, pending: state.pending });
-    return items;
+    if (entries.length > 0) writeJsonFile(file, { seen: state.seen, pending: state.pending });
+    return entries;
   });
-  if (fresh.length === 0) return { status: 200 };
-  void processPush(trigger, fresh).catch((error: unknown) => {
+  if (open.length === 0) return { status: 200 };
+  void processPush(trigger, open).catch((error: unknown) => {
     trigger.log(`push failed: ${errorMessage(error)}`);
   });
   return { status: 202 };
@@ -263,33 +376,80 @@ async function completePush(trigger: MailTrigger, key: string): Promise<void> {
   });
 }
 
-async function processPush(trigger: MailTrigger, items: PendingPush[]): Promise<void> {
-  for (const { key, message } of items) {
+async function pushSettled(trigger: MailTrigger, key: string): Promise<boolean> {
+  return withAccountLock(trigger.account, async () => {
+    return readPushState(pushSeenFile(trigger.stateDir, trigger.account)).seen.includes(key);
+  });
+}
+
+/** Runs the pushes that are not already in flight. A push in flight keeps its key through its retries. */
+async function processPush(trigger: MailTrigger, entries: PendingPush[]): Promise<void> {
+  for (const entry of entries) {
+    if (pushInFlight.has(entry.key)) continue;
+    pushInFlight.add(entry.key);
     try {
-      // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-      const raw = message.raw ?? syntheticMail(message, Date.now());
-      const decision = await admitMail(raw, trigger.config.admit, Date.now());
-      if (!decision.admitted) {
-        trigger.log(`push ${message.id} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-        await completePush(trigger, key);
-        continue;
-      }
-      const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-      const delivered = await deliverMail(
-        trigger,
-        mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }),
-        key,
-        decision.sender,
-      );
-      if (!delivered) {
-        trigger.log(`push ${message.id} kept pending: the channel gate refused it`);
-        continue;
-      }
-      await completePush(trigger, key);
-    } catch (error) {
-      trigger.log(`push ${message.id} failed: ${errorMessage(error)}`);
+      await settlePush(trigger, entry);
+    } finally {
+      pushInFlight.delete(entry.key);
     }
   }
+}
+
+/** Tries one push until it settles, with the waits of the retry list between the attempts. */
+async function settlePush(trigger: MailTrigger, entry: PendingPush): Promise<void> {
+  const delays = trigger.retryDelaysMs ?? PUSH_RETRY_DELAYS_MS;
+  for (let retry = 0; ; retry += 1) {
+    if (await attemptPush(trigger, entry)) return;
+    if (retry >= delays.length) {
+      trigger.log(`push ${entry.message.id} kept pending after ${retry + 1} attempts; a relay retry or a restart delivers it`);
+      return;
+    }
+    await wait(delays[retry]);
+  }
+}
+
+/** One attempt at a push. True when it settled: delivered, or dropped by the admission. */
+async function attemptPush(trigger: MailTrigger, { key, message, at }: PendingPush): Promise<boolean> {
+  if (await pushSettled(trigger, key)) return true;
+  try {
+    // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
+    // The admission is judged at the acceptance time, so a retry after a restart does not age the mail again.
+    const raw = message.raw ?? syntheticMail(message, at);
+    const decision = await admitMail(raw, trigger.config.admit, at);
+    if (!decision.admitted) {
+      trigger.log(`push ${message.id} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
+      await completePush(trigger, key);
+      return true;
+    }
+    const parsed = parseMessage(raw);
+    const delivered = await deliverMail(trigger, {
+      envelope: mailEnvelopeText({
+        from: decision.sender,
+        subject: headerValue(parsed.headers, 'subject') ?? '',
+        body: bodyText(raw),
+      }),
+      key,
+      sender: decision.sender,
+      ...replyTarget(parsed.headers, decision.sender, `push-${message.id}`),
+      meta: {},
+    });
+    if (!delivered) {
+      trigger.log(`push ${message.id} kept pending: the channel gate refused it`);
+      return false;
+    }
+    await completePush(trigger, key);
+    return true;
+  } catch (error) {
+    trigger.log(`push ${message.id} failed: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
+/** Resolves after `ms`. The timer does not keep the process alive; a pending push then waits for the next start. */
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms).unref();
+  });
 }
 
 /** A mail built from the fields of a push that carries no raw message. Each header value stays on one line. */
@@ -340,16 +500,22 @@ function readPushState(file: string): PushState {
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as { seen?: unknown; pending?: unknown };
   const seen = Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
   const pending = Array.isArray(parsed.pending)
-    ? parsed.pending.filter(
-        (entry): entry is PendingPush =>
-          typeof entry === 'object' &&
-          entry !== null &&
-          typeof (entry as PendingPush).key === 'string' &&
-          typeof (entry as PendingPush).message === 'object' &&
-          (entry as PendingPush).message !== null,
-      )
+    ? parsed.pending.filter(isPendingPush).map((entry) => {
+        const at = (entry as { at?: unknown }).at;
+        return { ...entry, at: typeof at === 'number' ? at : Date.now() };
+      })
     : [];
   return { seen, pending };
+}
+
+function isPendingPush(entry: unknown): entry is PendingPush {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    typeof (entry as PendingPush).key === 'string' &&
+    typeof (entry as PendingPush).message === 'object' &&
+    (entry as PendingPush).message !== null
+  );
 }
 
 function assertSafeAccount(account: string): void {

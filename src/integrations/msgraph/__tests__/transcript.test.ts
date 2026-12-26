@@ -154,6 +154,29 @@ describe('transcript job', () => {
     expect(jobs()['n-8']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 503' });
   });
 
+  it('keeps the job pending while a retry waits, so a stop in the wait resumes it after a restart', async () => {
+    const controller = new AbortController();
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        throw new GraphError('Graph transcript: HTTP 503', 503);
+      }),
+    });
+    const { deps } = harness(graph);
+    const stopping = handleTranscriptNotification(
+      { id: 'n-10', resource: RESOURCE },
+      { ...deps, retryDelaysMs: [60_000], signal: controller.signal },
+    );
+    await vi.waitFor(() => expect(jobs()['n-10']).toMatchObject({ state: 'pending', reason: 'Graph transcript: HTTP 503' }));
+    controller.abort();
+    expect(await stopping).toBe('failed');
+    expect(jobs()['n-10']?.state).toBe('pending');
+
+    const restarted = harness();
+    expect(await resumeTranscriptJobs(restarted.deps)).toEqual(['delivered']);
+    expect(restarted.emit).toHaveBeenCalledTimes(1);
+    expect(jobs()['n-10']?.state).toBe('delivered');
+  });
+
   it('retries when the channel does not take the event', async () => {
     const { graph, deps } = harness();
     let accepted = false;
