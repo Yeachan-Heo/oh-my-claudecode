@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { nestedIndexCapture } from './drain-nested-index.js';
@@ -5,10 +6,32 @@ import { shellQuote } from './tmux-session.js';
 
 export const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_HEAD', 'BISECT_HEAD'];
 
+// `git --version` output, e.g. "git version 2.39.5 (Apple Git-154)" or "git version 2.47.1.windows.1".
+export function readGitVersion(): string | undefined {
+  try {
+    return execFileSync('git', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  } catch {
+    return undefined;
+  }
+}
+
+// Git 2.44 takes the loose ref lock before it writes packed-refs.new; 2.43 and
+// older write the packed pair first. An unreadable version is not proven newer.
+export function gitLocksLooseRefFirst(version: string | undefined): boolean {
+  const match = /\bgit version (\d+)\.(\d+)/.exec(version ?? '');
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 44);
+}
+
 // During 'prepared' Git holds the listed refs and also locks HEAD when
 // updating its checked-out branch. Pin those files before the hook can block.
-export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string, trace2Target?: string) {
+export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string, trace2Target?: string, gitVersion = readGitVersion()) {
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
+  // Read once per installation: the packed-only callback check is needed
+  // only when the installed Git can prepare packed-refs.new before its loose lock.
+  const packedOnlyCheck = gitLocksLooseRefFirst(gitVersion) ? 'false' : 'true';
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
   // Keep a writable file target so MSYS path conversion never turns
   // /dev/null into 'nul' and leaks a Git trace2 warning to hook stderr.
@@ -430,15 +453,18 @@ exec git "$@"
       ${shellQuote(ref)}) path=${pathArg(lock)} ;;
       refs/*) path=$(git rev-parse --git-path "$name.lock") || exit 1 ;;
     esac
-    # branch -D and tag -d on Git 2.43 can rewrite packed-refs in a separate
-    # prepared transaction before taking any loose-ref lock. Any loose lock
-    # present during that packed-only callback may belong to another writer.
+    # branch -D and tag -d on Git 2.43 and older can rewrite packed-refs in a
+    # separate prepared transaction before taking any loose-ref lock. Any loose
+    # lock present during that packed-only callback may belong to another writer.
     # Pin loose and pseudo-ref locks only when that pending packed rewrite is
     # absent, evidence that our writer's loose-ref transaction acquired them.
+    # Git 2.44 and newer take the loose lock first, so a pending packed rewrite
+    # proves nothing there; the hook then treats every loose lock as its own.
     packed_only=0
     case "$name:$new" in
       refs/*:0*)
-        if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
+        if ${packedOnlyCheck} &&
+           { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
            [ -f "$(git rev-parse --git-path packed-refs).new" ]; then
           packed_only=1
         fi ;;
@@ -488,7 +514,7 @@ exec git "$@"
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
         # branch -D and tag -d prepare the packed store even for loose-only refs.
-        # Git 2.43 can prepare the packed pair before taking the loose lock.
+        # Git 2.43 and older can prepare the packed pair before taking the loose lock.
         # Restrict that evidence to deletion commands: update-ref can also
         # report a zero new OID for verify while another writer holds the pair.
         if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&

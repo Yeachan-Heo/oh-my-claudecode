@@ -7,7 +7,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout } from '../drain-git.js';
-import { installDrainHooks } from '../drain-hook-proxy.js';
+import { gitLocksLooseRefFirst, installDrainHooks, readGitVersion } from '../drain-hook-proxy.js';
 
 describe('Team drain foreign loose ref locks', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -89,6 +89,37 @@ describe('Team drain foreign loose ref locks', () => {
     }
   }, 20000);
 
+  it.skipIf(process.platform !== 'linux' || !gitLocksLooseRefFirst(readGitVersion()))('removes its own loose tag lock when a drain times out deleting a packed tag', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'packed-tag-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    git(repoRoot, 'tag', 'packed-tag', 'HEAD');
+    git(repoRoot, 'pack-refs', '--all');
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const lock = join(common, 'refs/tags/packed-tag.lock');
+    const packedLock = join(common, 'packed-refs.lock');
+    const ready = join(repoRoot, 'packed-tag.ready');
+    // Hang only the first deletion: the later force update must not block here.
+    installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] || exit 0',
+      'grep -q " refs/tags/packed-tag$" || exit 0',
+      `[ -e '${ready}' ] && exit 0`,
+      `touch '${ready}'`,
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'tag', '-d', 'packed-tag')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(ready)).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(packedLock)).toBe(false);
+    git(repoRoot, 'tag', '-f', 'packed-tag', 'HEAD');
+  }, 20000);
+
   it.skipIf(process.platform === 'win32').each([
     { writer: 'tag', ref: 'refs/tags/loose-tag' },
     { writer: 'branch', ref: 'refs/heads/loose-branch' },
@@ -111,7 +142,7 @@ describe('Team drain foreign loose ref locks', () => {
     writeFileSync(packed + '.lock', '');
     writeFileSync(packed + '.new', readFileSync(packed));
     // Replay Git 2.43's packed-only prepared callback before loose locks exist.
-    installDrainHooks(common, join(common, 'hooks'), scratch, leader, join(common, leader + '.lock'));
+    installDrainHooks(common, join(common, 'hooks'), scratch, leader, join(common, leader + '.lock'), undefined, 'git version 2.43.0');
     const proxy = readdirSync(scratch).find(name => name.startsWith('hooks-'))!;
     const zero = '0'.repeat(40);
     execFileSync(join(scratch, proxy, 'reference-transaction'), ['prepared'], {
