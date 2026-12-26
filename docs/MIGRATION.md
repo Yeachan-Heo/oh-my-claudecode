@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,16 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: babysit Skill Deprecated
+
+The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both still run in this release and are removed in the next major release. Their name is kept as a pointer until then.
+
+| Deprecated | Replacement |
+| --- | --- |
+| `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts (merge commit only), and `stacked-delivery` for queued stacks. Round recording: `fix-ci` records the CI rounds; `babysit` keeps recording the review-thread and conflict rounds of its host driver, and the `map` readiness loop records the same lanes, so no round is counted twice. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
 
 ---
 

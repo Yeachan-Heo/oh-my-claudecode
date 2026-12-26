@@ -1,6 +1,6 @@
 /**
- * PR fleet: the registry of PRs that babysit keeps moving, and the escalation
- * of a PR to a human when babysit stops on it.
+ * PR fleet: the registry of PRs that the PR fix loop keeps moving, and the escalation
+ * of a PR to a human when the fix loop stops on it.
  *
  * Idea credit: qwen-code (Apache-2.0), takeover fleet visibility: a
  * `needs-human` label set on a stop, a second table of takeovers, and an
@@ -102,7 +102,7 @@ export interface FleetEntry {
   takeover: boolean;
   /** When the takeover began or was last re-armed; comments older than this do not count. */
   armedAt: string;
-  /** When the PR was escalated to a human; null while babysit still works on it. */
+  /** When the PR was escalated to a human; null while the fix loop still works on it. */
   needsHumanAt: string | null;
   /** False while a persisted escalation's label and comment calls have not completed; the next record retries them. */
   escalationApplied?: boolean;
@@ -424,7 +424,7 @@ function escalate(ctx: FleetContext, entry: FleetEntry, retry: boolean): void {
       NEEDS_HUMAN_MARKER,
       marker,
       '',
-      `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
+      `Automated PR fix loop stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
   }
@@ -445,9 +445,9 @@ const RoundInputSchema: z.ZodType<RoundInput> = z.object({
 });
 
 /**
- * Records one babysit round. The first record takes the PR over (`omc:takeover`).
+ * Records one fix-loop round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
- * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
+ * failed rounds in a row, the fix loop's stop gets `omc:needs-human` and one comment.
  * The round is persisted before escalation, and the escalation before its GitHub
  * calls, so a failed call leaves a stop that the next record still reports.
  */
@@ -834,7 +834,7 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   const body = [
     AUTO_RELEASE_MARKER,
     '',
-    `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+    `The takeover of this PR was released automatically: the fix loop has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
   ].join('\n');
   run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
   // The intent to restore is on disk before the label goes: if anything after the removal fails, the next sweep
