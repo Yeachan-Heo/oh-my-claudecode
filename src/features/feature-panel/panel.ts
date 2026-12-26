@@ -14,7 +14,7 @@ import { readConfigKey, removeConfigKey, setConfigKey, type ConfigRead, type Con
 import { GROUPS } from './groups.js';
 import { missingNeeds, type NeedContext } from './needs.js';
 import { REGISTRY, variableOf } from './registry.js';
-import { READERS } from './readers.js';
+import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
 import type {
   AdapterName,
@@ -141,10 +141,25 @@ interface Ctx {
   deps: PanelDeps;
   /** The layers of a session feature. */
   layers: Layers;
+  /** Every variable that a switch or an option of the registry names. A reader may read any of them. */
+  variables: readonly string[];
   /** The layers of an omc command: no project files. See `contextFor`. */
   commandLayers: Layers;
   /** Reads a config key once per panel load. */
   config(file: ConfigFile, path: string): ConfigRead;
+}
+
+function variablesOf(registry: Registry): string[] {
+  const names = new Set<string>();
+  const add = (sw: Switch): void => {
+    const name = variableOf(sw);
+    if (name !== undefined) names.add(name);
+  };
+  for (const feature of registry.features) add(feature.switch);
+  for (const setting of registry.settings) {
+    if (setting.kind === 'option') add(setting.switch);
+  }
+  return [...names];
 }
 
 function contextOf(deps: PanelDeps): Ctx {
@@ -153,6 +168,7 @@ function contextOf(deps: PanelDeps): Ctx {
   return {
     deps,
     layers: layers.session,
+    variables: variablesOf(deps.registry),
     commandLayers: layers.command,
     config(file, path) {
       const key = `${file}\n${path}`;
@@ -206,20 +222,50 @@ function booleanText(value: unknown): ViewState {
   return 'custom';
 }
 
-/**
- * The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A reader that answers
- * `null` does not know, so `whenUnset` decides.
- */
-function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source'> {
-  const read = reader === undefined ? undefined : READERS[reader];
-  if (read !== undefined) {
-    const env = { ...ctx.deps.env };
-    delete env[name];
-    const outcome = read({ env, cwd: ctx.deps.cwd, home: ctx.deps.home });
-    if (outcome === null) return { state: whenUnset.state, source: 'default' };
-    return { state: outcome.on ? 'on' : 'off', source: outcome.source };
+/** The environment a reader sees: the shell, and each variable of the registry as the layers give it, without the switch itself. */
+function readerEnvOf(name: string, ctx: Ctx): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...ctx.deps.env };
+  for (const variable of ctx.variables) {
+    const found = ctx.layers.lookup(variable);
+    if (found !== undefined && typeof found.value === 'string') env[variable] = found.value;
   }
-  return { state: whenUnset.state, source: 'default' };
+  delete env[name];
+  return env;
+}
+
+/** The answer of the reader of a switch. `undefined` when there is no reader; `null` when the reader does not know. */
+function readerAnswer(reader: ReaderName | undefined, name: string, ctx: Ctx): ReaderOutcome | null | undefined {
+  const read = reader === undefined ? undefined : READERS[reader];
+  if (read === undefined) return undefined;
+  return read({ env: readerEnvOf(name, ctx), cwd: ctx.deps.cwd, home: ctx.deps.home });
+}
+
+const ALSO_ON_START = 'Also on through another variable';
+
+/** The note of a feature that is on through another variable. It names the variables to turn off. */
+const ALSO_ON: Partial<Record<ReaderName, string>> = {
+  HOMEASSISTANT: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.`,
+};
+
+/**
+ * Readers whose feature the code turns on from their other sources even when its own switch is 0: the answer counts when the
+ * switch is off. The other readers answer only for a variable that no layer sets.
+ */
+const SWITCH_ORED: ReaderName[] = ['HOMEASSISTANT'];
+
+/** The state of a switch that is on through its reader while its own value is off. Undefined when the reader does not apply. */
+function alsoOnOf(reader: ReaderName | undefined, name: string, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> | undefined {
+  if (reader === undefined || !SWITCH_ORED.includes(reader)) return undefined;
+  const answer = readerAnswer(reader, name, ctx);
+  if (answer === undefined || answer === null || !answer.on) return undefined;
+  return { state: 'on', source: answer.source, note: ALSO_ON[reader] ?? `${ALSO_ON_START}.` };
+}
+
+/** The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A `null` answer means `whenUnset`. */
+function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source'> {
+  const answer = readerAnswer(reader, name, ctx);
+  if (answer === undefined || answer === null) return { state: whenUnset.state, source: 'default' };
+  return { state: answer.on ? 'on' : 'off', source: answer.source };
 }
 
 function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
@@ -227,12 +273,16 @@ function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: Reade
   const found = ctx.layers.lookup(name);
   if (found === undefined) return { ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision };
   const classified = classify(found.value, sw);
+  if (classified.state === 'off') {
+    const alsoOn = alsoOnOf(reader, name, ctx);
+    if (alsoOn !== undefined) return { ...alsoOn, canToggle: true, revision };
+  }
   const userValue = ctx.layers.user(name);
   const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
   return { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
 }
 
-function resolveList(sw: ListSwitch, ctx: Ctx): Resolved {
+function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
   const revision = revisionOf(ctx.layers.user(sw.env));
   if (sw.env === 'OMC_ENABLE_TOOLS') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
@@ -242,10 +292,14 @@ function resolveList(sw: ListSwitch, ctx: Ctx): Resolved {
   }
   const found = ctx.layers.lookup(sw.env);
   if (found === undefined) {
+    if (reader !== undefined) return { ...unsetState(sw.env, whenUnset, reader, ctx), canToggle: true, revision };
     return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
   }
   if (typeof found.value !== 'string') return { state: 'custom', source: found.source, canToggle: true, revision };
-  return { state: itemsOf(found.value).includes(sw.item) ? 'on' : 'off', source: found.source, canToggle: true, revision };
+  if (itemsOf(found.value).includes(sw.item)) return { state: 'on', source: found.source, canToggle: true, revision };
+  const alsoOn = alsoOnOf(reader, sw.env, ctx);
+  if (alsoOn !== undefined) return { ...alsoOn, canToggle: true, revision };
+  return { state: 'off', source: found.source, canToggle: true, revision };
 }
 
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -262,29 +316,42 @@ function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
   return { state, source, canToggle: true, revision };
 }
 
+const NOT_RUNNING = 'The variable is set, but the feature is not running.';
+const STILL_REGISTERED = 'The variable is not on, but the feature is still registered.';
+
+/**
+ * A command switch: the variable says what the user asked for, the adapter says what is registered. The state is on only when
+ * both agree, or when the variable is not on and the registration stays; the note tells the user which one holds.
+ */
 function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
-  if (sw.env !== undefined) {
-    const revision = revisionOf(ctx.layers.user(sw.env.env));
-    const found = ctx.layers.lookup(sw.env.env);
-    if (found !== undefined) {
-      const classified = classify(found.value, sw.env);
-      return { state: classified.state, mode: classified.mode, source: found.source, canToggle: true, revision };
-    }
-  }
+  const variable = sw.env?.env;
+  let read: ReturnType<FeatureAdapter['read']>;
   try {
-    const read = ctx.deps.adapters[sw.adapter].read(sw.item);
-    const revision = sw.env !== undefined ? revisionOf(ctx.layers.user(sw.env.env)) : revisionOf(JSON.stringify([read.state, read.mode ?? null]));
-    return {
-      state: read.state,
-      mode: read.mode,
-      note: read.note,
-      source: sw.adapter === 'browser' ? 'registration' : 'other-file',
-      canToggle: true,
-      revision,
-    };
+    read = ctx.deps.adapters[sw.adapter].read(sw.item);
   } catch {
     return { state: 'custom', source: 'other-file', note: UNREADABLE_STATE, canToggle: false, revision: revisionOf(undefined) };
   }
+  const revision = variable !== undefined ? revisionOf(ctx.layers.user(variable)) : revisionOf(JSON.stringify([read.state, read.mode ?? null]));
+  const fromAdapter: Resolved = {
+    state: read.state,
+    mode: read.mode,
+    note: read.note,
+    source: sw.adapter === 'browser' ? 'registration' : 'other-file',
+    canToggle: true,
+    revision,
+  };
+  const found = variable === undefined ? undefined : ctx.layers.lookup(variable);
+  if (sw.env === undefined || variable === undefined || found === undefined || read.state === 'custom') return fromAdapter;
+  const classified = classify(found.value, sw.env);
+  const registered = read.state === 'on';
+  if (classified.state === 'on') {
+    if (registered) return { state: 'on', mode: classified.mode ?? read.mode, source: found.source, canToggle: true, revision };
+    return { state: 'off', source: found.source, note: read.note === undefined ? NOT_RUNNING : `${NOT_RUNNING} ${read.note}`, canToggle: true, revision };
+  }
+  if (registered) {
+    return { ...fromAdapter, note: read.note === undefined ? STILL_REGISTERED : `${STILL_REGISTERED} ${read.note}` };
+  }
+  return { state: classified.state === 'custom' ? 'custom' : 'off', source: found.source, canToggle: true, revision };
 }
 
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -304,7 +371,7 @@ function resolveSwitch(sw: Switch, whenUnset: WhenUnset, reader: ReaderName | un
     case 'env':
       return resolveEnv(sw.env, sw, whenUnset, reader, ctx);
     case 'list':
-      return resolveList(sw, ctx);
+      return resolveList(sw, whenUnset, reader, ctx);
     case 'config':
       return resolveConfig(sw, whenUnset, ctx);
     case 'command':
@@ -456,6 +523,10 @@ function blockOf(change: Change, label: string, sw: Switch, view: SwitchView): s
   if (!view.canToggle) {
     return view.howTo === undefined ? `${label} cannot be switched from here.` : `${label} is switched by hand: ${view.howTo}`;
   }
+  // A feature on through another variable stays on after an off or a reset: the change would only report a state it does not have.
+  if (change.to !== 'on' && view.note?.startsWith(ALSO_ON_START) === true) {
+    return `${label} is still on after this change, so it was not changed. ${view.note}`;
+  }
   if (change.to === 'reset' && sw.kind === 'command') return `${label} has no reset; switch it on or off.`;
   if (view.state === 'custom' && change.force !== true) {
     return `${label} is set to another value; it was not changed. Run again with --force to replace it.`;
@@ -508,6 +579,8 @@ async function applyWith(
   const envWrites: EnvWrite[] = [];
   const configWrites: ConfigWrite[] = [];
   const commandRuns: CommandRun[] = [];
+  // The variable of a command that was written before the command ran: a failed or skipped command says so.
+  const written = new Map<number, string>();
 
   changes.forEach((change, index) => {
     const resolution = resolveTarget(change.target, model, deps.registry);
@@ -571,6 +644,8 @@ async function applyWith(
         finish(write.index, outcome.status, outcome.message);
       } else if (!write.command) {
         finish(write.index, outcome.status, outcome.message);
+      } else if (outcome.status === 'changed') {
+        written.set(write.index, write.change.name);
       }
     });
   }
@@ -612,14 +687,18 @@ async function applyWith(
         }),
     );
   };
+  const writtenNote = (index: number): string => {
+    const name = written.get(index);
+    return name === undefined ? '' : ` ${name} was already written to settings.json.`;
+  };
   for (const run of commandRuns) {
     if (results[run.index] !== undefined) continue;
     if (envFailed || configFailed) {
-      finish(run.index, 'skipped', 'A settings file could not be written; the command did not run.');
+      finish(run.index, 'skipped', `A settings file could not be written; the command did not run.${writtenNote(run.index)}`);
       continue;
     }
     if (dependsOnFailed(run.featureId)) {
-      finish(run.index, 'skipped', 'A feature it needs did not change; the command did not run.');
+      finish(run.index, 'skipped', `A feature it needs did not change; the command did not run.${writtenNote(run.index)}`);
       continue;
     }
     const change = changes[run.index];
@@ -633,7 +712,7 @@ async function applyWith(
     } catch (error) {
       outcome = { ok: false, message: errorMessage(error) };
     }
-    finish(run.index, outcome.ok ? 'changed' : 'failed', outcome.message);
+    finish(run.index, outcome.ok ? 'changed' : 'failed', outcome.ok ? outcome.message : `${outcome.message}${writtenNote(run.index)}`);
   }
 
   return results.map((result, index) => {

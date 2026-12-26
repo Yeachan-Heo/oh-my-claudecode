@@ -5,7 +5,17 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
 import { missingNeeds, type NeedContext } from '../needs.js';
-import type { ChangeResult, FeatureAdapter, FeatureEntry, FeatureView, PanelModel, Registry, SettingEntry, Switch } from '../types.js';
+import type {
+  ChangeResult,
+  FeatureAdapter,
+  FeatureEntry,
+  FeatureView,
+  PanelModel,
+  Registry,
+  SettingEntry,
+  Switch,
+  ViewState,
+} from '../types.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -441,6 +451,104 @@ describe('panel changes (applyChanges)', () => {
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'no-such-feature' }, to: 'on', expected: 'x' }]);
     expect(result.status).toBe('refused');
     expect(result.message).toContain('no-such-feature');
+  });
+});
+
+describe('second sources, and the variable of a command', () => {
+  let root: string;
+  let config: string;
+  let project: string;
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-panel-sources-'));
+    config = join(root, 'claude');
+    project = join(root, 'project');
+    home = join(root, 'home');
+    for (const dir of [config, project, home]) mkdirSync(dir, { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const userSettings = (env: Record<string, string>): void => writeFileSync(join(config, 'settings.json'), JSON.stringify({ env }));
+  const settingsText = (): string => readFileSync(join(config, 'settings.json'), 'utf8');
+  const depsOf = (features: FeatureEntry[], adapter: FeatureAdapter): PanelDeps => ({
+    registry: registryOf(features),
+    env: {},
+    cwd: project,
+    home,
+    adapters: adaptersWith(adapter),
+  });
+  const viewIn = (deps: PanelDeps, id: string): FeatureView => viewOf(loadPanelWith(deps), id);
+  const reading = (state: ViewState): FeatureAdapter => ({ read: () => ({ state }), apply: async () => ({ ok: true, message: '' }) });
+
+  const listItem: Switch = { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'homeassistant' };
+  const envItem: Switch = { kind: 'env', env: 'OMC_HOMEASSISTANT', on: '1', off: '0' };
+  const homeassistant = (id: string, sw: Switch): FeatureEntry =>
+    feature(id, sw, { reader: 'HOMEASSISTANT', whenUnset: { state: 'depends', note: 'Also on through OMC_HOMEASSISTANT=1.' } });
+
+  it('a list switch that is off reads the second source in settings.json, so OMC_HOMEASSISTANT=1 turns it on', () => {
+    userSettings({ OMC_HOMEASSISTANT: '1' });
+    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    expect(viewIn(deps, 'ha-group')).toMatchObject({ state: 'on' });
+  });
+
+  it('a list that names another tool keeps the second source of Home Assistant, and the note says so', () => {
+    userSettings({ OMC_ENABLE_TOOLS: 'other', OMC_HOMEASSISTANT: '1' });
+    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    const view = viewIn(deps, 'ha-group');
+    expect(view.state).toBe('on');
+    expect(view.note).toContain('Also on through another variable');
+  });
+
+  it('OMC_HOMEASSISTANT=0 does not turn Home Assistant off while the list names it, and disable is refused naming the variable', async () => {
+    userSettings({ OMC_HOMEASSISTANT: '0', OMC_ENABLE_TOOLS: 'homeassistant' });
+    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    const before = settingsText();
+    const view = viewIn(deps, 'ha-notify');
+    expect(view.state).toBe('on');
+    expect(view.note).toContain('OMC_ENABLE_TOOLS');
+
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-notify' }, to: 'off', expected: view.revision }]);
+    expect(result.status).toBe('refused');
+    expect(result.message).toContain('still on');
+    expect(result.message).toContain('OMC_ENABLE_TOOLS');
+    expect(settingsText()).toBe(before);
+  });
+
+  it('a command whose variable is on, but whose registration is off, is off and says the feature is not running', () => {
+    userSettings({ OMC_CMD_SWITCH: '1' });
+    const cmd = feature('cmd-off', { kind: 'command', adapter: 'mobile', item: 'x', env: { env: 'OMC_CMD_SWITCH', on: '1', off: '0' } });
+    const view = viewIn(depsOf([cmd], reading('off')), 'cmd-off');
+    expect(view.state).toBe('off');
+    expect(view.note).toContain('not running');
+  });
+
+  it('a command whose variable is off, but whose registration stays, is on and says the registration stays', () => {
+    userSettings({ OMC_CMD_SWITCH: '0' });
+    const cmd = feature('cmd-on', { kind: 'command', adapter: 'mobile', item: 'x', env: { env: 'OMC_CMD_SWITCH', on: '1', off: '0' } });
+    const view = viewIn(depsOf([cmd], reading('on')), 'cmd-on');
+    expect(view.state).toBe('on');
+    expect(view.note).toContain('still registered');
+  });
+
+  it('a command that fails after its variable was written says that the variable is already saved', async () => {
+    const failing: FeatureAdapter = { read: () => ({ state: 'off' }), apply: async () => ({ ok: false, message: 'The server did not start.' }) };
+    const cmd = feature('cmd-failing', { kind: 'command', adapter: 'mobile', item: 'y', env: { env: 'OMC_CMD_WRITTEN', on: '1', off: '0' } });
+    const deps = depsOf([cmd], failing);
+    const view = viewIn(deps, 'cmd-failing');
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'cmd-failing' }, to: 'on', expected: view.revision }]);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain('The server did not start.');
+    expect(result.message).toContain('OMC_CMD_WRITTEN was already written to settings.json.');
+    expect(JSON.parse(settingsText())).toEqual({ env: { OMC_CMD_WRITTEN: '1' } });
   });
 });
 
