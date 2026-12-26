@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 interface HookCommand {
   type: string;
@@ -30,6 +30,8 @@ interface RunnerExports {
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  codeSimplifierPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -38,6 +40,9 @@ const runner: RunnerExports = require('../../scripts/run.cjs');
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PLUGIN_ROOT_VAR = '${CLAUDE_PLUGIN_ROOT}';
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
+// Fresh OMC_HOME without config.json: the prechecks read no host global config.
+const EMPTY_OMC_HOME = mkdtempSync(join(tmpdir(), 'omc-budget-home-'));
+afterAll(() => rmSync(EMPTY_OMC_HOME, { recursive: true, force: true }));
 
 // Node processes started by one hook entry, counted over every entry of an event whatever its matcher.
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
@@ -67,7 +72,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 17, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
+  Stop: 16, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 3,
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
@@ -86,7 +91,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
+  Stop: 22, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 4,
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
@@ -108,6 +113,10 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
   // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
   if (runner.visionBridgePreCheck(targetPath, {}) === 0) return 1;
+  // With no config.json in OMC_HOME, codeSimplifier stays disabled and the hook exits in run.cjs before its child starts.
+  if (runner.codeSimplifierPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  // The budget guard exits in run.cjs only for OMC_BUDGET_ENFORCE=off; unset, it runs as before.
+  if (runner.budgetGuardPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
