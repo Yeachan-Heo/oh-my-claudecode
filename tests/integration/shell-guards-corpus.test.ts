@@ -111,6 +111,7 @@ function blockOf(source: string, kind: 'const' | 'function', name: string): stri
 // through its three parser functions executed in a fresh context.
 function guardrailSplit(source: string, command: string): string[][] {
   const code = [
+    blockOf(source, 'const', 'substitutedWords'),
     blockOf(source, 'function', 'backtickEnd'),
     blockOf(source, 'function', 'commandSubstitutionEnd'),
     blockOf(source, 'function', 'appendAll'),
