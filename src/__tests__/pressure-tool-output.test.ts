@@ -219,8 +219,8 @@ describe('pressure stage in composeToolOutput', () => {
 
   it('budgets and accounts the unchanged raw result when a masking-only change is not published', () => {
     const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
-    // With the masking on by default a masking change is published, so this case switches it off.
-    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0' };
+    // The masking and the default compression set each publish a masking change, so this case switches both off.
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' };
     // Under the budget: no replacement, so the raw result is what the accepted count must record.
     const underSession = 'pressure-masked-under';
     const under = Array.from({ length: 60 }, () => token).join(' ');
@@ -253,7 +253,7 @@ describe('pressure stage in composeToolOutput', () => {
 
   it('skips the pressure stage when masking ran out of time', () => {
     const session = 'pressure-unscanned';
-    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0' }, () =>
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' }, () =>
       composeToolOutput(
         { tool_name: 'Bash', tool_response: bashResult(distinctText(100000, 'u')), session_id: session },
         '',
