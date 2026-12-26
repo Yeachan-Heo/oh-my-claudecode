@@ -595,6 +595,7 @@ Once the request budget is exhausted, all remaining points run heuristic twins.
 - `ssh_exec` and the start of CLI workers through the team are not refused: they act like Bash on request.
 - The tuner reads no transcript of a marked session (`projectTranscriptFiles`), and the SessionStart tuner run does not start for one.
 - `omc publish <session-id>` is refused, with exit 1 and before the page is built, for a session whose marker stands, also with `--yes`. Unlike the other gates it does not need `OMC_OFF_RECORD=1` in its terminal: the marker alone decides. It reads the marker of the published session, not `CLAUDE_CODE_SESSION_ID`. After `omc: on-record` in that session the publish sends the whole session, including the messages from the off-record period. A session switched off under its own `OMC_JEV_LOG_DIR` is refused only when that variable is also set in the terminal that runs `omc publish`.
+- The PR evidence upload and its probe (`scripts/pr-evidence-upload.mjs`, `scripts/pr-evidence-probe.mjs`) are refused, with exit 1 and before the first request, when the marker of the session in `CLAUDE_CODE_SESSION_ID` stands. As for `omc publish`, the marker alone decides.
 - A session without an id is on record for the gates.
 - `omc: on-record` removes the marker. The gates read only the current marker, so the work after it, including the Jev requests that follow, covers the history of the off-record period.
 - The embedding provider is refused also for a loopback address (for example a local Ollama).
