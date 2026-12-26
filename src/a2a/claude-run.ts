@@ -9,7 +9,13 @@
 import { spawn } from 'node:child_process';
 import { providerLib } from '../../scripts/lib/provider-lib.mjs';
 
-const { childEnv } = providerLib('claude-child.cjs') as { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv };
+let claudeChild: { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv } | null = null;
+
+// Loaded on first use: a bundle running alone has no scripts/provider/lib beside it.
+function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  claudeChild ??= providerLib('claude-child.cjs') as { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv };
+  return claudeChild.childEnv(env);
+}
 
 /** Arguments every A2A run shares; the caller adds its tools, permission mode and session flags. */
 export const ISOLATED_ARGS = [
