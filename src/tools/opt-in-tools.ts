@@ -30,7 +30,6 @@ import { mediaFrameTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { editTools } from './edit-tools.js';
 import { debugTools } from './debug/tool.js';
-import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
@@ -124,9 +123,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
-      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshFileTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH_FILES)
       : []),

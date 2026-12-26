@@ -37,7 +37,6 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
-- [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Vision](#vision) — Describe images with the profile's vision model (opt-in with `OMC_ENABLE_TOOLS=vision`)
@@ -1613,29 +1612,6 @@ sqlite_read(path="data/app.db", query="SELECT name FROM users")
 
 The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
 
-## GitHub
-
-Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
-
-### Tool
-
-#### `github_view`
-
-Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
-
-The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
-
-Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the target host's gh credentials (the applicable `GH_TOKEN`/`GITHUB_TOKEN` or enterprise variants, the active gh token for that host when no token variable is set, and the gh `hosts.yml`), so a view read with one account is not returned for another. Without a credential source, or when the active token cannot be read, nothing is stored.
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. Also used for `gitlab_view`. |
-| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). Also used for `gitlab_view`. |
-
----
-
 ## Document
 
 Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
@@ -1862,7 +1838,12 @@ Reads GitLab. `op` selects the operation:
 
 `project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host. The host is fixed once per call, in this order: `host`; the host of the origin remote, when the project is taken from it (no `project` given, and not a search over all projects, which takes no project); the environment (`GITLAB_HOST` and its siblings); the origin remote of the working directory, when its host says GitLab (its user, port and path do not count) or is one under `hosts:` in glab's `config.yml`; the top-level `host:` of glab's `config.yml`. When none of these gives a host and the environment, the config, or an origin on a host that no forge claims names a host other than gitlab.com, the call is refused and asks for `host` or `GITLAB_HOST`. gitlab.com is used only when nothing names another server; an origin on github.com, bitbucket.org or another known forge names no GitLab host. Every request is sent to that host.
 
-`mr`, `mr_diff` and `issue` are kept in the view memory like `github_view`, with the same `OMC_GITHUB_CACHE_*` variables; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+`mr`, `mr_diff` and `issue` are kept in the view memory; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour in each process). |
 
 Lists are read page by page, up to 2000 entries; a list cut at that limit says so in its answer. `mr_diff` names the files GitLab leaves out (too large or collapsed) and says when GitLab's diff limits were reached.
 
@@ -2254,7 +2235,7 @@ A tool runs when it is read-only and outside the opt-in and desktop groups, or w
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
 
 ```bash
-export OMC_ENABLE_TOOLS="sqlite,github"
+export OMC_ENABLE_TOOLS="sqlite,mermaid"
 ```
 
 The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
@@ -2265,7 +2246,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `mermaid` | `render_mermaid` |
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
-| `github` | `github_view` |
 | `gitlab` | `gitlab_view`, `gitlab_write` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |

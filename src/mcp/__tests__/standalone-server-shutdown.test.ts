@@ -9,7 +9,6 @@ const mocks = vi.hoisted(() => ({
   serverClose: vi.fn(),
   killActiveCodegraphChildren: vi.fn(),
   terminateActiveSshProcesses: vi.fn(),
-  terminateActiveGhProcesses: vi.fn(),
   cleanupOwnedBridgeSessions: vi.fn(),
   closeLspOnShutdown: vi.fn(),
   shutdownDebugSessions: vi.fn(),
@@ -50,7 +49,6 @@ vi.mock('../tool-registry.js', () => ({
 vi.mock('../../tools/opt-in-tools.js', () => ({ optInInstructions: () => undefined }));
 vi.mock('../../tools/codegraph-tools.js', () => ({ killActiveCodegraphChildren: mocks.killActiveCodegraphChildren }));
 vi.mock('../../tools/ssh-tools.js', () => ({ terminateActiveSshProcesses: mocks.terminateActiveSshProcesses }));
-vi.mock('../../lib/gh-process.js', () => ({ terminateActiveGhProcesses: mocks.terminateActiveGhProcesses }));
 vi.mock('../../lib/ssh-hosts.js', () => ({
   onSshHostsChanged: () => undefined,
   watchSshHostFiles: () => undefined,
