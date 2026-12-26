@@ -931,9 +931,15 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
   let autoMergeError: string | undefined;
+  let autoMergeWarning: string | undefined;
   if (parsed.autoMerge) {
     try {
-      await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
+      const handOff = await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
+      if (!handOff.ready) {
+        // The owner keeps running; a warning, not a failed start.
+        autoMergeWarning = handOff.reason;
+        console.error(`warning: auto-merge ${handOff.reason}`);
+      }
     } catch (error) {
       autoMergeError = error instanceof Error ? error.message : String(error);
       process.exitCode = 1;
@@ -960,14 +966,18 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ok,
       startupFailures,
       ...(parsed.autoMerge
-        ? { autoMerge: autoMergeError === undefined ? { ready: true } : { ready: false, error: autoMergeError } }
+        ? {
+          autoMerge: autoMergeError !== undefined
+            ? { ready: false, error: autoMergeError }
+            : autoMergeWarning !== undefined ? { ready: false, warning: autoMergeWarning } : { ready: true },
+        }
         : {}),
     }));
     return;
   }
 
   if (apiKeyHint) console.log(apiKeyHint);
-  if (parsed.autoMerge && autoMergeError === undefined) console.log(`auto-merge: ready in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
+  if (parsed.autoMerge && autoMergeError === undefined && autoMergeWarning === undefined) console.log(`auto-merge: ready in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
