@@ -24,7 +24,7 @@ import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, EMPTY_KEY_TEXT, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -88,7 +88,7 @@ function endpointProblem(endpoint: string, shown: string): string | undefined {
 function keyCheck(config: JevConfig, env: NodeJS.ProcessEnv): JevCheck {
   const loopback = isLoopbackJevEndpoint(config.endpoint);
   if (config.endpointProfileReason) {
-    return { id: 'key', status: 'warn', message: `endpoint profile not used: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
+    return { id: 'key', status: 'warn', message: `${endpointNotUsed(config)}: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
   }
   if (config.apiKey === null) {
     if (loopback) return { id: 'key', status: 'ok', message: 'no key needed: the endpoint is a loopback address' };
