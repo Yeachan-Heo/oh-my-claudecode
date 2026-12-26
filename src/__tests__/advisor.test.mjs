@@ -18,6 +18,7 @@ import {
   advisorConfig,
   advisorDir,
   advisorEnabled,
+  advisorStopMode,
   appendInboxEntry,
   capBytes,
   markAdvisorDelivered,
@@ -166,6 +167,12 @@ describe('advisor pure helpers', () => {
     for (const value of ['0', '-1', 'abc', '']) expect(advisorConfig({ OMC_ADVISOR_SESSION_MAX_USD: value }).sessionMaxUsd, value).toBeNull();
   });
 
+  it('the stop mode is note only for the value note; every other value, unset included, is block', () => {
+    expect(advisorStopMode({ OMC_ADVISOR_STOP: 'note' })).toBe('note');
+    for (const value of ['block', 'notes', 'NOTE', 'true', '']) expect(advisorStopMode({ OMC_ADVISOR_STOP: value }), value).toBe('block');
+    expect(advisorStopMode({})).toBe('block');
+  });
+
   it('caps a note to the byte limit without cutting a character', () => {
     const capped = capBytes('ą'.repeat(400), 600);
     expect(Buffer.byteLength(capped, 'utf8')).toBeLessThanOrEqual(600);
@@ -245,6 +252,23 @@ describe('advisor trigger', () => {
   }, 120000);
 });
 
+const RESEARCH_RUN = 'advisor-research-run';
+
+// An open research run of the session: the research gate holds the Stop while its run.json is active.
+function openResearchRun(f) {
+  const runDir = join(f.project, '.omc', 'research', 'runs', RESEARCH_RUN);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify({ status: 'active' }));
+  writeFileSync(join(runDir, 'notebook.ipynb'), JSON.stringify({ cells: [] }));
+  const marker = join(f.project, '.omc', 'state', 'sessions', SESSION, 'research-gate-state.json');
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, JSON.stringify({ _meta: { sessionId: SESSION }, runs: [{ researchSessionID: RESEARCH_RUN, updatedAt: new Date().toISOString(), blocks: 0, progressAtLastBlock: 0 }] }));
+}
+
+function closeResearchRun(f) {
+  writeFileSync(join(f.project, '.omc', 'research', 'runs', RESEARCH_RUN, 'run.json'), JSON.stringify({ status: 'complete' }));
+}
+
 describe('advisor notes', () => {
   it('a CORRECTION note is shown by the next PostToolUse once', async () => {
     const f = makeFixture();
@@ -270,6 +294,48 @@ describe('advisor notes', () => {
     expect(first.reason).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
     const second = stopHook(f, hookEnv(f));
     expect(second.decision).not.toBe('block');
+  }, 300000);
+
+  it('an unknown OMC_ADVISOR_STOP value holds one Stop, as the default does', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'notes' });
+    expect(stopHook(f, env).decision).toBe('block');
+    expect(stopHook(f, env).decision).not.toBe('block');
+  }, 300000);
+
+  it('OMC_ADVISOR_STOP=note: the first Stop is not blocked and shows the blocker, the second Stop does not show it', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'note' });
+    const first = stopHook(f, env);
+    expect(first.decision).not.toBe('block');
+    expect(first.systemMessage).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
+    const second = stopHook(f, env);
+    expect(second.decision).not.toBe('block');
+    expect(second.systemMessage ?? '').not.toContain('[ADVISOR');
+  }, 300000);
+
+  it('OMC_ADVISOR_STOP=note: a research block does not use up the note, which shows at the next allowed Stop', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    openResearchRun(f);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'note', OMC_RESEARCH_GATE: '1' });
+    const blocked = stopHook(f, env);
+    expect(blocked.decision).toBe('block');
+    expect(blocked.reason).toContain(RESEARCH_RUN);
+    expect(blocked.reason).not.toContain('[ADVISOR');
+    closeResearchRun(f);
+    const released = stopHook(f, env);
+    expect(released.decision).not.toBe('block');
+    expect(released.systemMessage).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
+    expect(stopHook(f, env).systemMessage ?? '').not.toContain('[ADVISOR');
   }, 300000);
 
   it('a reply without structured_output records an error, injects nothing and waits before the next run', async () => {
@@ -538,5 +604,23 @@ describe('advisor run lock and status', () => {
     expect(view.state).toMatchObject({ runs: 3, toolsSinceRun: 4, costUsd: 0.75 });
     expect(renderAdvisorStatus(view)).toContain('Reviews finished: 3');
     expect(renderAdvisorDump(view).map((line) => JSON.parse(line).note)).toEqual(['first note']);
+  });
+
+  it('the status shows the stop mode, and the session limit with its reserved amount only when the limit is set', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-advisor-limit-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      const dir = advisorDir(join(project, '.omc', 'state'));
+      updateAdvisorState(sessionAdvisorDir(dir, 'session-a'), () => ({ reservedUsd: 0.25 }));
+      const unset = renderAdvisorStatus(readAdvisorView(project, { OMC_ADVISOR: '1' }));
+      expect(unset).toContain('Session limit: none');
+      expect(unset).not.toContain('reserved');
+      expect(unset).toContain('Stop: block');
+      const limited = renderAdvisorStatus(readAdvisorView(project, { OMC_ADVISOR: '1', OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_STOP: 'note' }));
+      expect(limited).toContain('Session limit: $1.00; reserved: $0.2500');
+      expect(limited).toContain('Stop: note');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,7 @@
 /**
  * The session advisor (OMC_ADVISOR=1). A detached `claude -p` run reads the increment of the main session transcript and
- * writes its verdict to an inbox; the next PostToolUse of that session shows a CORRECTION, and a blocker holds one Stop.
+ * writes its verdict to an inbox; the next PostToolUse of that session shows a CORRECTION, and a blocker holds one Stop
+ * (OMC_ADVISOR_STOP=note: the blocker is shown in the system message of the next allowed Stop instead, and holds nothing).
  *
  * Everything lives under <stateDir>/advisor/. The inbox (inbox.jsonl, the verdicts, appended by the run only) and
  * delivered.jsonl (which notes were shown or held a Stop, appended by the hooks only, so no file is rewritten by two writers)
@@ -59,6 +60,11 @@ const EMPTY_STATE = Object.freeze({
 /** The switch: exactly 1 turns the advisor on; any other value, unset included, leaves it off. */
 export function advisorEnabled(env = process.env) {
   return env.OMC_ADVISOR === '1';
+}
+
+/** How a blocker note reaches a Stop: `note` only for the value note; any other value, unset included, is `block` (one held Stop). */
+export function advisorStopMode(env = process.env) {
+  return env.OMC_ADVISOR_STOP === 'note' ? 'note' : 'block';
 }
 
 /**
@@ -133,7 +139,7 @@ function readInbox(dir) {
   return entries;
 }
 
-/** The keys of the deliveries so far: `note <id>` once a PostToolUse showed the note, `stop <id>` once a Stop was held by it. */
+/** The keys of the deliveries so far: `note <id>` once a PostToolUse showed the note, `stop <id>` once a Stop showed or held the blocker. */
 function readDelivered(dir) {
   let text;
   try {
@@ -144,7 +150,7 @@ function readDelivered(dir) {
   return new Set(text.split('\n').map((line) => line.trim()).filter(Boolean));
 }
 
-/** The inbox with the delivery flags: read (shown on a PostToolUse) and stopBlocked (held a Stop). */
+/** The inbox with the delivery flags: read (shown on a PostToolUse) and stopBlocked (a Stop showed or held the blocker). */
 export function readAdvisorInbox(dir) {
   const delivered = readDelivered(dir);
   return readInbox(dir).map((entry) => ({
@@ -190,8 +196,11 @@ export function takeAdvisorNotes(stateDir, sessionId) {
   return pending.text;
 }
 
-/** The session's blockers not holding a Stop yet, each holding one: returns the Stop reason and records them, or null when there is none. */
-export function takeAdvisorStopBlock(stateDir, sessionId) {
+/**
+ * The session's blockers not delivered at a Stop yet: returns their lines and the keys that record them as delivered, or null when
+ * there is none. Nothing is recorded here; markAdvisorDelivered records the keys once the output that carries the lines is written.
+ */
+export function peekAdvisorStop(stateDir, sessionId) {
   const dir = advisorDir(stateDir);
   const delivered = readDelivered(dir);
   const keys = [];
@@ -203,8 +212,15 @@ export function takeAdvisorStopBlock(stateDir, sessionId) {
     lines.push(`[ADVISOR blocker; ${NOTE_SOURCE}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
   }
   if (keys.length === 0) return null;
-  markDelivered(dir, keys);
-  return `${lines.join('\n')}\nAddress the review note before ending the turn.`;
+  return { text: lines.join('\n'), keys };
+}
+
+/** The session's blockers not holding a Stop yet, each holding one: returns the Stop reason and records them, or null when there is none. */
+export function takeAdvisorStopBlock(stateDir, sessionId) {
+  const pending = peekAdvisorStop(stateDir, sessionId);
+  if (pending === null) return null;
+  markAdvisorDelivered(stateDir, pending.keys);
+  return `${pending.text}\nAddress the review note before ending the turn.`;
 }
 
 /** The counters of all sessions' state.json files summed (the last error is the newest one); null when no session has one. */

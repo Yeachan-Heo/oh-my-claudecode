@@ -42,7 +42,7 @@ import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
-import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
+import { advisorEnabled, advisorStopMode, markAdvisorDelivered, peekAdvisorStop, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 import { nudgeThreshold, SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3197,14 +3197,18 @@ async function main() {
       emit(settledBlockOutput(endGate));
       return;
     }
-    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs).
-    if (advisorEnabled()) {
+    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs). With
+    // OMC_ADVISOR_STOP=note it holds nothing: it is shown in the system message of this Stop, if the Stop is released, and
+    // recorded as shown only after that output is emitted.
+    const advisorStop = advisorEnabled() ? advisorStopMode() : null;
+    if (advisorStop === "block") {
       const advisorBlock = takeAdvisorStopBlock(stateDir, sessionIdRaw);
       if (advisorBlock) {
         emit({ decision: "block", reason: advisorBlock });
         return;
       }
     }
+    const advisorNote = advisorStop === "note" ? peekAdvisorStop(stateDir, sessionIdRaw) : null;
 
     // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
     // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
@@ -3239,8 +3243,10 @@ async function main() {
       endGate?.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
       output.systemMessage,
+      advisorNote?.text,
     ].filter(Boolean).join("\n");
     emit(systemMessage ? { ...output, systemMessage } : output);
+    if (advisorNote) markAdvisorDelivered(stateDir, advisorNote.keys);
     endGateShown(endGate);
   } catch (error) {
     // On any error, allow stop rather than blocking forever

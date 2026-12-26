@@ -27,6 +27,7 @@ export const SEVERITIES: readonly string[];
 export const VERDICTS: readonly string[];
 
 export function advisorEnabled(env?: NodeJS.ProcessEnv): boolean;
+export function advisorStopMode(env?: NodeJS.ProcessEnv): 'block' | 'note';
 export function advisorConfig(env?: NodeJS.ProcessEnv): AdvisorConfig;
 export function advisorDir(stateDir: string): string;
 export function readAdvisorState(dir: string): AdvisorStateRecord;
@@ -54,6 +55,7 @@ export function readAdvisorInbox(dir: string): AdvisorInboxEntry[];
 export function sessionAdvisorDir(dir: string, sessionId: string): string;
 export function readAdvisorTotals(dir: string): Omit<AdvisorStateRecord, 'lastRunAt' | 'offset'> | null;
 export function peekAdvisorNotes(stateDir: string, sessionId: string): { text: string; keys: string[] } | null;
+export function peekAdvisorStop(stateDir: string, sessionId: string): { text: string; keys: string[] } | null;
 export function markAdvisorDelivered(stateDir: string, keys: string[]): void;
 export function isRunDue(state: AdvisorStateRecord, now: number, config: AdvisorConfig): boolean;
 export function runInProgress(dir: string, now?: number): boolean;
