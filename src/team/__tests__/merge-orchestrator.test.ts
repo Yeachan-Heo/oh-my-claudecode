@@ -265,7 +265,7 @@ describe('Git process construction', () => {
       }
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), cfg.leaderBranch],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), cfg.leaderBranch],
         cwd: repoRoot,
         options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
       }));
@@ -1419,7 +1419,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
       expect(mocks.calls).toContainEqual(expect.objectContaining({
-        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1'],
+        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${leaderHeadSha}`, 'a-1'],
       }));
 
       // Read the orchestrator event log: there must be no rebase_triggered or
@@ -1465,14 +1465,14 @@ describe('leader ref prefix and merger reuse', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), 'feat/integration'],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), 'feat/integration'],
       }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
 
-  it('switches a reused merger that is on a detached HEAD back to the leader branch', async () => {
+  it('leaves a reused merger alone when it is already on a detached HEAD', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1491,9 +1491,7 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
+      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1576,7 +1574,7 @@ describe('leader ref prefix and merger reuse', () => {
     }
   });
 
-  it('switches a reused merger that is on another branch back to the leader branch', async () => {
+  it('detaches a reused merger that is on another branch, without checking out the leader branch', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1595,15 +1593,14 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
+      const detach = mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath);
+      expect(detach).toEqual([expect.objectContaining({ args: ['checkout', '--force', '--detach'] })]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
 
-  it('leaves a reused merger alone when it is already on the leader branch', async () => {
+  it('detaches a reused merger that is still on the leader branch so that no merge moves the leader ref', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1622,7 +1619,9 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
+      expect(mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toEqual([
+        expect.objectContaining({ args: ['checkout', '--force', '--detach'] }),
+      ]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1649,7 +1648,7 @@ describe('leader ref prefix and merger reuse', () => {
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       await expect(startMergeOrchestrator(cfg)).rejects.toThrow(
-        /merger worktree.*feat\/integration.*index\.lock/,
+        /Could not detach merger worktree.*index\.lock/,
       );
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
