@@ -183,7 +183,12 @@ describe('auto-merge service lifecycle', () => {
       .mockRejectedValueOnce(tornRead)
       .mockResolvedValueOnce({ config: lifecycleConfig('torn', dir, { lifecycle_state: 'stopped' }), stateRevision: 2 });
     const sleeps: number[] = [];
-    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    // The chunks are kept in a plain array: mockRestore may clear a spy's recorded calls.
+    const stderrChunks: string[] = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    });
     try {
       await runAutoMergeServiceLoop(inputFor('torn', dir), {
         pollIntervalMs: 1000,
@@ -193,7 +198,7 @@ describe('auto-merge service lifecycle', () => {
       stderr.mockRestore();
     }
     expect(sleeps).toEqual([2000, 4000]);
-    expect(stderr.mock.calls.filter(([chunk]) => String(chunk).includes('state read failed'))).toHaveLength(1);
+    expect(stderrChunks.filter((chunk) => chunk.includes('state read failed'))).toHaveLength(1);
     expect(mergeMocks.drainAndStop).toHaveBeenCalledTimes(1);
   });
 
@@ -312,7 +317,6 @@ describe('auto-merge service lifecycle', () => {
 
   it('hands the service to a detached owner and returns control once it reports ready', async () => {
     const dir = workdir('handoff');
-    monitorMocks.readRevisionedTeamConfig.mockResolvedValueOnce({ config: lifecycleConfig('handoff', dir), stateRevision: 1 });
     const child = Object.assign(new EventEmitter(), { pid: process.pid, unref: vi.fn() });
     // The detached owner reports ready after the launcher has written its starting status.
     processMocks.spawn.mockImplementationOnce(() => {
@@ -321,7 +325,9 @@ describe('auto-merge service lifecycle', () => {
     });
 
     // The local service of this generation must exist before the hand-off, as it does after a launch.
+    // Reconcile first: it reads the team too, and the one-shot read below is for the hand-off.
     await reconcileCommittedTeamServices(lifecycleConfig('handoff', dir), dir);
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValueOnce({ config: lifecycleConfig('handoff', dir), stateRevision: 1 });
     await handOffAutoMergeService('handoff', dir, 'instance-a');
 
     expect(child.unref).toHaveBeenCalledTimes(1);
