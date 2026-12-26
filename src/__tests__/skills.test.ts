@@ -309,6 +309,7 @@ describe('Builtin Skills', () => {
         'tool-policy-draft',
         'ui-design-qa',
         'ultragoal',
+        'undo',
         'ux-adversary',
         'verify',
         'verify-pr',
