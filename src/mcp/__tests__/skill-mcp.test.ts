@@ -211,6 +211,29 @@ describe('skill MCP tools in the registry', () => {
     expect(textOf(result)).toContain('Returns the text it is given.');
     expect(textOf(result)).toContain('"text"');
   });
+
+  it('skill_mcp_list follows nextCursor to the end of the tool list', async () => {
+    mkdirSync(join(root, 'claude', 'skills', 'fx'), { recursive: true });
+    writeFileSync(
+      join(root, 'claude', 'skills', 'fx', 'SKILL.md'),
+      `---\nname: fx\ndescription: Test skill.\nmcp-servers: '${JSON.stringify({ echo: { command: process.execPath, args: [FIXTURE, '--paged'] } })}'\n---\n`,
+    );
+    const result = await toolNamed('skill_mcp_list').handler({ skill: 'fx', server: 'echo' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('"name": "echo"');
+    expect(textOf(result)).toContain('"name": "pid"');
+  });
+
+  it('skill_mcp_list fails when the server repeats a cursor', async () => {
+    mkdirSync(join(root, 'claude', 'skills', 'fx'), { recursive: true });
+    writeFileSync(
+      join(root, 'claude', 'skills', 'fx', 'SKILL.md'),
+      `---\nname: fx\ndescription: Test skill.\nmcp-servers: '${JSON.stringify({ echo: { command: process.execPath, args: [FIXTURE, '--repeat-cursor'] } })}'\n---\n`,
+    );
+    const result = await toolNamed('skill_mcp_list').handler({ skill: 'fx', server: 'echo' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/repeated cursor/i);
+  });
 });
 
 function processAlive(pid: number): boolean {
