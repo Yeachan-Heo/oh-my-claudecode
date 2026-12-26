@@ -1105,6 +1105,13 @@ function channelStreamPreCheck(targetPath, env = process.env) {
   return env.OMC_CHANNEL_STREAM ? null : 0;
 }
 
+// stop-failure-record.mjs does nothing unless OMC_JEV_STOP_FAILURE is 1 (the same test the script makes). Returns 0 to exit
+// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only run.cjs itself starts.
+function stopFailureRecordPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'stop-failure-record.mjs') return null;
+  return String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1' ? null : 0;
+}
+
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
 // node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
 // memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
@@ -1408,7 +1415,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1488,6 +1495,7 @@ module.exports = {
   disableOmcPreCheck,
   grepContextPreCheck,
   channelStreamPreCheck,
+  stopFailureRecordPreCheck,
   accountsNoticePreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,

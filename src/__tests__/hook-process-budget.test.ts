@@ -26,6 +26,8 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  channelStreamPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  stopFailureRecordPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
@@ -83,7 +85,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PostCompact: 2,
   InstructionsLoaded: 2,
   Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 3,
+  StopFailure: 3, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset): each only run.cjs
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
 };
@@ -103,7 +105,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PostCompact: 3,
   InstructionsLoaded: 3,
   Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 4,
+  StopFailure: 3, // the three StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
 };
@@ -118,6 +120,10 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_CHANNEL_STREAM unset the channel stream hook (StopFailure) exits in run.cjs before its script starts.
+  if (runner.channelStreamPreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_JEV_STOP_FAILURE unset the StopFailure record exits in run.cjs before its script starts.
+  if (runner.stopFailureRecordPreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
   // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
