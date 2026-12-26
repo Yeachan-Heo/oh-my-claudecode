@@ -1,8 +1,7 @@
 /**
  * The check of a text against the Jev API key: whether it holds part of the key, and the placeholder that stands for a text
- * that does. The status, the doctor, the shadow log, the script channel and the compaction hook all check through these two
- * functions, so a key fragment is withheld the same way on every path. No imports and no Node APIs: the Claude Code hooks
- * module hooks/jev-compaction.mjs imports this file too, and a hooks module may import only plain files of its plugin.
+ * that does. The status, the doctor, the shadow log and the script channel all check through these two
+ * functions, so a key fragment is withheld the same way on every path. No imports and no Node APIs.
  */
 
 /**

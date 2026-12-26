@@ -7,6 +7,8 @@
 // a path that is refused); 1 the provider call, the ledger or the write failed.
 // Kinds: summarize (files and a question), digest (a file with command output and a question; names, numbers, paths and
 // error lines are kept as written), generate (a template file, a specification, and a target file that is written atomically).
+// Known secret shapes in the files are masked before they reach the provider (maskFile); generate refuses such a file, so that the
+// marker is never written into a target.
 // Paths follow the advisor input checks (verifyPath): real path under the project root, no .git, .claude or .omc component,
 // no key files. A target is checked by verifyTarget (advisor-input.cjs): the same checks on the resolved directory and name.
 // Each call is one line in <stateDir>/offload/ledger.jsonl (cost, no text). The worker has its own limit of 120 s per call.
@@ -17,7 +19,7 @@ const { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, re
 const { dirname } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
-const { verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
+const { maskFileSecrets, verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -52,6 +54,9 @@ function capBytes(buffer, maxBytes, total = buffer.length) {
   while (keep > 0 && (buffer[keep] & 0xc0) === 0x80) keep--;
   return `${buffer.subarray(0, keep).toString('utf8')}\n[${total - keep} bytes cut]`;
 }
+
+// The file masks of the advisor package (maskFileSecrets, by the file name). A private key block without its END line (the file was cut inside it) is masked to the end.
+const maskFile = (text, file) => maskFileSecrets(text, file).replace(/-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*$/, '[REDACTED]');
 
 // The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
 // would block the read, and a large file is not loaded whole.
@@ -144,6 +149,9 @@ async function run(request) {
     } catch (e) {
       return refuse(`file ${raw}: ${e.refusal || e.code || 'unreadable'}`);
     }
+    const masked = maskFile(content, checked.real);
+    if (task.kind === 'generate' && masked !== content) return refuse(`file ${raw}: suspected secret in the content`);
+    content = masked;
     blocks.push(`--- FILE ${raw} ---\n${content}\n--- END FILE ${raw} ---`);
   }
 

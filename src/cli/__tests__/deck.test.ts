@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deckCommand, deckReply, deckStatus } from '../commands/deck.js';
+import * as secretStore from '../../../scripts/lib/secret-store.mjs';
 
 // Fake binaries on PATH: `cmux` logs every call's argv and prints FAKE_CMUX_SCREEN for read-screen; `claude agents --json`
 // prints FAKE_CLAUDE_AGENTS. No test reaches a real cmux or a real Claude Code host.
@@ -27,7 +28,7 @@ let binDir: string;
 let logPath: string;
 let saved: Record<string, string | undefined>;
 
-const ENV_NAMES = ['PATH', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'FAKE_CMUX_LOG', 'FAKE_CMUX_SCREEN', 'FAKE_CLAUDE_AGENTS'];
+const ENV_NAMES = ['PATH', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'FAKE_CMUX_LOG', 'FAKE_CMUX_SCREEN', 'FAKE_CLAUDE_AGENTS'];
 
 function entryFile(session = SESSION): string {
   return join(root, 'omc', 'state', 'deck', `${session}.json`);
@@ -288,6 +289,237 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?\nWhich env?' });
     setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
     process.env.FAKE_CMUX_SCREEN = 'Which branch?\n  1. main\n  2. dev';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('matches a stored-secret question when the screen still shows the original literal', async () => {
+    const value = 'stored-deck-value-42';
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_KEY', kind: 'env', value, allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] now?\nSecond question?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = `Use ${value} now?\n  1. yes`;
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('matches a stored-secret question when the stored value occurs inside the mask token', async () => {
+    const value = 'CTED';
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_KEY', kind: 'env', value, allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] now?\nSecond question?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use CTED now?\n  1. yes';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('matches a question when a stored secret literal sits inside a credential field name', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_LABEL', kind: 'env', value: 'PASS', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use PASSWORD=private-alphabetic-value?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).not.toContain('private-alphabetic-value');
+    expect(deckStatus()[0].question).not.toContain('private-alphabetic-value');
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use PASSWORD=private-alphabetic-value?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  describe('credential and stored secret masks keep the union in deckStatus and reply matching', () => {
+    const cases = [
+      { label: 'a space in the stored value', secrets: ['violet harbor lantern'], question: 'Use PASSWORD=violet harbor lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a semicolon and ampersand in the stored value', secrets: ['violet;harbor&lantern'], question: 'Use PASSWORD=violet;harbor&lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a comma and quote in the stored value', secrets: ['violet,harbor"lantern'], question: 'Use TOKEN=violet,harbor"lantern ok?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'several stored secrets at once', secrets: ['violet harbor', 'harbor lantern', 'amber cedar'], question: 'Use PASSWORD=violet harbor lantern and TOKEN=amber cedar?', fragments: ['violet', 'harbor', 'lantern', 'amber', 'cedar'] },
+    ];
+
+    it.each(cases)('lists and stores no fragment for $label', async ({ secrets, question, fragments }) => {
+      secrets.forEach((value, index) => {
+        secretStore.setSecret(join(root, 'omc', 'secrets'), { name: `DECK_STATUS_${index}`, kind: 'env', value, allowedHosts: [] });
+      });
+      process.env.OMC_ENABLE_TOOLS = 'secrets';
+      const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+      const entry = writeDeckEntry({
+        sessionId: SESSION,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question,
+        env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+      });
+      expect(entry).not.toBeNull();
+      const raw = readFileSync(entryFile(), 'utf8');
+      const row = deckStatus()[0];
+      expect(row).toBeDefined();
+      for (const fragment of fragments) {
+        expect(raw).not.toContain(fragment);
+        expect(entry!.question).not.toContain(fragment);
+        expect(row.question).not.toContain(fragment);
+      }
+    });
+
+    it('matches a question when the screen wraps a stored value across a line', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet harbor lantern for the push?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] for the push?');
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet harbor\nlantern for the push?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('masks a stored value with another whitespace run in the question before writing it, and matches the screen', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_SPACING', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet  harbor lantern now?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now?');
+    const raw = readFileSync(entryFile(), 'utf8');
+    const listedQuestion = deckStatus()[0].question ?? '';
+    for (const fragment of ['violet', 'harbor', 'lantern']) {
+      expect(raw).not.toContain(fragment);
+      expect(listedQuestion).not.toContain(fragment);
+    }
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet  harbor lantern now?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('masks a stored value that wraps across the first line of a multi-line question, keeping the other line breaks', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP_QUESTION', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet\nharbor lantern now?\nWhich env?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now?\nWhich env?');
+    const raw = readFileSync(entryFile(), 'utf8');
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(raw).not.toContain(fragment);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet\nharbor lantern now?\n  1. yes\n  2. no';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('keeps an existing [REDACTED] token intact while masking a stored value with another whitespace run', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOKEN_SPACING', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOKEN_PART', kind: 'env', value: 'CTED', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use [REDACTED] now, not violet  harbor  lantern?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now, not [REDACTED]?');
+  });
+
+  it('masks a stored value that crosses the question length cut without persisting a fragment', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_CUT', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const prefix = 'Use '.repeat(498);
+    const request = `${prefix}violet  harbor  lantern now?`;
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: request,
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toHaveLength(2000);
+    const raw = readFileSync(entryFile(), 'utf8');
+    const listedQuestion = deckStatus()[0].question ?? '';
+    for (const fragment of ['violet', 'harbor', 'lantern']) {
+      expect(raw).not.toContain(fragment);
+      expect(entry!.question).not.toContain(fragment);
+      expect(listedQuestion).not.toContain(fragment);
+    }
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = `${request}\n  1. yes`;
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('refuses a different question when the stored value is wrapped on the screen', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP_DIFFERENT', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] for the push?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet harbor\nlantern for the pull?\n  1. yes';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(sendCalls()).toEqual([]);
+  });
+
+  it('still matches the reply screen when the question and the screen hold a union-masked value', async () => {
+      secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_UNION_SCREEN', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+      process.env.OMC_ENABLE_TOOLS = 'secrets';
+      const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+      const entry = writeDeckEntry({
+        sessionId: SESSION,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question: 'Use PASSWORD=violet harbor lantern?\nSecond question?',
+        env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+      });
+      expect(entry).not.toBeNull();
+      setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+      process.env.FAKE_CMUX_SCREEN = 'Use PASSWORD=violet harbor lantern?\n  1. yes';
+      const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+      expect(result.exitCode).toBe(0);
+      expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+    });
+  });
+
+  it('matches a permission when the tool name is also a stored secret literal', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOOL', kind: 'env', value: 'Bash', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry();
+    process.env.FAKE_CMUX_SCREEN = 'Bash(npm publish) needs permission';
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(0);
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);

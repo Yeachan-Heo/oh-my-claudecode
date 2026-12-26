@@ -1,4 +1,5 @@
 export const COMPRESS_MIN_INPUT_BYTES: number;
+export const COMPRESS_MAX_INPUT_BYTES: number;
 export const COMPRESS_MIN_SAVED_BYTES: number;
 export const COMPRESS_MIN_SAVED_RATIO: number;
 
@@ -25,6 +26,7 @@ export function compressToolOutput(input: {
 export function originalPath(stateRoot: string, session: string, text: string): string;
 
 export function storeOriginal(stateRoot: string, session: string, text: string): { path: string; sha12: string };
+export function compressSessionDir(stateRoot: string, session: string): string;
 
 export function compressedMarker(input: {
   originalBytes: number;

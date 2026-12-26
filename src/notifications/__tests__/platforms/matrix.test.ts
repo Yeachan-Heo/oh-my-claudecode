@@ -406,7 +406,7 @@ describe("matrix inbound", () => {
     const { received } = await drive([syncBody("s1", { [DM]: [roomMessage("$d", ALICE, "hello")] }, { [ALICE]: [DM] })], memoryStore("s0"));
     expect(received).toEqual([expect.objectContaining({ messageId: "$d", text: "hello", replyToBot: true })]);
     const [route] = parseReplyRoutes([{ platform: "telegram", chat: "123", target: { pane: "%1" }, allowFrom: [ALICE], activation: "mention" }]);
-    const injected = new ChatActivation().consider({ route, key: "k", paneId: "%1" }, received);
+    const injected = new ChatActivation().consider({ route, key: "k", paneId: "%1" }, received).injections.map((injection) => injection.text);
     expect(injected).toEqual([expect.stringContaining("hello")]);
   });
 

@@ -17,6 +17,7 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
   { name: 'adversarial-qa', maxBytes: 6500 },
+  { name: 'agent-mailbox', maxBytes: 4096 },
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'api-debug', maxBytes: 7000 },
@@ -29,6 +30,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'code-wiki', maxBytes: 8000 },
   { name: 'compress-file', maxBytes: 6000 },
   { name: 'connectors', maxBytes: 2048 },
+  { name: 'contribute-fix', maxBytes: 6000 },
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },

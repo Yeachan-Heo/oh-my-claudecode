@@ -32,6 +32,7 @@ import {
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import { pageStaleLines, staleSourceChecker, type SourceCheck } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
   type WikiLifecycleInput,
@@ -68,6 +69,29 @@ interface QueryRow {
   score: number;
   /** Detail lines under the file line: the snippet, or the preview and citation of the memory index. */
   lines: string[];
+}
+
+/** `**Check:**` lines for a page's file sources that changed or are gone; `check` is the checker of the calling tool. */
+function checkLines(page: WikiPage, check: SourceCheck): string[] {
+  return pageStaleLines(page, check).map(line => `**Check:** ${line}`);
+}
+
+/** Check lines of an index hit on a page file. Only a project page (`wiki:<slug>`) has file sources. */
+function checkPageFile(root: string, filename: string, check: SourceCheck): string[] {
+  const page = readPage(root, filename);
+  return page ? checkLines(page, check) : [];
+}
+
+/** Lines for the file sources of an ingest: stored without a hash, taken off the page, or kept while their file is not found. */
+function sourceLines(result: WikiIngestResult): string {
+  const lines: string[] = [];
+  if (result.unhashed.length > 0) {
+    lines.push(`- File sources not checked (missing, outside the project or not a regular file): ${result.unhashed.join(', ')}`);
+  }
+  if (result.removed.length > 0) lines.push(`- Removed sources: ${result.removed.join(', ')}`);
+  const notFound = result.missing.filter(path => !result.unhashed.includes(path));
+  if (notFound.length > 0) lines.push(`- Kept, file not found: ${notFound.join(', ')}`);
+  return lines.map(line => `\n${line}`).join('');
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -136,6 +160,7 @@ export const wikiIngestTool: ToolDefinition<{
   tags: z.ZodArray<z.ZodString>;
   category: z.ZodEnum<typeof WIKI_CATEGORIES>;
   sources: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  removeSources: z.ZodOptional<z.ZodArray<z.ZodString>>;
   confidence: z.ZodOptional<z.ZodEnum<['high', 'medium', 'low']>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
@@ -146,7 +171,8 @@ export const wikiIngestTool: ToolDefinition<{
     content: z.string().max(50_000).describe('Markdown content to ingest (max 50KB)'),
     tags: z.array(z.string().max(50)).max(20).describe('Searchable tags (max 20 tags, 50 chars each)'),
     category: z.enum(WIKI_CATEGORIES).describe('Page category'),
-    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs)'),
+    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs). `file:<path from the project root>`, e.g. file:src/a.ts, is checked: a read reports when that file changes or is gone'),
+    removeSources: z.array(z.string().max(100)).max(10).optional().describe('Sources to take off this page, as stored (e.g. file:src/gone.ts). Nothing else is removed by an ingest.'),
     confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level (default: medium)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -182,6 +208,7 @@ export const wikiIngestTool: ToolDefinition<{
         tags: args.tags,
         category: args.category as WikiCategory,
         sources: args.sources,
+        removeSources: args.removeSources,
         confidence: args.confidence as 'high' | 'medium' | 'low' | undefined,
         relations: args.relations,
         aliases: args.aliases,
@@ -191,7 +218,7 @@ export const wikiIngestTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -216,6 +243,7 @@ type WikiIngestToolArgs = {
   confidence?: 'high' | 'medium' | 'low';
   relations?: WikiRelationInput[];
   aliases?: string[];
+  removeSources?: string[];
   workingDirectory?: string;
 };
 
@@ -337,6 +365,7 @@ export const wikiQueryTool: ToolDefinition<{
         })
         : null;
       const indexed = search?.matches ?? null;
+      const check = staleSourceChecker(root);
       const matches: QueryRow[] = indexed
         ? indexed.map(m => ({
           filename: basename(m.doc.path),
@@ -350,6 +379,7 @@ export const wikiQueryTool: ToolDefinition<{
             `**Preview:** ${m.preview.text}`,
             `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
             `**Citation:** ${JSON.stringify(m.citation)}`,
+            ...(m.doc.id.startsWith('wiki:') ? checkPageFile(root, basename(m.doc.path), check) : []),
           ],
         }))
         : queryWiki(root, args.query, {
@@ -366,7 +396,7 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.page.frontmatter.confidence,
           tags: m.page.frontmatter.tags,
           score: m.score,
-          lines: [`**Snippet:** ${m.snippet}`],
+          lines: [`**Snippet:** ${m.snippet}`, ...checkLines(m.page, check)],
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
@@ -785,7 +815,7 @@ export const wikiReadTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, page),
+          text: [formatPageText(root, page), ...checkLines(page, staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {
@@ -933,7 +963,7 @@ export const wikiLookupTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, found[0]),
+          text: [formatPageText(root, found[0]), ...checkLines(found[0], staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {

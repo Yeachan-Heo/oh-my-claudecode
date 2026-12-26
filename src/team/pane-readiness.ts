@@ -141,13 +141,6 @@ function anyLineMatches(
   return lines.some((line) => patterns.some((pattern) => pattern.test(line)));
 }
 
-export function paneLineLooksLikeIdlePrompt(
-  line: string,
-  provider?: CliAgentType,
-): boolean {
-  return patternsFor(provider).idlePromptLine.test(line);
-}
-
 function codexTrustQuestionIsActive(lines: readonly string[]): boolean {
   const codexPromptLine = PANE_PATTERNS.codex.idlePromptLine;
   const promptText = (line: string) => line.replace(codexPromptLine, '');

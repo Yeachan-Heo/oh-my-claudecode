@@ -305,7 +305,7 @@ describe('Wiki Ingest', () => {
 
       const result = ingest(title, 'New content.');
 
-      expect(result).toEqual({ created: [], updated: [filename], totalAffected: 1 });
+      expect(result).toEqual({ created: [], updated: [filename], totalAffected: 1, unhashed: [], removed: [], missing: [] });
       expect(listPages(tempDir)).toEqual([filename]);
       const page = readPage(tempDir, filename)!;
       expect(page.content).toContain('Legacy content.');

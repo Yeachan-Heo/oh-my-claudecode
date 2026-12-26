@@ -196,8 +196,6 @@ Team은 단계별 파이프라인으로 실행됩니다:
 }
 ```
 
-> 팀 기능이 꺼져 있으면 OMC가 경고를 띄우고, 가능한 경우 팀 없이 실행하는 방식으로 대체합니다.
-
 ### tmux CLI 워커 — Codex, Gemini & Antigravity (v4.4.0+)
 
 **v4.4.0에서 Codex/Gemini MCP 서버(`x`, `g` 프로바이더)가 제거되었습니다.** CLI 우선 Team 런타임(`omc team ...`)으로 실제 tmux 워커 창을 띄우세요:
@@ -246,7 +244,7 @@ Codex와 Antigravity가 함께 필요한 작업을 한 번에 처리하려면 `/
 
 Cursor 모델을 고정하려면 `OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL` 환경 변수를 쓰거나, 역할별로 `team.roleRouting.<role>.model`을 지정하세요. `externalModels.defaults.cursorModel`은 `team.roleRouting`으로 라우팅되는 워커에 적용됩니다. 모델 ID는 `cursor-agent --list-models`에서 확인할 수 있습니다(예: `cursor-grok-4.6-high`, `composer-2.5`). 지정하지 않으면 `cursor-agent`가 알아서 모델을 고릅니다.
 
-네이티브 팀 워커용 워크트리는 옵트인/설정 게이트 뒤에서 추가되는 중입니다. 워크스페이스 규약, 표준 상태 루트 규칙, 커밋하지 않은 변경이 있는 워크트리의 보존 정책, 검증 체크리스트는 [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md)를 참고하세요.
+네이티브 팀 워커용 워크트리는 옵트인입니다. `team.ops.worktreeMode` 또는 `OMC_TEAM_WORKTREE_MODE`로 켭니다. 워크스페이스 규약, 표준 상태 루트 규칙, 커밋하지 않은 변경이 있는 워크트리의 보존 정책, 검증 체크리스트는 [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md)를 참고하세요.
 
 > **참고: 패키지 이름** — 프로젝트 브랜드명은 **oh-my-claudecode** (저장소, 플러그인, 명령어)이지만, npm 패키지는 [`oh-my-claude-sisyphus`](https://www.npmjs.com/package/oh-my-claude-sisyphus)로 배포됩니다. npm/bun으로 CLI 도구를 설치하거나 업그레이드할 때는 `npm i -g oh-my-claude-sisyphus@latest`를 사용하세요. 이 패키지를 설치하면 `oh-my-claudecode`와 짧은 `omc` 명령어 별칭이 함께 설치됩니다.
 

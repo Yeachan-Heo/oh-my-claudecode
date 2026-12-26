@@ -2,3 +2,14 @@ export const SECRET_MASK: string;
 
 export function secretMaskLiterals(entries: readonly { value: string }[]): string[];
 export function maskSecretLiterals(text: string, literals: readonly string[]): string;
+export function maskSecretLiterals(
+  text: string,
+  literals: readonly string[],
+  options: { deadline?: number },
+): string | null;
+export function secretLiteralParts(text: string, literals: readonly string[]): Array<[number, number, string]>;
+export function secretLiteralParts(
+  text: string,
+  literals: readonly string[],
+  options: { deadline?: number },
+): Array<[number, number, string]> | null;

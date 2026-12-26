@@ -1,0 +1,192 @@
+/**
+ * Twilio classic voice: the REST calls that place and steer a call, the X-Twilio-Signature check of the webhooks, the TwiML
+ * that answers them, and the webhook handler. Speech recognition and speech synthesis run on the Twilio side: a Gather
+ * with input speech returns what the callee said, and a Say speaks the agent's line. Signature rule: HMAC-SHA1 over the
+ * public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
+ * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
+ */
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { IngressRequest, IngressResult } from '../../ingress/http.js';
+import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
+
+const REQUEST_TIMEOUT_MS = 15_000;
+
+export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
+  let data = url;
+  for (const key of Object.keys(params).sort()) data += key + params[key];
+  return createHmac('sha1', authToken).update(data, 'utf8').digest('base64');
+}
+
+export function verifyTwilioSignature(
+  authToken: string,
+  url: string,
+  params: Readonly<Record<string, string>>,
+  header: string | undefined,
+): boolean {
+  if (header === undefined || header === '') return false;
+  const expected = Buffer.from(twilioSignature(authToken, url, params));
+  const given = Buffer.from(header);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+export function xmlEscape(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/** Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. */
+export function gatherTwiml(actionUrl: string, language: string, spoken: string): string {
+  const say = spoken === '' ? '' : `<Say>${xmlEscape(spoken)}</Say>`;
+  return twiml(
+    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto">${say}</Gather>`,
+  );
+}
+
+export function hangupTwiml(): string {
+  return twiml('<Hangup/>');
+}
+
+/** Connects the call to the realtime media WebSocket. */
+export function streamTwiml(mediaUrl: string): string {
+  return twiml(`<Connect><Stream url="${xmlEscape(mediaUrl)}"/></Connect>`);
+}
+
+function twiml(inner: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?><Response>${inner}</Response>`;
+}
+
+/** The address Twilio calls for the TwiML of a call. The public base has no trailing slash. */
+export function twilioAnswerPath(callId: string): string {
+  return `/voice/twilio?callId=${encodeURIComponent(callId)}`;
+}
+
+export function mediaPath(streamSecret: string): string {
+  return `/voice/media/${streamSecret}`;
+}
+
+/** The WebSocket address of the media stream: the public base with the wss scheme and the media path. */
+export function mediaUrl(publicBaseUrl: string, streamSecret: string): string {
+  return publicBaseUrl.replace(/^http/, 'ws') + mediaPath(streamSecret);
+}
+
+export interface TwilioSettings {
+  accountSid: string;
+  authToken: string;
+  from: string;
+  publicBaseUrl: string;
+  language: string;
+  /** The REST host. The tests point it at a local server. */
+  apiBase?: string;
+  fetchFn?: typeof fetch;
+}
+
+export class TwilioProvider implements CallProvider {
+  readonly name = 'twilio';
+  private readonly apiBase: string;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(private readonly settings: TwilioSettings) {
+    this.apiBase = settings.apiBase ?? 'https://api.twilio.com';
+    this.fetchFn = settings.fetchFn ?? fetch;
+  }
+
+  async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
+    const answer = this.settings.publicBaseUrl + twilioAnswerPath(request.callId);
+    const body = await this.post('/Calls.json', { To: request.to, From: request.from ?? this.settings.from, Url: answer, Method: 'POST' });
+    const sid = body.sid;
+    if (typeof sid !== 'string') throw new Error('twilio returned no call sid');
+    return { providerCallId: sid };
+  }
+
+  async hangup(target: CallTarget): Promise<void> {
+    await this.post(`/Calls/${encodeURIComponent(target.providerCallId)}.json`, { Status: 'completed' });
+  }
+
+  async say(target: CallTarget, text: string): Promise<void> {
+    const action = this.settings.publicBaseUrl + twilioAnswerPath(target.callId);
+    await this.post(`/Calls/${encodeURIComponent(target.providerCallId)}.json`, {
+      Twiml: gatherTwiml(action, this.settings.language, text),
+    });
+  }
+
+  private async post(path: string, form: Record<string, string>): Promise<Record<string, unknown>> {
+    const account = encodeURIComponent(this.settings.accountSid);
+    const credentials = Buffer.from(`${this.settings.accountSid}:${this.settings.authToken}`).toString('base64');
+    const response = await this.fetchFn(`${this.apiBase}/2010-04-01/Accounts/${account}${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Basic ${credentials}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(form),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`twilio request failed with HTTP ${response.status}`);
+    return (await response.json()) as Record<string, unknown>;
+  }
+}
+
+export interface TwilioWebhookDeps {
+  manager: CallManager;
+  authToken: string;
+  publicBaseUrl: string;
+  language: string;
+}
+
+/**
+ * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
+ * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
+ * keeps listening without a new turn. A turn that fails ends the call with failed:turn.
+ */
+export async function handleTwilioWebhook(
+  deps: TwilioWebhookDeps,
+  request: IngressRequest,
+  params: Readonly<Record<string, string>>,
+): Promise<IngressResult> {
+  const callId = new URL(request.target, 'http://127.0.0.1').searchParams.get('callId');
+  if (callId === null || callId === '') return { status: 404 };
+  const signature = headerValue(request.headers['x-twilio-signature']);
+  if (!verifyTwilioSignature(deps.authToken, deps.publicBaseUrl + request.target, params, signature)) {
+    return { status: 403 };
+  }
+  let record: CallRecord;
+  try {
+    record = deps.manager.get(callId);
+  } catch {
+    return { status: 404 };
+  }
+  if (record.provider !== 'twilio') return { status: 404 };
+  if (record.state === 'completed' || record.state === 'failed') return xml(hangupTwiml());
+  if (record.mode === 'realtime') {
+    deps.manager.setState(callId, 'answered');
+    return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
+  }
+  const action = deps.publicBaseUrl + twilioAnswerPath(callId);
+  const speech = (params.SpeechResult ?? '').trim();
+  const firstHit = record.state === 'initiated' || record.state === 'ringing';
+  // null opens the conversation; a string is the callee's words; undefined is a silent gather after the call began.
+  const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
+  let spoken = '';
+  try {
+    if (firstHit) deps.manager.setState(callId, 'answered');
+    if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
+  } catch (error) {
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+    return xml(hangupTwiml());
+  }
+  return xml(gatherTwiml(action, deps.language, spoken));
+}
+
+function xml(body: string): IngressResult {
+  return { status: 200, body, contentType: 'text/xml' };
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+

@@ -44,7 +44,7 @@ export interface BudgetPlan {
 
 interface UsageLedgerModule {
   usageSummary(options: { stateRoot: string; prices?: Record<string, unknown> | null; nowMs?: number; sinceMs?: number | null }): UsageSummary;
-  loadPricing(file: string): Record<string, unknown>;
+  pricesFor(pricingFile: string | undefined): Record<string, unknown>;
 }
 
 interface BudgetPlanModule {
@@ -82,7 +82,7 @@ function budgetPlan(): Promise<BudgetPlanModule> {
 /** Usage per ultragoal goal and in total for the state root (the .omc directory). */
 export async function usageSummaryOf(stateRoot: string, options: { pricingFile?: string | undefined; nowMs?: number } = {}): Promise<UsageSummary> {
   const ledger = await usageLedger();
-  const prices = options.pricingFile ? ledger.loadPricing(options.pricingFile) : null;
+  const prices = ledger.pricesFor(options.pricingFile || undefined);
   return ledger.usageSummary({ stateRoot, prices, nowMs: options.nowMs ?? Date.now() });
 }
 

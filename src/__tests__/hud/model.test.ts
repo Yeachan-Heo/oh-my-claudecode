@@ -107,6 +107,11 @@ describe('model element', () => {
       expect(result).toContain('模型:[Sonnet 4.5]');
     });
 
+    it('renders without square brackets when modelBrackets is disabled', () => {
+      const result = renderModel('claude-opus-4-8-20260528', 'versioned', { model: 'model' }, false);
+      expect(result).toBe(cyan('model: Opus 4.8'));
+    });
+
     it('returns null for null input', () => {
       expect(renderModel(null)).toBeNull();
     });
