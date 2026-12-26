@@ -227,6 +227,10 @@ trap - EXIT
 echo "Star request set to: STAR_CHOICE"
 ```
 
+## Step 2.8: Guard Set
+
+The guard set is off by default and setup does not ask about it. It refuses a download piped into a shell or interpreter, `terraform destroy`, `kubectl` and cloud deletes, and it refuses reading and writing `.env` files. Its five rules start in observe mode: calls go through and are logged, and the rules you already have are not changed. Leave the switch files alone during setup. To turn the set on later, run `omc tool-policy guard-set enable` and report the file it wrote; `omc tool-policy guard-set disable` turns it off.
+
 ## Save Progress
 
 ```bash
