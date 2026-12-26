@@ -515,6 +515,16 @@ async function main() {
       } catch { /* best-effort */ }
     }
 
+    // Event trace (OMC_TRACE_EVENTS=1): one tool_end event with success false per failed call, interrupts included.
+    // Without a session id nothing is recorded. The module loads only with the variable set; a failure there never changes the hook.
+    const traceSessionId = data?.session_id || data?.sessionId;
+    if (process.env.OMC_TRACE_EVENTS === '1' && traceSessionId && data?.tool_name) {
+      try {
+        const { recordToolEvent } = await import('../dist/hooks/subagent-tracker/session-replay.js');
+        recordToolEvent(data.cwd || data.directory || process.cwd(), traceSessionId, data.agent_id || 'main', data.tool_name, 'tool_end', data.duration_ms, false);
+      } catch { /* best-effort */ }
+    }
+
     // Session journal (OMC_COMPACT_STATE=1): the error goes to the journal too, without Jev (see session-journal.mjs).
     if (process.env.OMC_COMPACT_STATE === '1' && !data?.is_interrupt) {
       try {

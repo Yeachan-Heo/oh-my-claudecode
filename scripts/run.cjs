@@ -1138,6 +1138,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
     payloadBytes += chunk.length;
   };
   const payloadSession = () => sessionIdOf(Buffer.concat(payloadHead).toString('utf8'));
+  hookTimingSession = payloadSession;
   sink.install();
 
   const cleanupInput = () => {
@@ -1204,6 +1205,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         if (process.stdin.readableEnded) worker.stdin.end();
         else {
           if (process.env.OMC_CRASH_LOG === '1') process.stdin.on('data', tapPayload);
+          else if (hookTimingSession && process.env.OMC_TRACE_EVENTS === '1') process.stdin.on('data', tapPayload);
           process.stdin.pipe(worker.stdin);
         }
         worker.stdout.on('data', chunk => { if (!discardOutput) stdout.push(chunk); });
@@ -1223,6 +1225,8 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
   }
 }
 
+let hookTimingSession;
+
 // Hook timing (opt-in): with OMC_HOOK_TIMING=1 (only the value 1) every hook run appends one row {ts, hook, ms} to hook-timing.jsonl
 // in the Jev log directory (OMC_JEV_LOG_DIR, default ~/.omc/state/jev). The write is synchronous in the 'exit' handler, so it covers
 // every way out that runs 'exit' handlers (worker, session end, generic child, timeout, process.exit, and on the generic path
@@ -1232,9 +1236,10 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
 // A failed write is swallowed: nothing is printed and the exit code is never changed. Rotation follows OMC_JEV_LOG_MAX_MB like the
 // other Jev logs (a canonical positive integer of MiB, otherwise off): a larger file is renamed to
 // hook-timing-YYYYMMDD-HHmmss-<pid>.jsonl (UTC) before the append, and only the newest two renamed files are kept. Not called at all
-// when the switch is off.
+// when the switch is off. With OMC_TRACE_EVENTS=1 the row also gets session (the payload session of a worker hook, when known), owner
+// (process.ppid, the Claude Code process) and code (the exit code), so the rows can be joined with the Jev trace.
 function startHookTiming(targetPath, args) {
-  process.once('exit', () => {
+  process.once('exit', code => {
     try {
       const ms = Math.round(process.uptime() * 1000);
       const hook = Array.from([basename(targetPath), ...args].join(' ').replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, 200).join(''); // 200 code points, never a lone surrogate
@@ -1256,7 +1261,14 @@ function startHookTiming(targetPath, args) {
           }
         } catch { /* no file yet, a lost rename race or a failed delete: append anyway */ }
       }
-      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook, ms }) + '\n', 'utf8');
+      const row = { ts: new Date().toISOString(), hook, ms };
+      if (process.env.OMC_TRACE_EVENTS === '1') {
+        const session = hookTimingSession?.();
+        if (session) row.session = session;
+        row.owner = process.ppid;
+        row.code = code;
+      }
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
     } catch { /* fail-open: a timing row never changes the hook outcome */ }
   });
 }
@@ -1378,7 +1390,7 @@ function hookIntegrityOutcome(entryPath) {
 }
 
 if (require.main === module) {
-  const hookTiming = process.env.OMC_HOOK_TIMING === '1';
+  const hookTiming = process.env.OMC_HOOK_TIMING === '1' || process.env.OMC_TRACE_EVENTS === '1';
   ensureProcessDestGuards();
   const target = process.argv[2];
   if (target === '--generic-child-supervisor') {

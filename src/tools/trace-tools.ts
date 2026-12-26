@@ -13,6 +13,7 @@ import {
   getReplaySummary,
   type ReplayEvent,
 } from '../hooks/subagent-tracker/session-replay.js';
+import { readHookTimingEvents } from '../hooks/subagent-tracker/hook-timing-events.js';
 import {
   validateWorkingDirectory,
   getOmcRoot,
@@ -119,6 +120,7 @@ function formatTimelineEvent(event: ReplayEvent): string {
       if (event.duration_ms) hookParts.push(`${event.duration_ms}ms`);
       if (event.context_injected) hookParts.push(`context: ${event.context_length || '?'}B`);
       if (hookParts.length) detail += ` (${hookParts.join(', ')})`;
+      if (event.success === false) detail += ' FAILED';
       break;
     }
     case 'keyword_detected':
@@ -220,6 +222,53 @@ function buildExecutionFlow(events: ReplayEvent[]): string[] {
   return flow;
 }
 
+/**
+ * Hook timing rows that the timeline shows. 'all' keeps only failed or slow runs; 'hooks' keeps every run,
+ * the newest TIMELINE_HOOK_LIMIT of them unless `last` is set. Other filters show none of them.
+ */
+const TIMELINE_HOOK_LIMIT = 200;
+const SLOW_HOOK_MS = 1000;
+
+function timelineHookRuns(hookRuns: ReplayEvent[], filter: FilterType, hasLast: boolean): ReplayEvent[] {
+  if (filter === 'all') return hookRuns.filter(e => e.success === false || (e.duration_ms ?? 0) >= SLOW_HOOK_MS);
+  if (filter === 'hooks') return hasLast ? hookRuns : hookRuns.slice(-TIMELINE_HOOK_LIMIT);
+  return [];
+}
+
+/**
+ * Hook timing rows as a Markdown table, most total time first
+ */
+function hookTimingTable(hookRuns: ReplayEvent[]): string[] {
+  const stats = new Map<string, { runs: number; total: number; max: number; failed: number }>();
+  for (const run of hookRuns) {
+    const name = (run.hook ?? 'unknown').replace(/\|/g, '\\|');
+    const ms = run.duration_ms ?? 0;
+    const s = stats.get(name) ?? { runs: 0, total: 0, max: 0, failed: 0 };
+    s.runs++;
+    s.total += ms;
+    s.max = Math.max(s.max, ms);
+    if (run.success === false) s.failed++;
+    stats.set(name, s);
+  }
+
+  const lines = [
+    '| Hook | Runs | Avg (ms) | Max (ms) | Failed |',
+    '|------|------|----------|----------|--------|',
+  ];
+  const rows = [...stats].sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0]));
+  for (const [name, s] of rows) {
+    lines.push(`| ${name} | ${s.runs} | ${Math.round(s.total / s.runs)} | ${s.max} | ${s.failed} |`);
+  }
+  return lines;
+}
+
+/**
+ * Start time (epoch ms) of a session, from the first replay event
+ */
+function replayEpochMs(replayEvents: ReplayEvent[]): number | undefined {
+  return replayEvents[0]?.epoch_ms;
+}
+
 // ============================================================================
 // trace_timeline - Chronological event timeline
 // ============================================================================
@@ -254,9 +303,10 @@ export const traceTimelineTool: ToolDefinition<{
         };
       }
 
-      let events = readReplayEvents(root, sessionId);
+      const replayEvents = readReplayEvents(root, sessionId);
+      const hookRuns = readHookTimingEvents(sessionId, replayEpochMs(replayEvents));
 
-      if (events.length === 0) {
+      if (replayEvents.length === 0 && hookRuns.length === 0) {
         return {
           content: [{
             type: 'text' as const,
@@ -264,6 +314,12 @@ export const traceTimelineTool: ToolDefinition<{
           }]
         };
       }
+
+      // Without hook rows the replay order stays exactly as recorded
+      const hookTimeline = timelineHookRuns(hookRuns, filter as FilterType, Boolean(last && last > 0));
+      let events = hookTimeline.length === 0
+        ? replayEvents
+        : [...replayEvents, ...hookTimeline].sort((a, b) => a.t - b.t);
 
       // Apply filter
       events = filterEvents(events, filter as FilterType);
@@ -335,8 +391,11 @@ export const traceSummaryTool: ToolDefinition<{
       }
 
       const summary = getReplaySummary(root, sessionId);
+      const replayEvents = readReplayEvents(root, sessionId);
+      // All hook rows count here, not only those the timeline shows
+      const hookRuns = readHookTimingEvents(sessionId, replayEpochMs(replayEvents));
 
-      if (summary.total_events === 0) {
+      if (summary.total_events === 0 && hookRuns.length === 0) {
         return {
           content: [{
             type: 'text' as const,
@@ -350,7 +409,7 @@ export const traceSummaryTool: ToolDefinition<{
         '',
         `### Overview`,
         `- **Duration:** ${summary.duration_seconds.toFixed(1)}s`,
-        `- **Total Events:** ${summary.total_events}`,
+        `- **Total Events:** ${summary.total_events + hookRuns.length}`,
         `- **Agents:** ${summary.agents_spawned} spawned, ${summary.agents_completed} completed, ${summary.agents_failed} failed${summary.agents_untracked_stops ? `, ${summary.agents_untracked_stops} untracked stop(s)` : ''}`,
         ...(summary.dirty_worktrees
           ? [`- **Dirty worktrees on stop:** ${summary.dirty_worktrees} agent(s) terminated leaving uncommitted work (issue #3663) — preserve before reset/cleanup; see subagent-tracking state`]
@@ -395,10 +454,14 @@ export const traceSummaryTool: ToolDefinition<{
         lines.push('');
       }
 
-      // Hook stats
-      if (summary.hooks_fired) {
+      // Hook stats: hook timing rows when there are any, else the replay hook_fire count
+      const hooksFired = hookRuns.length > 0 ? hookRuns.length : summary.hooks_fired;
+      if (hooksFired) {
         lines.push(`### Hooks`);
-        lines.push(`- **Hooks fired:** ${summary.hooks_fired}`);
+        lines.push(`- **Hooks fired:** ${hooksFired}`);
+        if (hookRuns.length > 0) {
+          lines.push(...hookTimingTable(hookRuns));
+        }
         lines.push('');
       }
 
@@ -421,7 +484,7 @@ export const traceSummaryTool: ToolDefinition<{
       }
 
       // Execution Flow (chronological narrative from events)
-      const flowEvents = buildExecutionFlow(readReplayEvents(root, sessionId));
+      const flowEvents = buildExecutionFlow(replayEvents);
       if (flowEvents.length > 0) {
         lines.push(`### Execution Flow`);
         for (let i = 0; i < flowEvents.length; i++) {

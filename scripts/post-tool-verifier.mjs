@@ -2135,6 +2135,16 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Event trace (OMC_TRACE_EVENTS=1): one tool_end event per call in the session trace. Without a session id nothing is recorded.
+    // The module loads only with the variable set, and a failure there never changes the hook.
+    const traceSessionId = data.session_id || data.sessionId;
+    if (process.env.OMC_TRACE_EVENTS === '1' && traceSessionId) {
+      try {
+        const { recordToolEvent } = await import('../dist/hooks/subagent-tracker/session-replay.js');
+        recordToolEvent(directory, traceSessionId, data.agent_id || 'main', toolName, 'tool_end', data.duration_ms, !structuredWriteFailure);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);

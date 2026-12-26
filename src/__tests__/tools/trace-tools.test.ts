@@ -347,4 +347,124 @@ describe('trace-tools', () => {
       expect(text).toContain('executor');
     });
   });
+
+  describe('hook timing rows', () => {
+    let logDir: string;
+    let previousLogDir: string | undefined;
+
+    const at = (seconds: number) => new Date(Date.UTC(2026, 11, 26, 10, 0, seconds)).toISOString();
+
+    const writeHookRows = (rows: unknown[]) => {
+      writeFileSync(
+        join(logDir, 'hook-timing.jsonl'),
+        rows.map(row => (typeof row === 'string' ? row : JSON.stringify(row)) + '\n').join(''),
+      );
+    };
+
+    // s1 runs pre-tool-enforcer twice; the run without a session belongs to s1 through owner 100
+    const FIXTURE = [
+      { ts: at(0), hook: 'pre-tool-enforcer.mjs', ms: 120, session: 's1', owner: '100', code: 0 },
+      { ts: at(1), hook: 'pre-tool-enforcer.mjs', ms: 180, session: 's1', owner: '100', code: 0 },
+      { ts: at(2), hook: 'persistent-mode.mjs', ms: 300, owner: '100', code: 3 },
+      { ts: at(3), hook: 'session-two-hook.mjs', ms: 40, session: 's2', owner: '200', code: 0 },
+    ];
+
+    beforeEach(() => {
+      previousLogDir = process.env.OMC_JEV_LOG_DIR;
+      logDir = join(testDir, 'jev');
+      mkdirSync(logDir, { recursive: true });
+      process.env.OMC_JEV_LOG_DIR = logDir;
+    });
+
+    afterEach(() => {
+      if (previousLogDir === undefined) delete process.env.OMC_JEV_LOG_DIR;
+      else process.env.OMC_JEV_LOG_DIR = previousLogDir;
+    });
+
+    it('summary counts the runs of each hook and its failures', async () => {
+      writeHookRows(FIXTURE);
+
+      const result = await traceSummaryTool.handler({ sessionId: 's1', workingDirectory: testDir });
+      const text = result.content[0].text;
+
+      expect(text).toContain('Hooks fired:** 3');
+      expect(text).toContain('| Hook | Runs | Avg (ms) | Max (ms) | Failed |');
+      expect(text).toContain('| pre-tool-enforcer.mjs | 2 | 150 | 180 | 0 |');
+      expect(text).toContain('| persistent-mode.mjs | 1 | 300 | 300 | 1 |');
+      expect(text).not.toContain('session-two-hook.mjs');
+    });
+
+    it('timeline with the hooks filter shows the failed run once', async () => {
+      writeHookRows(FIXTURE);
+
+      const result = await traceTimelineTool.handler({ sessionId: 's1', filter: 'hooks', workingDirectory: testDir });
+      const text = result.content[0].text;
+
+      expect(text.split('FAILED').length - 1).toBe(1);
+      expect(text).toContain('persistent-mode.mjs result (300ms) FAILED');
+      expect(text).toContain('Events: 3 | Filter: hooks');
+    });
+
+    it('timeline with the all filter adds only failed or slow hook runs', async () => {
+      writeHookRows([
+        { ts: at(0), hook: 'fast-hook.mjs', ms: 50, session: 's1', code: 0 },
+        { ts: at(1), hook: 'slow-hook.mjs', ms: 1200, session: 's1', code: 0 },
+        { ts: at(2), hook: 'bad-hook.mjs', ms: 10, session: 's1', code: 3 },
+      ]);
+
+      const result = await traceTimelineTool.handler({ sessionId: 's1', workingDirectory: testDir });
+      const text = result.content[0].text;
+
+      expect(text).toContain('slow-hook.mjs result (1200ms)');
+      expect(text).toContain('bad-hook.mjs result (10ms) FAILED');
+      expect(text).not.toContain('fast-hook.mjs');
+      expect(text).toContain('Events: 2');
+    });
+
+    const manyRuns = Array.from({ length: 250 }, (_, i) => ({
+      ts: at(i),
+      hook: `hook-${String(i).padStart(3, '0')}.mjs`,
+      ms: 1,
+      session: 's1',
+      code: 0,
+    }));
+
+    it('timeline with the hooks filter shows the newest 200 runs unless last is set', async () => {
+      writeHookRows(manyRuns);
+
+      const capped = (await traceTimelineTool.handler({ sessionId: 's1', filter: 'hooks', workingDirectory: testDir })).content[0].text;
+      expect(capped).toContain('Events: 200 | Filter: hooks');
+      expect(capped).toContain('hook-249.mjs');
+      expect(capped).toContain('hook-050.mjs');
+      expect(capped).not.toContain('hook-049.mjs');
+
+      const withLast = (await traceTimelineTool.handler({ sessionId: 's1', filter: 'hooks', last: 300, workingDirectory: testDir })).content[0].text;
+      expect(withLast).toContain('Events: 250 | Filter: hooks');
+    });
+
+    it('summary counts every hook run, not only the ones the timeline shows', async () => {
+      writeHookRows(manyRuns);
+
+      const text = (await traceSummaryTool.handler({ sessionId: 's1', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('Hooks fired:** 250');
+      expect(text).toContain('| hook-000.mjs | 1 | 1 | 1 | 0 |');
+    });
+
+    it('without a hook timing file the output has no hook rows and the no-events messages stay', async () => {
+      appendReplayEvent(testDir, 'plain-sess', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
+      appendReplayEvent(testDir, 'plain-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
+
+      const timeline = (await traceTimelineTool.handler({ sessionId: 'plain-sess', workingDirectory: testDir })).content[0].text;
+      expect(timeline).toContain('Events: 2');
+      expect(timeline).not.toContain('HOOK');
+
+      const summary = (await traceSummaryTool.handler({ sessionId: 'plain-sess', workingDirectory: testDir })).content[0].text;
+      expect(summary).toContain('**Total Events:** 2');
+      expect(summary).not.toContain('Hook | Runs');
+      expect(summary).not.toContain('### Hooks');
+
+      const empty = (await traceSummaryTool.handler({ sessionId: 'none-sess', workingDirectory: testDir })).content[0].text;
+      expect(empty).toContain('No events recorded.');
+    });
+  });
 });
