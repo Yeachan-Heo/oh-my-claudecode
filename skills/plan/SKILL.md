@@ -91,7 +91,7 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - `--critic codex` — replace the Claude Critic pass with `omc ask codex --agent-prompt critic "..."` for an external review pass before execution
 - If the requested provider is unavailable, briefly note that and continue with the default Claude Architect/Critic step for that stage
 
-**State lifecycle**: The persistent-mode stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. The skill **MUST** manage this state:
+**State lifecycle**: On the TypeScript persistent-mode hook path (`src/hooks/persistent-mode/index.ts`), the stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. Plugin installs whose Stop hook runs `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. The skill **MUST** manage this state so the TypeScript hook path and future plugin parity behave the same:
 
 - **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1. If `OMC_RALPLAN_INTENT=1` (check with `printenv OMC_RALPLAN_INTENT`), pass `current_phase="intent"` in this call and run the Intent stage below.
 - **Before iteration 1** (only when `OMC_RALPLAN_INTENT=1`): after the intent fields below are written and every blocking open question is answered, call `state_write(mode="ralplan", current_phase="planning", session_id=<current_session_id>)`. The `intent` phase is a working phase: a Stop in it blocks like any other working phase, and session restore names it. The state tool refuses `current_phase="intent"` without the switch.
@@ -99,7 +99,7 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - **On true terminal exit** (rejection, non-interactive plan output, error/abort): Call `state_clear(mode="ralplan", session_id=<current_session_id>)` — no execution mode follows, so the cancel signal window is harmless.
 - Do NOT clear during intermediate steps like Critic approval or max-iteration presentation, as the user may still select "Request changes".
 
-Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished. Always pass `session_id` to avoid clearing other concurrent sessions' state.
+Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished when this continuation enforcement is active (TypeScript persistent-mode hook path); plugin installs running `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. Always pass `session_id` to avoid clearing other concurrent sessions' state.
 
 **Intent stage** (opt-in: only when `OMC_RALPLAN_INTENT=1`; without it, skip this stage and write no `intent` phase). Before iteration 1, while the phase is `intent`, the Planner creates the plan artifact `.omc/plans/ralplan-<slug>.md` first, with an `## Intent` heading, and writes these five fields under it:
 - **User goal**: what the user wants, in the planner's own words.
