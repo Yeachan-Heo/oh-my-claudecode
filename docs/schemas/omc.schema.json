@@ -184,7 +184,6 @@
               "tier": { "enum": ["LOW", "MEDIUM", "HIGH"] },
               "reason": { "type": "string" }
             },
-            "required": ["tier", "reason"],
             "additionalProperties": false
           }
         },
@@ -245,7 +244,6 @@
         "provider": { "$ref": "#/definitions/externalModelProvider" },
         "model": { "type": "string" }
       },
-      "required": ["provider", "model"],
       "additionalProperties": false
     },
     "externalModelsDefaults": {
@@ -271,7 +269,6 @@
           "items": { "$ref": "#/definitions/externalModelProvider" }
         }
       },
-      "required": ["onModelFailure"],
       "additionalProperties": false
     },
     "delegationRouting": {
@@ -300,7 +297,6 @@
         "agentType": { "type": "string" },
         "fallback": { "type": "array", "items": { "type": "string" } }
       },
-      "required": ["provider", "tool"],
       "additionalProperties": false
     },
     "team": {
@@ -540,7 +536,7 @@
                 "engine": { "const": "ralph" },
                 "maxIterations": { "type": "number" }
               },
-              "required": ["engine", "maxIterations"],
+              "required": ["maxIterations"],
               "additionalProperties": false
             }
           ],

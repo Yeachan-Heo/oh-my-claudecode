@@ -183,6 +183,15 @@ describe('omc.schema.json', () => {
     expect(validate({ team: { roleRouting: { reviewer: { provider: 'codex' } } } })).toBe(true);
   });
 
+  // Fields the loader fills from defaults or from the other config layer: the editor must not underline them.
+  it('accepts partial objects that defaults or the other layer complete', () => {
+    expect(validate({ externalModels: { fallbackPolicy: { allowCrossProvider: true } } })).toBe(true);
+    expect(validate({ autopilot: { execution: 'team', verification: { maxIterations: 20 } } })).toBe(true);
+    expect(validate({ routing: { agentOverrides: { architect: { tier: 'MEDIUM' } } } })).toBe(true);
+    expect(validate({ delegationRouting: { roles: { explore: { model: 'haiku' } } } })).toBe(true);
+    expect(validate({ externalModels: { rolePreferences: { explore: { model: 'haiku' } } } })).toBe(true);
+  });
+
   it('rejects unknown keys, values outside an enum and orchestrator fields other than model', () => {
     expect(failures({ agent: {} })).toContain('additionalProperties');
     expect(failures({ companyContext: { onError: 'boom' } })).toContain('enum');
