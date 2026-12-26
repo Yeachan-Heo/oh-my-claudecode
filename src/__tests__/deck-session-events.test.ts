@@ -162,6 +162,51 @@ describe('session-events deck entry (hook side)', () => {
     expect(entry.question).toContain('***');
   });
 
+  it('refuses a question entry while the secret store cannot be read, so no raw question is persisted', () => {
+    enableDeck(true);
+    mkdirSync(join(sandbox.omcHome, 'secrets'), { recursive: true });
+    writeFileSync(join(sandbox.omcHome, 'secrets', 'store.json'), '{ "version": 1, "entries": [');
+    const result = runHook('pre-tool-enforcer.mjs', [], {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_input: { questions: [{ question: 'Use secret-phrase-abc for the push?' }] },
+      tool_use_id: 'toolu_unreadable',
+    }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+    expect(result.status).toBe(0);
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
+  it('writeDeckEntry refuses a question when the secret store cannot be read, and keeps a permission entry', async () => {
+    enableDeck(true);
+    mkdirSync(join(sandbox.omcHome, 'secrets'), { recursive: true });
+    writeFileSync(join(sandbox.omcHome, 'secrets', 'store.json'), '{ "version": 1, "entries": [');
+    const { writeDeckEntry } = await import('../../scripts/lib/deck-events.mjs');
+    const previous = { ...process.env };
+    try {
+      Object.assign(process.env, { OMC_HOME: sandbox.omcHome, CLAUDE_CONFIG_DIR: sandbox.claudeConfigDir, OMC_ENABLE_TOOLS: 'secrets', ...cmuxEnv });
+      const questionEntry = writeDeckEntry({
+        sessionId: SESSION_ID,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question: 'Use secret-phrase-abc for the push?',
+        env: process.env,
+      });
+      expect(questionEntry).toBeNull();
+      expect(existsSync(entryPath())).toBe(false);
+      const permissionEntry = writeDeckEntry({
+        sessionId: SESSION_ID,
+        kind: 'permission',
+        toolName: 'Bash',
+        toolInput: { command: 'npm publish' },
+        env: process.env,
+      });
+      expect(permissionEntry).not.toBeNull();
+      expect(JSON.parse(readFileSync(entryPath(), 'utf8')).kind).toBe('permission');
+    } finally {
+      process.env = previous;
+    }
+  });
+
   describe('credential and stored secret masks keep the union of covered characters', () => {
     const cases = [
       { label: 'a space in the stored value', secrets: ['violet harbor lantern'], question: 'Use PASSWORD=violet harbor lantern?', fragments: ['violet', 'harbor', 'lantern'] },

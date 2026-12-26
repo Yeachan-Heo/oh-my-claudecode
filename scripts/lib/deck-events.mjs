@@ -110,9 +110,21 @@ function storedLiteralParts(text, literals) {
 function maskDeckText(text, { literals: useStoredLiterals = true } = {}) {
   const source = String(text);
   if (!useStoredLiterals) return maskSecrets(source);
-  const { literals } = loadSecretLiterals();
+  return maskDeckSource(source, loadSecretLiterals().literals);
+}
+
+function maskDeckSource(source, literals) {
   const parts = storedLiteralParts(source, literals);
   return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
+}
+
+// Masked question text, or null when the secret store cannot be read: a question whose stored literal masking is
+// unavailable is refused, not persisted with its raw text. Credential patterns alone do not cover a stored value.
+function maskDeckQuestion(text) {
+  const source = String(text);
+  const { literals, notice } = loadSecretLiterals();
+  if (notice !== '') return null;
+  return maskDeckSource(source, literals);
 }
 
 /** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
@@ -135,9 +147,9 @@ function deckInputDigest(toolInput) {
 }
 
 /**
- * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off or
- * the session id is not safe. `toolUseId` is the id of the tool call that waits, when the host passes one. `toolInput` is
- * the input of that call: only its digest is kept.
+ * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off, the
+ * session id is not safe, or a question cannot be masked because the secret store is unreadable. `toolUseId` is the id of
+ * the tool call that waits, when the host passes one. `toolInput` is the input of that call: only its digest is kept.
  */
 export function writeDeckEntry({
   sessionId,
@@ -151,6 +163,9 @@ export function writeDeckEntry({
   if (!deckEnabled()) return null;
   const path = deckEntryPath(sessionId);
   if (!path || !DECK_KINDS.includes(kind)) return null;
+  const hasQuestion = typeof question === 'string' && question !== '';
+  const maskedQuestion = hasQuestion ? maskDeckQuestion(question) : null;
+  if (hasQuestion && maskedQuestion === null) return null;
   const entry = {
     id: randomUUID(),
     kind,
@@ -158,7 +173,7 @@ export function writeDeckEntry({
     tool_name: toolName,
     tool_use_id: typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : null,
     tool_input_digest: deckInputDigest(toolInput),
-    question: typeof question === 'string' && question !== '' ? maskDeckText(question).slice(0, QUESTION_MAX_CHARS) : null,
+    question: maskedQuestion === null ? null : maskedQuestion.slice(0, QUESTION_MAX_CHARS),
     cmux: cmuxVariables(env),
     host_pid: resolveHostPid(env),
     created_at: new Date().toISOString(),
