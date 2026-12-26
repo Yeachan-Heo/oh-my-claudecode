@@ -1,8 +1,10 @@
 /**
  * Output filters per Bash command, run by the PostToolUse hook (scripts/post-tool-verifier.mjs) before the generic
- * compressor (scripts/lib/tool-output-compress.mjs). A filter is chosen by the command text. A compound or piped command
- * (`|`, `&&`, `;`, `&`, redirections, `$(`, backticks, newlines) and a command that starts with `rtk ` get no filter, so
- * their output reaches the model unchanged. A filter result is used only when it saves at least the generic minimum.
+ * compressor (scripts/lib/tool-output-compress.mjs). A filter is chosen by the command text, after a trailing `2>&1` and a
+ * leading `cd <dir> &&` are taken off: neither changes what a filter reads. A compound or piped command (`|`, `&&`, `;`, `&`,
+ * redirections, `$(`, backticks, newlines) and a command that starts with `rtk ` get no filter, so their output reaches the
+ * model unchanged. A filter result is used only when it saves at least the generic minimum. A filter with `defaultOn` is the
+ * only kind that runs when OMC_COMPRESS_OUTPUT is unset.
  */
 
 import { Buffer } from 'node:buffer';
@@ -16,6 +18,8 @@ import { JS_FILTERS } from './js-test.mjs';
 import { PYTHON_FILTERS } from './python.mjs';
 
 const COMPOUND = /[|&;<>`\n]|\$\(/;
+const STDERR_TAIL = /\s+2>&1$/;
+const CD_PREFIX = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s+&&\s+/;
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
 // Larger results are not cut by a filter: the regexes run over every line with no time limit.
 const MAX_FILTER_INPUT_BYTES = 4 * 1024 * 1024;
@@ -23,11 +27,11 @@ const MAX_FILTER_INPUT_BYTES = 4 * 1024 * 1024;
 const filters = [];
 
 /**
- * Adds a filter: `{ id, match, refuse, apply, fixtures }`; `refuse`, when set, is a RegExp without the g or y flag that keeps the filter off the commands it matches. `match` is a RegExp without the g or y flag, tested against the trimmed
- * command; `apply(text)` returns the cut text; `fixtures` lists `{ file, command }` samples under fixtures/command-output/.
+ * Adds a filter: `{ id, match, refuse, apply, fixtures, defaultOn }`; `refuse`, when set, is a RegExp without the g or y flag that keeps the filter off the commands it matches. `match` is a RegExp without the g or y flag, tested against the trimmed
+ * command; `apply(text)` returns the cut text; `fixtures` lists `{ file, command }` samples under fixtures/command-output/; `defaultOn`, when true, marks the filter for the default set.
  * The first registered filter whose `match` fits a command wins. Throws on invalid input or a repeated id.
  */
-export function registerCommandFilter({ id, match, refuse, apply, fixtures }) {
+export function registerCommandFilter({ id, match, refuse, apply, fixtures, defaultOn }) {
   if (typeof id !== 'string' || id === '') throw new TypeError('a command filter needs an id');
   if (!(match instanceof RegExp) || match.global || match.sticky) {
     throw new TypeError(`command filter ${id} needs a RegExp match without the g or y flag`);
@@ -37,17 +41,18 @@ export function registerCommandFilter({ id, match, refuse, apply, fixtures }) {
   }
   if (typeof apply !== 'function') throw new TypeError(`command filter ${id} needs an apply function`);
   if (!Array.isArray(fixtures)) throw new TypeError(`command filter ${id} needs a fixtures array`);
+  if (defaultOn !== undefined && typeof defaultOn !== 'boolean') throw new TypeError(`command filter ${id} needs a boolean defaultOn`);
   if (filters.some((filter) => filter.id === id)) throw new Error(`command filter ${id} is registered already`);
-  filters.push({ id, match, refuse, apply, fixtures });
+  filters.push({ id, match, refuse, apply, fixtures, defaultOn: defaultOn === true });
 }
 
-/** The filter for a command text: `{ id, apply }`, or null when no filter applies. */
+/** The filter for a command text: `{ id, apply, defaultOn }`, or null when no filter applies. */
 export function filterFor(command) {
   if (typeof command !== 'string') return null;
-  const text = command.trim();
+  const text = command.trim().replace(STDERR_TAIL, '').replace(CD_PREFIX, '').trim();
   if (text === '' || COMPOUND.test(text) || text.startsWith('rtk ')) return null;
   const filter = filters.find((candidate) => candidate.match.test(text) && !candidate.refuse?.test(text));
-  return filter ? { id: filter.id, apply: filter.apply } : null;
+  return filter ? { id: filter.id, apply: filter.apply, defaultOn: filter.defaultOn } : null;
 }
 
 // Every error and summary line of the input must be in the output, trimmed and exactly, or with its text inside a reformatted line
@@ -69,12 +74,13 @@ export function commandFilters() {
 /**
  * Cuts a tool result with the filter of its command. Returns `{ id, text }`, or null when no filter applies, the filter
  * throws, its result is empty (a passing run can filter to nothing, and the model must still see the raw output), or its
- * result saves less than the generic compressor requires (1 KiB and 20%), or it loses an error or summary line. ANSI sequences
- * are removed first. A result over 4 MiB is not filtered.
+ * result saves less than the generic compressor requires (1 KiB and 20%), or it loses an error or summary line. With
+ * `defaultOnly`, a filter that is not `defaultOn` applies to no command. ANSI sequences are removed first. A result over
+ * 4 MiB is not filtered.
  */
-export function runCommandFilter(command, text) {
+export function runCommandFilter(command, text, { defaultOnly = false } = {}) {
   const filter = filterFor(command);
-  if (!filter) return null;
+  if (!filter || (defaultOnly && !filter.defaultOn)) return null;
   if (Buffer.byteLength(text, 'utf8') > MAX_FILTER_INPUT_BYTES) return null;
   const plain = text.replace(ANSI, '');
   let out;

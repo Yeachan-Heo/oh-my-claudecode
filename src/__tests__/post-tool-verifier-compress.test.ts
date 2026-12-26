@@ -27,7 +27,7 @@ const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_COMPUTER', '
 const VITEST = { command: 'npx vitest run' };
 // About 60 KB of vitest output with an error line and a summary line; the key sits in the middle, where it is masked.
 const bigLog = () => {
-  const lines = Array.from({ length: 700 }, (_, i) => `✓ src/module-${i}.test.ts > case ${i} ${'x'.repeat(80)}`);
+  const lines = Array.from({ length: 700 }, (_, i) => `✓ src/module-${i}.test.ts (3 tests) ${'x'.repeat(80)}`);
   lines[300] = `ANTHROPIC_API_KEY=${KEY}`;
   lines[350] = 'ERROR: connection refused on port 5432';
   lines[699] = '3 failed, 997 passed in 41.2s';
@@ -155,15 +155,16 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 
   it('returns no replacement and no saving for an unknown command, with the switch unset', () => {
-    const data = { tool_name: 'Bash', tool_input: { command: 'make-report --all' }, tool_response: bashResult(bigLog()) };
+    const data = { tool_name: 'Bash', tool_input: { command: 'make-report --all' }, tool_response: bashResult(bigLog().replace(`ANTHROPIC_API_KEY=${KEY}`, 'no credential here')) };
     const out = compressed(data, {});
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.savings).toEqual([]);
   });
 
-  it('cuts a known test run with the switch unset, and nothing with OMC_COMPRESS_OUTPUT=0', () => {
+  it('cuts a vitest run only with OMC_COMPRESS_OUTPUT=1, since vitest is not in the default set, and nothing with 0', () => {
     const data = { tool_name: 'Bash', session_id: 'sess-default', tool_input: VITEST, tool_response: bashResult(bigLog()) };
-    expect(compressed(data, {}).savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'js-test', shadow: false })]);
+    expect(compressed(data, {}).savings).toEqual([]);
+    expect(compressed(data, { OMC_COMPRESS_OUTPUT: '1' }).savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'js-test', shadow: false })]);
     const off = compressed(data, { OMC_COMPRESS_OUTPUT: '0' });
     expect(off.updatedToolOutput).toBeUndefined();
     expect(off.savings).toEqual([]);
@@ -172,7 +173,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   it.each(['cat big.log', 'sudo cat big.log', "sed -n '1,400p' big.log", 'head -n 400 big.log', 'tail -n 400 big.log', 'cat big.log | head -n 300', 'grep -rn ERROR .', 'rg ERROR .'])(
     'leaves the output of %s as it is, with the switch unset',
     (command) => {
-      const data = { tool_name: 'Bash', session_id: 'sess-reads', tool_input: { command }, tool_response: bashResult(bigLog()) };
+      const data = { tool_name: 'Bash', session_id: 'sess-reads', tool_input: { command }, tool_response: bashResult(bigLog().replace(`ANTHROPIC_API_KEY=${KEY}`, 'no credential here')) };
       const out = compressed(data, {});
       expect(out.updatedToolOutput).toBeUndefined();
       expect(out.savings).toEqual([]);
@@ -245,13 +246,14 @@ const goTestJson = () => {
 };
 
 describe('composeToolOutput: a go test -json result', () => {
-  it('keeps a go test -json result whole, since no filter line drops in it', () => {
+  it('drops the run lines and keeps the JSON document of the test output whole', () => {
     const stdout = goTestJson();
     const data = { tool_name: 'Bash', session_id: 'sess-filter-json', tool_input: { command: 'go test -v ./...' }, tool_response: bashResult(stdout) };
     const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
 
-    expect(out.updatedToolOutput).toBeUndefined();
-    expect(out.savings).toEqual([]);
+    expect(out.updatedToolOutput.stdout).not.toContain('=== RUN');
+    expect(out.updatedToolOutput.stdout).toContain('"name": "job-119"');
+    expect(out.updatedToolOutput.stdout).toContain('"status": "error"');
   });
 
   it('does not cut a text that already carries the marker, even when a filter applies to its command', () => {
@@ -642,12 +644,12 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
 
 describe('composeToolOutput: the known filters keep the error lines and the inline size', () => {
   it('keeps every failing and summary line of a known test run, at the head, in the middle and at the tail', () => {
-    const lines = Array.from({ length: 700 }, (_, i) => `✓ case ${i} handles the request path ${'x'.repeat(60)}`);
+    const lines = Array.from({ length: 700 }, (_, i) => `✓ src/case-${i}.test.ts (3 tests) ${'x'.repeat(60)}`);
     lines[2] = 'FAIL src/a.test.ts > head failure';
     lines[350] = 'FAIL src/b.test.ts > middle failure';
     lines[697] = 'FAIL src/c.test.ts > tail failure';
     lines.push('      Tests  3 failed | 697 passed (700)');
-    const out = compressed({ tool_name: 'Bash', session_id: 'sess-keep', tool_input: VITEST, tool_response: bashResult(lines.join('\n')) }, {});
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-keep', tool_input: VITEST, tool_response: bashResult(lines.join('\n')) }, { OMC_COMPRESS_OUTPUT: '1' });
 
     expect(out.updatedToolOutput.stdout).toContain('FAIL src/a.test.ts > head failure');
     expect(out.updatedToolOutput.stdout).toContain('FAIL src/b.test.ts > middle failure');
@@ -657,9 +659,9 @@ describe('composeToolOutput: the known filters keep the error lines and the inli
   });
 
   it('does not use a cut whose body is above the inline size, and stores nothing', () => {
-    const passing = Array.from({ length: 400 }, (_, i) => `✓ case ${i} passes ${'z'.repeat(80)}`);
+    const passing = Array.from({ length: 400 }, (_, i) => `✓ src/case-${i}.test.ts (3 tests) ${'z'.repeat(80)}`);
     const failing = Array.from({ length: 300 }, (_, i) => `FAIL src/module-${i}.test.ts > an error case ${'y'.repeat(60)}`);
-    const out = compressed({ tool_name: 'Bash', session_id: 'sess-big-cut', tool_input: VITEST, tool_response: bashResult([...passing, ...failing].join('\n')) }, {});
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-big-cut', tool_input: VITEST, tool_response: bashResult([...passing, ...failing].join('\n')) }, { OMC_COMPRESS_OUTPUT: '1' });
 
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.savings).toEqual([]);
