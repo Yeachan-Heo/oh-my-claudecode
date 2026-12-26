@@ -3,7 +3,7 @@
 
 # skills
 
-47 skill directories for workflow automation and specialized behaviors.
+48 skill directories for workflow automation and specialized behaviors.
 
 ## Purpose
 
@@ -26,6 +26,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `team/SKILL.md` | team | N coordinated agents with task claiming |
 | `ultragoal/SKILL.md` | ultragoal | Durable multi-goal workflow persisting plan/ledger artifacts under `.omc/ultragoal` |
 | `verify/SKILL.md` | verify | Evidence-backed completion verification for finished work |
+| `undo/SKILL.md` | undo | Show agent changes since a checkpoint; restore chosen files, or the whole tree after confirmation |
 
 ### Planning Skills
 
@@ -66,6 +67,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `ai-slop-cleaner/SKILL.md` | ai-slop-cleaner | Regression-safe cleanup workflow for AI-generated code slop |
 | `agent-doc-discipline/SKILL.md` | agent-doc-discipline | Writing-time discipline for agent-facing documents |
 | `actions-audit/SKILL.md` | actions-audit | Manual audit of staged scripts and GitHub Actions workflows: 18-point checklist, fixes only the staged diff, ends with [APPROVED] or [REJECTED] |
+| `agent-mailbox/SKILL.md` | agent-mailbox | Manual setup of the agent's own mailbox: himalaya, the email channel source with sender checks, replies in the sender's thread |
 | `doc-delivery/SKILL.md` | doc-delivery | Manual Markdown export to PPTX, DOCX, PDF or Markdown via omc docs export, after the user confirms the text; XLSX only when an advertised skill renders it |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
@@ -81,6 +83,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `tdd/SKILL.md` | tdd | Test-first discipline at pre-agreed seams: tracer-bullet red/green, independent expected values, boundary-class-only substitution |
 | `map/SKILL.md` | map | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes |
 | `skillify/SKILL.md` | skillify | Extract reusable skill from session |
+| `tracker-triage/SKILL.md` | tracker-triage | Duplicate check and commit ranking with `omc tracker` (gh and git, needs `OMC_TRACKER=1`); evidence for a person, never a decision |
 | `ask/SKILL.md` | ask | Ask Claude, Codex, or Gemini via `omc ask` and capture an artifact |
 | `cancel/SKILL.md` | cancel | Cancel any active OMC mode |
 | `compress-file/SKILL.md` | compress-file | Compress one prompt file for a model reader; `scripts/compress-check.mjs` blocks lost rules, placeholders, code, and modals; apply only after user approval |
@@ -97,7 +100,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `graph/SKILL.md` | graph | Deterministic orchestration graph runtime — declarative DAG pipelines with journal-based crash recovery |
 | `graph-design/SKILL.md` | graph-design | Manual interview that designs a graph descriptor, accepted before saving; validates it with `omc graph validate`, never runs it |
 | `test-failures/SKILL.md` | test-failures | Explore a Vitest JSON report's failures through the testreport tools; manual invocation only |
-| `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
+| `remember/SKILL.md` | remember | Route knowledge to auto memory, project memory, notepad, CLAUDE.md, or durable docs. |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |
 | `standup/SKILL.md` | standup | Cross-branch standup: one explore agent per worktree or PR talks in a shared room file until the branches agree on one consolidation plan; read-only |

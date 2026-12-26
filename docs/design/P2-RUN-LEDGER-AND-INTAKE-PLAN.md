@@ -80,4 +80,4 @@ Schedule installation refuses (loudly, no silent install) when: the tracker is u
 2. Reconciliation advisory appears for `closeoutWritten: false` and stays silent for true closeouts.
 3. Intake schedule install refusals covered (tracker down, labels missing, single-writer unattestable).
 4. Hook latency budgets unchanged (Stop hooks remain ≤ their declared timeouts; ledger writes are on the cancel path, not the Stop path).
-5. `dist/`/`bridge/` artifacts never committed; `npm run build`, `plugin:shipping:verify`, `prompt-ssot:check`, `lint` green.
+5. `dist/`/`bridge/` artifacts never committed; `npm run build`, `plugin:shipping:verify`, `lint` green.

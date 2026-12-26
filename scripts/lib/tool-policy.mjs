@@ -1,10 +1,11 @@
 // Tool policy: the switch files that enable the catalog policies (tool-policy-catalog.mjs), the decision a policy hit gets, and the
 // hit log. The hook (pre-tool-enforcer.mjs) and the omc tool-policy command both read this module.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+import { GUARD_SET, POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
 import { evaluateCustomPolicies, evaluatePackPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
@@ -70,17 +71,27 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
     ...(inRepo ? [] : ['project', 'local'].map((scope) => readScope(scopePath(scope, cwd, home)))),
     readScope(scopePath('user', cwd, home)),
   ].filter(Boolean);
-  const enabled = new Set();
-  for (const data of [...repoFiles, ...userFiles]) {
-    if (!Array.isArray(data.enabledPolicies)) continue;
-    for (const name of data.enabledPolicies) {
-      if (typeof name === 'string' && isKnownName(name)) enabled.add(name);
+  const namesIn = (files) => {
+    const names = new Set();
+    for (const data of files) {
+      if (!Array.isArray(data.enabledPolicies)) continue;
+      for (const name of data.enabledPolicies) {
+        if (typeof name === 'string' && isKnownName(name)) names.add(name);
+      }
     }
-  }
+    return names;
+  };
+  const enabled = namesIn([...repoFiles, ...userFiles]);
+  // Observe is the user's own setting per policy. A policy that a repository file enables stays enforced, whatever the user file says.
+  const repoEnabled = namesIn(repoFiles);
+  const observe = new Set(
+    userFiles.flatMap((data) => (Array.isArray(data.observePolicies) ? data.observePolicies : [])).filter((name) => typeof name === 'string' && !repoEnabled.has(name)),
+  );
   const userMode = userFiles.map((data) => data.mode).find((value) => value === 'observe' || value === 'enforce') ?? 'enforce';
   const hint = userFiles.map((data) => data.hint).find((value) => typeof value === 'string' && value !== '') ?? '';
   return {
     enabled,
+    observe,
     paramsOf(name) {
       const params = userFiles.map((data) => data.policyParams).find((value) => isObject(value) && isObject(value[name]));
       return params ? params[name] : {};
@@ -88,6 +99,18 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
     mode: repoFiles.some((data) => data.mode === 'enforce') ? 'enforce' : userMode,
     hint,
   };
+}
+
+// Writes a switch file in one atomic step, so a cut-off write never leaves a file that does not read as a JSON object.
+// The file a switch path writes to: the file it points to when it is a symlink to an existing file. Two switch paths with the same target are
+// the same switch, whatever their scope name.
+const targetOf = (path) => (existsSync(path) ? realpathSync(path) : path);
+
+// A symlink is followed: the file it points to is the one written, so a link to a dotfiles copy keeps working.
+function writeScope(path, data) {
+  const target = targetOf(path);
+  mkdirSync(dirname(target), { recursive: true });
+  atomicWriteFileSync(target, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 // Adds a policy to the enabled list of one switch file, or removes it from the list. The file is created when it is missing. A file
@@ -106,8 +129,74 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   }
   const current = Array.isArray(data.enabledPolicies) ? data.enabledPolicies.filter((value) => typeof value === 'string') : [];
   data.enabledPolicies = enabled ? [...new Set([...current, name])] : current.filter((value) => value !== name);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
+  // An explicit switch makes the rule the user's own setting: it is no longer observed and no longer counted as added by the guard set.
+  // This holds for the user file under any scope name, so a project-scope switch run in the home directory clears it too.
+  if (targetOf(path) === targetOf(scopePath('user', cwd, home))) {
+    for (const key of ['observePolicies', 'guardSetAdded']) {
+      if (!Array.isArray(data[key])) continue;
+      data[key] = data[key].filter((value) => value !== name);
+      if (data[key].length === 0) delete data[key];
+    }
+  }
+  writeScope(path, data);
+  return path;
+}
+
+// Enables or disables the guard set (GUARD_SET) in the user switch file and returns that file's path. The file is read once, changed in
+// memory and written once. Enabling adds only the set's names that no switch file enables yet, and lists them in observePolicies, so
+// they log the calls they would refuse. The names it added are listed in guardSetAdded. Disabling removes exactly those names again, so
+// the file is back as it was before enabling, and rules the user wrote by hand stay. The global mode is never changed here.
+export function setGuardSet({ cwd, home = homedir(), enabled }) {
+  const path = scopePath('user', cwd, home);
+  const data = existsSync(path) ? readScope(path) : {};
+  if (data === null) throw new Error(`${path} does not read as a JSON object`);
+  if (!enabled && !existsSync(path)) return path;
+  const listOf = (key) => (Array.isArray(data[key]) ? data[key].filter((value) => typeof value === 'string') : []);
+  const added = new Set(listOf('guardSetAdded'));
+  let enabledPolicies = listOf('enabledPolicies');
+  let observePolicies = listOf('observePolicies');
+  let guardSetAdded = listOf('guardSetAdded');
+  if (enabled) {
+    // Only the user's own file counts: a rule that a project file enables is still added here, so the rule keeps working in other projects.
+    const userEnabled = new Set(listOf('enabledPolicies'));
+    const fresh = GUARD_SET.filter((name) => !userEnabled.has(name));
+    enabledPolicies = [...new Set([...enabledPolicies, ...fresh])];
+    observePolicies = [...new Set([...observePolicies, ...fresh])];
+    guardSetAdded = [...new Set([...guardSetAdded, ...fresh])];
+  } else {
+    enabledPolicies = enabledPolicies.filter((name) => !added.has(name));
+    observePolicies = observePolicies.filter((name) => !added.has(name));
+    guardSetAdded = [];
+  }
+  // The marker says enable created the file; disable removes it only then, so a file that was `{}` before enabling is written back as `{}`.
+  const createdHere = data.guardSetCreated === true;
+  delete data.guardSetCreated;
+  data.enabledPolicies = enabledPolicies;
+  data.observePolicies = observePolicies;
+  data.guardSetAdded = guardSetAdded;
+  for (const key of ['enabledPolicies', 'observePolicies', 'guardSetAdded']) {
+    if (data[key].length === 0) delete data[key];
+  }
+  if (enabled && (createdHere || !existsSync(path))) data.guardSetCreated = true;
+  if (Object.keys(data).length === 0 && createdHere) rmSync(path, { force: true });
+  else writeScope(path, data);
+  return path;
+}
+
+// Sets the mode of the user switch file and returns its path. observe logs each hit and lets the call through; enforce refuses or asks.
+// A project switch file can still set enforce over it (loadToolPolicyConfig).
+export function setMode({ cwd, home = homedir(), mode }) {
+  if (mode !== 'observe' && mode !== 'enforce') throw new Error(`unknown mode: ${mode}`);
+  const path = scopePath('user', cwd, home);
+  let data = {};
+  if (existsSync(path)) {
+    data = readScope(path);
+    if (data === null) throw new Error(`${path} does not read as a JSON object`);
+  }
+  data.mode = mode;
+  // enforce turns the guard set's observed rules into refusals: the observe list is cleared, the rules stay enabled.
+  if (mode === 'enforce') delete data.observePolicies;
+  writeScope(path, data);
   return path;
 }
 
@@ -169,18 +258,19 @@ export async function evaluateToolPolicies({
       hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
     }
   }
-  const observe = config.mode === 'observe' && !dryRun;
+  const observed = (policy) => !dryRun && (config.mode === 'observe' || config.observe.has(policy));
   const at = new Date().toISOString();
   const argv = bash ? bashLogText(bash, input.command) : maskArgv(describeCall(input)).slice(0, 300);
   const rows = [
-    ...hits.map((hit) => ({ policy: hit.policy, decision: observe ? `would-${hit.decision}` : hit.decision })),
+    ...hits.map((hit) => ({ policy: hit.policy, decision: observed(hit.policy) ? `would-${hit.decision}` : hit.decision })),
     ...outcomes
       .filter((outcome) => outcome.status !== 'ok' && outcome.status !== 'unavailable')
       .map((outcome) => ({ policy: outcome.policy, decision: outcome.status })),
   ];
   if (!dryRun) appendLog(stateDir, rows.map((row) => ({ at, ...row, tool: toolName, argv })));
-  if (observe || hits.length === 0) return null;
-  const strongest = hits.reduce((best, hit) => (STRENGTH[hit.decision] > STRENGTH[best.decision] ? hit : best));
+  const enforced = hits.filter((hit) => !observed(hit.policy));
+  if (enforced.length === 0) return null;
+  const strongest = enforced.reduce((best, hit) => (STRENGTH[hit.decision] > STRENGTH[best.decision] ? hit : best));
   let text = `[tool-policy ${strongest.policy}] ${strongest.reason}.`;
   const others = hits.filter((hit) => hit !== strongest).map((hit) => hit.policy);
   if (others.length > 0) text += ` Also matched: ${others.join(', ')}.`;

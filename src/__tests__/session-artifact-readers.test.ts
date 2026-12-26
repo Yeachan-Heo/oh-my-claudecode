@@ -57,7 +57,10 @@ describe('local session artifacts', () => {
     expect(search).toMatchObject({ searchedFiles: 1, totalMatches: 1, results: [hit] });
     expect(search.results[0].timestamp).toBeUndefined();
     const tool = await sessionSearchTool.handler({ query: 'needle', sessionId: 's1' });
-    expect(JSON.parse(tool.content[0].text)).toMatchObject({ totalMatches: 1, results: [hit] });
+    // The reply is framed as untrusted data: the JSON sits between the frame header and its end line.
+    const framed = tool.content[0].text.split('\n');
+    expect(framed[1]).toBe('--- UNTRUSTED CLI RESPONSE (session_search:transcripts) ---');
+    expect(JSON.parse(framed.slice(2, -2).join('\n'))).toMatchObject({ totalMatches: 1, results: [hit] });
 
     const report = await sessionFrictionReportCommand({ session: 's1', json: true }, logger);
     expect(report.totals).toMatchObject({ sessions: 1, errorResults: 1 });
@@ -227,12 +230,12 @@ describe('local session artifacts', () => {
       const event = { t: 0, agent: 'a', event: 'agent_start', task: 'owned-task' };
       appendFileSync(file, JSON.stringify({ ...event, cwd: other }) + '\n');
       appendFileSync(file, JSON.stringify({ ...event, cwd: dir }) + '\n');
-      appendFileSync(file, JSON.stringify({ sessionId: 's1', cwd: dir, event: 'tool_end' }) + '\n');
+      appendFileSync(file, JSON.stringify({ sessionId: 's1', cwd: dir, event: 'file_touch', file: 'src/a.ts' }) + '\n');
       expect((await searchSessionHistory({ query: 'needle', sessionId: 's1' })).totalMatches).toBe(0);
       expect((await searchSessionHistory({ query: 'prompt_input_exit' })).totalMatches).toBe(0);
       expect((await searchSessionHistory({ query: 'owned-task' })).results).toMatchObject([{ sessionId: 's1', projectPath: dir }]);
       expect((await generateSessionFrictionReport()).sessions).toMatchObject([{
-        sessionId: 's1', sources: ['omc-session-replay'], replayEvents: 2, replayAgentsFailed: 0, replayToolCalls: 1,
+        sessionId: 's1', sources: ['omc-session-replay'], replayEvents: 2, replayAgentsFailed: 0,
       }]);
     },
   );

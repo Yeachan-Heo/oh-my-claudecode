@@ -17,6 +17,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 
 hardenWindowsExeSearch();
 
@@ -77,7 +78,7 @@ const SKILL_PROTECTION = {
   deepinit: 'heavy',
 };
 
-// Retired names keep no protection. The eleven that ship as pointer stubs are listed here too: a stub keeps no state,
+// Retired names keep no protection. They are listed here too: a retired name has no skill and keeps no state,
 // so a leftover record for one must never make the Stop hook block. Keep this list identical to src/hooks/skill-state.
 const RETIRED_SKILL_NAMES = new Set([
   'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
@@ -525,7 +526,21 @@ function isSourceFile(filePath) {
   return SOURCE_EXTENSIONS.has(ext);
 }
 
-const WORKER_BLOCKED_TMUX_PATTERN = /\btmux\s+(split-window|new-session|new-window|join-pane)\b/i;
+// A tmux pane/session command in command position: at the start of the command or after a separator, a subshell,
+// a newline or a brace group, behind a keyword (then, do, else, if, while, until, !), VAR= assignments, a path
+// (/usr/bin/tmux) or a wrapper (env, command, exec, nohup, sudo, time, nice, builtin, eval, sh, setsid, stdbuf, xargs, timeout N). A case
+// arm (`case x in a) tmux ...`) starts a command after its closing parenthesis.
+// Quoted text is blanked before matching (blankQuotedText); sh -c and eval arguments are checked as commands
+// of their own (workerRunsTmux). Global options (-L socket, -S path, -flag) and the short aliases
+// (splitw, neww, joinp) count too.
+// The tmux pane and session commands a team worker may not run. Matched on the raw command text, as origin/dev does, so a
+// wrapper, a quoted argument, a heredoc or a subshell cannot hide the call. One global option may stand before the
+// subcommand, up to four (tmux -f FILE, tmux -L NAME). A bare `new` is refused unless a word character, dot, slash or dash follows it, so `new.log` is a file name. Each option is one token and its value cannot start with a dash, so the match is linear on long commands.
+const WORKER_BLOCKED_TMUX_PATTERN = /\btmux(?:\s+-\w+(?:\s+(?!-)\S+)?){0,4}\s+(?:split-window|splitw|new-session|new-window|neww|new(?![\w./-])|join-pane|joinp)\b/i;
+
+function workerRunsTmux(command) {
+  return WORKER_BLOCKED_TMUX_PATTERN.test(command);
+}
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
@@ -540,7 +555,7 @@ function isShellCommandCall(toolName, toolInput) {
 
 function workerCommandViolation(command) {
   if (!command) return null;
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
+  if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';
   }
   if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command)) {
@@ -1677,12 +1692,68 @@ function checkBashCommand(command, directory) {
 // Codex identifies plugin hooks with PLUGIN_ROOT and does not accept the
 // common continue/suppressOutput fields on PreToolUse. Its updatedInput shape
 // also requires an explicit allow decision.
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret-hook.mjs loads only while the group is on, else nothing of the secrets rules loads.
+let secretHook = null;
+let secretCommandRules = null;
+// Why the secrets group cannot load (a missing or unreadable lib file). Its calls are asked, not passed; the other guards still run.
+let secretGuardUnavailable = null;
+async function loadSecretHook() {
+  if (!process.env.OMC_ENABLE_TOOLS) return null;
+  try {
+    const { isToolGroupEnabled } = await import(pathToFileURL(path.join(__dirname, 'lib', 'tool-groups.mjs')).href);
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+    const hook = await import(pathToFileURL(path.join(__dirname, 'lib', 'secret-hook.mjs')).href);
+    secretCommandRules = await hook.loadSecretCommandRules();
+    return hook;
+  } catch (error) {
+    secretCommandRules = null;
+    secretGuardUnavailable = error instanceof Error ? error.message : String(error);
+    return null;
+  }
+}
+
+// A deny or an ask from another guard is kept: the secrets ask only fills an answer that no guard has given.
+function isDecidedOutput(output) {
+  return output?.continue === false || output?.decision === 'block' ||
+    ['deny', 'ask'].includes(output?.hookSpecificOutput?.permissionDecision);
+}
+
+function secretGuardAskOutput(reason) {
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: `[SECRETS] The secrets guard cannot load (${reason}). Reinstall oh-my-claudecode or unset OMC_ENABLE_TOOLS; the call is asked until then.`,
+    },
+  };
+}
+
 function isCodexPreToolUse(input) {
   return Boolean(process.env.PLUGIN_ROOT) ||
     Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
 }
 
+// OpenClaw wake (OMC_OPENCLAW=1 only; not awaited), sent after the verdict: a denied call or continue:false sends nothing.
+// The project path is the session cwd only; a tool's own cwd can point into another repository.
+function wakeOpenClawAfterVerdict(output, input) {
+  if (process.env.OMC_OPENCLAW !== '1' || !input || output?.continue === false) return;
+  if (output?.hookSpecificOutput?.permissionDecision === 'deny' || output?.decision === 'block') return;
+  const sessionId = input.session_id || input.sessionId || input.sessionid || '';
+  if (!sessionId) return;
+  const projectPath = input.cwd || input.directory || process.cwd();
+  const toolName = input.tool_name || input.toolName || '';
+  const toolInput = input.tool_input || input.toolInput;
+  const wake = toolName === 'AskUserQuestion'
+    ? ['ask-user-question', { sessionId, projectPath, question: (toolInput?.questions || []).map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }]
+    : ['pre-tool-use', { sessionId, projectPath, toolName, toolInput }];
+  import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook(...wake), () => {});
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
+  if (secretHook) output = secretHook.withSecretCommand(output, input, secretCommandRules);
+  else if (secretGuardUnavailable && !isDecidedOutput(output)) output = secretGuardAskOutput(secretGuardUnavailable);
+  wakeOpenClawAfterVerdict(output, input);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -1749,8 +1820,33 @@ async function main() {
 
   // Extract tool name (handle both cases)
   const toolName = data.tool_name || data.toolName || '';
+  // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
+  const maskedRefusal = maskedLineWriteRefusal(toolName, data.tool_input || data.toolInput || {});
+  if (maskedRefusal) {
+    emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
+    return;
+  }
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+  // Opt-in secrets group: a subagent may not ask for a secret, and the agent may not read, search or change the secret store.
+  secretHook = await loadSecretHook();
+  if (secretHook) {
+    const subagentDeny = await secretHook.evaluateSecretSubagentCall(toolName, data);
+    if (subagentDeny) {
+      emitPreToolUseOutput(subagentDeny, data);
+      return;
+    }
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(storeDeny), data);
+      return;
+    }
+    const sandboxSecretDeny = secretHook.secretSandboxDeny(secretCommandRules, toolName, data.tool_input ?? data.toolInput, directory);
+    if (sandboxSecretDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(sandboxSecretDeny), data);
+      return;
+    }
+  }
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
   if (sessionGuardUnavailable) {
     emitPreToolUseOutput({
@@ -1786,18 +1882,24 @@ async function main() {
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-task-blocked',
-        message: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`,
+        },
       }, data);
       return;
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-skill-blocked',
-        message: `Worker ${worker} cannot invoke Skill tool in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot invoke Skill tool in worker mode.`,
+        },
       }, data);
       return;
     }
@@ -1840,9 +1942,12 @@ async function main() {
       const violation = workerCommandViolation(command);
       if (violation) {
         emitPreToolUseOutput({
-          continue: false,
-          reason: 'team-worker-bash-blocked',
-          message: `${violation}\nCommand blocked: ${command}`
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `${violation}\nCommand blocked: ${command}`,
+          },
         }, data);
         return;
       }

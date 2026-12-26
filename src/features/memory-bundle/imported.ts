@@ -10,8 +10,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
@@ -103,7 +105,13 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
     const filename = resolvePageFilename(projectRoot, title);
     if (!existsSync(join(wikiDir, filename))) return pageOf(filename, title, item, now);
     const owner = readPage(projectRoot, filename);
-    if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) return pageOf(filename, title, item, now);
+    if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) {
+      // A new version of the source keeps the lifecycle state: a withdrawn or superseded page does not come back as active.
+      const page = pageOf(filename, title, item, now);
+      const state = STATE_KEYS.filter((key) => owner.frontmatter[key] !== undefined).map((key) => [key, owner.frontmatter[key]]);
+      Object.assign(page.frontmatter, Object.fromEntries(state));
+      return page;
+    }
   }
   throw new Error(`no free wiki page for "${item.title}"`);
 }
@@ -115,6 +123,15 @@ export function storeImported(projectRoot: string, provider: string, items: Impo
   const pending = items.filter((item) => !isImported(versions, item));
   const unchanged = items.length - pending.length;
   if (pending.length === 0) return { written: 0, unchanged };
+  // Before the first write: one text on the blacklist refuses every pending item.
+  for (const item of pending) {
+    try {
+      assertNotBlacklisted(projectRoot, [item.title, item.content]);
+    } catch (error) {
+      // The source only: the title may be the blacklisted text itself.
+      throw new Error(`${(error as Error).message} in import item ${item.source}`);
+    }
+  }
   const now = new Date().toISOString();
   withWikiLock(projectRoot, () => {
     for (const item of pending) {

@@ -531,5 +531,7 @@ describe('runtime-v2 PR flow wiring', () => {
 
     expect(pending.gate.workerName).toBe('worker-1');
     expect(pending.gate.providerArgv).toEqual(['/opt/omc/docker', 'run', '--name', containerNameFor(teamName, 'worker-1', pkg)]);
+    // The recovered worker's leader directory and state root follow leader_cwd, not the repository root it was recovered from.
+    expect(pending.gate.env?.OMC_TEAM_LEADER_CWD).toBe(pkg);
   });
 });

@@ -83,16 +83,16 @@ describe('parseJevEnv tri-state parity', () => {
     [' off ', 'off'],
   ])('released: OMC_JEV=%j is the master switch only when it is exactly off; the profile point is %s', (value, want) => {
     const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' };
-    expect(parseJevEnv('task-size', env)).toBe(want);
-    expect(pointState('task-size', parseJevConfig(env))).toBe(want);
-    expect(isJevShadowOptedIn('task-size', env)).toBe(want !== 'off');
+    expect(parseJevEnv('content-rule-judge', env)).toBe(want);
+    expect(pointState('content-rule-judge', parseJevConfig(env))).toBe(want);
+    expect(isJevShadowOptedIn('content-rule-judge', env)).toBe(want !== 'off');
   });
 
   it.each(['OFF', 'Off', ' off '])('strict: OMC_JEV=%j withdraws the profile points, as in the TS config', (value) => {
     const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow', ...STRICT };
-    expect(parseJevEnv('task-size', env)).toBe('off');
-    expect(pointState('task-size', parseJevConfig(env))).toBe('off');
-    expect(isJevShadowOptedIn('task-size', env)).toBe(false);
+    expect(parseJevEnv('content-rule-judge', env)).toBe('off');
+    expect(pointState('content-rule-judge', parseJevConfig(env))).toBe('off');
+    expect(isJevShadowOptedIn('content-rule-judge', env)).toBe(false);
   });
 
   it.each([
@@ -114,13 +114,13 @@ describe('parseJevEnv tri-state parity', () => {
 
   it('shadow for a listed point, off for an unlisted one', () => {
     expect(parseJevEnv('model-routing', baseEnv())).toBe('shadow');
-    expect(parseJevEnv('task-size', baseEnv())).toBe('off');
+    expect(parseJevEnv('content-rule-judge', baseEnv())).toBe('off');
   });
 
   it('active for point:active, all, and all:active', () => {
     expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV: 'model-routing:active' }))).toBe('active');
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all' }))).toBe('shadow');
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active' }))).toBe('active');
+    expect(parseJevEnv('content-rule-judge', baseEnv({ OMC_JEV: 'all' }))).toBe('shadow');
+    expect(parseJevEnv('content-rule-judge', baseEnv({ OMC_JEV: 'all:active' }))).toBe('active');
   });
 
   it.each([
@@ -147,13 +147,13 @@ describe('parseJevEnv tri-state parity', () => {
       expect(parseJevEnv('model-routing', env), value).toBe(expected);
       expect(pointState('model-routing', parseJevConfig(env)), value).toBe(expected);
       // Other points keep the `all` semantics.
-      expect(parseJevEnv('task-size', env), value).toBe(pointState('task-size', parseJevConfig(env)));
+      expect(parseJevEnv('content-rule-judge', env), value).toBe(pointState('content-rule-judge', parseJevConfig(env)));
     }
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active,model-routing:off', ...extra }))).toBe('active');
+    expect(parseJevEnv('content-rule-judge', baseEnv({ OMC_JEV: 'all:active,model-routing:off', ...extra }))).toBe('active');
     // Plan mode never turns an off point back on.
     const planEnv = baseEnv({ OMC_JEV: 'all:active,model-routing:off', OMC_JEV_PLAN_MODE: 'shadow', ...extra });
     expect(parseJevEnv('model-routing', planEnv, 'plan')).toBe('off');
-    expect(parseJevEnv('task-size', planEnv, 'plan')).toBe('shadow');
+    expect(parseJevEnv('content-rule-judge', planEnv, 'plan')).toBe('shadow');
   });
 
   it('a bare entry after point:active keeps the activation as released and clears it with OMC_JEV_SESSION_STRICT=1', () => {
@@ -184,7 +184,7 @@ describe('entry modifiers: the script channel reads them as the TS config does',
   ])('OMC_JEV=%j matches the TS config for every point, in both readings', (value) => {
     for (const extra of [{}, STRICT]) {
       const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra };
-      for (const point of ['model-routing', 'task-size', 'compaction']) {
+      for (const point of ['model-routing', 'content-rule-judge', 'compaction']) {
         expect(parseJevEnv(point, env), `${value} ${point} ${JSON.stringify(extra)}`).toBe(pointState(point, parseJevConfig(env)));
       }
     }
@@ -223,7 +223,7 @@ describe('session launcher: namedLauncherMode reads the modifiers as parseJevCor
     ['session-routing:active,session-routing:off', 'off'],
     ['session-routing:off,session-routing:active', 'active'],
     ['session-routing:active,session-routing', 'shadow'],
-    ['task-size:active', undefined],
+    ['content-rule-judge:active', undefined],
   ])('released: OMC_JEV=%j gives mode %s', (omcJev, want) => {
     expect(namedLauncherMode({ OMC_JEV: omcJev })).toBe(want);
   });
@@ -259,16 +259,16 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
   it.each([
-    ['all:active,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'slop-warning': 'off', 'context-pruning': 'off', 'model-routing': 'active', 'skill-trigger': 'active' }],
-    ['all:active,intent:off', { intent: 'off', 'task-size': 'active' }],
-    ['all:active', { intent: 'off', 'task-size': 'active' }],
+    ['all:active,content-rule-judge:shadow', { 'content-rule-judge': 'shadow', intent: 'off', 'model-routing': 'active' }],
+    ['all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', { 'content-rule-judge': 'shadow', intent: 'off', 'context-pruning': 'off', 'model-routing': 'active', 'simplifier-trigger': 'active' }],
+    ['all:active,intent:off', { intent: 'off', 'content-rule-judge': 'active' }],
+    ['all:active', { intent: 'off', 'content-rule-judge': 'active' }],
     ['all:active,compaction:shadow', { intent: 'off', 'model-routing': 'active' }],
     ['all:active,compaction:active', { intent: 'off', 'model-routing': 'active' }],
-    ['all:active,skill-trigger', { 'skill-trigger': 'active', 'task-size': 'active' }],
-    ['all:active,skill-trigger:abc', { 'skill-trigger': 'active' }],
-    ['all:active,skill-trigger:shadow,skill-trigger:active,task-size:active,task-size:shadow', { 'skill-trigger': 'active', 'task-size': 'shadow', 'model-routing': 'active' }],
-    ['learner-extraction:shadow,task-size:shadow,model-routing:active', { 'learner-extraction': 'shadow', 'task-size': 'shadow', 'model-routing': 'active', 'skill-trigger': 'off' }],
+    ['all:active,content-rule-judge', { 'content-rule-judge': 'active', 'model-routing': 'active' }],
+    ['all:active,content-rule-judge:abc', { 'content-rule-judge': 'active' }],
+    ['all:active,simplifier-trigger:shadow,simplifier-trigger:active,content-rule-judge:active,content-rule-judge:shadow', { 'simplifier-trigger': 'active', 'content-rule-judge': 'shadow', 'model-routing': 'active' }],
+    ['learner-extraction:shadow,content-rule-judge:shadow,model-routing:active', { 'learner-extraction': 'shadow', 'content-rule-judge': 'shadow', 'model-routing': 'active', 'loop-continuation': 'off' }],
     ...['intent', 'intent:active', 'intent:shadow', 'all:active,intent', 'all:active,intent:abc', 'intent:off,intent:active', 'intent:off,intent', 'all:active,intent:shadow,intent:active', 'all:active,intent:active,intent:shadow'].map(value => [value, { intent: 'off' }]),
   ])('OMC_JEV=%s, in both readings', (omcJev, expected) => {
     for (const extra of [{}, STRICT]) {
@@ -282,14 +282,14 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   });
 
   it('plan mode: the shadow entry keeps its rule; OMC_JEV_PLAN_MODE=shadow and =off apply as before', () => {
-    const planShadow = env('all:active,task-size:shadow', { OMC_JEV_PLAN_MODE: 'shadow' });
-    for (const [point, want] of [['task-size', 'shadow'], ['model-routing', 'shadow'], ['intent', 'off']]) {
+    const planShadow = env('all:active,content-rule-judge:shadow', { OMC_JEV_PLAN_MODE: 'shadow' });
+    for (const [point, want] of [['content-rule-judge', 'shadow'], ['model-routing', 'shadow'], ['intent', 'off']]) {
       expect(parseJevEnv(point, planShadow, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planShadow, 'plan'), point).toBe(want);
       expect(isJevShadowOptedIn(point, planShadow, 'plan'), point).toBe(want !== 'off');
     }
-    const planOff = env('all:active,task-size:shadow', { OMC_JEV_PLAN_MODE: 'off' });
-    for (const [point, want] of [['task-size', 'off'], ['model-routing', 'off'], ['intent', 'off']]) {
+    const planOff = env('all:active,content-rule-judge:shadow', { OMC_JEV_PLAN_MODE: 'off' });
+    for (const [point, want] of [['content-rule-judge', 'off'], ['model-routing', 'off'], ['intent', 'off']]) {
       expect(parseJevEnv(point, planOff, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planOff, 'plan'), point).toBe(want);
       expect(isJevShadowOptedIn(point, planOff, 'plan'), point).toBe(false);
@@ -298,10 +298,10 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 
   it('TS track: shadow wins over all:active; all:active, point:off and an opted-in point are unchanged', () => {
     const state = (omcJev, point) => pointState(point, parseJevConfig(env(omcJev)));
-    expect(state('all:active,task-size:shadow', 'task-size')).toBe('shadow');
-    expect(state('all:active,task-size:shadow', 'model-routing')).toBe('active');
-    expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'task-size')).toBe('shadow');
-    expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'intent')).toBe('off');
+    expect(state('all:active,content-rule-judge:shadow', 'content-rule-judge')).toBe('shadow');
+    expect(state('all:active,content-rule-judge:shadow', 'model-routing')).toBe('active');
+    expect(state('all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', 'content-rule-judge')).toBe('shadow');
+    expect(state('all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', 'intent')).toBe('off');
     expect(state('all:active,intent:off', 'intent')).toBe('off');
     // intent is retired (#5039): no entry, not even `all:active`, makes it run.
     expect(state('all:active', 'intent')).toBe('off');
@@ -311,16 +311,16 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {
     const cases = [
-      ['task-size:off,task-size:shadow', 'shadow'],
-      ['task-size:off,task-size:active', 'active'],
-      ['all:active,task-size:off,task-size:active', 'active'],
-      ['all:active,task-size:off,task-size:shadow', 'shadow'],
-      ['task-size:shadow,task-size:off', 'off'],
-      ['all:active,task-size:shadow,task-size:off,task-size:active', 'active'],
+      ['content-rule-judge:off,content-rule-judge:shadow', 'shadow'],
+      ['content-rule-judge:off,content-rule-judge:active', 'active'],
+      ['all:active,content-rule-judge:off,content-rule-judge:active', 'active'],
+      ['all:active,content-rule-judge:off,content-rule-judge:shadow', 'shadow'],
+      ['content-rule-judge:shadow,content-rule-judge:off', 'off'],
+      ['all:active,content-rule-judge:shadow,content-rule-judge:off,content-rule-judge:active', 'active'],
     ];
     for (const [omcJev, want] of cases) {
-      expect(pointState('task-size', parseJevConfig(env(omcJev))), omcJev).toBe(want);
-      expect(parseJevEnv('task-size', env(omcJev)), omcJev).toBe(want);
+      expect(pointState('content-rule-judge', parseJevConfig(env(omcJev))), omcJev).toBe(want);
+      expect(parseJevEnv('content-rule-judge', env(omcJev)), omcJev).toBe(want);
     }
   });
 });
@@ -328,20 +328,19 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 describe('excerpt limit parity with the TS config contract', () => {
   it.each([
     [{}, 'model-routing'],
-    [{}, 'task-size'],
+    [{}, 'simplifier-trigger'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'task-size'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'skill-trigger'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'simplifier-trigger'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'intent'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'learner-extraction'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'slop-warning'],
-    [{}, 'skill-trigger'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'content-rule-judge'],
     [{}, 'intent'],
     [{}, 'learner-extraction'],
+    [{}, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'slop-warning'],
-    [{ OMC_JEV_EXCERPT_CHARS_TASK_SIZE: '300' }, 'task-size'],
+    [{ OMC_JEV_EXCERPT_CHARS_SIMPLIFIER_TRIGGER: '300' }, 'simplifier-trigger'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE: '300' }, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '300' }, 'learner-extraction'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing'],
@@ -371,12 +370,12 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
   it('shadow: active and shadow points run in shadow, unlisted points stay off', () => {
     expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('shadow');
     expect(parseJevEnv('model-routing', baseEnv({ OMC_JEV_PLAN_MODE: 'shadow' }), 'plan')).toBe('shadow');
-    expect(parseJevEnv('task-size', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('off');
+    expect(parseJevEnv('content-rule-judge', { ...active, OMC_JEV_PLAN_MODE: 'shadow' }, 'plan')).toBe('off');
   });
 
   it('off: every point is off in plan mode', () => {
     expect(parseJevEnv('model-routing', { ...active, OMC_JEV_PLAN_MODE: 'off' }, 'plan')).toBe('off');
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all', OMC_JEV_PLAN_MODE: 'off' }), 'plan')).toBe('off');
+    expect(parseJevEnv('content-rule-judge', baseEnv({ OMC_JEV: 'all', OMC_JEV_PLAN_MODE: 'off' }), 'plan')).toBe('off');
   });
 
   it.each([undefined, 'default', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'])(
@@ -394,11 +393,11 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
   // Every registered point: a point a later change adds joins the matrix without an edit here.
   const POINTS = JEV_POINT_NAMES;
-  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger', 'content-rule-judge'];
+  const ALL_SHADOW = ['loop-continuation', 'model-routing', 'context-pruning', 'learner-extraction', 'simplifier-trigger', 'content-rule-judge'];
   const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
     undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',
-    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
+    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,content-rule-judge:active', 'simplifier-trigger:shadow,all:active',
   ];
 
   /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
@@ -465,7 +464,7 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
 
   // Prints the state of three points: the profile is read on the first of them.
   const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
-    "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+    "  for (const point of ['intent', 'content-rule-judge', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
     '});';
 
   it('returns the retired-intent notice when OMC_JEV names intent or OMC_JEV_INTENT_APPLY is set, and nothing otherwise', () => {
@@ -473,9 +472,9 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     const code = `import(${JSON.stringify(pathToFileURL(SHADOW_LIB).href)}).then((m) => {\n` +
       '  console.log(JSON.stringify(m.retiredIntentNotice(process.env)));\n});';
     const run = (env) => JSON.parse(spawnSync(NODE, ['-e', code], { env: { ...process.env, OMC_JEV: '', OMC_JEV_INTENT_APPLY: '', ...env }, encoding: 'utf8' }).stdout);
-    expect(run({ OMC_JEV: 'skill-trigger,intent:active' })).toContain('intent point is retired');
+    expect(run({ OMC_JEV: 'content-rule-judge,intent:active' })).toContain('intent point is retired');
     expect(run({ OMC_JEV_INTENT_APPLY: '1' })).toContain('intent point is retired');
-    expect(run({ OMC_JEV: 'skill-trigger:active' })).toBeNull();
+    expect(run({ OMC_JEV: 'content-rule-judge:active' })).toBeNull();
   });
 
   it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
@@ -561,8 +560,8 @@ describe('readRequestFile', () => {
     const jevTmpDir = mkdtempSync(join(tmpdir(), 'omc-jev-'));
     onExit(() => rmSync(jevTmpDir, { recursive: true, force: true }));
     const path = join(jevTmpDir, 'request.json');
-    writeFileSync(path, JSON.stringify({ point: 'slop-warning', heuristic: true }), 'utf8');
-    expect(readRequestFile(path)).toEqual({ point: 'slop-warning', heuristic: true });
+    writeFileSync(path, JSON.stringify({ point: 'simplifier-trigger', heuristic: true }), 'utf8');
+    expect(readRequestFile(path)).toEqual({ point: 'simplifier-trigger', heuristic: true });
     expect(existsSync(path)).toBe(false);
     expect(existsSync(jevTmpDir)).toBe(false);
   });
@@ -594,7 +593,7 @@ describe('resolveRequest', () => {
   it('off: zero fetch, no log', async () => {
     let fetched = false;
     const fetchFn = async () => { fetched = true; };
-    const result = await resolveRequest({ point: 'task-size', state: {}, questions: QUESTIONS }, baseEnv(), fetchFn);
+    const result = await resolveRequest({ point: 'content-rule-judge', state: {}, questions: QUESTIONS }, baseEnv(), fetchFn);
     expect(result.mode).toBe('off');
     expect(fetched).toBe(false);
   });
@@ -693,7 +692,7 @@ describe('resolveRequest', () => {
   it('bounds excerpts before send and log', async () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    await resolveRequest({ point: 'slop-warning', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'slop-warning', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'simplifier-trigger', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'simplifier-trigger', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(body.state.prompt).toHaveLength(50);
   });
 
@@ -701,7 +700,7 @@ describe('resolveRequest', () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
     const questions = { route: { type: 'choice', instructions: 'i'.repeat(300), criteria: { haiku: 'h'.repeat(300), opus: 'o'.repeat(300) } } };
-    await resolveRequest({ point: 'slop-warning', state: { prompt: 'a'.repeat(500) }, questions }, baseEnv({ OMC_JEV: 'slop-warning', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'simplifier-trigger', state: { prompt: 'a'.repeat(500) }, questions }, baseEnv({ OMC_JEV: 'simplifier-trigger', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(body.state.prompt).toHaveLength(50);
     expect(body.questions.route.instructions).toHaveLength(300);
     expect(body.questions.route.criteria.opus).toHaveLength(300);
@@ -729,9 +728,9 @@ describe('resolveRequest', () => {
   it('bounds the state of one point with its own OMC_JEV_EXCERPT_CHARS_<POINT> variable', async () => {
     const bodies = [];
     const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    const env = baseEnv({ OMC_JEV: 'model-routing,slop-warning', OMC_JEV_EXCERPT_CHARS: '50', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '300' });
+    const env = baseEnv({ OMC_JEV: 'model-routing,simplifier-trigger', OMC_JEV_EXCERPT_CHARS: '50', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '300' });
     await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, env, fetchFn);
-    await resolveRequest({ point: 'slop-warning', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, env, fetchFn);
+    await resolveRequest({ point: 'simplifier-trigger', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, env, fetchFn);
     expect(bodies[0].state.prompt).toHaveLength(300);
     expect(bodies[1].state.prompt).toHaveLength(50);
   });
@@ -739,14 +738,13 @@ describe('resolveRequest', () => {
   it('falls back to the safe excerpt default for a truncated numeric override', async () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    await resolveRequest({ point: 'slop-warning', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'slop-warning', OMC_JEV_EXCERPT_CHARS: '1e3' }), fetchFn);
+    await resolveRequest({ point: 'simplifier-trigger', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'simplifier-trigger', OMC_JEV_EXCERPT_CHARS: '1e3' }), fetchFn);
     expect(body.state.prompt).toHaveLength(200);
   });
 
   it.each([
-    ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
-    ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
     ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
+    ['content-rule-judge', 2000, 'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE'],
   ])('%s sends up to %i characters of state by default, ignores OMC_JEV_EXCERPT_CHARS and obeys %s', async (point, limit, variable) => {
     const bodies = [];
     const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };

@@ -1044,6 +1044,27 @@ async function loadPlanTurnGuard() {
   }
 }
 
+// The per-branch note (lib/branch-note.mjs, opt-in with OMC_HANDOFF=1) is saved here because this hook runs on every Stop and gets the
+// last assistant message. Nothing loads without the switch, and a failed write is ignored: the decision of this hook never depends on it.
+async function saveBranchNote(input, message) {
+  if (process.env.OMC_HANDOFF !== '1') return;
+  try {
+    const { isTopLevelSession } = await import('./lib/top-level-session.mjs');
+    // Only the user's own session writes the note: a team worker, a claude -p run, a session summary or a subagent does not.
+    if (!isTopLevelSession(input)) return;
+    const { recordBranchNote } = await import('./lib/branch-note.mjs');
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const directory = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : process.cwd();
+    recordBranchNote(await resolveOmcStateRoot(directory), {
+      directory,
+      sessionId: input.session_id || input.sessionId || '',
+      lastMessage: message,
+    });
+  } catch {
+    // Advisory: a failed note write does not fail the Stop.
+  }
+}
+
 async function main() {
   if (yieldToDispatcher()) return;
   if (skippedByEnv()) {
@@ -1051,6 +1072,8 @@ async function main() {
     return;
   }
   const input = safeJsonParse(await readStdin());
+  const message = lastAssistantMessage(input);
+  await saveBranchNote(input, message);
   // Claude Code docs warn Stop hooks receive stop_hook_active while already
   // continuing from a Stop hook; fail open to avoid self-reinforcing loops.
   if (input.stop_hook_active === true || input.stopHookActive === true) {
@@ -1058,7 +1081,6 @@ async function main() {
     return;
   }
 
-  const message = lastAssistantMessage(input);
   if (shouldBlockStructuredDecision(message)) {
     console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] The final response contains a supported local selection fork that should be asked with structured AskUserQuestion. Continue by calling AskUserQuestion with 2-4 options and keep allowOther enabled unless free-form input is unsafe.')));
     return;

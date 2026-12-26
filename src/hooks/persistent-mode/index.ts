@@ -59,8 +59,6 @@ import {
   restoreVerificationRequestIfAbsent,
   type VerificationState,
 } from '../ralph/index.js';
-import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
-import type { UserStory } from '../ralph/prd.js';
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
@@ -775,6 +773,32 @@ export function shouldSendIdleNotification(
   return true;
 }
 
+function repoStateCooldownFields(repoState?: IdleNotificationRepoState | null): IdleNotificationCooldownRecord {
+  return repoState ? { repoSignature: repoState.signature, backlogZero: repoState.backlogZero } : {};
+}
+
+/**
+ * Merge the given fields into the cooldown record of the session and, when the repo state has a zero backlog, into the
+ * global record too. Stored fields the caller does not set are kept, so a write of one kind never drops the other.
+ */
+function writeIdleNotificationCooldownFields(
+  stateDir: string,
+  sessionId: string | undefined,
+  fields: IdleNotificationCooldownRecord,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
+  const globalPath = getGlobalIdleNotificationCooldownPath(stateDir);
+  try {
+    atomicWriteJsonSync(cooldownPath, { ...readIdleNotificationCooldownRecord(cooldownPath), ...fields });
+    if (repoState?.backlogZero && cooldownPath !== globalPath) {
+      atomicWriteJsonSync(globalPath, { ...readIdleNotificationCooldownRecord(globalPath), ...fields });
+    }
+  } catch {
+    // ignore write errors
+  }
+}
+
 /**
  * Record that the session-idle notification was sent at the current timestamp.
  */
@@ -783,22 +807,24 @@ export function recordIdleNotificationSent(
   sessionId?: string,
   repoState?: IdleNotificationRepoState | null,
 ): void {
-  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
-  try {
-    const record: IdleNotificationCooldownRecord = {
-      lastSentAt: new Date().toISOString(),
-    };
-    if (repoState) {
-      record.repoSignature = repoState.signature;
-      record.backlogZero = repoState.backlogZero;
-    }
-    atomicWriteJsonSync(cooldownPath, record);
-    if (repoState?.backlogZero && cooldownPath !== getGlobalIdleNotificationCooldownPath(stateDir)) {
-      atomicWriteJsonSync(getGlobalIdleNotificationCooldownPath(stateDir), record);
-    }
-  } catch {
-    // ignore write errors
-  }
+  writeIdleNotificationCooldownFields(
+    stateDir,
+    sessionId,
+    { lastSentAt: new Date().toISOString(), ...repoStateCooldownFields(repoState) },
+    repoState,
+  );
+}
+
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export function recordRepoStateSent(
+  stateDir: string,
+  sessionId?: string,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  if (!repoState) return;
+  writeIdleNotificationCooldownFields(stateDir, sessionId, repoStateCooldownFields(repoState), repoState);
 }
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
@@ -1360,23 +1386,6 @@ function checkArchitectRejectionInTranscript(
 }
 
 /**
- * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
- * under review's acceptance criteria, or every PRD story's criteria for
- * completion-scope verification. The resolver bounds the string before
- * send/log.
- */
-function verificationCriteriaExcerpt(
-  workingDir: string,
-  sessionId: string | undefined,
-  story?: UserStory | null,
-): string {
-  const criteria = story?.acceptanceCriteria
-    ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
-    ?? [];
-  return criteria.join('; ');
-}
-
-/**
  * Check Ralph Loop state and determine if it should continue
  * Now includes Architect verification for completion claims
  */
@@ -1494,22 +1503,6 @@ async function checkRalphLoop(
     if (sessionId) {
       // Check for architect approval
       if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
-        // Jev ralph-verdict shadow: the detected approval is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: true,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (!verdict) {
-          // Jev active-mode override: completion verdict is false, continue loop
-          return {
-            shouldBlock: true,
-            message: '[jev-verdict] completion criteria not met; continuing iteration',
-            mode: 'ralph',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           const consumed = consumeStoryArchitectApproval(
             workingDir,
@@ -1616,22 +1609,6 @@ async function checkRalphLoop(
         ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
         : { rejected: false, feedback: '' };
       if (verificationState && rejection.rejected) {
-        // Jev ralph-verdict shadow: the detected rejection is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: false,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (verdict) {
-          // Jev active-mode override: completion verdict is true, exit loop
-          return {
-            shouldBlock: false,
-            message: '[jev-verdict] completion criteria met; exiting iteration',
-            mode: 'none',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
         }

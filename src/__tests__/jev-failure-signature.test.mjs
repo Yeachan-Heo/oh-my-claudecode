@@ -52,7 +52,7 @@ describe('failureSignature', () => {
     expect(failureSignature('Error: Exit code 2')).toBe('Exit code 2');
     const wrapped = errorSeriesKey('Bash', { command: 'npm test' }, 'Error: Exit code 1\nnpm ERR! test failed');
     expect(wrapped.signature).toBe('Exit code 1 npm ERR! test failed');
-    expect(wrapped.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(wrapped.key).toMatch(/^[0-9a-f]{16}$/);
     expect(wrapped.key).not.toBe(errorSeriesKey('Bash', { command: 'npm run lint' }, 'Error: Exit code 1\nnpm ERR! test failed').key);
   });
 
@@ -91,6 +91,8 @@ describe('finalThreshold fallback', () => {
   });
 });
 
+// The series key is one fixed-length hash of the parts (94dca06522, #6188: the key stays 16 hex characters whatever the tool name, command
+// or path). These tests check that shape; the parts are checked through the keys they tell apart.
 describe('errorSeriesKey', () => {
   it('keys plain errors by (tool, signature)', () => {
     const a = errorSeriesKey('Bash', { command: 'grep x .' }, 'Error: ENOENT: no such file or directory');
@@ -98,7 +100,7 @@ describe('errorSeriesKey', () => {
     expect(a.key).not.toBe(b.key);
     expect(a.key).toBe(errorSeriesKey('Bash', { command: 'grep z .' }, 'Error: ENOENT: no such file or directory').key);
     expect(a.key).not.toBe(errorSeriesKey('Read', { file_path: 'a' }, 'Error: ENOENT').key);
-    expect(a.key).toMatch(/^Bash\|[0-9a-f]{16}$/);
+    expect(a.key).toMatch(/^[0-9a-f]{16}$/);
     expect(a.path).toBeNull();
     expect(a.pathHash).toBeNull();
   });
@@ -107,13 +109,13 @@ describe('errorSeriesKey', () => {
     const grep = errorSeriesKey('Bash', { command: 'grep foo x' }, 'Exit code 1');
     const diff = errorSeriesKey('Bash', { command: 'git diff --exit-code' }, 'Exit code 1');
     expect(grep.key).not.toBe(diff.key);
-    expect(grep.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(grep.key).toMatch(/^[0-9a-f]{16}$/);
     expect(grep.key).toBe(errorSeriesKey('Bash', { command: 'grep foo x' }, 'Exit code 1').key); // same command, same series
     // Different output after the exit code: different series, whatever the command.
     const npm = errorSeriesKey('Bash', { command: 'npm test' }, 'Exit code 1\nnpm ERR! test failed');
     const tsc = errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x');
     expect(npm.key).not.toBe(tsc.key);
-    expect(npm.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(npm.key).toMatch(/^[0-9a-f]{16}$/);
     // Same command and error with other line numbers: one series.
     expect(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:4').key)
       .toBe(errorSeriesKey('Bash', { command: 'tsc' }, 'Exit code 1\nerror TS2304: x at a.ts:9').key);
@@ -1153,7 +1155,7 @@ describe('errorSeriesKey', () => {
     const started = Date.now();
     const result = errorSeriesKey('Bash', { command }, 'Exit code 1');
     expect(Date.now() - started).toBeLessThan(2000);
-    expect(result.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(result.key).toMatch(/^[0-9a-f]{16}$/);
   });
 
   it('does not rescan every assignment subscript for comments in a glob substitution', () => {
@@ -1163,7 +1165,7 @@ describe('errorSeriesKey', () => {
     const started = Date.now();
     const result = errorSeriesKey('Bash', { command }, 'Exit code 1');
     expect(Date.now() - started).toBeLessThan(1500);
-    expect(result.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(result.key).toMatch(/^[0-9a-f]{16}$/);
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -1360,7 +1362,7 @@ describe('errorSeriesKey', () => {
     const emptyQuotedHeredoc = 'echo banner; cat <<\'E"\'\nE"\nprintf \'%s\\n\' "foo  bar"\nfalse';
     expect(exit(emptyQuotedHeredoc)).not.toBe(exit(emptyQuotedHeredoc.replace('foo  bar', 'foo bar')));
     const zeroLengthHeredoc = 'echo banner; [[ x =~ $(cat <<EOF\nEO\\\nF\n) ]]; false';
-    expect(exit(zeroLengthHeredoc)).toMatch(/^Bash\|809dc0fb4eff5fb8\|[0-9a-f]{16}$/);
+    expect(exit(zeroLengthHeredoc)).toMatch(/^[0-9a-f]{16}$/);
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
@@ -1386,7 +1388,7 @@ describe('errorSeriesKey', () => {
   it('keys PowerShell commands by the command with PowerShell escaping', () => {
     const exit = (command) => errorSeriesKey('PowerShell', { command }, 'Exit code 1').key;
     const listing = exit('Get-ChildItem   C:\\repo');
-    expect(listing).toMatch(/^PowerShell\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(listing).toMatch(/^[0-9a-f]{16}$/);
     expect(exit('Get-ChildItem C:\\repo')).toBe(listing);
     expect(exit('Get-Content README.md')).not.toBe(listing);
     // PowerShell continues a line with a backtick, not a backslash.
@@ -1429,14 +1431,14 @@ describe('errorSeriesKey', () => {
   });
 
   it('keys Exit code errors of other tools by the signature alone', () => {
-    expect(errorSeriesKey('Read', { file_path: 'a' }, 'Exit code 1').key).toMatch(/^Read\|[0-9a-f]{16}$/);
+    expect(errorSeriesKey('Read', { file_path: 'a' }, 'Exit code 1').key).toMatch(/^[0-9a-f]{16}$/);
   });
 
   it('keys mutating commands on the same file by (tool, path)', () => {
     const rm1 = errorSeriesKey('Bash', { command: 'rm -f /tmp/file-a.json' }, 'Error: EPERM: operation not permitted');
     const rm2 = errorSeriesKey('Bash', { command: 'rm -f /tmp/file-a.json' }, 'rm: cannot remove: Is a directory');
     expect(rm1.key).toBe(rm2.key);
-    expect(rm1.key).toMatch(/^mut\|Bash\|[0-9a-f]{16}$/);
+    expect(rm1.key).toMatch(/^[0-9a-f]{16}$/);
     expect(rm1.path).toBe('/tmp/file-a.json');
     expect(rm1.key).not.toBe(errorSeriesKey('Bash', { command: 'rm -f /tmp/file-b.json' }, 'Error: EPERM: operation not permitted').key);
   });

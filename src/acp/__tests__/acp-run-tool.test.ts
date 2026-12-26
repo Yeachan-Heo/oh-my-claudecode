@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ZodObject } from 'zod';
 import { buildAllTools, type ToolDef } from '../../mcp/tool-registry.js';
 import { projectWithAlias, useAcpEnv } from './support.js';
 
@@ -10,6 +11,13 @@ function acpRun(env: Record<string, string>): ToolDef | undefined {
 
 describe('acp_run MCP tool (acp group)', () => {
   useAcpEnv();
+
+  it('describes the agent parameter as a user or default alias, and a project alias only with the trust variable', () => {
+    const schema = acpRun(ON)!.schema;
+    const agent = schema instanceof ZodObject ? schema.shape.agent : schema.agent;
+    const description = agent.description;
+    expect(description).toContain('OMC_TRUST_PROJECT_TOOLS=1');
+  });
 
   it('is registered only when the acp group is named in OMC_ENABLE_TOOLS and OMC_ACP=1', () => {
     expect(acpRun({})).toBeUndefined();

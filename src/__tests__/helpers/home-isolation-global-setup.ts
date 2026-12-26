@@ -56,7 +56,7 @@ export const LOCATION_VARS = [
   'XDG_STATE_HOME',
   'XDG_DATA_HOME',
   'XDG_CACHE_HOME',
-  // Set by Claude Code for hooks. setup-init appends to it.
+  // Set by Claude Code for hooks.
   'CLAUDE_ENV_FILE',
   // Jev appends to and rotates shadow.jsonl here, and keeps breaker state.
   'OMC_JEV_LOG_DIR',

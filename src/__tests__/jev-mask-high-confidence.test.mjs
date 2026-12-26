@@ -7,9 +7,23 @@
 import { describe, expect, it } from 'vitest';
 
 import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
+import { maskStoredSecretsWith } from '../../scripts/lib/secret-literals.mjs';
 
 const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
+
+describe('maskHighConfidenceSecrets: a password in quotes', () => {
+  it('masks a quoted password with spaces up to the closing quote, escaped quotes included', () => {
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="Zlote Haslo 2026!"')).toBe('echo DB_PASSWORD="***"');
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="say \\"hi\\" 2026x!" tail')).toBe('echo DB_PASSWORD="***" tail');
+    expect(maskHighConfidenceSecrets("echo DB_PASSWD='two words 7'")).toBe("echo DB_PASSWD='***'");
+  });
+
+  it('keeps a quoted password that is a type name or has no digit and no special character', () => {
+    expect(maskHighConfidenceSecrets('password: "string"')).toBe('password: "string"');
+    expect(maskHighConfidenceSecrets('password: "abcdefgh"')).toBe('password: "abcdefgh"');
+  });
+});
 
 describe('maskHighConfidenceSecrets: shapes it masks', () => {
   it('masks the AWS key ids ABIA and ACCA and the Google key AIza', () => {
@@ -105,6 +119,25 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets(run)).toBe(run);
     expect(performance.now() - started).toBeLessThan(2000);
   });
+
+  it('masks many occurrences of a stored literal in time linear in the text length', () => {
+    const literals = ['violet harbor lantern'];
+    const run = (n) => {
+      const text = 'violet harbor lantern '.repeat(n);
+      const started = performance.now();
+      const masked = maskStoredSecretsWith(text, literals, maskHighConfidenceSecrets);
+      const elapsed = performance.now() - started;
+      expect(masked).not.toContain('violet');
+      return elapsed;
+    };
+    run(500);
+    const best = (n) => Math.min(...Array.from({ length: 3 }, () => run(n)));
+    const small = best(5000);
+    const large = best(20_000);
+    // Four times the text takes about four times as long; a quadratic merge takes about sixteen times or more. The floor keeps
+    // a fast machine (or a slow one) from failing on timer noise alone.
+    expect(large).toBeLessThan(Math.max(small * 12, small + 400));
+  }, 60_000);
 
   it('is idempotent on its own output', () => {
     const text = `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\n${GITHUB_TOKEN}\nhttps://u:p4ss@h.example`;

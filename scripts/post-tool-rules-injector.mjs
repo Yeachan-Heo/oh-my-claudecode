@@ -9,11 +9,12 @@
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
  *   (post-tool-directory-context-injector.mjs, loaded as a module);
  * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
- * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
+ * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed before the rules.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
- * files are accessed.
+ * files are accessed. A subagent keeps its own record, so the rules it receives
+ * do not hide them from the main session, and the other way round.
  *
  * Worktree safety (bug 3): project root is derived from the ACCESSED FILE's
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
@@ -65,6 +66,7 @@ try {
     load: storage.loadInjectedRules,
     save: storage.saveInjectedRules,
     hash: matcher.createContentHash,
+    key: storage.injectedRulesStoreKey,
   };
 } catch {
   // dist not available — the dedup path is skipped
@@ -123,7 +125,9 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   if (!ruleStore || typeof hook.getRulesForFile !== 'function') return;
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
-  const stored = ruleStore.load(sessionId);
+  // The store is keyed per subagent, the transcript path is built from the session id and the agent id.
+  const storeKey = ruleStore.key(sessionId, agentId);
+  const stored = ruleStore.load(storeKey);
   const history = historyPathOf(transcriptPath, sessionId, agentId);
   // No history to read (a subagent without its own transcript): nothing shows the delivery, so the stored rules stay as they are.
   if (!history) return;
@@ -147,7 +151,7 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
     stored.realPaths.delete(rule.realPath);
     changed = true;
   }
-  if (changed) ruleStore.save(sessionId, stored);
+  if (changed) ruleStore.save(storeKey, stored);
 }
 
 async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
@@ -201,8 +205,27 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   };
   let commit;
   const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
-    measure, save => { commit = save; });
+    measure, save => { commit = save; }, agentId);
   return rulesText ? { text: render(rulesText), commit } : null;
+}
+
+// A plain Read of a page file (<wiki dir>/<page>.md) gets the **Check:** lines of the page's file sources. The path is tested
+// first: any other path returns here without touching the disk or loading a module. The wiki root is the one of the call's
+// cwd, and the page must sit in that root's wiki directory, so OMC_STATE_DIR is followed.
+const WIKI_PAGE_PATH = /[\\/]wiki[\\/][^\\/]+\.md$/;
+
+async function wikiPageCheckFor(filePath, cwd) {
+  if (!WIKI_PAGE_PATH.test(filePath)) return '';
+  try {
+    const base = getRuntimeBaseDir();
+    const { resolveWikiRoot } = await import(pathToFileURL(join(base, 'dist', 'tools', 'wiki-root.js')).href);
+    const resolved = resolveWikiRoot(cwd);
+    if (!resolved.ok) return '';
+    const wiki = await import(pathToFileURL(join(base, 'dist', 'hooks', 'wiki', 'wiki-evidence.js')).href);
+    return wiki.staleLinesForPageFile(resolved.root, filePath).map((line) => `**Check:** ${line}`).join('\n');
+  } catch {
+    return '';
+  }
 }
 
 async function main() {
@@ -246,6 +269,9 @@ async function main() {
     const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
     const args = { toolName, filePath, sessionId, cwd, transcriptPath, agentId };
 
+    // A plain Read of a project wiki page also gets the Check lines of its file sources (see wikiPageCheckFor).
+    const pageCheckText = toolName === 'Read' ? await wikiPageCheckFor(filePath, cwd) : '';
+
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
     if (readDedupEnabled()) {
       try {
@@ -276,14 +302,14 @@ async function main() {
       }
     }
     const hintText = await conflictHintFor(args, toolInput.offset, rawPath).catch(() => '');
-    const budget = [hashlineText, hintText].reduce((left, text) => left - (text ? text.length + PART_SEPARATOR.length : 0), CONTEXT_LIMIT_CHARS);
+    const budget = [pageCheckText, hashlineText, hintText].reduce((left, text) => left - (text ? text.length + PART_SEPARATOR.length : 0), CONTEXT_LIMIT_CHARS);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
     const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
     const rules = await rulesContextFor(args, budget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
     const directoryBudget = budget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hashlineText, hintText, rulesText, directoryText, formatterText].filter(Boolean);
+    const texts = [pageCheckText, hashlineText, hintText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

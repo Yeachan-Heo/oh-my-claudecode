@@ -1,6 +1,6 @@
 ---
 name: ultragoal
-description: Durable multi-goal workflow that persists plan/ledger artifacts under .omc/ultragoal and prints Claude /goal handoff text for the active session
+description: "Durable multi-goal workflow: plan and ledger under .omc/ultragoal, /goal handoff text."
 argument-hint: "<brief or subcommand>"
 level: 3
 ---
@@ -10,6 +10,10 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 </Purpose>
 
 Before any work, read [enforcement.md](enforcement.md); it binds every step.
+
+<Run_Cost_Limit>
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+</Run_Cost_Limit>
 
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
@@ -48,14 +52,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    The default mode is `aggregate` (one Claude `/goal` covers the run).
    Pass `--claude-goal-mode per-story` if you want each story to have its own `/goal`.
 
-   **Multi-repo workspaces / parallel sessions:** when several Claude sessions
-   in the same workspace need to run `/ultragoal` concurrently, pass either
-   `--plan-id <stable-id>` or `--auto-plan-id` so the plan is written to
-   `.omc/ultragoal/plans/{planId}/` instead of the shared single-plan path.
-   Without that flag, two sessions creating goals would clobber each other.
-   `--auto-plan-id` derives `{epochMs}-{slug}` from the brief title. Then thread
-   the same `--plan-id <id>` through every subsequent subcommand in that session.
-   Use `omc ultragoal list-plans` to enumerate available planIds when needed.
+   When several sessions in one workspace run `/ultragoal` at once, read [references/parallel-plans.md](references/parallel-plans.md) before creating the plan.
 
 2. Start (or resume) the next story:
    ```

@@ -5,10 +5,16 @@
 // the mocked exec*Sync surface.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+
+// Worker directories in this file are fictitious (no .git, or a .git directory), so the real trust check would refuse them.
+vi.mock('../git-worktree.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../git-worktree.js')>()),
+  untrustedWorktreeGit: () => undefined,
+}));
 
 // ---------------------------------------------------------------------------
 // Hoisted mock state (must be declared before vi.mock factories run).
@@ -114,6 +120,7 @@ import {
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
 import { atomicWriteJson } from '../fs-utils.js';
+import { configureHarnessMergeAttributes, removeHarnessMergeAttributes } from '../merge-coordinator.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -150,6 +157,8 @@ const leaderHeadSha = 'leader-head-sha';
 
 function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
   let leaderTip = leaderHeadSha;
+  // The merger is detached: its HEAD takes the merge commit, and the leader ref moves only through update-ref.
+  let mergerHead = leaderHeadSha;
   const leaderHistory = new Set([leaderTip]);
   const leaderRef = `refs/heads/${leaderBranch}`;
   // git worktree add — succeeds.
@@ -164,8 +173,12 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
   );
   // Return the leader tip before and after the mocked merge.
   on(
-    (args) => args[0] === 'rev-parse' && (args[1] === leaderRef || args[1] === 'HEAD'),
+    (args) => args[0] === 'rev-parse' && args[1] === leaderRef,
     () => `${leaderTip}\n`,
+  );
+  on(
+    (args) => args[0] === 'rev-parse' && args[1] === 'HEAD',
+    (_args, cwd) => `${cwd?.endsWith('merger') ? mergerHead : leaderTip}\n`,
   );
   // git fetch — succeed silently.
   on(
@@ -182,10 +195,13 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'diff-index',
     () => '',
   );
-  // git checkout
+  // git checkout in the merger detaches it at the leader tip.
   on(
     (args) => args[0] === 'checkout',
-    () => '',
+    (_args, cwd) => {
+      if (cwd?.endsWith('merger')) mergerHead = leaderTip;
+      return '';
+    },
   );
   on(
     (args) => args[0] === 'symbolic-ref' && args[args.length - 1] === 'HEAD',
@@ -196,8 +212,17 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'merge' && args[1] === '--no-ff',
     (args) => {
       leaderHistory.add(args[args.length - 1]);
-      leaderTip = `merged-${leaderHistory.size}-sha`;
-      leaderHistory.add(leaderTip);
+      mergerHead = `merged-${leaderHistory.size}-sha`;
+      leaderHistory.add(mergerHead);
+      return '';
+    },
+  );
+  // advanceLeader moves the leader ref to the merge commit, compare-and-swap on the value it read.
+  on(
+    (args) => args[0] === 'update-ref' && args[3] === leaderRef,
+    (args) => {
+      if (args[5] !== leaderTip) return { throwStatus: 1 };
+      leaderTip = args[4];
       return '';
     },
   );
@@ -258,7 +283,7 @@ describe('Git process construction', () => {
       }
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), cfg.leaderBranch],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), cfg.leaderBranch],
         cwd: repoRoot,
         options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
       }));
@@ -656,8 +681,6 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
 
-      await new Promise((r) => setTimeout(r, 200));
-
       const eventLog = omcPath(
         repoRoot,
         'state',
@@ -665,6 +688,15 @@ describe('commit watcher + auto-merge', () => {
         sanitizeName(cfg.teamName),
         'orchestrator-events.jsonl',
       );
+      // Wait for the event itself, not a fixed delay.
+      await vi.waitFor(() => {
+        expect(existsSync(eventLog)).toBe(true);
+        const types = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => (JSON.parse(l) as { type: string }).type);
+        expect(types).toContain('merge_conflict');
+      }, { timeout: 5000, interval: 20 });
       expect(existsSync(eventLog)).toBe(true);
       const lines = readFileSync(eventLog, 'utf-8')
         .trim()
@@ -858,9 +890,6 @@ describe('rebase conflict report', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
-      await handle.drainAndStop();
-
       const eventLog = omcPath(
         repoRoot,
         'state',
@@ -868,6 +897,16 @@ describe('rebase conflict report', () => {
         sanitizeName(cfg.teamName),
         'orchestrator-events.jsonl',
       );
+      // Wait for bob's rebase_conflict itself, not a fixed delay: the fan-out runs after alice's merge.
+      await vi.waitFor(() => {
+        const found = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { type: string; worker?: string });
+        expect(found.some((e) => e.type === 'rebase_conflict' && e.worker === 'bob')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+      await handle.drainAndStop();
+
       const conflict = readFileSync(eventLog, 'utf-8')
         .trim()
         .split('\n')
@@ -1233,6 +1272,147 @@ describe('worker registration', () => {
 // ---------------------------------------------------------------------------
 
 describe('drainAndStop suppresses fan-out rebase', () => {
+  it('removes harness merge attributes only after the last merge of the drain', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 500 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aliceCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aliceCount += 1;
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'merge-tree',
+        () => '',
+      );
+
+      // The driver is stored by `config --local`; `--get` exits 1 while the key is unset, as git does.
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+
+      const handle = await startMergeOrchestrator({
+        ...cfg,
+        pollIntervalMs: 10000,
+      });
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      mocks.calls.length = 0;
+
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+
+      const mergeIndexes = mocks.calls.flatMap((call, index) => (call.args[0] === 'merge' ? [index] : []));
+      const unsetIndex = mocks.calls.findIndex((call) =>
+        call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
+      );
+      expect(mergeIndexes.length).toBeGreaterThan(0);
+      expect(unsetIndex).toBeGreaterThan(Math.max(...mergeIndexes));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to start on an unreadable harness merge ledger instead of treating it as absent', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      writeFileSync(join(repoRoot, 'omc-harness-merge.json'), '{"leases": [');
+      expect(() => configureHarnessMergeAttributes(repoRoot)).toThrow(/is unreadable/);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a driver the user sets after OMC when the lease is released', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      const lease = configureHarnessMergeAttributes(repoRoot);
+      expect(oursDriver).toBe('true');
+      oursDriver = 'my-driver';
+      removeHarnessMergeAttributes(repoRoot, lease);
+      expect(oursDriver).toBe('my-driver');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a driver the user changes after OMC when the lease is released', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      let oursDriver: string | undefined = 'my-driver';
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      const lease = configureHarnessMergeAttributes(repoRoot);
+      expect(oursDriver).toBe('my-driver');
+      oursDriver = 'user-driver';
+      removeHarnessMergeAttributes(repoRoot, lease);
+      expect(oursDriver).toBe('user-driver');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it('emits no rebase_triggered events for merges that complete during drain', async () => {
     const repoRoot = makeRepoRoot();
     try {
@@ -1271,7 +1451,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
       expect(mocks.calls).toContainEqual(expect.objectContaining({
-        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1'],
+        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${leaderHeadSha}`, 'a-1'],
       }));
 
       // Read the orchestrator event log: there must be no rebase_triggered or
@@ -1317,14 +1497,14 @@ describe('leader ref prefix and merger reuse', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), 'feat/integration'],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), 'feat/integration'],
       }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
 
-  it('switches a reused merger that is on a detached HEAD back to the leader branch', async () => {
+  it('leaves a reused merger alone when it is already on a detached HEAD', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1343,9 +1523,7 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
+      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1428,7 +1606,7 @@ describe('leader ref prefix and merger reuse', () => {
     }
   });
 
-  it('switches a reused merger that is on another branch back to the leader branch', async () => {
+  it('detaches a reused merger that is on another branch, without checking out the leader branch', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1447,15 +1625,14 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
+      const detach = mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath);
+      expect(detach).toEqual([expect.objectContaining({ args: ['checkout', '--force', '--detach'] })]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
 
-  it('leaves a reused merger alone when it is already on the leader branch', async () => {
+  it('detaches a reused merger that is still on the leader branch so that no merge moves the leader ref', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1474,7 +1651,9 @@ describe('leader ref prefix and merger reuse', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.drainAndStop();
 
-      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
+      expect(mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toEqual([
+        expect.objectContaining({ args: ['checkout', '--force', '--detach'] }),
+      ]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1501,7 +1680,7 @@ describe('leader ref prefix and merger reuse', () => {
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       await expect(startMergeOrchestrator(cfg)).rejects.toThrow(
-        /merger worktree.*feat\/integration.*index\.lock/,
+        /Could not detach merger worktree.*index\.lock/,
       );
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });

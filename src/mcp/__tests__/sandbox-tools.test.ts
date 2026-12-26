@@ -2,11 +2,13 @@ import { execFileSync } from 'child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../../features/sandbox/local-worktree.js';
 import { buildAllTools } from '../tool-registry.js';
 
-// The sandbox group has the worktree tools; the sandbox-run group has the run tools and store_add.
-const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_snapshot'];
+// The sandbox group has the worktree tools that list and destroy; snapshot, fork and release are `omc sandbox` commands.
+// The sandbox-run group has the run tools and store_add.
+const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_list'];
 const SANDBOX_RUN_TOOL_NAMES = ['sandbox_batch', 'sandbox_run', 'store_add'];
 
 function groupToolNames(env: Record<string, string | undefined>, category: string): string[] {
@@ -57,7 +59,11 @@ describe('sandbox tool handlers', () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
-  it('snapshots, forks, lists, destroys and releases through the tools, and names the code of a failure', async () => {
+  it('lists a branch that the provider forked, destroys it through the tool, and keeps the snapshot its parent holds', async () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
     const call = (name: string, args: unknown = {}) => {
       const tool = tools.find((candidate) => candidate.name === name);
@@ -65,27 +71,19 @@ describe('sandbox tool handlers', () => {
       return tool.handler(args);
     };
 
-    const snapshot = await call('sandbox_snapshot');
-    const snapshotId = /Snapshot ([0-9a-f]{12}) created/.exec(snapshot.content[0].text)?.[1];
-    expect(snapshotId).toBeDefined();
-
-    const fork = await call('sandbox_fork', { snapshot_id: snapshotId });
-    const branchId = /Branch ([0-9a-f]{12}) at/.exec(fork.content[0].text)?.[1];
-    expect(branchId).toBeDefined();
-
     const listing = await call('sandbox_list');
-    expect(listing.content[0].text).toContain(branchId as string);
+    expect(listing.content[0].text).toContain(branch.branch_isolation_id);
 
-    const destroyed = await call('sandbox_destroy', { branch_id: branchId });
+    const destroyed = await call('sandbox_destroy', { branch_id: branch.branch_isolation_id });
     expect(destroyed.isError).toBeUndefined();
+    expect(destroyed.content[0].text).toBe(`Branch ${branch.branch_isolation_id} destroyed.`);
 
-    const released = await call('sandbox_release', { snapshot_id: snapshotId });
-    expect(released.isError).toBeUndefined();
+    const afterDestroy = await call('sandbox_list');
+    expect(afterDestroy.content[0].text).toContain(`snapshot ${snapshot.snapshot_id}`);
+    expect(afterDestroy.content[0].text).not.toContain(branch.branch_isolation_id);
+
+    provider.release(snapshot.snapshot_id);
     expect((await call('sandbox_list')).content[0].text).toBe('No sandbox snapshots or branches.');
-
-    const failure = await call('sandbox_fork', { snapshot_id: 'ffffffffffff' });
-    expect(failure.isError).toBe(true);
-    expect(failure.content[0].text).toContain('snapshot_not_found');
   });
 
   it('rejects malformed arguments in the handler, so the standalone server cannot pass them through', async () => {
@@ -102,29 +100,50 @@ describe('sandbox tool handlers', () => {
 
     const prototypeBranch = await call('sandbox_destroy', { branch_id: '__proto__' });
     expect(prototypeBranch.isError).toBe(true);
-
-    const missingSnapshot = await call('sandbox_release');
-    expect(missingSnapshot.isError).toBe(true);
-    expect(missingSnapshot.content[0].text).toContain('snapshot_id');
-
-    const malformedFork = await call('sandbox_fork', { snapshot_id: 'zz' });
-    expect(malformedFork.isError).toBe(true);
   });
 
-  it('says when a destroy or release removed nothing, and does not claim it did', async () => {
+  it('says when a destroy removed nothing, and does not claim it did', async () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'sandbox' });
-    const call = (name: string, args: unknown) => {
-      const tool = tools.find((candidate) => candidate.name === name);
-      if (!tool) throw new Error(`missing tool ${name}`);
-      return tool.handler(args);
-    };
+    const tool = tools.find((candidate) => candidate.name === 'sandbox_destroy');
+    if (!tool) throw new Error('missing tool sandbox_destroy');
 
-    const destroyed = await call('sandbox_destroy', { branch_id: '000000000000' });
+    const destroyed = await tool.handler({ branch_id: '000000000000' });
     expect(destroyed.isError).toBeUndefined();
     expect(destroyed.content[0].text).toBe('Branch 000000000000 not found: nothing destroyed.');
+  });
+});
 
-    const released = await call('sandbox_release', { snapshot_id: 'ffffffffffff' });
-    expect(released.isError).toBeUndefined();
-    expect(released.content[0].text).toBe('Snapshot ffffffffffff not found or not held by the parent: nothing released.');
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type RegisteredTool = { handler: (args: unknown) => Promise<Reply> };
+
+describe('sandbox tools of a session', () => {
+  it('run and store in the session directory when it is not the process directory', async () => {
+    const session = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-session-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: session });
+      writeFileSync(join(session, 'note.txt'), 'a note of the session\n');
+      vi.stubEnv('OMC_ENABLE_TOOLS', 'sandbox-run');
+      vi.resetModules();
+      const { createOmcToolsServer } = await import('../omc-tools-server.js');
+      const registered = (createOmcToolsServer({ workingDirectory: session }).instance as unknown as {
+        _registeredTools: Record<string, RegisteredTool | undefined>;
+      })._registeredTools;
+      const tool = (name: string): RegisteredTool => {
+        const found = registered[name];
+        if (!found) throw new Error(`${name} is not registered`);
+        return found;
+      };
+
+      const run = await tool('sandbox_run').handler({ language: 'bash', code: 'pwd' });
+      expect(run.content[0].text).toContain(session);
+
+      const stored = await tool('store_add').handler({ path: 'note.txt', label: 'session' });
+      expect(stored.isError).toBeUndefined();
+      expect(stored.content[0].text).toContain('1 document(s) under doc:session');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      rmSync(session, { recursive: true, force: true });
+    }
   });
 });

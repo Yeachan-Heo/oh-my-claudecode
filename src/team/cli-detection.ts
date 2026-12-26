@@ -146,7 +146,7 @@ function directVersionOptions(): SpawnSyncOptionsWithStringEncoding {
   };
 }
 
-function isLiteralSafeBatchPath(resolvedPath: string): boolean {
+export function isLiteralSafeBatchPath(resolvedPath: string): boolean {
   return SAFE_BATCH_PATH.test(resolvedPath);
 }
 
@@ -337,5 +337,8 @@ export function detectAllClis(): Record<string, CliInfo> {
     cursor: detectCli('cursor-agent'),
     grok: detectCli('grok'),
     antigravity: detectCli('agy'),
+    opencode: detectCli('opencode'),
+    blackbox: detectCli('blackbox'),
+    openhands: detectCli('openhands'),
   };
 }

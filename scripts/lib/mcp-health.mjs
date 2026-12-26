@@ -16,7 +16,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
-import { findOnPath } from './browser-detect.mjs';
+import { findOnPath } from './find-on-path.mjs';
 import { childEnv } from './windows-search.mjs';
 
 // claude's own MCP startup limit is 30 s by default (MCP_TIMEOUT), so claude gives up on a slow server first and reports

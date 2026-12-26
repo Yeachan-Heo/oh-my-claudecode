@@ -550,7 +550,7 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
   });
 
   afterEach(() => {
-    // The refresh runs in a detached child that may still be finishing its write: retry while it is busy.
+    // Retries only cover a slow filesystem; the detached children that session start leaves are switched off or have finished.
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
@@ -604,6 +604,10 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
         XDG_STATE_HOME: join(root, 'state'),
         CLAUDE_CONFIG_DIR: claudeDir,
         OMC_NOTIFY: '0',
+        // Without a test window, session start leaves a detached tool-failure stabilizer that takes a lock in
+        // <project>/.omc/state and holds it for 30 seconds, racing afterEach. This is the switch that
+        // session-start-script-context.test.ts uses to keep that child from starting.
+        OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         PATH: [binDir, process.env.PATH ?? ''].join(delimiter),
         ...env,
       },
@@ -760,6 +764,14 @@ describe('omc doctor mcp', () => {
     });
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
+
+  it('names the removal command for an orphaned omc-browser entry, and keeps exit 0 for it', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({}));
+    const bin = fakeClaude(root, 'bin-doctor-orphan', "printf '%s\\n' 'Checking MCP server health...' 'omc-browser: node /old/browser-mcp.mjs run - ✘ Failed to connect'\nexit 0");
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(0);
+    expect(stdout).toContain('claude mcp remove --scope user omc-browser');
+  }, 180_000);
 
   it('exits 1 and prints the table when a required server failed', () => {
     writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({ mcp: { required: ['gh'] } }));

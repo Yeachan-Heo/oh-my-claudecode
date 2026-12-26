@@ -1,8 +1,7 @@
 /**
- * Writes one accepted switch into the user's settings.json `env`. Claude Code passes that env to
- * the hook processes too, so the switch reaches them. The settings from before the first switch
- * was written are kept as settings.json.bak; the merge runs in scripts/settings-merge.mjs, which
- * writes the result atomically and reads its input before it replaces it.
+ * Reads and writes one `env` value of the user's settings.json. Claude Code passes that env to the hook processes
+ * too, so a switch reaches them. The settings from before the first write are kept as settings.json.bak; the merge
+ * runs in scripts/settings-merge.mjs, which writes the result atomically and reads its input before it replaces it.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -34,32 +33,25 @@ function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown): boolean
   return current === entry.value;
 }
 
-export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
+/** The value of `env[name]` in the user's settings.json; undefined when the file or the name is missing. */
+export function readUserSettingsEnv(name: string): unknown {
+  const targetPath = userFileWriteTarget(join(getClaudeConfigDir(), 'settings.json'));
+  return existsSync(targetPath) ? currentEnvValue(targetPath, name) : undefined;
+}
+
+/** Sets `env[name] = value` in the user's settings.json. Throws, and leaves the file as it was, when the merge fails. */
+export function writeUserSettingsEnv(name: string, value: string): void {
   const settingsPath = join(getClaudeConfigDir(), 'settings.json');
   const backupPath = `${settingsPath}.bak`;
   const targetPath = userFileWriteTarget(settingsPath);
-  const current = existsSync(targetPath) ? currentEnvValue(targetPath, entry.env) : undefined;
-  if (switchAlreadySatisfied(entry, current)) return;
-  if (current !== undefined && options.force !== true) {
-    // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
-    const listNote =
-      typeof current === 'string' && current.includes(',')
-        ? ` It lists other points; to keep them, edit ${entry.env} in settings.json to add ${entry.value} instead of using --force.`
-        : '';
-    throw new SwitchConflictError(
-      `${entry.env} is already ${JSON.stringify(current)} in settings.json; it was not changed. ` +
-        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force.${listNote}`,
-    );
-  }
-
   if (!existsSync(targetPath)) atomicWriteFileSync(targetPath, '{}\n');
   // The first copy is kept, so a later switch does not replace the user's own settings in the backup.
   if (!existsSync(backupPath)) copyFileSync(targetPath, backupPath);
 
-  const dir = mkdtempSync(join(tmpdir(), 'omc-whats-new-'));
+  const dir = mkdtempSync(join(tmpdir(), 'omc-settings-env-'));
   try {
     const patchPath = join(dir, 'patch.json');
-    writeFileSync(patchPath, JSON.stringify({ env: { [entry.env]: entry.value } }), { mode: 0o600 });
+    writeFileSync(patchPath, JSON.stringify({ env: { [name]: value } }), { mode: 0o600 });
     execFileSync(
       process.execPath,
       [
@@ -77,4 +69,21 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
+  const current = readUserSettingsEnv(entry.env);
+  if (switchAlreadySatisfied(entry, current)) return;
+  if (current !== undefined && options.force !== true) {
+    // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
+    const listNote =
+      typeof current === 'string' && current.includes(',')
+        ? ` It lists other points; to keep them, edit ${entry.env} in settings.json to add ${entry.value} instead of using --force.`
+        : '';
+    throw new SwitchConflictError(
+      `${entry.env} is already ${JSON.stringify(current)} in settings.json; it was not changed. ` +
+        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force.${listNote}`,
+    );
+  }
+  writeUserSettingsEnv(entry.env, entry.value);
 }

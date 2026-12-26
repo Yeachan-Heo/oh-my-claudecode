@@ -60,14 +60,13 @@ const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown)
   'keyword-detector: cancel keyword': quietOutput,
   'keyword-detector: team worker env': quietOutput,
   'keyword-detector: OMC_JEV=off': quietOutput,
-  'keyword-detector: OMC_JEV=task-size:active': quietOutput,
-  'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
   // Since #5506 both paths gate an unscoped ralph prompt; they still word the ralplan activation differently.
   'keyword-detector: ralph keyword': bothGated('ralph'),
   // The script routes an unscoped autopilot prompt directly; the dispatcher requires scoping.
   'keyword-detector: autopilot keyword': directVsGated('autopilot'),
   // Since #5430 neither path injects text for ultrathink (Claude Code handles it natively).
   'keyword-detector: ultrathink keyword': quietOutput,
+  'keyword-detector: ask opencode delegated review': quietOutput,
 };
 
 function makeDirs() {
@@ -161,10 +160,9 @@ const UPS_CASES: ParityCase[] = [
   { name: 'autopilot keyword', hook: 'keyword-detector', payload: { prompt: 'autopilot build the report generator' } },
   { name: 'ultrathink keyword', hook: 'keyword-detector', payload: { prompt: 'ultrathink about the migration plan' } },
   { name: 'cancel keyword', hook: 'keyword-detector', payload: { prompt: 'cancel the current run' } },
+  { name: 'ask opencode delegated review', hook: 'keyword-detector', payload: { prompt: '/ask opencode do a code review of src' } },
   { name: 'team worker env', hook: 'keyword-detector', payload: { prompt: 'ralph: fix the typo in README' }, env: { OMC_TEAM_WORKER: '1' } },
   { name: 'OMC_JEV=off', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'off' } },
-  { name: 'OMC_JEV=task-size:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'task-size:active' } },
-  { name: 'OMC_JEV=skill-trigger:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'skill-trigger:active' } },
 ];
 
 function setupCodeSimplifierConfig(enabled: boolean) {

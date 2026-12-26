@@ -1,0 +1,43 @@
+{
+  "id": "uv-sync",
+  "source": "rtk/src/filters/uv-sync.toml",
+  "match_command": "^uv\\s+(sync|pip\\s+install)\\b",
+  "chain": [
+    "ansi",
+    {
+      "match_output": [
+        {
+          "pattern": "Audited \\d+ package",
+          "message": "ok (up to date)"
+        }
+      ]
+    },
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^\\s+Downloading ",
+        "^\\s+Using cached ",
+        "^\\s+Preparing "
+      ]
+    },
+    {
+      "max_lines": 20
+    }
+  ],
+  "tests": [
+    {
+      "name": "audited packages short-circuits to ok",
+      "input": "Resolved 42 packages in 123ms\nAudited 42 packages in 0.05ms\n",
+      "expected": "ok (up to date)"
+    },
+    {
+      "name": "install strips download and cached lines",
+      "input": "  Downloading requests-2.31.0-py3-none-any.whl (62.6 kB)\n  Using cached certifi-2023.11.17-py3-none-any.whl (162 kB)\n  Preparing packages...\nInstalled 5 packages in 23ms\n + certifi==2023.11.17\n + charset-normalizer==3.3.2\n + idna==3.6\n + requests==2.31.0\n + urllib3==2.1.0\n",
+      "expected": "Installed 5 packages in 23ms\n + certifi==2023.11.17\n + charset-normalizer==3.3.2\n + idna==3.6\n + requests==2.31.0\n + urllib3==2.1.0"
+    }
+  ],
+  "savings": {
+    "command": "uv sync",
+    "file": "rtk-uv-sync.txt"
+  }
+}

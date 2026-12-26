@@ -7,6 +7,7 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
+import { mergeIntoMainTree } from '../features/sandbox/merge.js';
 import { SandboxError } from '../features/sandbox/spi.js';
 import { terminalText } from '../lib/terminal-text.js';
 
@@ -15,8 +16,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Prints a failure: the first line after `Error:`, each further line as it is, so undo commands can be copied as they are. */
 function fail(message: string): void {
-  console.error(chalk.red(`Error: ${terminalText(message)}`));
+  const [first, ...rest] = message.split('\n').map((line) => terminalText(line));
+  console.error(chalk.red(`Error: ${first}`));
+  for (const line of rest) console.error(line);
   process.exitCode = 1;
 }
 
@@ -40,6 +44,7 @@ function run(action: () => void): void {
  *   omc sandbox fork <snapshot-id>
  *   omc sandbox destroy <branch-id>
  *   omc sandbox release <snapshot-id>
+ *   omc sandbox merge <branch-id|worktree-path>
  *   omc sandbox list
  */
 export function sandboxCommand(): Command {
@@ -105,6 +110,36 @@ export function sandboxCommand(): Command {
         for (const branch of branches) {
           console.log(`branch ${terminalText(branch.branch_isolation_id)}  from ${terminalText(branch.snapshot_id)}  ${terminalText(branch.location)}`);
         }
+      });
+    });
+
+  command
+    .command('merge <source>')
+    .description(
+      'Merge a branch or worktree into the main working tree: its change from its base, applied with git apply --3way',
+    )
+    .action((source: string) => {
+      run(() => {
+        const result = mergeIntoMainTree(process.cwd(), source, (plan) => {
+          console.log(`Merging ${plan.files.length} path(s) from ${terminalText(plan.source)} into the main tree:`);
+          for (const file of plan.files) console.log(`  ${terminalText(file)}`);
+          console.log(`Snapshot of the main tree before the merge: ${plan.snapshot_id}`);
+          console.log('To undo, run these commands:');
+          for (const command of plan.undo) console.log(`  ${terminalText(command)}`);
+        });
+        if (result.outcome === 'nothing') {
+          console.log(`Nothing to merge: ${terminalText(result.source)} has no change from its base.`);
+          return;
+        }
+        if (result.outcome === 'merged') {
+          console.log(`Merged ${result.files.length} path(s) into the main tree, unstaged.`);
+          return;
+        }
+        console.error(chalk.red(`Conflict in ${result.conflicts.length} path(s); the main tree keeps the conflict markers:`));
+        for (const file of result.conflicts) console.error(`  ${terminalText(file)}`);
+        console.error(`The source worktree ${terminalText(result.source)} is kept.`);
+        console.error('To return the main tree to its state before the merge, run the undo commands printed above.');
+        process.exitCode = 1;
       });
     });
 

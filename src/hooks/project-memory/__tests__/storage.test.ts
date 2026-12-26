@@ -185,6 +185,19 @@ describe('Project Memory Storage', () => {
     });
   });
 
+  describe('saveProjectMemory with publishing on', () => {
+    it('still writes the memory file when the memory has no customNotes array', async () => {
+      process.env.OMC_MEMORY_PUBLISH = '1';
+      try {
+        const memory = { ...createBaseMemory(projectRoot), customNotes: undefined } as unknown as ProjectMemory;
+        await saveProjectMemory(projectRoot, memory);
+        expect(await loadProjectMemory(projectRoot)).not.toBeNull();
+      } finally {
+        delete process.env.OMC_MEMORY_PUBLISH;
+      }
+    });
+  });
+
   describe('loadProjectMemory', () => {
     it('should return null if memory file does not exist', async () => {
       const memory = await loadProjectMemory(projectRoot);

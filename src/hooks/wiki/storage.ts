@@ -18,6 +18,7 @@ import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync 
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
@@ -197,6 +198,8 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
       ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -210,7 +213,7 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -341,6 +344,8 @@ export function serializePage(page: WikiPage): string {
     ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
     ...(fm.conflicted ? ['conflicted: true'] : []),
     ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
+    ...(fm.recall ? ['recall: true'] : []),
+    ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
@@ -406,6 +411,14 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export function pageFileExists(root: string, filename: string): boolean {
+  const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
+  const filePath = safeWikiPath(wikiDir, filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
@@ -414,6 +427,18 @@ export function listPages(root: string): string[] {
   return readdirSync(wikiDir)
     .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
     .sort();
+}
+
+/** Read a page from its file, for a page outside the project wiki (the global library). Null when it cannot be read. */
+export function readPageFile(filePath: string, filename: string): WikiPage | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = parseFrontmatter(readFileSync(filePath, 'utf-8'));
+    if (!parsed) return null;
+    return { filename, frontmatter: parsed.frontmatter, content: parsed.content };
+  } catch {
+    return null;
+  }
 }
 
 /** Read all wiki pages. */
@@ -461,6 +486,16 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
+  enqueuePublish(root, [{
+    project: root,
+    key: page.filename,
+    kind: 'wiki',
+    title: page.frontmatter.title,
+    body: page.content,
+    tags: page.frontmatter.tags,
+    sources: page.frontmatter.sources,
+    created: page.frontmatter.created,
+  }]);
 }
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */
@@ -521,7 +556,11 @@ export function updateIndexUnsafe(root: string): void {
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
   // Without the history switch a page is always served; lifecycle values only count with it on.
-  if (!historyEnabled()) return true;
+  return !historyEnabled() || hasActiveLifecycle(page);
+}
+
+/** False for a superseded or withdrawn page, whatever the history switch says. */
+export function hasActiveLifecycle(page: WikiPage): boolean {
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 

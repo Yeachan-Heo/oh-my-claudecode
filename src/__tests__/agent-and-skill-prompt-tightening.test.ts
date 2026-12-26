@@ -351,7 +351,8 @@ describe('omc-doctor skill', () => {
     // The skill holds no code of the cache commands; they are the cacheRepair function of scripts/omc-doctor.mjs.
     expect(text + guide).not.toMatch(/rmSync\(|renameSync\(/);
     const lines = script.split('\n');
-    expect(lines.filter((l) => l.includes('rmSync('))).toEqual([]);
+    // The one rmSync left removes the temp home that the same function created with mkdtemp.
+    expect(lines.filter((l) => l.includes('rmSync('))).toEqual(['    fs.rmSync(home, { recursive: true, force: true });']);
     const moves = lines.flatMap((l, i) => (l.includes('renameSync(') ? [i] : []));
     // The move out of the cache and the put-back of a version that showed use right after it was moved.
     expect(moves).toHaveLength(2);

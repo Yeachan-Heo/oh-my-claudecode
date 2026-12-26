@@ -19,6 +19,7 @@ export interface CommandInfo {
   filePath: string;
 }
 
+/** @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export interface ExpandedCommand {
   name: string;
   prompt: string;
@@ -27,6 +28,7 @@ export interface ExpandedCommand {
 
 /**
  * Get the commands directory path
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getCommandsDir(): string {
   return join(getClaudeConfigDir(), 'commands');
@@ -52,6 +54,7 @@ function getCommandFilePath(name: string): string | null {
 
 /**
  * Get a specific command by name
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getCommand(name: string): CommandInfo | null {
   const filePath = getCommandFilePath(name);
@@ -78,6 +81,7 @@ export function getCommand(name: string): CommandInfo | null {
 
 /**
  * Get all available commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getAllCommands(): CommandInfo[] {
   const commandNames = new Set<string>();
@@ -103,6 +107,7 @@ export function getAllCommands(): CommandInfo[] {
 
 /**
  * List available command names
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function listCommands(): string[] {
   return getAllCommands().map(c => c.name);
@@ -122,6 +127,7 @@ export function listCommands(): string[] {
  * const prompt = expandCommand('ralph', 'Build a REST API');
  * // Returns the full ralph template with "Build a REST API" substituted
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommand(name: string, args: string = ''): ExpandedCommand | null {
   const command = getCommand(name);
@@ -157,6 +163,7 @@ export function expandCommand(name: string, args: string = ''): ExpandedCommand 
  *   console.log(msg);
  * }
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommandPrompt(name: string, args: string = ''): string | null {
   const expanded = expandCommand(name, args);
@@ -165,6 +172,7 @@ export function expandCommandPrompt(name: string, args: string = ''): string | n
 
 /**
  * Check if a command exists
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function commandExists(name: string): boolean {
   return getCommand(name) !== null;
@@ -172,6 +180,7 @@ export function commandExists(name: string): boolean {
 
 /**
  * Batch expand multiple commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommands(commands: Array<{ name: string; args?: string }>): ExpandedCommand[] {
   return commands

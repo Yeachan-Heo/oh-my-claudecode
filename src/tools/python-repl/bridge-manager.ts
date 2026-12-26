@@ -360,6 +360,25 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals): boolean {
 // =============================================================================
 
 /**
+ * Build platform-specific spawn options for the Python bridge process.
+ *
+ * On Windows, `detached: true` can show a console window when a launcher
+ * process (for example a venv `python.exe` or `cmd`) sits between Node and the
+ * real interpreter, even with `windowsHide: true`. A non-detached child with
+ * `windowsHide: true` stays hidden; the parent watchdog in the bridge shuts it
+ * down if this process exits.
+ */
+export function getBridgeSpawnOptions(platform: NodeJS.Platform = process.platform): {
+  detached: boolean;
+  windowsHide: boolean;
+} {
+  return {
+    detached: platform !== 'win32',
+    windowsHide: true,
+  };
+}
+
+/**
  * Spawn a new bridge server process for the given session.
  *
  * @param sessionId - Unique session identifier
@@ -402,7 +421,7 @@ export async function spawnBridgeServer(
       OMC_PARENT_PID: String(process.pid),
       ...(isPythonSandboxEnabled() ? { OMC_PYTHON_SANDBOX: '1' } : {}),
     },
-    detached: true,
+    ...getBridgeSpawnOptions(),
   });
 
   // A failed spawn (for example EACCES or ENOENT) is emitted as 'error'; without a listener it crashes Node

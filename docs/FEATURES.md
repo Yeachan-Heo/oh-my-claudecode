@@ -435,7 +435,7 @@ Durable, append-only record of verification verdicts at
 import { appendLedgerEntry, readLedger } from './features/verification-ledger/index.js';
 
 await appendLedgerEntry(path, {
-  ts: '2026-10-26T00:00:00Z', kind: 'babysit', verdict: 'unit-test-verified', evidence: 'npm test',
+  ts: '2026-10-26T00:00:00Z', kind: 'fix-ci', verdict: 'unit-test-verified', evidence: 'npm test',
 });
 const entries = await readLedger(path);
 ```
@@ -517,24 +517,6 @@ The Discord voice channel turns each utterance into text with a recognizer you c
 
 Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
-## Jev Task-Size Configuration
-
-Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_JEV_TASK_SIZE_NOTICE` | unset | Set to `1` or `true` to report suppressed modes and their reasons in `additionalContext`, matching the TypeScript bridge's output format. Also enables use of `taskSizeDetection` word limits from config (default 50/200). |
-| `OMC_JEV_TASK_SIZE_PREFIX_WINS` | unset | Set to `1` or `true` to let a classifier size prefix (`quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:`, `only:`) drop heavy modes regardless of Jev's confidence or answer. |
-| `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE` | unset | Set to `1` or `true` to keep heavy modes from slash commands anywhere in the prompt (`/ralph`, `/omc:ralph`), not just at the start. Filenames (`/ralph.md`) and paths (`a/ralph`) are excluded. |
-
-### Implementation
-
-- Script: `scripts/keyword-detector.mjs`
-- Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
-
 ## Jev Model Routing: Named Models
 
 Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:active`). By default Jev is asked only about Task/Agent calls whose model is `haiku`, `sonnet` or `opus`.
@@ -549,8 +531,6 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
 - See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
-
----
 
 ## Knowledge Work Context
 
@@ -579,6 +559,10 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 - `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
 - `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
 
+### Feature panel (`omc features`)
+
+`omc features list [--json]` shows the features of `src/features/feature-panel/registry.ts` with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). `omc features enable <id>` and `omc features disable <id>` write the feature's switch into the `env` block of the user's `settings.json` and keep the other keys. The file from before the first change is kept as `settings.json.bak`, the copy that `omc whats-new record` also uses. A value the registry does not know is kept unless `--force` is given. A `settings.json` that cannot be read is left as it was. A change applies to the next Claude Code session. Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
@@ -601,6 +585,25 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 - The list is what the agent itself sent to a list tool; nothing here judges the work.
 - The HUD reads the main thread's list (read only, `src/lib/task-list-read.ts`) when the transcript has no todos. It is off unless `OMC_TASK_LIST=1` is set in the process environment or the env block of `settings.json`.
 - Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
+
+---
+
+## Dreaming Lane
+
+Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
+
+- `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked`, `goal_user_blocked` or `goal_review_blocked` rows, counted over `.omc/ultragoal/ledger.jsonl` and every `.omc/ultragoal/plans/<id>/ledger.jsonl`.
+- `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
+- `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
+
+The preview carries `advisory: true`, `execution_allowed: false` and `delivery_spend_allowed: false`. The dry run writes nothing.
+
+### Decisions
+
+- `omc dream submit <id>` keeps a proposal as an idea wish under `dream:<id>` (needs `OMC_WISHLIST=1`). `promote`, `reject` and `defer <id>` change only that wish. `promote` prints the text for you; nothing runs.
+- `omc dream loop-template` prints the body of `.claude/loop.md`: the dry run, run only when the task list is empty.
+- The `dream` skill (`skills/dream/SKILL.md`) is manual (`disable-model-invocation: true`), so it adds no context until it is invoked.
 
 ---
 
@@ -701,13 +704,14 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 - A snapshot whose registry write fails removes the retention ref it just published, because no record holds it; a snapshot whose record already existed keeps the ref and its holders. A ref deletion that git refuses (a stale `<ref>.lock`, say) is queued in the registry (`pending_ref_removals`, native commit ids only, so an edited file cannot name another ref) and retried by the next `release` or `destroy`, so a snapshot's record and its ref never diverge permanently. Module-pin deletions that git refuses are queued the same way (`pending_module_pin_removals`) and retried; each module store is resolved and canonicalized against this repository's own `modules/` directory before any ref is written or deleted, so an edited registry cannot point a release at another repository's store. A snapshot taken again with the same tree cancels a queued deletion of its ref, and a queued entry whose commit a live record holds again is never deleted.
 - A fork materializes initialized submodules (`git submodule update --init --checkout --reference <parent module> -- <path>`, so a `submodule.<name>.update` strategy such as `none` cannot leave one empty and a module at a locally committed, unpushed revision comes from the parent's object store; the borrowed objects are then repacked into the module's own store and the alternates file is dropped, so a parent reset or prune cannot break the branch; the loop follows the captured gitlinks, so a module deleted from the checkout is not materialized, and it recurses into nested modules with their own parent store, which may be the store `git submodule deinit` leaves behind, even when the outer module had no parent copy to borrow from) before it reports success, so the branch holds the whole filesystem it claims; a submodule that cannot be fetched fails the fork and removes the checkout. A snapshot pins every captured module commit in that module's own object store (`refs/omc/sandbox/<registry key>/<commit>`, namespaced so providers of a superproject and a submodule sharing a module store never delete each other's pin) before it registers, because the superproject's shadow commit keeps only the gitlink and a parent reset or prune must not drop a module commit the snapshot still holds; the pins are kept in the snapshot record (module store relative to the repository's git directory, and commit), so the last holder drops them even for a module deinitialized meanwhile; a snapshot whose registration fails drops the pins it took. A snapshot refuses (`submodule_dirty`) while a gitlink in the captured tree has uncommitted changes, checked in every captured module recursively against a temporary index seeded from the captured tree (no assume-unchanged flags, so an edited file marked `--assume-unchanged` cannot pass as clean; skip-worktree flags are preserved for sparse checkouts) and with `--ignore-submodules=none` so a module's own `submodule.<name>.ignore` policy cannot hide a change in a nested module that the snapshot would miss, because it captures only the committed gitlink and a fork would restore content the snapshot never held — the tree is what decides, so a module added but not staged is checked too; nested declarations and gitlinks are read through each module's git directory, so a deinitialized module's retained store still snapshots; a submodule that is not initialized has no working tree to capture and is skipped. A checkpoint stages with `--sparse` in a sparse checkout, applies its exclusions while staging (so an excluded path is never visited; a symlinked state directory is excluded at the symlink, because git refuses a pathspec below one), keeps the entries the checkout leaves out of the working tree by restoring them from the real index (a materialized file, or a directory replaced by a file, is left as the worktree has it), and drops any remaining excluded entry from its temporary index by name, so a snapshot holds every tracked file with `.omc/` outside the sparse cone. A fork checks that tree out without the parent's sparse patterns (`-c core.sparseCheckout=false`), so a file the parent had materialized outside its cone is in the branch as well.
 - A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
+- Every git command runs with a 60-second timeout (`OMC_SANDBOX_GIT_TIMEOUT_MS` overrides it) and is killed on expiry, so a checkout hook or filter that never returns cannot block the MCP process or the registry lock; a timed-out fork fails as `git_failed` and its checkout is removed.
 - The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
 ---
 ---
 
 ## PR Fleet
 
-Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+Registry of the PRs that the PR fix loop keeps moving, and escalation to a human when the fix loop stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
 
 ### Configuration
 
@@ -821,3 +825,4 @@ if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown')
 }
 // accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
+

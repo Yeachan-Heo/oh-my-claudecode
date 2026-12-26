@@ -20,6 +20,15 @@ vi.mock("module", async (importOriginal) => {
 
 vi.mock("@ast-grep/napi", () => runtimeLoadMock());
 
+function fakeNode(kind: string, text: string, children: unknown[] = []) {
+  return {
+    kind: () => kind,
+    text: () => text,
+    children: () => children,
+    findAll: () => [],
+  };
+}
+
 function createRuntime(languages: Record<string, string>) {
   return {
     Lang: languages,
@@ -43,9 +52,10 @@ describe("ast tool runtime language validation", () => {
     vi.resetModules();
     parseMock.mockReset();
     parseMock.mockImplementation(() => ({
-      root: () => ({
-        findAll: () => [],
-      }),
+      root: () =>
+        fakeNode("program", "node", [
+          fakeNode("expression_statement", "node"),
+        ]),
     }));
     runtimeLoadMock.mockReset();
     runtimeLoadMock.mockReturnValue(
@@ -190,7 +200,8 @@ describe("ast tool runtime language validation", () => {
 
     expect(result.content[0]?.text).toContain("No matches found");
     expect(result.content[0]?.text).not.toContain("Unsupported language");
-    expect(parseMock).toHaveBeenCalledOnce();
+    // One parse validates the pattern and one parses the searched file.
+    expect(parseMock).toHaveBeenCalledTimes(2);
   });
 
   it("preserves genuine replace no-match behavior for a supported language", async () => {
@@ -206,6 +217,7 @@ describe("ast tool runtime language validation", () => {
 
     expect(result.content[0]?.text).toContain("No matches found");
     expect(result.content[0]?.text).not.toContain("Unsupported language");
-    expect(parseMock).toHaveBeenCalledOnce();
+    // One parse validates the pattern and one parses the searched file.
+    expect(parseMock).toHaveBeenCalledTimes(2);
   });
 });

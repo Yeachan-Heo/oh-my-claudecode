@@ -3,6 +3,7 @@ import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
 import { homedir } from 'os';
 import { join, sep } from 'path';
+import { teamStateRoot } from '../state-paths.js';
 import {
   getContract,
   buildLaunchArgs,
@@ -20,7 +21,6 @@ import {
   validateCliBinaryPath,
   resolveClaudeWorkerModel,
   resolveDefaultWorkerModel,
-  shouldUseClaudeBareMode,
   _testInternals,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
@@ -386,12 +386,6 @@ describe('model-contract', () => {
       const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).toContain('--dangerously-skip-permissions');
     });
-    it('detects Claude bare mode only for non-empty ANTHROPIC_API_KEY', () => {
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: 'sk-test' })).toBe(true);
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: '' })).toBe(false);
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: '   ' })).toBe(false);
-      expect(shouldUseClaudeBareMode({})).toBe(false);
-    });
     it('claude omits --bare when ANTHROPIC_API_KEY is absent, empty, or whitespace', () => {
       for (const value of [undefined, '', '   ']) {
         withAnthropicApiKey(value, () => {
@@ -401,20 +395,11 @@ describe('model-contract', () => {
         });
       }
     });
-    it('claude includes --bare with API-key auth and dedupes exact extra flag', () => {
+    it('claude never adds --bare, even with API-key auth, so worker hooks keep running', () => {
       withAnthropicApiKey('sk-test', () => {
         const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
         expect(args).toContain('--dangerously-skip-permissions');
-        expect(args).toContain('--bare');
-        expect(countArg(args, '--bare')).toBe(1);
-
-        const deduped = buildLaunchArgs('claude', {
-          teamName: 't',
-          workerName: 'w',
-          cwd: '/tmp',
-          extraFlags: ['--bare'],
-        });
-        expect(countArg(deduped, '--bare')).toBe(1);
+        expect(args).not.toContain('--bare');
       });
     });
     it('codex includes --dangerously-bypass-approvals-and-sandbox', () => {
@@ -530,8 +515,7 @@ describe('model-contract', () => {
     it('passes Bedrock model ID through without normalization for claude agent (issue #1695)', () => {
       withAnthropicApiKey('sk-test', () => {
         const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'us.anthropic.claude-opus-4-6-v1:0' });
-        expect(args).toContain('--bare');
-        expect(countArg(args, '--bare')).toBe(1);
+        expect(args).not.toContain('--bare');
         expect(args).toContain('--model');
         expect(args).toContain('us.anthropic.claude-opus-4-6-v1:0');
         expect(args).not.toContain('opus');
@@ -594,6 +578,58 @@ describe('model-contract', () => {
       const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).not.toContain('--effort');
       expect(args).not.toContain('model_reasoning_effort');
+    });
+  });
+
+  describe('worker sandbox restriction', () => {
+    const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
+
+    it('codex keeps the bypass when no restriction is requested', () => {
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+
+    it('codex runs under the sandbox OMC_SANDBOX_MODE names and grants the team state root outside the cwd', () => {
+      // The state root lies outside the workspace-write cwd (/tmp), so buildLaunchArgs appends --add-dir after the sandbox flags.
+      const stateRoot = teamStateRoot('/tmp', 't');
+      expect(stateRoot.startsWith('/tmp/')).toBe(false);
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--add-dir', stateRoot]);
+    });
+
+    it('a read-only role leaves the codex launch arguments unchanged', () => {
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+
+    it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'read-only' }))
+        .toThrow('would stop this worker writing its verdict');
+    });
+
+    it('a read-only role leaves the gemini launch arguments unchanged', () => {
+      expect(buildLaunchArgs('gemini', { ...base, role: 'critic' })).toEqual(['--approval-mode', 'yolo']);
+    });
+
+    it('gemini keeps yolo when no restriction is requested', () => {
+      expect(buildLaunchArgs('gemini', base)).toEqual(['--approval-mode', 'yolo']);
+    });
+
+    it('gemini refuses to start under workspace-write', () => {
+      expect(() => buildLaunchArgs('gemini', { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow('gemini cannot enforce OMC_SANDBOX_MODE=workspace-write');
+    });
+
+    it.each(['grok', 'antigravity', 'claude'])('refuses to start %s under a requested sandbox', (agent) => {
+      expect(() => buildLaunchArgs(agent as Parameters<typeof buildLaunchArgs>[0], { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow(`${agent} cannot enforce OMC_SANDBOX_MODE=workspace-write`);
+    });
+
+    it('rejects an unknown OMC_SANDBOX_MODE value', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'danger-full-access' }))
+        .toThrow("OMC_SANDBOX_MODE 'danger-full-access' is not supported");
+    });
+
+    it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
     });
   });
 
@@ -676,6 +712,16 @@ describe('model-contract', () => {
       const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
       expect(codex.OMC_ACCOUNT_POOL).toBeUndefined();
       expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    });
+
+    it('passes the transparent proxy marker to a Claude worker only', () => {
+      const session = {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:18787',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787',
+        OMC_PROXY_TRANSPARENT: '1',
+      };
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', session).OMC_PROXY_TRANSPARENT).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'codex', session).OMC_PROXY_TRANSPARENT).toBeUndefined();
     });
 
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
@@ -765,6 +811,22 @@ describe('model-contract', () => {
         expect(env.OMC_TEAM_ROLE).toBe(role);
       }
     });
+
+    it('takes the read guard from the stored decision, not from the environment of a resume', () => {
+      // Started guarded, resumed without the switch: the record says guarded, so the worker is guarded.
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {}, 'critic', true).OMC_TEAM_READ_GUARD).toBe('1');
+      // Started with bypass, resumed with the switch guarded: the record says bypass, so the worker is not guarded.
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }, 'critic', false).OMC_TEAM_READ_GUARD).toBeUndefined();
+    });
+
+    it('sets OMC_TEAM_READ_GUARD for a read role only when the switch is guarded or probe', () => {
+      const guarded = { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' };
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_PERMISSIONS: 'probe' }, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {}, 'critic').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'executor').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded).OMC_TEAM_READ_GUARD).toBeUndefined();
+    });
   });
 
   describe('buildWorkerArgv', () => {
@@ -782,7 +844,7 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
-    it('builds claude interactive worker argv without the exec subcommand', () => {
+    it('builds claude interactive worker argv without the exec subcommand or --bare', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       mockSpawnSync.mockReturnValueOnce({ status: 1, stdout: '', stderr: '', pid: 0, output: [], signal: null } as any);
 
@@ -793,8 +855,8 @@ describe('model-contract', () => {
 
       expect(argv[0]).toBe('claude');
       expect(argv).toContain('--dangerously-skip-permissions');
-      expect(argv).toContain('--bare');
-      expect(countArg(argv, '--bare')).toBe(1);
+      expect(argv).not.toContain('--bare');
+      expect(countArg(argv, '--bare')).toBe(0);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['claude'], { timeout: 5000, encoding: 'utf8' });
       mockSpawnSync.mockRestore();

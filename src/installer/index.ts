@@ -37,6 +37,7 @@ import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
+import { isHistoricalSkillSha256, normalizedSkillSha256, skillFileSha256 } from './skill-file-sha256.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
 import { hookIntegrityMode, integrityStateDir, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
@@ -52,6 +53,7 @@ export const HUD_DIR = join(CLAUDE_CONFIG_DIR, 'hud');
 export const SETTINGS_FILE = join(CLAUDE_CONFIG_DIR, 'settings.json');
 export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
 const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
+const SKILL_MARKER_HEADER = 'omc-managed';
 const PLUGIN_FULL_SKILL_BODIES_DIR = 'skill-bodies';
 const PLUGIN_COMPACT_SKILL_SHIM_MARKER = '<!-- OMC:COMPACT-PLUGIN-SKILL -->';
 
@@ -324,18 +326,29 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'jev-mask.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
   'edit-apply.mjs',
   'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'off-record-gate.mjs',
+  'onepassword.mjs',
   'patch-targets.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'private-tags.mjs',
   'regular-file.mjs',
   'research-gate.mjs',
+  'sandbox-guard.mjs',
+  'secret-audit.mjs',
+  'secret-command.cjs',
+  'secret-hook.mjs',
+  'secret-literals.mjs',
+  'secret-mask.mjs',
+  'secret-store.mjs',
+  'secret-substitute.mjs',
   'session-guard.mjs',
   'skill-curator-lock.mjs',
   'shell-options.mjs',
@@ -347,6 +360,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'state-root.mjs',
   'stdin.mjs',
   'tool-groups.mjs',
+  'tool-output-redact.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
   'wishlist.mjs',
@@ -364,7 +378,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
 const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
 
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'openclaw-wake.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -409,29 +423,70 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
 }
 
 /**
+ * Basenames of OMC's CLI and hook scripts. Matched exactly: as the executable when it runs with no arguments, or as the
+ * script an interpreter runs from OMC's hooks directory. A fragment such as "omc" inside my-omc-guard.mjs does not
+ * match, and neither does a folder such as the "omc" in `git -C ~/dev/omc pull`.
+ */
+const OMC_LEGACY_COMMAND_NAMES = new Set([
+  'omc',
+  'omc-tool',
+  'omc-hook.mjs',
+  'omc-hook.sh',
+  'omc-detector.sh',
+  'omc-pre-tool-use.mjs',
+]);
+
+/** Interpreters whose first argument is the script that runs, e.g. `node <script>`. */
+const COMMAND_INTERPRETERS = new Set(['node', 'node.exe', 'bun', 'deno', 'bash', 'sh', 'zsh']);
+
+function lastPathSegment(path: string): string {
+  return path.split(/[\\/]/).pop() ?? '';
+}
+
+/**
+ * Basenames that name a lowercase command: a bare executable (`/usr/local/bin/omc`), and the script an interpreter runs
+ * when that script sits in a Claude config hooks directory. An executable with arguments (`omc hud`) is a user's own CLI
+ * call and names nothing.
+ */
+function commandNameSegments(lowerCommand: string, inHooksDir: boolean): string[] {
+  const [executable, ...args] = lowerCommand
+    .split(/\s+/)
+    .map(token => token.replace(/["']/g, ''))
+    .filter(token => token.length > 0);
+  if (!executable) return [];
+  const executableName = lastPathSegment(executable);
+  const names = args.length === 0 ? [executableName] : [];
+  const script = args.find(arg => !arg.startsWith('-'));
+  if (inHooksDir && COMMAND_INTERPRETERS.has(executableName) && script) {
+    names.push(lastPathSegment(script));
+  }
+  return names;
+}
+
+/**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
  * Recognition strategy (any match is sufficient):
- * 1. Command path contains "omc" as a path/word segment (e.g. `omc-hook.mjs`, `/omc/`)
- * 2. Command path contains "oh-my-claudecode"
- * 3. Command references a known OMC hook filename inside .claude/hooks/
+ * 1. Command path contains "oh-my-claudecode"
+ * 2. Command references a known OMC hook filename inside .claude/hooks/
  *
  * @param command - The hook command string
  * @returns true if the command belongs to OMC
  */
 export function isOmcHook(command: string): boolean {
   const lowerCommand = command.toLowerCase();
-  // Match "omc" as a path segment or word boundary
-  // Matches: /omc/, /omc-, omc/, -omc, _omc, omc_
-  const omcPattern = /(?:^|[\/\\_-])omc(?:$|[\/\\_-])/;
+  // A bare "omc" fragment (a folder or a file name such as my-omc-guard.mjs) proves nothing, so it is not matched.
   const fullNamePattern = /oh-my-claudecode/;
-  if (omcPattern.test(lowerCommand) || fullNamePattern.test(lowerCommand)) {
+  if (fullNamePattern.test(lowerCommand)) {
     return true;
   }
   // Check for known OMC hook filenames in a Claude config hooks directory.
   const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
+    return true;
+  }
+  if (commandNameSegments(lowerCommand, containsHooksDir).some(name => OMC_LEGACY_COMMAND_NAMES.has(name))) {
     return true;
   }
   return isShippedOmcHookPayloadCommand(command);
@@ -452,16 +507,15 @@ function isShippedOmcHookPayloadCommand(command: string): boolean {
 }
 
 /**
- * True when a hook command points into a Claude config hooks directory: the
- * resolved HOOKS_DIR, or a `claude*` config directory such as `.claude` or
- * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. A bare `hooks/` segment is not enough,
- * so a project's own hooks/ directory is not taken for OMC's.
- * Handles both Unix and Windows separators.
+ * True when a hook command points into the Claude config hooks directory: the resolved HOOKS_DIR, or one of the literal
+ * forms the installer writes for the default directory (`~/.claude`, `$HOME/.claude`, `%USERPROFILE%\\.claude`,
+ * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Another directory, such as a foreign `hooks/` or a `claude*` profile, is not
+ * taken for OMC's even when the filename matches. Handles both Unix and Windows separators.
  */
 function isClaudeHooksDirCommand(lowerCommand: string): boolean {
   const forwardCommand = lowerCommand.replace(/\\/g, '/');
   return forwardCommand.includes(normalizePath(HOOKS_DIR).toLowerCase())
-    || /claude[^/]*\/hooks\//.test(forwardCommand);
+    || /(?:~|\$home|%userprofile%)\/\.claude\/hooks\/|\$\{claude_config_dir:-(?:~|\$home)\/\.claude\}\/hooks\//.test(forwardCommand);
 }
 
 function isStandaloneOmcHookCommand(command: string): boolean {
@@ -590,7 +644,7 @@ export function isProjectScopedPlugin(): boolean {
 }
 
 export type HookEntry = { type: string; command: string };
-export type HookGroup = { hooks: HookEntry[] };
+export type HookGroup = { matcher?: string; hooks: HookEntry[] };
 
 type SettingsHookEntry = { type?: unknown; command?: unknown; [key: string]: unknown };
 type SettingsHookGroup = { hooks?: unknown; [key: string]: unknown };
@@ -901,6 +955,9 @@ function configureInstallerSettings(
   for (const unreadablePath of mcpSync.result.unreadablePaths) {
     context.log(`  Skipped MCP sync, unreadable JSON (left untouched): ${unreadablePath}`);
   }
+  if (mcpSync.result.claudeConflictNotice) {
+    context.log(`  ${mcpSync.result.claudeConflictNotice}`);
+  }
   if (mcpSync.result.claudeChanged) {
     context.log(`  Synced ${mcpSync.result.serverNames.length} MCP server(s) into Claude MCP config: ${mcpSync.result.claudeConfigPath}`);
   }
@@ -952,7 +1009,6 @@ import { join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const PACKAGE_ROOT = ${JSON.stringify(identity.root)};
 const EXPECTED_PACKAGE_NAME = ${JSON.stringify(identity.name)};
-const EXPECTED_PACKAGE_VERSION = ${JSON.stringify(identity.version)};
 const PACKAGE_JSON = join(PACKAGE_ROOT, 'package.json');
 const HELPER_PATH = join(PACKAGE_ROOT, 'scripts', 'lib', 'state-lock.mjs');
 function samePath(left, right) {
@@ -966,7 +1022,7 @@ function validatePackageOwnedHelper() {
   if (isAbsolute(helperRelative) || helperRelative === '..' || helperRelative.startsWith('..' + sep)) throw new Error('OMC state-lock bridge helper escapes package root');
   let manifest;
   try { manifest = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')); } catch { throw new Error('OMC state-lock bridge package manifest is invalid'); }
-  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME || manifest.version !== EXPECTED_PACKAGE_VERSION) throw new Error('OMC state-lock bridge package identity mismatch');
+  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME) throw new Error('OMC state-lock bridge package identity mismatch');
 }
 validatePackageOwnedHelper();
 const canonical = await import(pathToFileURL(HELPER_PATH).href);
@@ -1028,6 +1084,25 @@ export function provisionStandaloneEscalationStartBridge(packageDir: string, tar
   writeStandaloneHookModule(targetPath, standaloneEscalationStartBridge(packageDir));
 }
 
+// The OpenClaw wake is pinned to the package root: its sender loads dist/ relative to the module, which a standalone
+// hooks/lib copy does not have.
+function standaloneOpenClawWakeBridge(packageDir: string): string {
+  const identity = readStandalonePackageIdentity(packageDir);
+  const helperPath = join(identity.root, 'scripts', 'lib', 'openclaw-wake.mjs');
+  if (!lstatSync(helperPath).isFile()) {
+    throw new Error('Standalone OpenClaw wake provisioning requires scripts/lib/openclaw-wake.mjs');
+  }
+  return `// OMC openclaw-wake bridge (generated by omc setup; points at the package copy of scripts/lib/openclaw-wake.mjs)
+import { pathToFileURL } from 'node:url';
+const canonical = await import(pathToFileURL(${JSON.stringify(helperPath)}).href);
+export const wakeOpenClawForHook = canonical.wakeOpenClawForHook;
+`;
+}
+
+export function provisionStandaloneOpenClawWakeBridge(packageDir: string, targetPath: string): void {
+  writeStandaloneHookModule(targetPath, standaloneOpenClawWakeBridge(packageDir));
+}
+
 function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   const packageDir = getPackageDir();
   const templatesDir = join(packageDir, 'templates', 'hooks');
@@ -1045,6 +1120,9 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   const escalationStartDest = join(hooksLibDir, 'escalation-start.mjs');
   provisionStandaloneEscalationStartBridge(packageDir, escalationStartDest);
   if (!isWindows()) chmodSync(escalationStartDest, 0o755);
+  const openClawWakeDest = join(hooksLibDir, 'openclaw-wake.mjs');
+  provisionStandaloneOpenClawWakeBridge(packageDir, openClawWakeDest);
+  if (!isWindows()) chmodSync(openClawWakeDest, 0o755);
 
   // Hook entrypoints import ./lib/*.mjs at module load time. Reconcile the
   // helper payload before replacing entrypoints so an interrupted update cannot
@@ -1099,6 +1177,7 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
         'lib/config-dir.sh',
         'lib/state-lock.mjs',
         'lib/escalation-start.mjs',
+        'lib/openclaw-wake.mjs',
       ], VERSION);
       log(integrityMode ? '  Stored standalone hook integrity baseline' : '  Refreshed standalone hook integrity baseline');
     } catch (error) {
@@ -1347,9 +1426,8 @@ export function cleanupStaleSkills(
     const skillDir = join(skillsDir, entry.name);
     const skillMdPath = join(skillDir, 'SKILL.md');
     if (!existsSync(skillMdPath)) continue;
-    if (!isOmcManagedSkillDir(skillDir)) continue;
-
     try {
+      if (!isOwnedSkillTree(skillDir, null)) continue;
       rmSync(skillDir, { recursive: true, force: true });
       removed.push(entry.name);
       log(`  Removed stale skill: ${entry.name}/`);
@@ -1377,29 +1455,18 @@ export function prunePluginDuplicateSkills(log: (msg: string) => void): string[]
   const packageSkillsDir = join(getPackageDir(), 'skills');
   if (!existsSync(packageSkillsDir)) return [];
 
-  // Build set of plugin-provided skill names (both dir name and safe standalone name)
-  const pluginSkillNames = new Set<string>();
-  // Build map of skill name → content hash from the package for safety comparison
-  const pluginSkillHashes = new Map<string, string>();
-
+  // Installed name -> bundled source directory. A skill whose metadata name collides with a Claude Code command is
+  // installed under its safe name (omc-review for review), so that name maps to the same source directory.
+  const sourceDirByName = new Map<string, string>();
   for (const entry of readdirSync(packageSkillsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    pluginSkillNames.add(entry.name);
-
-    const skillMdPath = join(packageSkillsDir, entry.name, 'SKILL.md');
-    if (existsSync(skillMdPath)) {
-      const content = readFileSync(skillMdPath, 'utf-8');
-      const { metadata } = parseFrontmatter(content);
-      let safeStandaloneName: string | null = null;
-      if (typeof metadata.name === 'string' && metadata.name.trim().length > 0) {
-        safeStandaloneName = toSafeStandaloneSkillName(metadata.name);
-        pluginSkillNames.add(safeStandaloneName);
-      }
-      // Store a simple content hash for safety comparison
-      pluginSkillHashes.set(entry.name, content.trim());
-      if (safeStandaloneName !== null) {
-        pluginSkillHashes.set(safeStandaloneName, content.trim());
-      }
+    const sourceDir = join(packageSkillsDir, entry.name);
+    sourceDirByName.set(entry.name, sourceDir);
+    const skillMdPath = join(sourceDir, 'SKILL.md');
+    if (!existsSync(skillMdPath)) continue;
+    const { metadata } = parseFrontmatter(readFileSync(skillMdPath, 'utf-8'));
+    if (typeof metadata.name === 'string' && metadata.name.trim().length > 0) {
+      sourceDirByName.set(toSafeStandaloneSkillName(metadata.name), sourceDir);
     }
   }
 
@@ -1408,23 +1475,18 @@ export function prunePluginDuplicateSkills(log: (msg: string) => void): string[]
     if (!entry.isDirectory()) continue;
     if (entry.name === 'omc-learned' || entry.name === '.omc-trash') continue;
 
-    // Only prune skills whose name matches a plugin-provided skill
-    if (!pluginSkillNames.has(entry.name)) continue;
+    // Only prune skills whose installed name maps to a plugin-provided skill
+    const sourceDir = sourceDirByName.get(entry.name);
+    if (sourceDir === undefined) continue;
 
-    const skillMdPath = join(skillsDir, entry.name, 'SKILL.md');
+    const skillDir = join(skillsDir, entry.name);
+    const skillMdPath = join(skillDir, 'SKILL.md');
     if (!existsSync(skillMdPath)) continue;
 
     try {
-      const standaloneContent = readFileSync(skillMdPath, 'utf-8').trim();
-
-      // Safety check: only remove if the standalone content exactly matches the
-      // plugin's copy, OR the directory is explicitly marked as OMC-owned via the
-      // .omc-managed marker file. Frontmatter structure alone is not a reliable
-      // ownership signal — user skills routinely use the same ---/name: format.
-      const pluginContent = pluginSkillHashes.get(entry.name);
-      const skillDir = join(skillsDir, entry.name);
-
-      if (pluginContent === standaloneContent || isOmcManagedSkillDir(skillDir)) {
+      // Remove the directory when it is OMC's (marked, every file OMC's) or an exact copy of the bundled skill (#2252);
+      // a user's edit, an extra file or historical content without the marker keeps it whole.
+      if (isOwnedSkillTree(skillDir, sourceDir) || isCurrentBundledSkillCopy(skillDir, sourceDir)) {
         rmSync(skillDir, { recursive: true, force: true });
         removed.push(entry.name);
         log(`  Pruned plugin-duplicate skill: ${entry.name}/`);
@@ -1895,7 +1957,18 @@ function isCacheInstalledPluginRoot(root: string): boolean {
   return canonicalRoot === canonicalCacheBase || canonicalRoot.startsWith(`${canonicalCacheBase}/`);
 }
 
-function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: string | null; errors: string[] } {
+function readPluginPayloadVersion(root: string): string | null {
+  try {
+    const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')) as { version?: unknown }).version;
+    if (typeof version === 'string' && isComparableVersion(version)) return version;
+  } catch {
+    // An incomplete cache install has no package.json; its version directory still names the release.
+  }
+  const dirName = basename(root);
+  return /^\d+\.\d+\.\d+/.test(dirName) ? dirName : null;
+}
+
+function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string | null): { sourceRoot: string | null; errors: string[] } {
   const excludedRoots = new Set(targetRoots.map(normalizePath));
   const excludedCanonicalRoots = new Set(targetRoots.map(canonicalizeExistingPath));
   const seen = new Set<string>();
@@ -1910,6 +1983,7 @@ function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: strin
   const errors: string[] = [];
   let bestScore = -1;
   let bestOrder = Number.POSITIVE_INFINITY;
+  let bestSameVersion = false;
 
   for (const [order, candidate] of candidates.entries()) {
     const normalizedCandidate = normalizePath(candidate);
@@ -1931,15 +2005,25 @@ function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: strin
       continue;
     }
 
+    // A source of the repaired root's own version wins. A source of another known version is used only when it is newer than the repaired root, so a repair never downgrades it. A source or root with an unknown version is not version-gated.
+    const candidateVersion = readPluginPayloadVersion(candidate);
+    const sameVersion = targetVersion !== null && candidateVersion === targetVersion;
+    if (!sameVersion && isComparableVersion(targetVersion) && isComparableVersion(candidateVersion) && compareVersions(candidateVersion, targetVersion) <= 0) {
+      continue;
+    }
     const score = countPluginSyncPayloadEntries(candidate);
     if (score === 0) {
       continue;
     }
 
-    if (score > bestScore || (score === bestScore && order < bestOrder)) {
+    const better = sameVersion !== bestSameVersion
+      ? sameVersion
+      : score > bestScore || (score === bestScore && order < bestOrder);
+    if (better) {
       bestRoot = candidate;
       bestScore = score;
       bestOrder = order;
+      bestSameVersion = sameVersion;
     }
   }
 
@@ -1991,8 +2075,12 @@ function renderCompactPluginSkillShim(skillDirName: string, content: string, sel
   frontmatter = upsertYamlStringField(frontmatter, 'description', description);
   frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
 
+  // The shim names the session id only when the skill uses the placeholder. Claude Code fills it in for the loaded skill; the full
+  // body, read as a file, keeps the placeholder as it is.
+  const placeholder = '${CLAUDE_SESSION_ID}';
+  const sessionLine = content.includes(placeholder) ? `Current session id: ${placeholder}\n` : '';
   const selectorBlock = selector ? `\n${selector}\n` : '';
-  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
+  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${sessionLine}${selectorBlock}`;
 }
 
 /** Keep the shared bounded selector only for catalog-owning skills. */
@@ -2159,16 +2247,27 @@ export function syncInstalledPluginPayload(): {
   const targetRoots = getInstalledOmcPluginRoots()
     .filter(root => existsSync(root) && isCacheInstalledPluginRoot(root));
 
-  if (targetRoots.length === 0) {
-    return { synced: false, errors: [], sourceRoot: null, targetRoots: [] };
+  // A complete cache is never overwritten, even when the marketplace source is another version.
+  const repairRoots = targetRoots.filter(root => validatePluginSyncPayload(root).length > 0);
+  if (repairRoots.length === 0) {
+    return { synced: false, errors: [], sourceRoot: null, targetRoots };
   }
 
-  const sourceResolution = resolveBestPluginSyncSource(targetRoots);
+  // A repaired root takes files from a source of its own version when one exists, otherwise from any complete source.
+  // Only distinct known versions block the repair; a root whose version cannot be read is repaired from the best complete source, as on dev.
+  const knownRepairVersions = [...new Set(repairRoots.map(readPluginPayloadVersion).filter((version): version is string => version !== null))];
+  if (knownRepairVersions.length > 1) {
+    return {
+      synced: false,
+      errors: ['Installed plugin roots have different versions; refusing to repair them from one source'],
+      sourceRoot: null,
+      targetRoots,
+    };
+  }
+
+  const sourceResolution = resolveBestPluginSyncSource(targetRoots, knownRepairVersions[0] ?? null);
   const sourceRoot = sourceResolution.sourceRoot;
   if (!sourceRoot) {
-    if (targetRoots.every(root => validatePluginSyncPayload(root).length === 0)) {
-      return { synced: false, errors: [], sourceRoot: null, targetRoots };
-    }
     return {
       synced: false,
       errors: [
@@ -2180,7 +2279,7 @@ export function syncInstalledPluginPayload(): {
     };
   }
 
-  const result = copyPluginSyncPayload(sourceRoot, targetRoots);
+  const result = copyPluginSyncPayload(sourceRoot, repairRoots);
   return { ...result, sourceRoot, targetRoots };
 }
 
@@ -2297,7 +2396,7 @@ function isOmcPluginEnabledInSettings(settings: Record<string, unknown>): boolea
  * When esbuild bundles to CJS, import.meta is replaced with {} so we
  * fall back to __dirname which is natively available in CJS.
  */
-function getPackageDir(): string {
+export function getPackageDir(): string {
   const resolveFromDir = (baseDir: string): string => {
     const candidates = [
       join(baseDir, '..'),
@@ -2365,8 +2464,172 @@ function getManagedSkillMarkerPath(skillDir: string): string {
   return join(skillDir, OMC_MANAGED_SKILL_MARKER);
 }
 
-function markSkillAsOmcManaged(skillDir: string): void {
-  writeFileSync(getManagedSkillMarkerPath(skillDir), 'omc-managed\n');
+/**
+ * The .omc-managed marker lists the digest of each file OMC placed, one `<sha256>  <relative path>` line per file. A file
+ * the user kept is not listed, so its digest is never taken for OMC's own.
+ */
+function writeSkillMarker(skillDir: string, placed: ReadonlyArray<readonly [string, string]>): void {
+  const lines = placed.map(([file, sha256]) => `${sha256}  ${file}\n`);
+  writeFileSync(getManagedSkillMarkerPath(skillDir), `${SKILL_MARKER_HEADER}\n${lines.join('')}`);
+}
+
+/** Digests recorded in the marker. A legacy marker holds only the header and yields none. */
+function readSkillMarkerSums(skillDir: string): Set<string> {
+  const sums = new Set<string>();
+  let text: string;
+  try {
+    text = readFileSync(getManagedSkillMarkerPath(skillDir), 'utf-8');
+  } catch {
+    return sums;
+  }
+  for (const match of text.matchAll(/^([0-9a-f]{64})  .+$/gm)) sums.add(match[1]);
+  return sums;
+}
+
+/** Digests OMC may own in a skill directory: the marker's records and the digests of the bundled skill's files. */
+export function ownedSkillSums(skillDir: string, sourceDir: string | null): Set<string> {
+  const sums = readSkillMarkerSums(skillDir);
+  if (sourceDir !== null) {
+    for (const file of listSkillTreeFiles(sourceDir) ?? []) {
+      const sha256 = skillFileSha256(join(sourceDir, file));
+      if (sha256 !== null) sums.add(sha256);
+    }
+  }
+  return sums;
+}
+
+/** True when a digest is OMC's: owned by its skill directory, or a file OMC committed under skills/ in history. */
+function isOmcSkillSha256(sha256: string, owned: ReadonlySet<string>): boolean {
+  return owned.has(sha256) || isHistoricalSkillSha256(sha256);
+}
+
+/**
+ * Installs each bundled file into a skill directory, overwriting only files OMC owns. A file the user changed is kept with
+ * a warning while the other files still update. The marker is then rewritten to list the files OMC placed.
+ */
+function installBundledSkillFiles(sourceDir: string, targetDir: string): void {
+  const files = listSkillTreeFiles(sourceDir);
+  if (files === null) throw new Error(`Bundled skill ${sourceDir} holds an entry that is neither a file nor a directory`);
+  mkdirSync(targetDir, { recursive: true });
+  const owned = ownedSkillSums(targetDir, sourceDir);
+  const placed: Array<readonly [string, string]> = [];
+  for (const file of files) {
+    const from = join(sourceDir, file);
+    const to = join(targetDir, file);
+    const sourceBytes = readFileSync(from);
+    const blocked = unsafeSkillAncestor(targetDir, file);
+    if (blocked !== null) {
+      console.warn(`Warning: ${blocked} is a symbolic link or not a directory; ${to} was not installed through it.`);
+      continue;
+    }
+    const existing = lstatSync(to, { throwIfNoEntry: false });
+    if (existing !== undefined && !existing.isFile()) {
+      console.warn(`Warning: ${to} is not a regular file; it was kept and the bundled file was not installed over it.`);
+      continue;
+    }
+    if (existing !== undefined && !readFileSync(to).equals(sourceBytes)
+      && !isOmcSkillSha256(normalizedSkillSha256(readFileSync(to)), owned)) {
+      console.warn(`Warning: ${to} has user edits; it was kept and the bundled version was not installed over it. Remove or rename it to enable OMC's version.`);
+      continue;
+    }
+    // Compare raw bytes before copying: a CRLF copy that matches the LF bundle by digest is still rewritten here.
+    if (existing === undefined || !readFileSync(to).equals(sourceBytes)) {
+      mkdirSync(join(to, '..'), { recursive: true });
+      // Replace the file itself, as cpSync does: a read-only or foreign-owned copy that OMC owns must not block the update.
+      rmSync(to, { force: true });
+      copyFileSync(from, to);
+    }
+    const mode = statSync(from).mode & 0o777;
+    if ((statSync(to).mode & 0o777) !== mode) {
+      try {
+        chmodSync(to, mode);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`Warning: could not set the mode of ${to}: ${message}`);
+      }
+    }
+    placed.push([file, normalizedSkillSha256(sourceBytes)]);
+  }
+  writeSkillMarker(targetDir, placed);
+}
+
+/**
+ * First directory between a skill root and a file (relative path, '/' separated) that is a symbolic link or not a directory,
+ * or null when the file can be written inside the root. Writing through such a directory would touch the user's files.
+ */
+function unsafeSkillAncestor(root: string, file: string): string | null {
+  let dir = root;
+  for (const part of file.split('/').slice(0, -1)) {
+    dir = join(dir, part);
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat === undefined) return null;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return dir;
+  }
+  return null;
+}
+
+/** Relative file paths under a skill directory, or null when it holds anything other than files and directories. */
+function listSkillTreeFiles(skillDir: string): string[] | null {
+  const files: string[] = [];
+  const walk = (dir: string, prefix: string): boolean => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!walk(join(dir, entry.name), relative)) return false;
+      } else if (entry.isFile()) {
+        files.push(relative);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  try {
+    return walk(skillDir, '') ? files : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when every file in a skill directory is OMC's (its digest is in the owned set or in the historical list), so the
+ * directory may be removed. The marker itself is OMC's. A directory holding a user's file is kept whole.
+ */
+function isOwnedSkillTree(skillDir: string, sourceDir: string | null): boolean {
+  // The marker is required: a directory without it is never OMC's, whatever its content.
+  if (!isOmcManagedSkillDir(skillDir)) return false;
+  const files = listSkillTreeFiles(skillDir);
+  if (files === null) return false;
+  const owned = ownedSkillSums(skillDir, sourceDir);
+  return files.every((file) => {
+    if (file === OMC_MANAGED_SKILL_MARKER || isIgnoredSkillFile(file)) return true;
+    const sha256 = skillFileSha256(join(skillDir, file));
+    return sha256 !== null && isOmcSkillSha256(sha256, owned);
+  });
+}
+
+/**
+ * A directory without the marker is a duplicate only when it is an exact copy of the bundled skill: the same files, each
+ * equal by normalized digest. OS and interpreter debris does not count; a missing or extra file keeps the directory.
+ */
+function isCurrentBundledSkillCopy(skillDir: string, sourceDir: string): boolean {
+  const copy = listSkillTreeFiles(skillDir);
+  const bundled = listSkillTreeFiles(sourceDir);
+  if (copy === null || bundled === null) return false;
+  const copyFiles = copy.filter((file) => !isIgnoredSkillFile(file));
+  const bundledFiles = new Set(bundled.filter((file) => !isIgnoredSkillFile(file)));
+  if (copyFiles.length !== bundledFiles.size) return false;
+  return copyFiles.every((file) => {
+    if (!bundledFiles.has(file)) return false;
+    const sha256 = skillFileSha256(join(skillDir, file));
+    return sha256 !== null && sha256 === skillFileSha256(join(sourceDir, file));
+  });
+}
+
+/** OS and interpreter debris that is not the user's content: a skill directory holding only this is still OMC's. */
+function isIgnoredSkillFile(file: string): boolean {
+  const parts = file.split('/');
+  return parts[parts.length - 1] === '.DS_Store' || parts[parts.length - 1] === 'Thumbs.db' || parts.includes('__pycache__');
 }
 
 function isOmcManagedSkillDir(skillDir: string): boolean {
@@ -2376,21 +2639,33 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
+// The import closure of every skill script that reaches scripts/lib (checked by standalone-drift-guard.test.ts).
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
   'atomic-write.mjs',
+  'bash-write-targets.mjs',
+  'bounded-git-timeout.mjs',
   'citations.mjs',
   'config-dir.mjs',
   'crash-sanitize.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'glob.mjs',
   'jev-key-check.mjs',
   'jev-mask.mjs',
   'jev-private-paths.mjs',
+  'patch-targets.mjs',
   'pr-protected-paths.mjs',
   'project-registers.mjs',
+  'public-boundary.mjs',
+  'public-safe-text.mjs',
   'regular-file.mjs',
   'secret-mask.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'tdd-guard.mjs',
   'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
@@ -2418,7 +2693,30 @@ function ensureStandaloneSkillScriptHelpers(): void {
   writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
-function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
+/** Hashes every file under a skill directory, keyed by path relative to the root. */
+function hashSkillTree(root: string, dir = root, files = new Map<string, string>()): Map<string, string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      hashSkillTree(root, path, files);
+    } else {
+      files.set(relative(root, path), skillFileSha256(path) ?? '');
+    }
+  }
+  return files;
+}
+
+/** True when a skill directory holds exactly the bundled files with the same bytes (an earlier OMC copy). */
+function isSameSkillTree(sourceDir: string, targetDir: string): boolean {
+  const source = hashSkillTree(sourceDir);
+  const target = hashSkillTree(targetDir);
+  return source.size === target.size && [...source].every(([path, hash]) => target.get(path) === hash);
+}
+
+function syncBundledSkillDefinitions(
+  log: (msg: string) => void,
+  options?: { safeStandaloneNames?: boolean; errors?: string[] },
+): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
 
@@ -2467,13 +2765,25 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       }
     }
 
+    // A real directory without the marker is an earlier OMC copy when it matches the bundled skill; otherwise it is the user's.
     if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory())) {
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
 
-    cpSync(sourceDir, targetDir, { recursive: true, force: true });
-    markSkillAsOmcManaged(targetDir);
+    if (targetStat && !isOmcManagedSkillDir(targetDir) && !isSameSkillTree(sourceDir, targetDir)) {
+      log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
+      continue;
+    }
+    try {
+      installBundledSkillFiles(sourceDir, targetDir);
+    } catch (error) {
+      // One skill that cannot be written must not leave the other skills uninstalled.
+      const message = error instanceof Error ? error.message : String(error);
+      log(`  Warning: could not install ${relativePath}: ${message}`);
+      options?.errors?.push(`Failed to install ${relativePath}: ${message}`);
+      continue;
+    }
     installedSkills.push(relativePath.replace(/\\/g, '/'));
     log(`  Synced ${relativePath}`);
   }
@@ -2843,6 +3153,7 @@ export function install(options: InstallOptions = {}): InstallResult {
           : 'Installing bundled skills from local package (enabled plugin skill files not found)...');
       result.installedSkills.push(...syncBundledSkillDefinitions(log, {
         safeStandaloneNames: useSafeStandaloneSkillNames,
+        errors: result.errors,
       }));
     } else if (pluginProvidesSkillFiles) {
       log('Skipping bundled skill installation (plugin-provided skills are available). Use --no-plugin to force local skill sync.');
@@ -2889,6 +3200,8 @@ export function install(options: InstallOptions = {}): InstallResult {
       });
       if (!transaction.ok) throw new Error(transaction.error ?? 'CLAUDE.md transaction failed');
       for (const backupPath of transaction.backups) log(`Backed up existing CLAUDE.md to ${backupPath}`);
+      // Hand-edit warnings are shown without verbose: a silently replaced edit is the failure they exist to prevent.
+      for (const warning of transaction.warnings) console.warn(`  Warning: ${warning.split('\n').join('\n  ')}`);
       // The transaction drops writes whose bytes already match, so a missing
       // CLAUDE.md write op means the existing file was left untouched.
       const claudeMdWrite = transaction.operations.find(operation => operation.type === 'write' && basename(operation.path) === 'CLAUDE.md');

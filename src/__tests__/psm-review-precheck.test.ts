@@ -34,7 +34,7 @@ describe('psm review skill, PR precheck block', () => {
     expect(skill).toContain('echo "$precheck_json"');
     expect(skill).toContain('Any other exit code stops the review');
     const fetch = skill.indexOf('git fetch origin "pull/$pr_number/head:pr-$pr_number-review"');
-    const worktree = skill.indexOf('git worktree add "$worktree_path" "pr-$pr_number-review"');
+    const worktree = skill.indexOf('git -c core.hooksPath=/dev/null worktree add "$worktree_path" "pr-$pr_number-review"');
     expect(fetch).toBeGreaterThan(-1);
     expect(worktree).toBeGreaterThan(fetch);
     const check = skill.slice(fetch, worktree);

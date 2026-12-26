@@ -14,11 +14,11 @@ import { agentResultTool } from './agent-result-tools.js';
 import { reportMetricTool } from './report-metric-tools.js';
 import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
-import { wishCaptureTool } from './wish-tools.js';
+import { askLaterTool, wishCaptureTool } from './wish-tools.js';
 import { outputTools } from './output-tools.js';
 import { recallTools } from './recall-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
-import { buildOptInTools, outputToolsEnabled } from './opt-in-tools.js';
+import { buildDefaultOnTools, buildOptInTools, outputToolsEnabled } from './opt-in-tools.js';
 import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
 
 export { lspTools } from './lsp-tools.js';
@@ -42,6 +42,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...lspTools as unknown as GenericToolDefinition[],
   ...astTools as unknown as GenericToolDefinition[],
   pythonReplTool as unknown as GenericToolDefinition,
+  // Default-on document tools go before the task-list entry, which must stay last (src/__tests__/task-list-tool.test.ts).
+  ...(buildDefaultOnTools(process.env) as unknown as GenericToolDefinition[]),
   // Opt-in, as in the MCP registries (src/mcp/tool-registry.ts, src/mcp/omc-tools-server.ts): the task-list tool is part of this
   // aggregate only when OMC_TASK_LIST=1 is set when the module loads. Without it the array is what it was.
   ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool as unknown as GenericToolDefinition] : []),
@@ -53,8 +55,10 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool as unknown as GenericToolDefinition] : []),
   // The report_metric tool joins the aggregate only when OMC_REPORT_METRIC=1 is set when the module loads, as the agent-result tool does.
   ...(process.env.OMC_REPORT_METRIC === '1' ? [reportMetricTool as unknown as GenericToolDefinition] : []),
-  // Opt-in with OMC_WISHLIST=1, as in the MCP registries: the wish tool is part of this aggregate only when set at load.
-  ...(process.env.OMC_WISHLIST === '1' ? [wishCaptureTool as unknown as GenericToolDefinition] : []),
+  // Opt-in with OMC_WISHLIST=1, as in the MCP registries: the wish and ask tools are part of this aggregate only when set at load.
+  ...(process.env.OMC_WISHLIST === '1'
+    ? [wishCaptureTool as unknown as GenericToolDefinition, askLaterTool as unknown as GenericToolDefinition]
+    : []),
   // Opt-in: the output tools are part of this aggregate with OMC_OUTPUT_INDEX=1 or the sandbox-run group, as in the MCP registry.
   ...(outputToolsEnabled(process.env) ? outputTools as unknown as GenericToolDefinition[] : []),
   // Opt-in: the recall tool is part of this aggregate only when OMC_RECALL_SEARCH=1 is set when the module loads.

@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { costOf, loadPricing, readUsageRows, scanSessionUsage, scanTranscript, sessionKey, sumRows, usageSummary } from '../../scripts/lib/usage-ledger.mjs';
+import { costOf, loadPricing, priceOf, pricesFor, readUsageRows, scanSessionUsage, scanTranscript, sessionKey, sumRows, usageSummary } from '../../scripts/lib/usage-ledger.mjs';
+import { ANTHROPIC_PRICING } from '../../scripts/lib/pricing-anthropic.mjs';
 
 const dirs = [];
 afterAll(() => {
@@ -227,5 +228,51 @@ describe('usage ledger cost', () => {
     const pricing = join(root, 'bad.json');
     writeFileSync(pricing, JSON.stringify({ 'm-x': { input: -1 } }));
     expect(() => loadPricing(pricing)).toThrow(/non-negative/);
+  });
+});
+
+describe('bundled Anthropic price table', () => {
+  const usage = (model, usageFields) => ({ model, input: 0, output: 0, cacheCreation: 0, cacheRead: 0, ...usageFields });
+
+  it('is dated and names its source', () => {
+    expect(ANTHROPIC_PRICING.readOn).toBe('2026-12-26');
+    expect(ANTHROPIC_PRICING.source).toBe('https://platform.claude.com/docs/en/about-claude/pricing');
+  });
+
+  it('prices a dated snapshot id by its alias', () => {
+    expect(priceOf('claude-opus-4-8-20260528', ANTHROPIC_PRICING.models)).toEqual(ANTHROPIC_PRICING.models['claude-opus-4-8']);
+    expect(priceOf('claude-opus-4-8', ANTHROPIC_PRICING.models)).not.toBeNull();
+  });
+
+  it('returns no price for an unknown model or a prototype key', () => {
+    expect(priceOf('m-unknown', ANTHROPIC_PRICING.models)).toBeNull();
+    expect(priceOf('constructor', ANTHROPIC_PRICING.models)).toBeNull();
+    expect(priceOf('claude-opus-4-8', null)).toBeNull();
+  });
+
+  it('prices every bucket of a row per million tokens', () => {
+    const row = usage('claude-sonnet-4-6', { input: 1_000_000, output: 1_000_000, cacheCreation: 1_000_000, cacheRead: 1_000_000 });
+    // 3 + 15 + 6 (1-hour cache write) + 0.3
+    expect(costOf(row, ANTHROPIC_PRICING.models)).toBeCloseTo(24.3, 10);
+  });
+
+  it('uses the prompt-length price of Haiku 5.5 above 100,000 prompt tokens', () => {
+    const short = usage('claude-haiku-5-5', { input: 100_000 });
+    const long = usage('claude-haiku-5-5', { input: 60_000, cacheRead: 50_000 });
+    expect(costOf(short, ANTHROPIC_PRICING.models)).toBeCloseTo(0.01, 10);
+    // 110,000 prompt tokens: 60,000 input at 0.50 and 50,000 cache reads at 0.05 per million
+    expect(costOf(long, ANTHROPIC_PRICING.models)).toBeCloseTo(0.0325, 10);
+  });
+
+  it('returns null when a model has no price, so the caller can say so', () => {
+    expect(costOf(usage('m-unknown', { input: 1 }), ANTHROPIC_PRICING.models)).toBeNull();
+  });
+
+  it('uses the OMC_PRICING_FILE map in place of the bundled table when a file is given', () => {
+    const root = tempRoot();
+    const pricing = join(root, 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ 'claude-sonnet-4-6': { input: 1 } }));
+    expect(pricesFor(undefined)).toBe(ANTHROPIC_PRICING.models);
+    expect(costOf(usage('claude-sonnet-4-6', { input: 1_000_000 }), pricesFor(pricing))).toBeCloseTo(1, 10);
   });
 });

@@ -195,30 +195,21 @@ describe("benchmark diagnostic contracts", () => {
     ).toBe("ACCEPT-WITH-RESERVATIONS");
   });
 
-  it("projects real debugger and executor labels without changing identity", () => {
+  it("projects real debugger labels without changing identity", () => {
     const bug = loadGroundTruth(
       join(process.cwd(), "benchmarks", "debugger", "ground-truth"),
       { id: "bug-redis-intermittent", domain: "bug" },
     );
-    const task = loadGroundTruth(
-      join(process.cwd(), "benchmarks", "executor", "ground-truth"),
-      { id: "task-add-timestamp", domain: "task" },
-    );
-    if (!bug || !task)
-      throw new Error("Expected real debugger and executor labels");
+    if (!bug) throw new Error("Expected real debugger labels");
     expect(normalizeForSharedScoring(bug)).toMatchObject({
       fixtureId: "bug-redis-intermittent",
-      domain: "analysis",
-    });
-    expect(normalizeForSharedScoring(task)).toMatchObject({
-      fixtureId: "task-add-timestamp",
       domain: "analysis",
     });
     expect(scoreFixtureShared(parsed, bug)).toEqual(
       scoreFixtureShared(parsed, { ...bug, domain: "analysis" }),
     );
-    expect(matchFindingsShared(parsed, task)).toEqual(
-      matchFindingsShared(parsed, { ...task, domain: "analysis" }),
+    expect(matchFindingsShared(parsed, bug)).toEqual(
+      matchFindingsShared(parsed, { ...bug, domain: "analysis" }),
     );
   });
 

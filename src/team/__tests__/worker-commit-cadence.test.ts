@@ -13,7 +13,13 @@ import {
   startFallbackPoller,
 } from '../worker-commit-cadence.js';
 
-vi.mock('child_process', () => ({
+vi.mock('../git-worktree.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../git-worktree.js')>()),
+  untrustedWorktreeGit: vi.fn(() => undefined),
+}));
+
+vi.mock('child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('child_process')>()),
   exec: vi.fn((_cmd: string, _opts: unknown, cb?: (err: null) => void) => {
     if (typeof cb === 'function') cb(null);
   }),
@@ -33,8 +39,15 @@ function mkWorktree(): string {
   return dir;
 }
 
+/** A worktree whose .git is a file naming no existing registration. The real untrustedWorktreeGit refuses it; this suite passes only because it mocks that check. */
+function mkPollerWorktree(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-cadence-test-'));
+  writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent/omc-cadence-test\n');
+  return dir;
+}
+
 function readSettings(worktreePath: string): Record<string, unknown> {
-  const p = join(worktreePath, '.claude', 'settings.json');
+  const p = join(worktreePath, '.claude', 'settings.local.json');
   return JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>;
 }
 
@@ -53,7 +66,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     rmSync(worktreePath, { recursive: true, force: true });
   });
 
-  it('creates .claude/settings.json with correct Claude Code hook schema', async () => {
+  it('creates .claude/settings.local.json with correct Claude Code hook schema', async () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     const settings = readSettings(worktreePath);
@@ -129,7 +142,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     // settings.json should not have been created
-    expect(existsSync(join(worktreePath, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(worktreePath, '.claude', 'settings.local.json'))).toBe(false);
   });
 
   it('merges into existing settings.json without clobbering other keys', async () => {
@@ -137,7 +150,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     const claudeDir = join(worktreePath, '.claude');
     mkdirSync(claudeDir, { recursive: true });
     writeFileSync(
-      join(claudeDir, 'settings.json'),
+      join(claudeDir, 'settings.local.json'),
       JSON.stringify({ theme: 'dark', hooks: { PreToolUse: [] } }, null, 2),
       'utf-8',
     );
@@ -228,7 +241,7 @@ describe('startFallbackPoller – debounce', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -237,7 +250,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('returns a stop handle', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
     expect(handle).toHaveProperty('stop');
     expect(typeof handle.stop).toBe('function');
     handle.stop();
@@ -248,7 +261,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Write a file to trigger the watcher — but debounce has not fired yet
     writeFileSync(join(worktreePath, 'test.txt'), 'hello');
@@ -266,7 +279,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('stop() cancels pending debounce timer', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Simulate a debounce being scheduled by writing a file
     writeFileSync(join(worktreePath, 'a.txt'), 'data');
@@ -287,7 +300,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 500 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 500 });
 
     // Trigger debounce cycle
     vi.advanceTimersByTime(2000);
@@ -300,7 +313,7 @@ describe('startFallbackPoller – debounce', () => {
 
   it('uses default interval of 3000ms when no opts provided', () => {
     // Just verify it does not throw with default opts
-    const handle = startFallbackPoller(worktreePath, 'writer');
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath);
     handle.stop();
   });
 });
@@ -309,7 +322,7 @@ describe('startFallbackPoller – .git filter', () => {
   let worktreePath: string;
 
   beforeEach(() => {
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -324,7 +337,7 @@ describe('startFallbackPoller – .git filter', () => {
       execMock.mockClear();
       mkdirSync(join(worktreePath, '.github', 'workflows'), { recursive: true });
 
-      const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+      const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
       try {
         writeFileSync(join(worktreePath, file), 'edited');
         await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
@@ -339,9 +352,10 @@ describe('startFallbackPoller – .git filter', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
     try {
-      writeFileSync(join(worktreePath, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      const fs = await import('node:fs');
+      fs.utimesSync(join(worktreePath, '.git'), new Date(), new Date());
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(execMock).not.toHaveBeenCalled();
     } finally {
@@ -465,14 +479,14 @@ describe('worker name validation (shell injection guard)', () => {
 
   it('startFallbackPoller throws on injectable name (synchronous)', () => {
     expect(() =>
-      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #"),
+      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #", worktreePath),
     ).toThrow(/Invalid worker name/);
   });
 
   it('accepts safe alphanumeric/dash/underscore names', async () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe('hook');
   });
 });
 
@@ -503,7 +517,7 @@ describe('uninstallCommitCadence durability', () => {
   it('retains generation ownership after malformed settings and removes it only after a durable retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     writeFileSync(settingsPath, '{ malformed settings', 'utf-8');
 
     await expect(uninstallCommitCadence(current)).rejects.toThrow();
@@ -517,7 +531,7 @@ describe('uninstallCommitCadence durability', () => {
   it('propagates non-ENOENT read errors and permits a later durable uninstall retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     rmSync(settingsPath);
     mkdirSync(settingsPath);
 
@@ -562,7 +576,7 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
     worktreePath = mkWorktree();
     mkdirSync(join(worktreePath, '.claude'), { recursive: true });
     writeFileSync(
-      join(worktreePath, '.claude', 'settings.json'),
+      join(worktreePath, '.claude', 'settings.local.json'),
       JSON.stringify({ hooks: { PostToolUse: [userGroup] } }),
       'utf-8',
     );
@@ -595,7 +609,7 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
       hooks: [{ type: 'command', command: "sh -c 'old auto-commit by worker writer at now'" }],
     };
     writeFileSync(
-      join(worktreePath, '.claude', 'settings.json'),
+      join(worktreePath, '.claude', 'settings.local.json'),
       JSON.stringify({ hooks: { PostToolUse: [userGroup, legacyGroup] } }),
       'utf-8',
     );

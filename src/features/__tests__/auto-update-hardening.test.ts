@@ -21,6 +21,16 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     execSync: instrumentation.execSync,
     execFileSync: instrumentation.execFileSync,
+    // update-reconcile runs through spawnSync; it goes through the execFileSync fake so each scenario keeps its outcome.
+    spawnSync: (command: string, args?: readonly string[], options?: object) => {
+      try {
+        instrumentation.execFileSync(command, args, options);
+        return { status: 0, signal: null, output: [], pid: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+        return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: "", stderr: typeof e.stderr === "string" ? e.stderr : "", error: e };
+      }
+    },
   };
 });
 
@@ -253,7 +263,7 @@ describe("auto-update hardening", () => {
           version: 2,
           plugins: {
             "oh-my-claudecode@omc": [
-              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0" },
+              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0", gitCommitSha: "1".repeat(40) },
               {
                 installPath: join(configDir, "plugins", "cache", "custom-mkt", "oh-my-claudecode", "5.21.0"),
                 version: "5.21.0",
@@ -271,6 +281,7 @@ describe("auto-update hardening", () => {
       ) as { plugins: Record<string, Array<{ installPath: string; version: string }>> };
       for (const entry of registry.plugins["oh-my-claudecode@omc"]) {
         expect(entry.version).toBe(sourceVersion);
+        expect(entry).not.toHaveProperty("gitCommitSha");
         expect(entry.installPath.replace(/[\\/]+$/, "")).toBe(activeRoot);
       }
     });

@@ -10,6 +10,7 @@ import {
 } from "fs";
 import { isAbsolute, join, normalize, win32 } from "path";
 import { directoryOperations, type ContainedStats, type DirectoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
+import { containedFsRepairCommand } from "./native-contained-fs.js";
 import { openOrCreateDirectoryAt, openExistingDirectoryAt } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 
@@ -24,7 +25,7 @@ export function assertContainedFsSupported(
 ): void {
   if (!containedFsPlatformSupported(platform)) {
     throw new Error(
-      `contained directory-FD traversal is unavailable on ${platform}; refusing pathname fallback`,
+      `contained directory-FD traversal is unavailable on ${platform}; refusing pathname fallback${platform === "darwin" ? `. Repair the addon with ${containedFsRepairCommand()}` : ""}`,
     );
   }
 }

@@ -21,6 +21,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'deepinit-manifest': 'deepinit',
   'wiki': 'wiki',
   'task-list': 'task-list',
+  'stuck-report': 'stuck-report',
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',
@@ -34,6 +35,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'archive': 'archive',
   'conflict': 'conflict',
   'github': 'github',
+  'github-write': 'github-write',
   'gitlab': 'gitlab',
   'telegram': 'telegram',
   'codegraph': 'codegraph',
@@ -54,20 +56,22 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'debug': 'debug',
   'patch': 'patch',
   'encoding': 'encoding',
-  'memory-directives': 'memory-directives',
   'sandbox': 'sandbox',
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
-  'channels': 'channels',
   'x': 'x',
   'media': 'media',
   'jq': 'jq',
+  'homeassistant': 'homeassistant',
+  'voice': 'voice',
+  'channels': 'channels',
   'custom': 'custom',
   'document': 'document',
   'mem': 'mem',
   'compress': 'compress',
   'secrets': 'secrets',
+  'a2a': 'a2a',
   'testreport': 'testreport',
   'web': 'web',
   'offload': 'offload',
@@ -77,7 +81,11 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'meetings': 'meetings',
   'skill-mcp': 'skill-mcp',
   'tts': 'tts',
+  'music': 'music',
 };
+
+// Groups that are on unless OMC_DISABLE_TOOLS names them: OMC_ENABLE_TOOLS does not need to name them.
+const DEFAULT_ON_GROUPS = ['document'];
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
 const OPT_IN_GROUPS = [
@@ -86,6 +94,7 @@ const OPT_IN_GROUPS = [
   'archive',
   'conflict',
   'github',
+  'github-write',
   'gitlab',
   'telegram',
   'codegraph',
@@ -103,21 +112,22 @@ const OPT_IN_GROUPS = [
   'debug',
   'patch',
   'encoding',
-  'memory-directives',
   'sandbox',
   'sandbox-run',
   'effect',
   'artifact',
-  'channels',
   'x',
   'jq',
+  'homeassistant',
+  'voice',
+  'channels',
   'custom',
-  'document',
   'code',
   'mem',
   'compress',
   'review',
   'secrets',
+  'a2a',
   'testreport',
   'web',
   'offload',
@@ -126,6 +136,7 @@ const OPT_IN_GROUPS = [
   'media',
   'meetings',
   'tts',
+  'music',
 ];
 
 function parseGroupList(value) {
@@ -179,8 +190,8 @@ function parseEnabledGroups(envValue) {
  * @returns {boolean}
  */
 function isToolGroupEnabled(category, enableEnv, disableEnv) {
-  if (!parseEnabledGroups(enableEnv).groups.has(category)) return false;
+  if (!DEFAULT_ON_GROUPS.includes(category) && !parseEnabledGroups(enableEnv).groups.has(category)) return false;
   return !parseGroupList(disableEnv).groups.has(category);
 }
 
-export { DISABLE_TOOLS_GROUP_MAP, OPT_IN_GROUPS, parseDisabledGroups, parseEnabledGroups, isToolGroupEnabled };
+export { DEFAULT_ON_GROUPS, DISABLE_TOOLS_GROUP_MAP, OPT_IN_GROUPS, parseDisabledGroups, parseEnabledGroups, isToolGroupEnabled };

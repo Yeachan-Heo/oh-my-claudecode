@@ -1121,7 +1121,7 @@ describe('HUD attention queue', () => {
         apiKeySource: null,
         profileName: null,
         sessionSummary: null,
-        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items, wishes: result.wishes },
+        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items, wishes: result.wishes, asks: [] },
       };
 
       const plain = stripAnsi(await render(context, config));
@@ -1224,7 +1224,7 @@ describe('Jev element', () => {
       points: [
         { name: 'intent', state: 'active' },
         { name: 'model-routing', state: 'shadow' },
-        { name: 'slop-warning', state: 'off' },
+        { name: 'simplifier-trigger', state: 'off' },
       ],
       breaker: undefined,
       open: { until, reason: 'transient', since: NOW },
@@ -1263,7 +1263,7 @@ describe('Jev element', () => {
         points: [
           { name: 'intent', state: 'active' },
           { name: 'model-routing', state: 'shadow' },
-          { name: 'slop-warning', state: 'shadow' },
+          { name: 'simplifier-trigger', state: 'shadow' },
         ],
         breaker: undefined,
         open: undefined,

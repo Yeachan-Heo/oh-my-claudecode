@@ -1893,7 +1893,11 @@ async function main() {
 
           skillState.state.reinforcement_count = count + 1;
           skillState.state.last_checked_at = new Date().toISOString();
-          writeJsonFile(skillState.path, skillState.state);
+          // Block only once the count is saved: if the write fails, the next Stop would block again past the limit.
+          if (!writeJsonFile(skillState.path, skillState.state)) {
+            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            return;
+          }
 
           const skillName = skillState.state.skill_name || "unknown";
           let reason = `[SKILL ACTIVE: ${skillName}] The "${skillName}" skill is still executing (reinforcement ${count + 1}/${maxReinforcements}). Continue working on the skill's instructions. Do not stop until the skill completes its workflow.`;
@@ -1901,7 +1905,8 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          console.log(JSON.stringify({ continue: false, stopReason: reason }));
+          // A block keeps the turn open; continue:false would end it and override the other Stop hooks.
+          console.log(JSON.stringify({ decision: 'block', reason }));
           return;
         } else {
           // Reinforcement limit reached - clear state and allow stop
@@ -1937,6 +1942,11 @@ async function main() {
     if (researchGate?.decision === "block") {
       console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
       return;
+    }
+
+    // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Reached only when the hook releases the stop.
+    if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
     }
 
     // No blocking needed. A finalize release keeps its system message.

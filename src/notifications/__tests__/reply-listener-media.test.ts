@@ -11,8 +11,8 @@ import { reactionEmoji } from "../phase-reactions.js";
 // sendMessage succeeds. Every request is recorded.
 const telegram = vi.hoisted(() => ({
   batches: [] as unknown[][],
-  requests: [] as Array<{ method: string; path: string; body: string }>,
-  files: {} as Record<string, { filePath: string; body: Buffer }>,
+  requests: [] as Array<{ method: string; path: string; body: string; timeout?: number }>,
+  files: {} as Record<string, { filePath: string; body: Buffer; reportedSize?: number }>,
 }));
 
 vi.mock("https", async () => {
@@ -29,7 +29,7 @@ vi.mock("https", async () => {
   };
   const json = (value: unknown) => Buffer.from(JSON.stringify(value));
   return {
-    request: vi.fn((options: { path: string; method?: string }, callback: (res: unknown) => void) => {
+    request: vi.fn((options: { path: string; method?: string; timeout?: number }, callback: (res: unknown) => void) => {
       const req = new EventEmitter() as import("node:events").EventEmitter & {
         write(chunk: Buffer | string): boolean;
         destroy(): void;
@@ -45,14 +45,14 @@ vi.mock("https", async () => {
       req.destroy = () => {};
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) written += String(chunk);
-        telegram.requests.push({ method, path, body: written });
+        telegram.requests.push({ method, path, body: written, timeout: options.timeout });
         if (path.includes("/getUpdates")) {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
           const fileId = decodeURIComponent(path.split("file_id=")[1]);
           const file = telegram.files[fileId];
           if (!file) return answer(callback, 400, json({ ok: false }));
-          answer(callback, 200, json({ ok: true, result: { file_id: fileId, file_size: file.body.length, file_path: file.filePath } }));
+          answer(callback, 200, json({ ok: true, result: { file_id: fileId, file_size: file.reportedSize ?? file.body.length, file_path: file.filePath } }));
         } else if (path.includes("/file/bot")) {
           const filePath = path.slice(path.indexOf("/file/bot")).split("/").slice(3).join("/");
           const file = Object.values(telegram.files).find((entry) => entry.filePath === filePath);
@@ -74,9 +74,11 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: () => "$ ready",
+  providerRunningInPane: vi.fn(() => true),
+  capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
-  sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
+  // The ingress queue drain sends through the outcome form.
+  sendToPaneOutcome: (paneId: string, text: string, enter = true) =>
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
@@ -88,6 +90,7 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 
 const TOKEN = "123456:ABC_def-GHI";
 const CHAT_ID = "-1001";
+const JPEG_HEAD = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
 const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_CHANNEL_MEDIA"];
 
 type ReplyModule = typeof import("../reply-listener.js");
@@ -106,7 +109,7 @@ function photoUpdate(updateId: number, fileId: string, extra: Record<string, unk
     update_id: updateId,
     message: {
       message_id: 600 + updateId,
-      chat: { id: Number(CHAT_ID) },
+      chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) },
       reply_to_message: { message_id: 77 },
       media_group_id: "g1",
       ...(updateId === 1 ? { caption: "co tu jest" } : {}),
@@ -124,7 +127,7 @@ function documentUpdate(updateId: number, fileSize: number): Record<string, unkn
     update_id: updateId,
     message: {
       message_id: 600 + updateId,
-      chat: { id: Number(CHAT_ID) },
+      chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) },
       reply_to_message: { message_id: 77 },
       document: { file_id: "doc-big", file_name: "big.zip", file_size: fileSize },
     },
@@ -175,11 +178,12 @@ beforeAll(async () => {
 beforeEach(() => {
   telegram.batches.length = 0;
   telegram.requests.length = 0;
-  telegram.files = {
-    p1: { filePath: "photos/p1.jpg", body: Buffer.from("JPEG-1") },
-    p2: { filePath: "photos/p2.jpg", body: Buffer.from("JPEG-2") },
-    p3: { filePath: "photos/p3.jpg", body: Buffer.from("JPEG-3") },
-  };
+  telegram.files = Object.fromEntries(
+    ["p1", "p2", "p3", "p4", "p5", "p6"].map((id) => [
+      id,
+      { filePath: `photos/${id}.jpg`, body: Buffer.concat([JPEG_HEAD, Buffer.from(id)]) },
+    ]),
+  );
   mockSendToPane.mockClear();
   process.env.OMC_CHANNEL_MEDIA = "1";
   registry.registerMessage({
@@ -212,7 +216,7 @@ afterAll(() => {
 function locationUpdate(updateId: number, parts: Record<string, unknown>): Record<string, unknown> {
   return {
     update_id: updateId,
-    message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
+    message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
   };
 }
 
@@ -244,7 +248,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     rmSync(pointerFile(), { force: true });
     turnStartsOnInjection(join(home, "progress-telegram.jsonl"), ["Read", "Edit"], "end");
     telegram.batches.push([
-      { update_id: 9, message: { message_id: 909, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+      { update_id: 9, message: { message_id: 909, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
     ]);
 
     await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
@@ -383,11 +387,11 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       rmSync(pointerFile(), { force: true });
       turnStartsOnInjection(join(home, "progress-ops.jsonl"), ["Read", "Edit"], "end");
       telegram.batches.push([
-        { update_id: 19, message: { message_id: 919, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+        { update_id: 19, message: { message_id: 919, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
       ]);
 
       await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
-      await reply.drainIngressQueue(daemonConfig(), daemonState());
+      await reply.drainIngressQueue(daemonConfig(), daemonState(), new reply.RateLimiter(60));
       const reactions = () => telegram.requests.filter((request) => request.path.includes("/setMessageReaction"));
       await waitUntil(() => reactions().length >= 2);
 
@@ -494,6 +498,24 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
     expect(state.telegramLastUpdateId).toBe(3);
   });
 
+  it("refuses a document without a size when getFile reports it over the limit, and asks for the attachment timeout", async () => {
+    telegram.files["doc-big"] = { filePath: "documents/big.zip", body: Buffer.alloc(8), reportedSize: 21 * 1024 * 1024 };
+    const update = documentUpdate(4, 1) as { message: { document: Record<string, unknown> } };
+    delete update.message.document.file_size;
+    telegram.batches.push([update]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(true);
+    expect(telegram.requests.some((request) => request.path.includes("/file/bot"))).toBe(false);
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: skipped: too large (limit 20971520)]");
+    expect(existsSync(join(project, ".omc", "inbox", "604"))).toBe(false);
+    for (const request of telegram.requests.filter((r) => r.path.includes("/getFile"))) {
+      expect(request.timeout, request.path).toBe(30_000);
+    }
+  });
+
   it("names an over-limit document with a too-large note and downloads nothing for it", async () => {
     const overLimit = 21 * 1024 * 1024;
     telegram.batches.push([documentUpdate(4, overLimit)]);
@@ -502,8 +524,38 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
 
     expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(false);
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
-    expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: too-large]");
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: skipped: too large (limit 20971520)]");
     expect(existsSync(join(project, ".omc", "inbox", "604"))).toBe(false);
+  });
+
+  it("tells the session how many files a message without text carried", async () => {
+    telegram.batches.push([photoUpdate(8, "p1")]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[user sent 1 attachment(s)] [attachment: ");
+    expect(mockSendToPane.mock.calls[0][1]).toContain(join(project, ".omc", "inbox", "608", "p1-u.jpg"));
+    for (const request of telegram.requests.filter((r) => r.path.includes("/getFile") || r.path.includes("/file/bot"))) {
+      expect(request.timeout, request.path).toBe(30_000);
+    }
+  });
+
+  it("saves at most 5 photos of a six-photo album", async () => {
+    telegram.batches.push([
+      photoUpdate(11, "p1"),
+      photoUpdate(12, "p2"),
+      photoUpdate(13, "p3"),
+      photoUpdate(14, "p4"),
+      photoUpdate(15, "p5"),
+      photoUpdate(16, "p6"),
+    ]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(readdirSync(join(project, ".omc", "inbox", "611"))).toHaveLength(5);
+    // Five saved files, then the part that says one was skipped.
+    expect(mockSendToPane.mock.calls[0][1].split("[attachment: ")).toHaveLength(7);
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: skipped 1]");
   });
 
   it("keeps today's behaviour without OMC_CHANNEL_MEDIA: a photo without text is not injected", async () => {

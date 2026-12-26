@@ -362,13 +362,20 @@ export function canStartMode(mode: ExecutionMode, cwd: string): CanStartResult {
         return {
           allowed: false,
           blockedBy: exclusiveMode,
-          message: `Cannot start ${MODE_CONFIGS[mode].name} while ${config.name} is active. Cancel ${config.name} first with /oh-my-claudecode:cancel.`,
+          message: `Cannot start ${MODE_CONFIGS[mode].name} while ${config.name} is active. The blocking state is ${blockingModeStatePath(exclusiveMode, cwd)}. Cancel ${config.name} first with /oh-my-claudecode:cancel, run from ${cwd}.`,
         };
       }
     }
   }
 
   return { allowed: true };
+}
+
+/** The state file that makes a mode active: the legacy file, or the first session file that holds it. */
+function blockingModeStatePath(mode: ExecutionMode, cwd: string): string {
+  if (isJsonModeActive(cwd, mode)) return getStateFilePath(cwd, mode);
+  const sessionId = listSessionIds(cwd).find((sid) => isJsonModeActive(cwd, mode, sid));
+  return getStateFilePath(cwd, mode, sessionId);
 }
 
 /**

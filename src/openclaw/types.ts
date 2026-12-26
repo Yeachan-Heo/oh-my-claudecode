@@ -34,7 +34,8 @@ export interface OpenClawCommandGatewayConfig {
   /** Gateway type discriminator */
   type: "command";
   /** Command template with {{variable}} placeholders.
-   *  Variables are shell-escaped automatically before interpolation. */
+   *  Placeholders must be unquoted; a quoted placeholder is refused. Variables are
+   *  shell-escaped automatically before interpolation. */
   command: string;
   /** Per-command timeout in ms (default: 10000) */
   timeout?: number;

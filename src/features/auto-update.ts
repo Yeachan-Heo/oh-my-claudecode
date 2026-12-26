@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
 import { join, dirname, resolve } from 'path';
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync, type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
@@ -434,6 +434,8 @@ function syncInstalledPluginRegistryVersion(
         }
         const pluginEntry = entry as Record<string, unknown>;
         const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
+        // The recorded commit belongs to the old version; a new version has none until its next install.
+        if (pluginEntry.version !== newVersion) delete pluginEntry.gitCommitSha;
         pluginEntry.version = newVersion;
         pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
         updated = true;
@@ -673,9 +675,6 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
-  /** Whether session start shows a one-time request to star the repository (default: false).
-   *  The SessionStart hook reads this key from the file itself. */
-  starReminder?: boolean;
   /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
   telemetry?: { enabled?: boolean; endpoint?: string };
 }
@@ -1167,6 +1166,8 @@ export interface PerformUpdateOptions {
   unattended?: boolean;
   /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
   background?: boolean;
+  /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+  logFile?: string;
 }
 
 /**
@@ -1262,9 +1263,12 @@ async function runPerformUpdate(
         const reconcileTimeoutMs = options?.unattended
           ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
           : UPDATE_RECONCILE_TIMEOUT_MS;
+        // Unattended runs have no console: their hand-edit warnings go to the silent update log.
+        const reconcileSink = options?.unattended
+          ? (text: string) => silentLog(text, options.logFile)
+          : (text: string) => console.warn(text);
         const reconcileExecOptions = {
           encoding: 'utf-8' as const,
-          stdio: options?.verbose ? 'inherit' as const : 'pipe' as const,
           timeout: reconcileTimeoutMs,
           env: {
             ...process.env,
@@ -1280,19 +1284,17 @@ async function runPerformUpdate(
             // cmd /s strips the first and the last quote of the whole line, so the
             // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
             const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
-            // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
-            // execFileSync forwards it to spawnSync at runtime.
             const windowsReconcileOptions = {
               ...reconcileExecOptions,
               windowsHide: true,
               windowsVerbatimArguments: true,
             };
-            execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
+            runReconcileChild(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions, options?.verbose ?? false, reconcileSink);
           } else {
-            execFileSync(omcPath, reconcileArgs, {
+            runReconcileChild(omcPath, reconcileArgs, {
               ...reconcileExecOptions,
               ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
-            });
+            }, options?.verbose ?? false, reconcileSink);
           }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
@@ -1541,6 +1543,22 @@ function saveSilentUpdateState(state: SilentUpdateState): void {
 }
 
 /**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+export function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+  const result = spawnSync(command, args, {
+    ...options,
+    encoding: 'utf-8',
+    stdio: verbose ? 'inherit' : ['ignore', 'pipe', 'pipe'] as Array<'ignore' | 'pipe'>,
+  });
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  if (stderr.trim() !== '') sink(stderr.trimEnd());
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Command failed: ${command} ${args.join(' ')}\n${stderr}`.trimEnd());
+}
+
+/**
  * Log message to silent update log file (if configured)
  */
 function silentLog(message: string, logFile?: string): void {
@@ -1640,7 +1658,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
       skipConfirmation: true,
       verbose: false,
       unattended: true,
-      background: true
+      background: true,
+      logFile,
     });
 
     if (result.success) {

@@ -15,6 +15,7 @@ import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -27,7 +28,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 
@@ -145,7 +146,7 @@ function newestManifest(commonDir) {
   return null;
 }
 
-function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicated = false }) {
+function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicated = false, skipped = [] }) {
   const incompleteReasons = [...new Set(reasons)];
   return {
     dirty,
@@ -154,6 +155,7 @@ function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicat
     snapshotComplete: incompleteReasons.length === 0,
     incompleteReasons,
     deduplicated,
+    skipped,
   };
 }
 
@@ -163,9 +165,35 @@ function makeContext({ budgetMs, maxBytes }) {
     maxBytes,
     bytes: 0,
     reasons: new Set(),
+    skip: new Set(),
+    skipNames: new Set(),
+    skipped: [],
+    nested: [],
+    ignored: () => false,
     overBudget: () => Date.now() > deadline,
   };
   return ctx;
+}
+
+// True when git ignores the directory named name inside parent. The check runs in parent, so a nested repository applies its own rules.
+function isIgnoredDirectory(parent, name) {
+  let directory;
+  try {
+    directory = lstatSync(join(parent, name)).isDirectory();
+  } catch {
+    return false;
+  }
+  if (!directory) return false;
+  const result = spawnSync('git', ['-C', parent, 'check-ignore', '-q', '--', name], {
+    timeout: BOUNDED_GIT_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return result.status === 0;
+}
+
+// True when path is the .git of a nested repository, or lies inside it.
+function inNestedGit(path, nested) {
+  return nested.some((repo) => path === `${repo}/.git` || path.startsWith(`${repo}/.git/`));
 }
 
 // Walks a path (a file, a symbolic link or a directory; '' is the root) into entries. Paths are posix-style, relative to the root.
@@ -192,7 +220,24 @@ function walkInto(root, rel, out, ctx) {
       out.push({ path: rel, type: 'other', reason: 'unreadable' });
       return;
     }
-    for (const child of children) walkInto(root, rel === '' ? child : `${rel}/${child}`, out, ctx);
+    // A nested repository is recorded: git ignores its files by its own rules, and its .git holds commits that exist nowhere else.
+    if (rel !== '' && existsSync(join(abs, '.git'))) ctx.nested.push(rel);
+    // An empty directory of a nested .git (refs/ or objects/ after git gc) is kept: git does not take a .git without them for a repository.
+    if (children.length === 0 && rel !== '' && inNestedGit(rel, ctx.nested)) {
+      out.push({ path: rel, type: 'directory' });
+      return;
+    }
+    for (const child of children) {
+      const childRel = rel === '' ? child : `${rel}/${child}`;
+      if (ctx.skip.has(childRel)) continue;
+      // A nested repository has its own ignore rules: its node_modules is skipped when it ignores it, as the outer repository's are.
+      if (ctx.skipNames.has(child) && isIgnoredDirectory(abs, child)) {
+        ctx.skip.add(childRel);
+        ctx.skipped.push(childRel);
+        continue;
+      }
+      walkInto(root, childRel, out, ctx);
+    }
     return;
   }
   if (stat.isSymbolicLink()) {
@@ -200,7 +245,7 @@ function walkInto(root, rel, out, ctx) {
     return;
   }
   if (stat.isFile()) {
-    out.push({ path: rel, type: 'file', abs, size: stat.size, mtimeMs: stat.mtimeMs });
+    out.push({ path: rel, type: 'file', abs, size: stat.size, mtimeMs: stat.mtimeMs, executable: (stat.mode & 0o100) !== 0 });
     return;
   }
   ctx.reasons.add('not-regular');
@@ -209,19 +254,32 @@ function walkInto(root, rel, out, ctx) {
 
 // Entries for the paths, with the content hash of every file and link that fits in the byte limit. A file over the limit is not copied.
 function inventory(root, rels, ctx) {
-  const entries = [];
-  for (const rel of rels) walkInto(root, rel, entries, ctx);
+  const walked = [];
+  for (const rel of rels) walkInto(root, rel.replace(/\/$/, ''), walked, ctx);
+  for (const entry of walked) entry.ignored = ctx.ignored(entry.path);
+  // Budget order: work-tree files git does not ignore, then the .git of nested repositories, then the other ignored files. When the byte
+  // limit or the time budget runs out, the ignored files are left out first, then the history of nested repositories.
+  const isNestedGit = (path) => inNestedGit(path, ctx.nested);
+  const entries = [
+    ...walked.filter((entry) => !entry.ignored && !isNestedGit(entry.path)),
+    ...walked.filter((entry) => isNestedGit(entry.path)),
+    ...walked.filter((entry) => entry.ignored && !isNestedGit(entry.path)),
+  ];
   for (const entry of entries) {
     if (entry.type === 'symlink') {
       entry.sha256 = sha256(entry.target);
+      entry.copyable = true;
+    } else if (entry.type === 'directory') {
       entry.copyable = true;
     } else if (entry.type === 'file') {
       if (ctx.overBudget()) {
         ctx.reasons.add('budget');
         entry.reason = 'budget';
+        if (entry.ignored) ctx.reasons.add('ignored-omitted');
       } else if (ctx.bytes + entry.size > ctx.maxBytes) {
         ctx.reasons.add('max-bytes');
         entry.reason = 'max-bytes';
+        if (entry.ignored) ctx.reasons.add('ignored-omitted');
       } else {
         entry.sha256 = sha256(readFileSync(entry.abs));
         entry.copyable = true;
@@ -233,17 +291,27 @@ function inventory(root, rels, ctx) {
 }
 
 function copyEntries(entries, srcRoot, destRoot, ctx) {
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     if (!entry.copyable) continue;
     if (ctx.overBudget()) {
+      // Time is up: every entry still to copy gets the budget reason, an ignored one also the ignored-omitted reason.
+      for (const left of entries.slice(index)) {
+        if (!left.copyable) continue;
+        left.reason = 'budget';
+        if (left.ignored) ctx.reasons.add('ignored-omitted');
+      }
       ctx.reasons.add('budget');
       return;
     }
     const dest = join(destRoot, ...entry.path.split('/'));
     try {
-      mkdirSync(dirname(dest), { recursive: true });
-      if (entry.type === 'symlink') symlinkSync(entry.target, dest);
-      else copyFileSync(join(srcRoot, ...entry.path.split('/')), dest);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      if (entry.type === 'directory') mkdirSync(dest, { recursive: true, mode: 0o700 });
+      else if (entry.type === 'symlink') symlinkSync(entry.target, dest);
+      else {
+        copyFileSync(join(srcRoot, ...entry.path.split('/')), dest);
+        if (process.platform !== 'win32') chmodSync(dest, entry.executable ? 0o700 : 0o600);
+      }
       entry.copied = true;
     } catch {
       ctx.reasons.add('copy-failed');
@@ -252,13 +320,14 @@ function copyEntries(entries, srcRoot, destRoot, ctx) {
 }
 
 function manifestEntries(entries) {
-  return entries.map(({ path, type, size, sha256: hash, copied, reason }) => ({
+  return entries.map(({ path, type, size, sha256: hash, copied, reason, ignored }) => ({
     path,
     type,
     ...(size === undefined ? {} : { size }),
     ...(hash === undefined ? {} : { sha256: hash }),
     copied: copied === true,
     ...(reason === undefined ? {} : { reason }),
+    ...(ignored ? { ignored: true } : {}),
   }));
 }
 
@@ -297,12 +366,93 @@ export function unquoteGitPath(text) {
 }
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
+// The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
+// The listing reads the clean's arguments one by one, as git's parse-options does: --end-of-options by its exact name, the other long
+// options by unambiguous prefix, --no- negation included. Only d, x, X, the exclude patterns, the pathspecs and the force count reach the listing; q, n, i,
+// --quiet, --dry-run, --interactive and their --no- forms are dropped, and --dry-run comes first, so no argument can turn the listing
+// into a removal. Two or more forces go in as -ff: git then removes nested repositories too. An unknown or ambiguous option, or a
+// value-taking option without its value, throws: the snapshot is then incomplete.
+const CLEAN_LONG_OPTIONS = [
+  'quiet', 'dry-run', 'force', 'interactive', 'exclude',
+  'no-quiet', 'no-dry-run', 'no-force', 'no-interactive',
+];
+const DROPPED_CLEAN_SHORTS = new Set(['n', 'i', 'q']);
+
+// Resolves a long option (with its leading --) to the git clean option it names: --end-of-options by its exact name, the others by
+// unambiguous prefix. end-of-options is not in CLEAN_LONG_OPTIONS, so no prefix such as --e resolves to it.
+function cleanLongOption(name) {
+  if (name === '--end-of-options') return 'end-of-options';
+  const matches = CLEAN_LONG_OPTIONS.filter((option) => option.startsWith(name.slice(2)));
+  if (matches.length !== 1) throw new Error(`${matches.length === 0 ? 'unknown' : 'ambiguous'} git clean option ${name}`);
+  return matches[0];
+}
+
+function listingCleanArgs(cleanArgs) {
+  let forces = 0;
+  const flags = new Set();
+  const excludes = [];
+  const operands = [];
+  for (let i = 0; i < cleanArgs.length; i += 1) {
+    const arg = cleanArgs[i];
+    if (arg === '--') {
+      operands.push(...cleanArgs.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const option = cleanLongOption(eq < 0 ? arg : arg.slice(0, eq));
+      if (option === 'end-of-options') {
+        operands.push(...cleanArgs.slice(i + 1));
+        break;
+      }
+      if (option === 'exclude') {
+        const value = eq < 0 ? cleanArgs[++i] : arg.slice(eq + 1);
+        if (value === undefined) throw new Error('git clean --exclude without a pattern');
+        excludes.push(value);
+      } else if (option === 'force') {
+        forces += 1;
+      } else if (option === 'no-force') {
+        forces = 0;
+      }
+    } else if (arg.length > 1 && arg.startsWith('-')) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const c = arg[k];
+        if (c === 'd' || c === 'x' || c === 'X') {
+          flags.add(c);
+        } else if (c === 'f') {
+          forces += 1;
+        } else if (c === 'e') {
+          const value = k + 1 < arg.length ? arg.slice(k + 1) : cleanArgs[++i];
+          if (value === undefined) throw new Error('git clean -e without a pattern');
+          excludes.push(value);
+          break;
+        } else if (!DROPPED_CLEAN_SHORTS.has(c)) {
+          throw new Error(`unknown git clean option -${c}`);
+        }
+      }
+    } else {
+      operands.push(arg);
+    }
+  }
+  return [
+    'clean',
+    '--dry-run',
+    ...(forces >= 2 ? ['-ff'] : []),
+    ...(flags.size > 0 ? [`-${[...flags].join('')}`] : []),
+    ...excludes.map((pattern) => `--exclude=${pattern}`),
+    '--',
+    ...operands,
+  ];
+}
+
 function cleanPaths(dir, cleanArgs) {
-  const out = runGit(dir, ['clean', '-n', ...cleanArgs]).toString('latin1');
+  const out = runGit(dir, listingCleanArgs(cleanArgs)).toString('latin1');
+  const prefix = runGit(dir, ['rev-parse', '--show-prefix']).toString('utf8').trim();
   const paths = [];
   for (const line of out.split('\n')) {
     if (!line.startsWith('Would remove ')) continue;
-    const path = unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, '');
+    // Normalized, so a path that goes up with .. (git names those from a subdirectory) reaches the .omc filter as the path it is.
+    const path = posix.normalize(prefix + unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, ''));
     if (path === '.omc' || path.startsWith('.omc/')) continue;
     paths.push(path);
   }
@@ -313,16 +463,97 @@ function untrackedPaths(dir) {
   return runGit(dir, ['ls-files', '--others', '--exclude-standard', '-z'])
     .toString('utf8')
     .split('\0')
+    .map((path) => path.replace(/\/$/, ''))
     .filter((path) => path !== '' && path !== '.omc' && !path.startsWith('.omc/'));
 }
 
-function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
+// Every path git lists as ignored, without the trailing slash of an ignored directory.
+function ignoredPathSet(dir) {
+  return new Set(
+    runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
+      .toString('utf8')
+      .split('\0')
+      .filter((path) => path !== '')
+      .map((path) => path.replace(/\/$/, '')),
+  );
+}
+
+// True when path, or a directory above it, is in ignored.
+function ignoredBy(ignored, path) {
+  for (let rel = path; ; ) {
+    if (ignored.has(rel)) return true;
+    const cut = rel.lastIndexOf('/');
+    if (cut < 0) return false;
+    rel = rel.slice(0, cut);
+  }
+}
+
+// The ignored directories whose last name is in names, as paths relative to the root. git lists an ignored directory once, with a trailing slash.
+function ignoredDirsNamed(dir, names) {
+  return runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
+    .toString('utf8')
+    .split('\0')
+    .filter((path) => path.endsWith('/'))
+    .map((path) => path.slice(0, -1))
+    .filter((path) => names.includes(path.slice(path.lastIndexOf('/') + 1)))
+    .sort();
+}
+
+// The ignored files of the repository at dir, as paths relative to it. Unlike ignoredPathSet, an ignored directory is listed file by file.
+function ignoredFiles(dir) {
+  return new Set(
+    runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'])
+      .toString('utf8')
+      .split('\0')
+      .filter((path) => path !== ''),
+  );
+}
+
+// The ignore check of the paths under dir. A path inside a nested repository follows the rules of that repository, read once; any other
+// path follows the rules of dir. A nested repository that the repository holding it ignores is ignored as a whole, at any depth, so its
+// files are ignored too. ctx.nested lists the nested repositories the walk found, so the check runs after the walk.
+function ignoreChecker(dir, ctx) {
+  let outer = null;
+  const nested = new Map();
+  const ignoredIn = (path) => {
+    let root = null;
+    for (const candidate of ctx.nested) {
+      if (path.startsWith(`${candidate}/`) && (root === null || candidate.length > root.length)) root = candidate;
+    }
+    if (root === null) {
+      outer ??= ignoredPathSet(dir);
+      return ignoredBy(outer, path);
+    }
+    if (ignoredIn(root)) return true;
+    if (!nested.has(root)) {
+      try {
+        nested.set(root, ignoredFiles(join(dir, root)));
+      } catch {
+        // git cannot read this nested repository (a .git that points nowhere, a corrupt index). Its files count as not ignored, so they
+        // are copied before the ignored ones, and the snapshot is incomplete.
+        ctx.reasons.add('nested-ignore-unknown');
+        nested.set(root, null);
+      }
+    }
+    const rules = nested.get(root);
+    return rules !== null && ignoredBy(rules, path.slice(root.length + 1));
+  };
+  return ignoredIn;
+}
+
+function preserveGit({ dir, cleanDir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options }) {
   const ctx = makeContext(options);
+  const skipped = skipIgnoredDirs ? ignoredDirsNamed(dir, skipIgnoredDirs) : [];
+  ctx.skip = new Set(skipped);
+  ctx.skipNames = new Set(skipIgnoredDirs ?? []);
+  ctx.skipped = skipped;
+  const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
-  const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
-  const listed = cleanArgs ? removable : untrackedPaths(dir);
+  const removable = cleanArgs ? cleanPaths(cleanDir, cleanArgs) : [];
+  ctx.ignored = ignoreChecker(dir, ctx);
+  const listed = (cleanArgs ? removable : untrackedPaths(dir)).filter((path) => !underSkipped(path));
   if (status.length === 0 && listed.length === 0) {
-    return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
+    return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [], skipped });
   }
   if (targetUncertain) ctx.reasons.add('target-unknown');
 
@@ -333,6 +564,14 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
   else diff = runGit(dir, ['diff', 'HEAD', '--binary']);
   const diffSha256 = diff === null ? null : sha256(diff);
 
+  // git lists the files of a directory whose .git cannot be read one by one, not the directory itself, so its nested repository is found from the parents of those files
+  for (const path of listed) {
+    const parts = path.split('/');
+    for (let k = 1; k < parts.length; k += 1) {
+      const dirRel = parts.slice(0, k).join('/');
+      if (!ctx.nested.includes(dirRel) && existsSync(join(dir, dirRel, '.git'))) ctx.nested.push(dirRel);
+    }
+  }
   const entries = inventory(dir, listed, ctx);
   const dedupKey = sha256(
     JSON.stringify({
@@ -352,11 +591,12 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
       stashRef: existing.manifest.stashRef ?? null,
       reasons: existing.manifest.incompleteReasons ?? [],
       deduplicated: true,
+      skipped: existing.manifest.skipped ?? [],
     });
   }
 
   const { name, path } = makeSnapshotDir(commonDir);
-  if (diff !== null) writeFileSync(join(path, 'diff.patch'), diff);
+  if (diff !== null) writeFileSync(join(path, 'diff.patch'), diff, { mode: 0o600 });
   copyEntries(entries, dir, join(path, 'untracked'), ctx);
 
   let stashRef = null;
@@ -389,6 +629,7 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
         diffSha256,
         stashRef,
         untracked: manifestEntries(entries),
+        skipped,
         snapshotComplete: reasons.length === 0,
         incompleteReasons: reasons,
         targetUncertain: targetUncertain === true,
@@ -396,8 +637,9 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
       null,
       2,
     )}\n`,
+    { mode: 0o600 },
   );
-  return outcome({ dirty: true, path, stashRef, reasons });
+  return outcome({ dirty: true, path, stashRef, reasons, skipped });
 }
 
 function preservePlain({ dir, commonDir, targetUncertain, options }) {
@@ -428,6 +670,7 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
       null,
       2,
     )}\n`,
+    { mode: 0o600 },
   );
   return outcome({ dirty: true, path, reasons });
 }
@@ -438,12 +681,13 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * options: budgetMs (time for the whole call, default 15000), maxBytes (copies of files, default 100 MB), cleanArgs (the arguments
  * after `git clean` when the command is a clean: its removal list then decides the dirty state too), commonDirOf (the repository
  * the snapshot is stored in, default dir itself), targetUncertain (the directory of the command is not known: the snapshot is
- * incomplete, and a clean tree writes nothing but is still incomplete).
+ * incomplete, and a clean tree writes nothing but is still incomplete), workTreeRoot (dir is a work tree of its own, such as a worker
+ * directory: when another work tree holds it, dir is copied alone instead of that whole tree; default false).
  *
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  const { cleanArgs, commonDirOf, targetUncertain = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, workTreeRoot = false, ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -455,11 +699,15 @@ export function preserveDirtyWorktree(dir, options = {}) {
   if (!existsSync(dir)) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
   }
-  const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
+  const shared = { dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
+    // A command run in a subdirectory of a work tree changes the whole tree, so the snapshot is of the top of the tree.
+    // With workTreeRoot, a directory that is not the top of its own work tree is a plain copy: the tree around it is not its state.
     const top = topLevelOf(dir);
     const real = realpathSync(dir);
-    if (top !== null && top === real) return preserveGit(shared);
+    if (top !== null && (!workTreeRoot || realpathSync(top) === real)) {
+      return preserveGit({ ...shared, dir: realpathSync(top), cleanDir: real });
+    }
     return preservePlain({ ...shared, dir: real });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
@@ -467,21 +715,45 @@ export function preserveDirtyWorktree(dir, options = {}) {
 }
 
 /**
- * Records the tips of branches a `git branch -D` is about to delete, without a tree snapshot: <snapshot>/branch-tips.json.
- * Returns the snapshot path, or null when no repository holds the branches.
+ * Records the tips that a destructive command is about to delete or overwrite, without a tree snapshot: <snapshot>/branch-tips.json, a map
+ * from each name to its commit (null when the ref does not exist). refs maps each name to the revision that names its commit, for example
+ * refs/heads/<branch> or stash@{0}. Returns the snapshot path, or null when no repository holds them.
  */
-export function preserveBranchTips(dir, branches, options = {}) {
+export function preserveRefTips(dir, refs, options = {}) {
   const commonDir = commonDirOfRepository(options.commonDirOf ?? dir);
   if (commonDir === null) return null;
   prunePreserved(commonDir);
   const tips = {};
-  for (const branch of branches) {
-    const sha = tryGit(dir, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`]);
-    tips[branch] = sha === null ? null : sha.toString('utf8').trim();
+  for (const [name, revision] of Object.entries(refs)) {
+    const sha = tryGit(dir, ['rev-parse', '--verify', '-q', revision]);
+    tips[name] = sha === null ? null : sha.toString('utf8').trim();
   }
   const { path } = makeSnapshotDir(commonDir);
   writeFileSync(join(path, 'branch-tips.json'), `${JSON.stringify(tips, null, 2)}\n`);
   return path;
+}
+
+/** The selectors (stash@{0}, stash@{1}, ...) of the stash entries of the repository at dir, or null when git cannot list them. */
+export function stashSelectors(dir) {
+  const result = spawnSync('git', ['-C', dir, 'stash', 'list', '--format=%gd'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS });
+  if (result.status !== 0) return null;
+  return result.stdout.split('\n').filter((line) => line !== '');
+}
+
+/** The tips of the branches a `git branch -D` deletes (see preserveRefTips). */
+export function preserveBranchTips(dir, branches, options = {}) {
+  return preserveRefTips(dir, Object.fromEntries(branches.map((branch) => [branch, `refs/heads/${branch}`])), options);
+}
+
+/** 'present' or 'absent' when git tells whether refs/heads/<name> exists in the repository at dir, 'unknown' when it cannot tell. */
+export function branchPresence(dir, name) {
+  const result = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`], {
+    encoding: 'utf8',
+    timeout: BOUNDED_GIT_TIMEOUT_MS,
+  });
+  if (result.status === 0) return 'present';
+  if (result.status === 1) return 'absent';
+  return 'unknown';
 }
 
 /** The switch: '1' snapshots before a destructive command, 'require' also refuses it when the snapshot is incomplete, anything else is off. */

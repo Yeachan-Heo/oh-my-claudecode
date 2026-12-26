@@ -123,8 +123,8 @@ export interface FetchResult {
 }
 
 /**
- * The text that says why the index is off, or null. Null when openStore works. Only a missing better-sqlite3 binding or a
- * build without FTS5 turns it on.
+ * The text that says why the index is off, or null. Null when openStore works. It is off only when no SQLite engine (better-sqlite3,
+ * or node:sqlite where built in) has FTS5; the text names the better-sqlite3 fix.
  */
 export function ftsStoreUnavailableReason(): string | null;
 
@@ -197,3 +197,12 @@ export function setMeta(store: FtsStore | null, key: string, value: string): voi
  * index is off or has no files.
  */
 export function pruneFtsStores(stateRoot: string, now?: number): number;
+
+/**
+ * Total bytes of the documents of one kind (`doc:<label>`), the `[path]` line not counted; 0 when there are none. Null for a null
+ * store or a damaged index. Throws a TypeError for a kind that does not start with tool:, run: or doc:.
+ */
+export function kindBytes(store: FtsStore | null, kind: string): number | null;
+
+/** The texts of the documents of one kind, oldest first, each without its `[path]` line; [] for none, null for a null store or a damaged index. */
+export function kindTexts(store: FtsStore | null, kind: string): string[] | null;

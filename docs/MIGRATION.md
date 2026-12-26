@@ -8,7 +8,16 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
+- [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
+- [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
+- [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
+- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
+- [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
+- [Unreleased: Deprecated Names](#unreleased-deprecated-names)
+- [Unreleased: Deprecated MCP Tools](#unreleased-deprecated-mcp-tools)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -25,6 +34,110 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
+
+## v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused
+
+A `{{name}}` placeholder in an OpenClaw command gateway template (the `command` of a `type: "command"` gateway) must now stand unquoted, because OMC quotes the value itself. A template that puts a placeholder inside quotes, in a comment, after a backslash or a quote, or after `$(...)`, `${...}` (other than a plain `${NAME}`, which is a normal word), `$'`, a backtick, a here-doc, `((`, `[` or `[[` is refused: the gateway returns `success: false` with an error, runs no shell, and writes one line to stderr that names the gateway. Only keys that OMC supplies are checked.
+
+| Before (refused) | After |
+| --- | --- |
+| `"mycmd \"{{instruction}}\""` | `mycmd {{instruction}}` |
+| `"curl -d '{\"text\":\"{{instruction}}\"}' http://x"` | `curl -H 'Content-Type: application/json' --data-raw {{payloadJson}} http://x` |
+
+The JSON row now sends the whole `{{payloadJson}}` (the payload), not only a `text` field. The curl rows use `--data-raw` because `-d` reads `@file` as the content of a file.
+
+A placeholder inside text that a second shell reads (`sh -c`, `ssh host`, `eval`, `tmux new`) is not made safe by this change; see [OPENCLAW-ROUTING.md](OPENCLAW-ROUTING.md).
+
+---
+
+## Unreleased: `project_memory_add_note` Removed
+
+The `project_memory_add_note` MCP tool is removed. Remember requests now go to one store by kind: ordinary requests go to Claude Code auto memory, stable team rules to CLAUDE.md, and project memory keeps only rules with an expiry or priority, or ones you explicitly ask to store there.
+
+What changes:
+
+- A call to `project_memory_add_note` now fails as an unknown tool. For a rule, use `project_memory_add_directive` (pass `ttl` for an expiring one). For knowledge, put it in CLAUDE.md or ask Claude Code to remember it (auto memory).
+- Existing notes are not deleted or moved. Notes already stored in `.omc/project-memory.json` under `customNotes` still load: `project_memory_read` shows them in the `notes` section, and a directive write keeps them.
+- `project_memory_write` with the default `merge: false` replaces the whole memory object. A write that omits `customNotes` removes the notes, so send them back unchanged. With `merge: true`, omitted fields are kept, and `customNotes` is merged, so a partial write leaves the notes in place.
+
+Migration path:
+
+1. List the notes: `project_memory_read` with `section: "notes"`.
+2. For each note you still need, store it in the right place above.
+3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
+
+---
+
+## Hook Recording Functions Deprecated
+
+`recordHookFire` and `recordHookResult` (`src/hooks/subagent-tracker/flow-tracer.ts`, exported from `src/hooks/index.ts`) are marked `@deprecated`. No code in OMC calls them, so they are not a source of hook data. They are removed in the next major release. Replacement: none.
+
+The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+
+The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
+
+---
+
+## Unreleased: Removed CLI Commands
+
+These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal. `omc teleport` is not removed yet: it still works, prints a notice on stderr, and is removed in the next major release.
+
+| Removed | Replacement |
+| --- | --- |
+| `omc config-star-reminder on` or `off` | none: the star request is removed. The `starReminder` key in `.omc-config.json` is ignored and can be deleted. |
+
+---
+
+## Unreleased: Deprecated APIs
+
+These symbols are deprecated in the next release and are removed in the next major. A row whose name is a code declaration is marked `@deprecated` in the source. A row about a flag, an environment variable, a directory, an MCP tool or a CLI command has no declaration to mark, so the row is its only notice.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | set `CLAUDE_CONFIG_DIR=<dir>` for each account; that directory holds the account's own settings, memory, skills and sessions; removed in the next major | #6212 |
+| Custom tools: the `custom_tools_reload` MCP tool, the `custom` tool group (`OMC_ENABLE_TOOLS=custom`) and the user tool directories (`tools/` under the OMC config root, `OMC_CUSTOM_TOOLS_PATHS`, and the project `tools/` with `OMC_TRUST_PROJECT_TOOLS=1`) (`src/tools/custom/`) | MCP servers configured in Claude Code (`claude mcp add`); removed in the next major | #6212 |
+| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and the `<model-overlay>` blocks added at SessionStart and subagent start (`isModelOverlayEnabled`). Not affected: recording the session model, which `OMC_TASK_LIST_EAGER=native` enables in `scripts/model-overlay.mjs` | no replacement; removed in the next major | #6212 |
+| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212 |
+| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | the plugin's `commands/` and `skills/` directories, which Claude Code loads; removed in the next major | #6212 |
+| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill (`skills/autoresearch/`); removed in the next major | #6212 |
+
+---
+
+## Unreleased: babysit Skill Deprecated
+
+The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both still run in this release and are removed in the next major release. Their name is kept as a pointer until then.
+
+| Deprecated | Replacement |
+| --- | --- |
+| `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts (merge commit only), and `stacked-delivery` for queued stacks. Round recording: `fix-ci` records the CI rounds; `babysit` keeps recording the review-thread and conflict rounds of its host driver, and the `map` readiness loop records the same lanes, so no round is counted twice. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
+
+---
+
+## Unreleased: Deprecated Names
+
+These names are deprecated and keep working until the next major release. Exports are marked `@deprecated` in the source. Skills, commands and agents are announced here only: their files stay. Move to the replacement now.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Export `processSetupInit` | `processSetup({ trigger: 'init', ... })`, which calls the same function | #6221 |
+| Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | #6221 |
+| Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
+
+---
+
+---
+
+## Unreleased: Deprecated MCP Tools
+
+These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool description, and each is removed in the next major. The replacement column names the path to use now.
+
+| Deprecated MCP tool | Replacement | PR |
+| --- | --- | --- |
+| `notepad_write_manual` | Claude Code auto memory, or a manual edit of the notepad file (existing MANUAL entries stay readable) | #6214 |
+| `lsp_replace_symbol` | `Read`, then `Edit` (the diagnostics the tool returns after the write are not repeated) | #6214 |
+| `load_omc_skills_local` | `list_omc_skills` | #6214 |
+| `load_omc_skills_global` | `list_omc_skills` | #6214 |
+| `github_view` | `gh issue view`, `gh pr view --comments` and `gh pr diff` | #6214 |
 
 ## v5.9.0: Deprecated APIs
 
@@ -60,8 +173,22 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | PreCompact restore (6): `findLatestCheckpointForRestore`, `formatCheckpointRestoreContext`, `markCheckpointRestored`, `CHECKPOINT_MAX_AGE_MS`, `CHECKPOINT_MAX_BYTES`, `RestoreCandidate` | no replacement; removed in the next major | #5466 |
 | Learner detection hook (5): `processResponseForDetection`, `getLastDetection`, `clearDetectionState`, `getDetectionStats`, `DetectionConfig` | no replacement; removed in the next major | #5503 |
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
+| Setup module (10 functions and 3 types): `processSetupInit`, `processSetup`, `processSetupMaintenance`, `pruneOldStateFiles`, `cleanupOrphanedState`, `ensureDirectoryStructure`, `validateConfigFiles`, `setEnvironmentVariables`, `patchHooksJsonForWindows`, `ensureStdinSymlink`, `SetupInput`, `SetupResult`, `HookOutput` | no replacement; the setup hooks no longer run, and stale session state is swept at session end; removed in the next major | #6173 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
+
+---
+
+## Unreleased: Removed Jev Points and Variables
+
+The Jev points `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` are removed. The registry keeps nine points. There is no replacement for the settings below; each one is ignored:
+
+- `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
+- `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS` and `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`. The `keyword-detector.mjs` hook script no longer drops heavy modes on a Jev size answer.
+- `OMC_JEV_SLOP_WARNING_APPLY` and `OMC_JEV_SLOP_WARNING_THRESHOLD`. The word-pattern heuristic alone decides whether `[SLOP WARNING]` is shown.
+- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE` and `OMC_JEV_EXCERPT_CHARS_SLOP_WARNING`.
+
+Keyword detection, the small-task heuristic of the TypeScript bridge (`taskSizeDetection`) and the `[SLOP WARNING]` advisory work as they do without Jev.
 
 ---
 
@@ -274,17 +401,13 @@ locations and descendants of system temp/OS roots are never used as roots.
 
 ### TL;DR
 
-17 workflow names were **retired**, not kept as aliases; eleven of them keep a manual stub and the rest are removed. The public
+17 workflow names were **retired**, not kept as aliases. All of them are removed: none keeps a stub or an alias. The public
 surface is now four canonical workflows — `plan` → `execute` → `review` →
 `verify` — plus a small set of independent workflows and utilities.
 
 If you use `/ultrawork`, `/ultraqa`, `/ccg`, `/sciomc`, `/deep-dive`,
 `/omc-teams`, `/setup`, `/mcp-setup`, `/learner`, or `/writer-memory`, those
-names no longer run their own workflow. Eleven of the removed names (`ultrawork`,
-`ultraqa`, `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`,
-`mcp-setup`, `omc-reference`, `learner`, `writer-memory`) ship as manual stubs
-that say the name was removed, then carry out the task with the replacement in the table below. `ultrapilot`, `swarm`,
-`pipeline`, `setup` and `local-build-reminder` have no stub.
+names no longer run their own workflow and no longer exist as commands: typing one gives an unknown-command error. Run the replacement in the table below.
 
 ### Removed skills and commands
 
@@ -341,11 +464,7 @@ Claude Code native commands:
 ### Migration Steps
 
 1. Update any scripts, docs, or prompts that invoke a removed name.
-2. Run `omc setup` (or `/oh-my-claudecode:omc-setup`). The installer prunes the
-   retired skill directories that have no stub: `ultrapilot`, `swarm`, `pipeline`,
-   `setup` and `local-build-reminder`. The eleven retired names with a stub are
-   installed again as manual-only stubs. A manual removal of one of them is undone
-   by the next setup run.
+2. Run `omc setup`. The installer removes standalone copies of skills that are no longer shipped, but only the copies that carry the `.omc-managed` marker. A copy of a retired name without that marker is kept: remove it by hand.
 3. If you pinned a removed skill in `.claude/settings.json` or a project
    `CLAUDE.md`, replace it using the table above.
 

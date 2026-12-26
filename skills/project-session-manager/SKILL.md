@@ -228,7 +228,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
    The block prints the exit code, `head_sha` and the JSON. Exit 0 means `allow_triage`: go on. Exit 3 means `manual_required`: stop the review unless `OMC_PSM_REVIEW_ACK=1`. Any other exit code stops the review, exit 2 (the precheck could not run) included, because it gives no verdict. Exit 3 is set when the PR changes the authority surface (`.github/`, `.claude/`, `.claude-plugin/`, `.husky/` and `.omc/` at any depth, `hooks/`, `scripts/`, `skills/`, `agents/`, `commands/`, `templates/`, `bridge/` and `bin/` at the repository root, or a context, manifest or settings file at any depth, matched in any letter case, `CLAUDE.local.md` included) or when another reason code is set. Without `--json` the reason codes are printed under `Reasons:`; with `--json` they are the `reason_codes` array of the printed JSON: `protected_path:authority_surface`; `sensitive_diff:*` and `secret_value:*` (a secret in the diff); `prompt_injection:*` (text aimed at the agent); `ambient_credential:*` (a read of the environment or of cloud metadata); `input:*` (`input:metadata_unavailable` when the author or the permission could not be read, `input:diff_truncated` or `input:diff_unavailable` when the diff is cut or missing, `input:missing_head_sha`). They are signals for a person, not proof that the PR is safe. Step 4 takes `head_sha` as a literal value: the shell of step 2 does not carry over to later calls. An author with admin, maintain or write permission on the repository is trusted: the precheck allows the PR without reading its diff, so such a PR is not stopped whatever it changes. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
 
-   `OMC_PSM_REVIEW_SANDBOX` sets where the review runs (`lib/review-trust.sh`). The trust class of the PR is `collaborator` (same repository, author association `OWNER`, `MEMBER` or `COLLABORATOR`), `external` (fork or other association) or `unknown` (missing data). `off` (default) runs plain `claude` as before. `auto` runs the review in the Claude Code sandbox; without `OMC_PSM_REVIEW_SANDBOX_PROBE=1` it stays on the host with a note. `required` runs in the sandbox for a collaborator, and PR code of any other PR only through `omc verify-pr exec` (needs `OMC_ENABLE_VERIFY_PR=1`, Docker or Podman); without it the review is refused with exit 4. `tiered` refuses every PR that is not a clean collaborator PR (external, unknown, or escalated: `manual_required` or a dependency manifest, CI, agent or tooling file changed) with exit 4, because running in a virtual machine is not wired yet; no `omc verify-pr vm` is called. A review whose Claude start is not confirmed is recorded with backend `none` and the note `sandbox not confirmed`. A sandboxed review (`cc-sandbox` or `container`) of a PR that is not a clean collaborator PR gets no link to the host `node_modules` (`psm_create_pr_worktree`, `lib/worktree.sh`); a host review keeps the link. While the switch is set, no hook from the PR tree runs on the host: `git worktree add` runs with `core.hooksPath=/dev/null`, and the review worktree then gets `core.hooksPath=/dev/null` in its own worktree config, which holds for every later command in that worktree. The clone turns on `extensions.worktreeConfig` for this; its own `core.hooksPath`, such as husky's, is unchanged. A clone with `core.bare=true` or a `core.worktree` setting is refused before anything is fetched or made, because that extension would change its behaviour. Path escalations are listed in `psm_review_path_rule` (`lib/review-trust.sh`), including `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `hooks/`, `agents/`, `skills/` and `templates/`, any `.claude/`, `.claude-plugin/`, `.github/`, `.husky/` or `.omc/` directory at any depth, and the root `commands/` directory (plugin commands); a PR with more changed files than gh lists (100) is escalated as `files_truncated`. `PSM_SKIP_PERMISSIONS=1` is refused with exit 4 for a PR that is not from a collaborator or has escalations, since `--dangerously-skip-permissions` would override dontAsk. Under dontAsk the tool list is fixed, but the Read, Grep and Glob entries are not limited to the worktree, and allow rules in the user's Claude Code settings still apply. A refusal never falls back to the host. The `omc verify-pr` modes are not part of this skill: until omc ships them, `required` refuses every non-collaborator PR and every escalated PR, and `tiered` refuses every external, unknown and escalated PR; only a collaborator PR without escalations runs (in the Claude Code sandbox), and the container and VM backends are unreachable. `.psm-session.json` in the worktree records `executionBoundary` (policy, trust, backend, escalation reasons, note); it is written only when `OMC_PSM_REVIEW_SANDBOX` is not off. A sandboxed backend whose Claude session did not start (no tmux, or `--no-claude`) is recorded as `none`. Set `OMC_PSM_REVIEW_SANDBOX_PROBE=1` only after `tests/probe-review-sandbox.sh` passed on the host. Steps 4, 7 and 8 refuse with exit 4 under the same condition (`psm_review_skill_guard` in `lib/review-trust.sh`), so the blocks below are not a way around `psm.sh review`.
+   `OMC_PSM_REVIEW_SANDBOX` sets where the review runs (`lib/review-trust.sh`). The trust class of the PR is `collaborator` (same repository, author association `OWNER`, `MEMBER` or `COLLABORATOR`), `external` (fork or other association) or `unknown` (missing data). `off` (default) runs plain `claude` as before. `auto` runs the review in the Claude Code sandbox; without `OMC_PSM_REVIEW_SANDBOX_PROBE=1` it stays on the host with a note. `required` runs in the sandbox for a collaborator, and PR code of any other PR only through `omc verify-pr exec` (needs `OMC_ENABLE_VERIFY_PR=1`, Docker or Podman); without it the review is refused with exit 4. `tiered` refuses every PR that is not a clean collaborator PR (external, unknown, or escalated: `manual_required` or a dependency manifest, CI, agent or tooling file changed) with exit 4, because running in a virtual machine is not wired yet; no `omc verify-pr vm` is called. A review whose Claude start is not confirmed is recorded with backend `none` and the note `sandbox not confirmed`. A sandboxed review (`cc-sandbox` or `container`) of a PR that is not a clean collaborator PR gets no link to the host `node_modules` (`psm_create_pr_worktree`, `lib/worktree.sh`); a host review keeps the link. No hook from the PR tree runs on the host, whatever the `OMC_PSM_REVIEW_SANDBOX` value: `git worktree add` runs with `core.hooksPath=/dev/null`, and the review worktree then gets `core.hooksPath=/dev/null` in its own worktree config, which holds for every later command in that worktree. The clone turns on `extensions.worktreeConfig` for this; its own `core.hooksPath`, such as husky's, is unchanged. A clone with `core.bare=true` or a `core.worktree` setting is refused before anything is fetched or made, because that extension would change its behaviour. Path escalations are listed in `psm_review_path_rule` (`lib/review-trust.sh`), including `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `hooks/`, `agents/`, `skills/` and `templates/`, any `.claude/`, `.claude-plugin/`, `.github/`, `.husky/` or `.omc/` directory at any depth, and the root `commands/` directory (plugin commands); a PR with more changed files than gh lists (100) is escalated as `files_truncated`. `PSM_SKIP_PERMISSIONS=1` is refused with exit 4 for a PR that is not from a collaborator or has escalations, since `--dangerously-skip-permissions` would override dontAsk. Under dontAsk the tool list is fixed, but the Read, Grep and Glob entries are not limited to the worktree, and allow rules in the user's Claude Code settings still apply. A refusal never falls back to the host. The `omc verify-pr` modes are not part of this skill: until omc ships them, `required` refuses every non-collaborator PR and every escalated PR, and `tiered` refuses every external, unknown and escalated PR; only a collaborator PR without escalations runs (in the Claude Code sandbox), and the container and VM backends are unreachable. `.psm-session.json` in the worktree records `executionBoundary` (policy, trust, backend, escalation reasons, note); it is written only when `OMC_PSM_REVIEW_SANDBOX` is not off. A sandboxed backend whose Claude session did not start (no tmux, or `--no-claude`) is recorded as `none`. Set `OMC_PSM_REVIEW_SANDBOX_PROBE=1` only after `tests/probe-review-sandbox.sh` passed on the host. Steps 4, 7 and 8 refuse with exit 4 under the same condition (`psm_review_skill_guard` in `lib/review-trust.sh`), so the blocks below are not a way around `psm.sh review`.
 
 3. **Ensure local repo exists**:
    ```bash
@@ -287,8 +287,16 @@ Parse `{{ARGUMENTS}}` to determine:
      if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
        [[ "$(git rev-parse "pr-$pr_number-review^{commit}")" == "<head_sha>" ]] || { echo "PR head moved after the precheck: stop the review"; exit 1; }
      fi
-     git worktree add "$worktree_path" "pr-$pr_number-review" || return 1
+     psm_exclude_psm_files "$local_path" || return 1
+     # As in psm_create_pr_worktree: the add runs without the PR tree's hooks, then the worktree gets its own
+     # core.hooksPath=/dev/null. A worktree whose hooks cannot be turned off is discarded.
+     git -c core.hooksPath=/dev/null worktree add "$worktree_path" "pr-$pr_number-review" || return 1
      created=1
+     if ! psm_disable_worktree_hooks "$local_path" "$worktree_path"; then
+       psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null 2>&1 || echo "Could not remove $worktree_path; delete it by hand"
+       echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+       return 1
+     fi
 
      psm_write_worktree_file "$worktree_path" .psm-session.json \
        jq -n \
@@ -318,7 +326,7 @@ Parse `{{ARGUMENTS}}` to determine:
    exit "$rc"
    ```
 
-   Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
+   Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created; exit code 1 from turning off the hooks means it was discarded. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
 
 6. **Update sessions registry**:
    ```bash
@@ -411,6 +419,8 @@ Parse `{{ARGUMENTS}}` to determine:
      worktree_path="$HOME/.psm/worktrees/$project_alias/issue-$issue_number"
      cd "$local_path" || return 1
      git fetch origin main || return 1
+     # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
+     psm_exclude_psm_files "$local_path" || return 1
      # -b creates the branch in the new worktree and leaves the local checkout alone.
      git worktree add -b "$branch_name" "$worktree_path" origin/main || return 1
      # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
@@ -602,18 +612,27 @@ Parse `{{ARGUMENTS}}` to determine:
 
 **Steps**:
 
-1. **Kill tmux session**:
-   ```bash
-   tmux kill-session -t "psm_${session_id//[.:]/_}" 2>/dev/null
-   ```
-
-2. **Remove worktree**:
+1. **Remove worktree** (first, so that a dirty worktree stops the kill before tmux is touched; a directory already gone is skipped; never with `--force`: a worktree with uncommitted, untracked or ignored user files stops this step (rebuildable output does not: `node_modules` at any depth, and `dist`, `build`, `coverage`, `.turbo`, `.next`, `.omc` at the root), and the user decides what happens to that work):
    ```bash
    worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" ~/.psm/sessions.json)
    source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" ~/.psm/sessions.json)
 
    cd "$source_repo"
-   git worktree remove "$worktree_path" --force
+   if [[ -d "$worktree_path" ]]; then
+     status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal) || exit 1
+     blocking=$(printf '%s\n' "$status_out" | grep -vE '^!! (\.psm/|\.psm-session\.json|(.*/)?node_modules/|dist/|build/|coverage/|\.turbo/|\.next/|\.omc/)$')
+     if [[ -n "$blocking" ]]; then
+       echo "Changes or ignored user files in $worktree_path: stop and ask the user"
+       echo "$blocking"
+       exit 1
+     fi
+     git worktree remove "$worktree_path" || exit 1
+   fi
+   ```
+
+2. **Kill tmux session** (only after the removal succeeded):
+   ```bash
+   tmux kill-session -t "psm_${session_id//[.:]/_}" 2>/dev/null
    ```
 
 3. **Update registry**:
@@ -640,8 +659,8 @@ Parse `{{ARGUMENTS}}` to determine:
    ```
 
 4. **Clean up merged/closed sessions**:
-   - Kill tmux session
-   - Remove worktree
+   - Remove worktree, as in kill step 1: never with `--force`; a dirty worktree stays and is reported
+   - Kill tmux session, only after the removal succeeded
    - Update registry
 
 5. **Report**:

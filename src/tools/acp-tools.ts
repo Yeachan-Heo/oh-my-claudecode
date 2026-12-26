@@ -5,7 +5,7 @@
  */
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../acp/config.js';
+import { assertAcpEnabled, assertAgentAllowed, loadAcpConfig, resolveAgentSpec } from '../acp/config.js';
 import { AcpError } from '../acp/jsonrpc.js';
 import { permissionContext } from '../acp/permissions.js';
 import { resolveSessionTarget } from '../acp/registry.js';
@@ -27,7 +27,12 @@ export function clipReply(text: string, eventsPath: string): string {
 }
 
 const schema = {
-  agent: z.string().min(1).describe('Alias of an agent under acp.agents in .omc/config.json'),
+  agent: z
+    .string()
+    .min(1)
+    .describe(
+      'acp.agents alias; project: OMC_TRUST_PROJECT_TOOLS=1',
+    ),
   task: z.string().min(1).describe('The prompt'),
   cwd: z.string().optional().describe('Project directory (default: the server working directory)'),
   mode: z.enum(['run', 'session']).optional().describe('run (default) is one-shot; session keeps the agent session for resume'),
@@ -50,6 +55,7 @@ const acpRunTool: ToolDef = {
       const input = z.object(schema).parse(args);
       assertAcpEnabled();
       const cwd = resolve(input.cwd ?? process.cwd());
+      assertAgentAllowed(input.agent, cwd);
       const config = loadAcpConfig(cwd);
       const resumed = input.resume === undefined ? undefined : resolveSessionTarget(cwd, input.resume);
       if (resumed && resumed.alias !== input.agent) {

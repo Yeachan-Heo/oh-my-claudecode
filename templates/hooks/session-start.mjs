@@ -6,6 +6,7 @@
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -776,6 +777,28 @@ function isTruthyProviderFlag(value) {
   return normalized === '1' || normalized === 'true';
 }
 
+// Mirrors isTransparentLoopbackProxyUrl in scripts/lib/provider-env-helpers.mjs: change them together.
+function isTransparentLoopbackProxyUrl(baseUrl, env = process.env) {
+  if (env.OMC_PROXY_TRANSPARENT !== '1') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(baseUrl));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+  if (parsed.port !== String(port)) return false;
+  if (parsed.username || parsed.password) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  return !['/metadata', '/meta-data', '/latest/meta-data', '/computeMetadata'].some((dangerous) => pathLower.startsWith(dangerous));
+}
+
 // The first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL, trimmed ('' when neither is set).
 function getSessionModelId() {
   return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
@@ -844,7 +867,7 @@ async function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
 
   return false;
 }
@@ -955,6 +978,8 @@ function buildSessionStartAdditionalContext(messages) {
 // `omc operate` finds the session behind a tmux pane through this marker. The same marker is written by
 // scripts/session-start.mjs; a standalone install gets it from this template. Only file writes: no process starts here.
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+// Start time of the last SessionStart, read by the session-end manifest to tell a resumed session from a repeated end.
+const LAST_START_FILE = 'last-start.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
@@ -981,11 +1006,13 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    const startedAt = new Date().toISOString();
+    atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
     writeFileSync(
       join(dir, SESSION_STARTED_MARKER_FILE),
       JSON.stringify({
         session_id: sessionId,
-        started_at: new Date().toISOString(),
+        started_at: startedAt,
         cwd: directory,
         pid: process.pid,
         boot_id: readLinuxBootId(),
@@ -1192,6 +1219,10 @@ async function main() {
       }
       console.log(JSON.stringify({ continue: true }));
       return;
+    }
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
+    if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);

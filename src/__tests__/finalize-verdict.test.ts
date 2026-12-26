@@ -145,7 +145,7 @@ describe('finalize verdict', () => {
     mkdirSync(shimDir, { recursive: true });
     const log = join(TMP, 'git-calls.log');
     const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-    writeFileSync(join(shimDir, 'git'), `#!/bin/sh\necho "$1" >> "${log}"\nexec "${realGit}" "$@"\n`);
+    writeFileSync(join(shimDir, 'git'), `#!/bin/sh\nsub=""; expect=0; for a in "$@"; do if [ "$expect" = 1 ]; then expect=0; continue; fi; case "$a" in -c) expect=1;; -*) ;; *) sub="$a"; break;; esac; done; echo "$sub" >> "${log}"\nexec "${realGit}" "$@"\n`);
     chmodSync(join(shimDir, 'git'), 0o755);
     rmSync(log, { force: true });
     process.env.PATH = `${shimDir}:${ORIGINAL_PATH}`;

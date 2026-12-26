@@ -68,7 +68,13 @@ const runShell = (w: World, script: string, configured: string) => {
 
 describe('omc-doctor: every command computes the config directory with one expression', { timeout: 120_000 }, () => {
   test('the script carries the expansion text once and reads the variable nowhere else', () => {
-    const code = flatCode(codeOf(scriptText));
+    // The one write of the variable is the isolated child env (isolatedEnv), which sets it for the child and reads nothing.
+    // It is taken out as literal text, after it is shown to be there exactly once. flatCode may change spacing and drop
+    // comments, so the literal is matched on the flattened code.
+    const ISOLATED_WRITE = "CLAUDE_CONFIG_DIR: path.join(home, 'config')";
+    const flat = flatCode(codeOf(scriptText));
+    expect(flat.split(ISOLATED_WRITE)).toHaveLength(2);
+    const code = flat.replace(ISOLATED_WRITE, '');
     expect(flatCode(scriptSection('config dir'))).toContain(EXPAND);
     expect(code.split(EXPAND)).toHaveLength(2);
     expect(code.split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
@@ -166,7 +172,8 @@ describe('omc-doctor: a config directory given as a home path reaches the real d
       profile(w.alt);
       mkdirSync(path.join(w.alt, 'agents'), { recursive: true });
       for (const configured of ['~/.claude-alt', '~\\.claude-alt', '  ~/.claude-alt  ']) {
-        const [step3, step4, step5, step7, claudeFix, fix] = blocks;
+        // Document order of the blocks: the skill, then the guide (the Ralph block is last).
+        const [step3, step4, step7, claudeFix, fix, step5] = blocks;
         expect(runShell(w, step3, configured)).toContain('keyword-detector.sh');
         expect(runShell(w, step4, configured)).toContain('Has OMC config');
         expect(runShell(w, step5, configured)).toContain('Config dir writable');

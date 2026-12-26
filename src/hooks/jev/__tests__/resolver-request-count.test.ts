@@ -28,8 +28,8 @@ const ENDPOINT = 'http://127.0.0.1:9/v1/systemone';
 const ROUTE: JevQuestions = {
   route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
 };
-const SLOP: JevQuestions = {
-  slop_advisory: { type: 'noul', criteria: { yes: 'advisory', no: 'plain' } },
+const SIMPLIFY: JevQuestions = {
+  simplification_worthy: { type: 'noul', criteria: { yes: 'advisory', no: 'plain' } },
 };
 
 let dir = '';
@@ -43,7 +43,7 @@ beforeEach(async () => {
     delete process.env[key];
   }
   process.env.TYPESAFE_API_KEY = 'test-key';
-  process.env.OMC_JEV = 'model-routing,slop-warning';
+  process.env.OMC_JEV = 'model-routing,simplifier-trigger';
   process.env.OMC_JEV_LOG_DIR = join(dir, 'log');
   process.env.OMC_JEV_BREAKER_DIR = join(dir, 'breaker');
   process.env.OMC_JEV_ENDPOINT = ENDPOINT;
@@ -70,7 +70,7 @@ function counting(): { fetchFn: typeof fetch; count: () => number } {
     const asked = JSON.parse(init?.body ?? '{}') as { questions?: Record<string, unknown> };
     const answer = asked.questions && 'route' in asked.questions
       ? { route: { type: 'choice', choice: 'opus' } }
-      : { slop_advisory: { type: 'noul', noul: false, confidence: 0.9 } };
+      : { simplification_worthy: { type: 'noul', noul: false, confidence: 0.9 } };
     return { ok: true, status: 200, json: async () => ({ answers: answer }) } as unknown as Response;
   }) as unknown as typeof fetch;
   return { fetchFn, count: () => n };
@@ -80,8 +80,8 @@ function route(fetchFn: typeof fetch) {
   return resolveJudgment({ point: 'model-routing', state: { task: 'x' }, questions: ROUTE, twin: () => 'sonnet', fetchFn });
 }
 
-function slop(fetchFn: typeof fetch) {
-  return resolveJudgment({ point: 'slop-warning', state: { tool: 'Bash' }, questions: SLOP, twin: () => false, fetchFn });
+function advisory(fetchFn: typeof fetch) {
+  return resolveJudgment({ point: 'simplifier-trigger', state: { tool: 'Bash' }, questions: SIMPLIFY, twin: () => false, fetchFn });
 }
 
 function sharedSettings() {
@@ -115,7 +115,7 @@ describe('OMC_JEV_MAX_REQUESTS with the shared request limit, for calls that run
     for (let i = 0; i < 6; i += 1) expect(reserveRequest(settings, 'model-routing').ok).toBe(true);
     const { fetchFn, count } = counting();
     const lowFirst = order === 'low first';
-    const started = lowFirst ? [slop(fetchFn), route(fetchFn)] : [route(fetchFn), slop(fetchFn)];
+    const started = lowFirst ? [advisory(fetchFn), route(fetchFn)] : [route(fetchFn), advisory(fetchFn)];
     const [first, second] = await Promise.all(started);
     const [low, high] = lowFirst ? [first, second] : [second, first];
     expect(low.mode).toBe('cap');

@@ -1,24 +1,23 @@
 /**
- * Shared full-text index for tool results and documents, on SQLite FTS5 through better-sqlite3. One file per index name:
+ * Shared full-text index for tool results and documents, on SQLite FTS5 (better-sqlite3, or node:sqlite where it is built in;
+ * see sqlite-engine.mjs). One file per index name:
  * `<state root>/state/fts/<name>.db`. A source keeps its whole text (for fetch) and is cut into chunks of about 1.5 KiB with
  * a two-line overlap. Every chunk is indexed twice, by a porter table and by a trigram table; search merges the two rankings
  * with reciprocal rank fusion (k = 60). `upsert` keeps a reference's rows (one row per entry, with a key and a position) in the
  * same tables, so a row is read back whole by key or by its neighbours.
  *
  * A damaged file (SQLITE_CORRUPT, SQLITE_NOTADB) is renamed to `<file>.corrupt-<ts>`, never deleted, and the index starts empty.
- * Without a loadable better-sqlite3 or without FTS5, openStore returns null and ftsStoreUnavailableReason() says why. Every
+ * Without an engine that has FTS5, openStore returns null and ftsStoreUnavailableReason() says why. Every
  * function accepts a null store and does nothing with it, so a caller can keep one code path.
  */
 
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
-import { assertNoNestedQuantifier } from './regex-guard.mjs';
-
-const require = createRequire(import.meta.url);
+import { assertNoNestedQuantifier } from './compress-rules-compile.mjs';
+import { loadSqliteEngine, sqliteErrorCode } from './sqlite-engine.mjs';
 
 const SCHEMA_VERSION = 2;
 const CHUNK_BYTES = 1536;
@@ -72,39 +71,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_porter USING fts5(text, source_id UNIN
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'trigram');
 `;
 
-// The engine is loaded on first use. A missing native binding or a build without FTS5 leaves `reason` set and `Database` null.
-let engine = null;
-
-function loadEngine() {
-  if (engine) return engine;
-  engine = { Database: null, reason: null };
-  try {
-    const loaded = require('better-sqlite3');
-    const Database = typeof loaded === 'function' ? loaded : loaded?.default;
-    if (typeof Database !== 'function') throw new Error('better-sqlite3 did not export a Database constructor');
-    const probe = new Database(':memory:');
-    try {
-      const options = probe.pragma('compile_options').map((row) => row.compile_options);
-      if (options.includes('ENABLE_FTS5')) engine.Database = Database;
-      else engine.reason = 'SQLite in better-sqlite3 is built without FTS5 (ENABLE_FTS5). Run `npm rebuild better-sqlite3` in the OMC plugin directory, then restart Claude Code.';
-    } finally {
-      probe.close();
-    }
-  } catch (error) {
-    const detail = (error instanceof Error ? error.message : String(error)).split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim().slice(0, 240);
-    engine.reason = `better-sqlite3 native binding is unavailable (${detail}). Run \`npm rebuild better-sqlite3\` in the OMC plugin directory, then restart Claude Code.`;
-  }
-  return engine;
-}
-
 /** Why the index is off (a text for the user), or null when openStore works. */
 export function ftsStoreUnavailableReason() {
-  return loadEngine().reason;
+  const { Database, reason } = loadSqliteEngine();
+  return Database ? null : reason;
 }
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
-const isDamage = (error) => DAMAGE_CODE.test(String(error?.code ?? ''));
-const isBusy = (error) => BUSY_CODE.test(String(error?.code ?? ''));
+const isDamage = (error) => DAMAGE_CODE.test(sqliteErrorCode(error));
+const isBusy = (error) => BUSY_CODE.test(sqliteErrorCode(error));
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function closeQuietly(db) {
@@ -233,7 +208,7 @@ export function openStore(name, { stateRoot, retentionDays } = {}) {
   if (retentionDays !== undefined && retentionDays !== null && !(Number.isInteger(retentionDays) && retentionDays > 0)) {
     throw new TypeError('retentionDays must be a positive integer or null');
   }
-  const { Database } = loadEngine();
+  const { Database } = loadSqliteEngine();
   if (!Database) return null;
   const dir = join(stateRoot, 'state', 'fts');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -684,6 +659,35 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   });
 }
 
+function checkKind(kind) {
+  if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
+}
+
+// A store_add document is one source per path, stored as `[<where>]` and a newline, then its text.
+
+/** Total bytes of the documents of one kind (`doc:<label>`), the `[path]` line not counted; 0 when there are none. Null for a null store or a damaged index. */
+export function kindBytes(store, kind) {
+  checkKind(kind);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare(
+    'SELECT COALESCE(SUM(bytes - length(CAST(substr(body, 1, instr(body, char(10))) AS BLOB))), 0) AS total FROM sources WHERE kind = ?',
+  ).get(kind).total);
+}
+
+/**
+ * The texts of the documents of one kind, oldest first, each without its `[path]` line; [] for none. Null for a null store or a
+ * damaged index. A document without its `[path]` line is an error.
+ */
+export function kindTexts(store, kind) {
+  checkKind(kind);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare('SELECT body FROM sources WHERE kind = ? ORDER BY created, id').all(kind).map(({ body }) => {
+    const end = body.indexOf('\n');
+    if (!body.startsWith('[') || end === -1) throw new Error(`a document of ${kind} has no [path] line`);
+    return body.slice(end + 1);
+  }));
+}
+
 // Deletes the sources older than the index's retention (none for a null retention). Returns the number of sources removed.
 function purgeFile(Database, file, now) {
   const db = openFile(Database, file);
@@ -706,7 +710,7 @@ function purgeFile(Database, file, now) {
  * quarantined like a damaged one. Returns the number of sources removed; 0 when the index is off or has no files.
  */
 export function pruneFtsStores(stateRoot, now = Date.now()) {
-  const { Database } = loadEngine();
+  const { Database } = loadSqliteEngine();
   const dir = join(stateRoot, 'state', 'fts');
   if (!Database || !existsSync(dir)) return 0;
   let removed = 0;

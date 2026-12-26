@@ -7,7 +7,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,8 +73,8 @@ function runHookAsync(script, dirs, extraEnv, input) {
   });
 }
 
-/** One PreToolUse call of the hook; the prompt id and the subagent id are optional. */
-function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '' } = {}) {
+/** One PreToolUse call of the hook; the prompt id, the subagent id and the agent type are optional. */
+function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '', agentType = '', camelType = '' } = {}) {
   const data = {
     hook_event_name: 'PreToolUse',
     tool_name: tool,
@@ -84,6 +84,8 @@ function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, promp
     cwd: dirs.cwd,
   };
   if (agent) data.agent_id = agent;
+  if (agentType) data.agent_type = agentType;
+  if (camelType) data.agentType = camelType;
   return runHook(PRE_TOOL, dirs, env, data).out;
 }
 
@@ -339,5 +341,190 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     const outs = [1, 2, 3].map(post);
     expect(contextOf(outs[1])).not.toContain('[loop warning]');
     expect(contextOf(outs[2]).split('[loop warning]')).toHaveLength(2);
+  }, LONG);
+});
+
+describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:stopAt]],...)', () => {
+  it('an entry with mode off turns the guard off for that agent type only', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=off' };
+    const explore = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    const unset = [1, 2, 3, 4, 5].map(() => pre(dirs, {}, 's2', { agentType: 'Explore' }));
+    expect(explore).toEqual(unset);
+    expect(explore.some(refused)).toBe(false);
+    const main = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's3'));
+    expect(contextOf(main[2])).toContain('loop guard');
+    expect(refused(main[4])).toBe(true);
+    expect(main[4].continue).toBe(false);
+  }, LONG);
+
+  it('an entry with a warn count notes that count for its agent type and never refuses in warn mode', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=warn:2' };
+    const outs = Array.from({ length: 25 }, () => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    const noted = outs.map((out, index) => (contextOf(out).includes('loop guard') ? index : -1)).filter((index) => index >= 0);
+    expect(noted).toEqual([1]);
+    expect(outs.some(refused)).toBe(false);
+  }, LONG);
+
+  it('a malformed list is ignored as a whole: the global mode applies and the journal keeps one row', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    const outs = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    expect(contextOf(outs[2])).toContain('loop guard');
+    expect(refused(outs[4])).toBe(true);
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    const rows = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.event === 'invalid-agent-override')).toHaveLength(1);
+  }, LONG);
+
+  it('reads the agent type from agentType too', () => {
+    const dirs = lane();
+    const calls = [1, 2, 3, 4].map(() => pre(dirs, { OMC_LOOP_GUARD_AGENTS: 'Explore=stop:2:3' }, 's1', { camelType: 'Explore' }));
+    expect(refused(calls[2])).toBe(true);
+  }, LONG);
+
+  it('journals a malformed value once without reading the journal back', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    pre(dirs, env, 's1');
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    writeFileSync(journal, '');
+    pre(dirs, env, 's1');
+    expect(readFileSync(journal, 'utf8')).toBe('');
+  }, LONG);
+
+  it('journals a malformed value on a later call when the first row could not be written', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    // A directory at the journal path makes the append fail.
+    mkdirSync(journal, { recursive: true });
+    pre(dirs, env, 's1');
+    rmSync(journal, { recursive: true });
+    pre(dirs, env, 's1');
+    expect(readFileSync(journal, 'utf8')).toContain('Explore=xyz');
+  }, LONG);
+
+  it('a malformed list without the global switch behaves as no list at all', () => {
+    const dirs = lane();
+    const unset = Array.from({ length: 4 }, () => JSON.stringify(pre(dirs, {}, 's1', { agentType: 'Explore' })));
+    const malformed = Array.from({ length: 4 }, () => JSON.stringify(pre(dirs, { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' }, 's2', { agentType: 'Explore' })));
+    expect(malformed).toEqual(unset);
+  }, LONG);
+
+  it('a stop entry alone (no global switch) refuses its agent type only, and the failure series of that type marks its call', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=stop:2:3' };
+    const explore = [1, 2, 3, 4].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    expect(contextOf(explore[1])).toContain('loop guard');
+    expect(refused(explore[2])).toBe(true);
+    expect(explore[2].continue).toBe(false);
+    const other = Array.from({ length: 4 }, () => pre(dirs, env, 's2', { agentType: 'Plan' }));
+    const main = Array.from({ length: 4 }, () => pre(dirs, env, 's3'));
+    expect([...other, ...main].some((out) => refused(out) || contextOf(out).includes('loop guard'))).toBe(false);
+  }, LONG);
+
+  it('a failure series of an agent type set to stop refuses the same call for that type', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) runHook(POST_FAILURE, dirs, env, { ...failureInput(dirs, 's1', index), agent_type: 'Explore' });
+    const same = pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' }, agentType: 'Explore' });
+    expect(refused(same)).toBe(true);
+    expect(same.continue).toBe(false);
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm run build' }, agentType: 'Explore' }))).toBe(false);
+  }, LONG);
+
+  it('marks the failed call of a type that the failure payload names as agentType', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) runHook(POST_FAILURE, dirs, env, { ...failureInput(dirs, 's1', index), agentType: 'Explore' });
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' }, camelType: 'Explore' }))).toBe(true);
+  }, LONG);
+
+  it('a stop entry whose warn count is not below its stop count is malformed: the list is ignored and the global mode applies', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=stop:6' };
+    const outs = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
+    expect(contextOf(outs[2])).toContain('loop guard');
+    expect(refused(outs[4])).toBe(true);
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    const rows = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.event === 'invalid-agent-override')).toHaveLength(1);
+  }, LONG);
+});
+
+describe('resolveGuardSettings (scripts/lib/loop-guard.mjs)', () => {
+  it('an entry matches its agent type exactly and fills only the counts it sets', async () => {
+    const { resolveGuardSettings } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '9', OMC_LOOP_GUARD_AGENTS: 'Explore=off, oh-my-claudecode:executor=warn:5' };
+    expect(resolveGuardSettings('oh-my-claudecode:executor', env)).toMatchObject({ mode: 'warn', warnAt: 5, stopAt: 9 });
+    expect(resolveGuardSettings('Explore', env).mode).toBe('off');
+    expect(resolveGuardSettings('explore', env).mode).toBe('stop');
+    expect(resolveGuardSettings('', env).mode).toBe('stop');
+    expect(resolveGuardSettings(undefined, env).mode).toBe('stop');
+  });
+
+  it('an empty list is the same as no list', async () => {
+    const { resolveGuardSettings, loopGuardConfig } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'warn', OMC_LOOP_GUARD_AGENTS: '  ' };
+    expect(resolveGuardSettings('Explore', env)).toEqual(loopGuardConfig(env));
+  });
+
+  it.each([
+    ['Explore=xyz'],
+    ['Explore='],
+    ['=warn'],
+    ['Explore'],
+    ['Explore=warn:0'],
+    ['Explore=warn:2:x'],
+    ['Explore=warn:2:3:4'],
+    ['Explore=off,'],
+    ['Explore=off,Explore=warn'],
+    ['Explore=stop:9'],
+    ['Explore=stop:2:1'],
+    ['Explore=stop:3:3'],
+  ])('a malformed list (%s) is ignored as a whole', async (value) => {
+    const { resolveGuardSettings, loopGuardConfig } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '7', OMC_LOOP_GUARD_AGENTS: value };
+    expect(resolveGuardSettings('Explore', env)).toEqual(loopGuardConfig(env));
+    expect(resolveGuardSettings('Explore', env).mode).toBe('stop');
+  });
+
+  it('a stop entry with a warn count below its stop count, and a warn entry of any count, are valid', async () => {
+    const { resolveGuardSettings } = await import('../../scripts/lib/loop-guard.mjs');
+    const env = { OMC_LOOP_GUARD_STOP_AT: '7', OMC_LOOP_GUARD_AGENTS: 'Explore=stop:2:3,Plan=warn:9' };
+    expect(resolveGuardSettings('Explore', env)).toMatchObject({ mode: 'stop', warnAt: 2, stopAt: 3 });
+    expect(resolveGuardSettings('Plan', env)).toMatchObject({ mode: 'warn', warnAt: 9, stopAt: 7 });
+  });
+});
+
+describe('loop guard refusal names report_stuck only with OMC_REPORT_STUCK=1', () => {
+  it('the stop reason carries the line with the switch, and not without it', () => {
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '2' };
+    const on = lane();
+    pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    const refusedOn = pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    expect(refused(refusedOn)).toBe(true);
+    expect(JSON.stringify(refusedOn)).toContain('If you are stuck, call report_stuck with a category.');
+    const off = lane();
+    pre(off, env, 's1');
+    const refusedOff = pre(off, env, 's1');
+    expect(refused(refusedOff)).toBe(true);
+    expect(JSON.stringify(refusedOff)).not.toContain('report_stuck');
+  }, LONG);
+
+  it('the warn note carries the line with the switch, and not without it', () => {
+    const env = { OMC_LOOP_GUARD: 'warn', OMC_LOOP_GUARD_WARN_AT: '2' };
+    const on = lane();
+    pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    const noteOn = pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    expect(contextOf(noteOn)).toContain('loop guard');
+    expect(contextOf(noteOn)).toContain('If you are stuck, call report_stuck with a category.');
+    const off = lane();
+    pre(off, env, 's1');
+    const noteOff = pre(off, env, 's1');
+    expect(contextOf(noteOff)).toContain('loop guard');
+    expect(contextOf(noteOff)).not.toContain('report_stuck');
   }, LONG);
 });

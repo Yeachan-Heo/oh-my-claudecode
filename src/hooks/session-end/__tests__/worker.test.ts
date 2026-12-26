@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -80,6 +80,7 @@ import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } f
 import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readSessionEndPresence } from '../../../lib/presence.js';
 import { getNotificationConfig } from '../../../notifications/config.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
@@ -407,6 +408,22 @@ describe('SessionEnd durable worker', () => {
     expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed', attempts: 1 });
   });
 
+  it('completes a legacy wiki-capture payload without writing a session-log page', async () => {
+    const directory = project();
+    const sessionId = 'legacy-wiki-capture';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    // A manifest sealed before the wiki capture was removed still carries its old page payload.
+    expect(sealWikiManifest(directory, sessionId, { kind: 'wiki-session-end-capture', root: directory, sessionId, filename: 'session-log-2026-12-25-00000001.md', capturedAt: '2026-12-25T00:00:00.000Z', captureKey: '9f2c1e7a5b3d4f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4' })).not.toBeNull();
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndJob(directory, sessionId)?.actions['wiki-capture']).toMatchObject({ status: 'completed' });
+    const wikiDir = join(getOmcRoot(directory), 'wiki');
+    const sessionLogs = existsSync(wikiDir) ? readdirSync(wikiDir).filter((name) => name.startsWith('session-log-')) : [];
+    expect(sessionLogs).toEqual([]);
+  });
+
   it('fails closed after grace when a wiki-first manifest never receives core, without a 250ms recovery loop', async () => {
     vi.useFakeTimers();
     // The expected wiki-capture outcome is the runner's completed result; the real action body is not run here.
@@ -444,6 +461,34 @@ describe('SessionEnd durable worker', () => {
     expect(manifest.actions['wiki-capture']).toMatchObject({ status: 'completed', attempts: 1 });
     expect(isManifestTerminal(manifest)).toBe(true);
     expect(takeSessionEndDiscoveryPage(directory, 1)).toEqual([]);
+  });
+
+  it('forwards the outbox switch and the configured webhook signing secret to the worker', () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-session-end-config-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({
+      notifications: {
+        enabled: true,
+        webhook: { enabled: true, url: 'https://example.invalid/hook', secretEnv: 'OMC_TEST_WEBHOOK_SECRET' },
+        events: {
+          'session-end': { enabled: true, webhook: { enabled: true, url: 'https://example.invalid/hook', secretEnv: 'OMC_TEST_EVENT_SECRET' } },
+        },
+      },
+    }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+    vi.stubEnv('OMC_TEST_WEBHOOK_SECRET', 'top-secret');
+    vi.stubEnv('OMC_TEST_EVENT_SECRET', 'event-secret');
+    vi.stubEnv('UNRELATED_SESSION_END_SECRET', 'not-forwarded');
+
+    const env = workerEnvironment();
+
+    expect(env).toMatchObject({
+      OMC_NOTIFY_OUTBOX: '1',
+      OMC_TEST_WEBHOOK_SECRET: 'top-secret',
+      OMC_TEST_EVENT_SECRET: 'event-secret',
+    });
+    expect(env).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
   });
 
   it('forwards the chat adapter switches and their settings to the worker, not other variables', () => {
@@ -724,6 +769,27 @@ describe('SessionEnd durable worker', () => {
       }
     });
 
+    it('forwards the outbox, the ledger and the webhook signing secrets to the notification runner', () => {
+      const configDir = mkdtempSync(join(tmpdir(), 'omc-worker-env-'));
+      const saved = process.env;
+      try {
+        writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({
+          notifications: { enabled: true, webhook: { secretEnv: 'MY_HOOK_SECRET' }, events: { 'session-end': { webhook: { secretEnv: 'MY_END_SECRET' } } } },
+          notificationProfiles: { away: { enabled: true, webhook: { secretEnv: 'MY_AWAY_SECRET' } } },
+        }));
+        const delivery = { OMC_NOTIFY_OUTBOX: '1', OMC_EVENT_LEDGER: '1', MY_HOOK_SECRET: 'a', MY_END_SECRET: 'b', MY_AWAY_SECRET: 'c' };
+        process.env = { ...saved, ...delivery, CLAUDE_CONFIG_DIR: configDir };
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject(delivery);
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(delivery);
+        expect(runnerEnvironment({ actionName: 'spawn-next' } as Parameters<typeof runnerEnvironment>[0])).not.toHaveProperty('MY_HOOK_SECRET');
+      } finally {
+        process.env = saved;
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    });
+
     it('passes through the notifier target variables the action runner reads', () => {
       vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
       vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');
@@ -772,6 +838,11 @@ describe('SessionEnd durable worker', () => {
     it('passes the secrets helper switch so a detached worker sees it', () => {
       vi.stubEnv('OMC_SECRETS_HELPER', '1');
       expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
+    });
+
+    it('passes the 1Password secrets switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_OP', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_OP', '1');
     });
 
     it('drops unrelated env vars that are not in the allow-list', () => {

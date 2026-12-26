@@ -21,6 +21,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { assertWriteInside, refuseLinkAt } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -435,13 +436,22 @@ function main(argv) {
   if (!values.out) throw new Error('usage: extract-tokens.mjs --project <dir> --out <dir>');
   const project = resolve(values.project);
   const outRoot = resolve(values.out);
+  refuseLinkAt(outRoot);
+  mkdirSync(outRoot, { recursive: true });
   const { candidates, unreadable } = collect(project, outRoot);
   const { tree, conflicts } = resolveTokens(candidates);
 
+  const tokensPath = join(outRoot, '10_design', 'tokens.json');
+  const conflictsPath = join(outRoot, '90_evidence', 'conflicts.md');
+  // Both targets are checked before the first write, and nothing under the output folder is created before the checks.
+  for (const path of [tokensPath, conflictsPath]) {
+    assertWriteInside(outRoot, path);
+    refuseLinkAt(path);
+  }
   mkdirSync(join(outRoot, '10_design'), { recursive: true });
   mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
-  writeFileSync(join(outRoot, '10_design', 'tokens.json'), `${JSON.stringify(tree, null, 2)}\n`);
-  writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts, unreadable));
+  writeFileSync(tokensPath, `${JSON.stringify(tree, null, 2)}\n`);
+  writeFileSync(conflictsPath, renderConflicts(conflicts, unreadable));
   console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}, unreadable: ${unreadable.length}`);
 }
 

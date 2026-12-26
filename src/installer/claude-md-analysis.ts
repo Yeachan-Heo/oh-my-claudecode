@@ -13,6 +13,43 @@ export function decodeClaudeMdUtf8(bytes: Buffer, path: string): string {
 export const OMC_START_MARKER = '<!-- OMC:START -->';
 export const OMC_END_MARKER = '<!-- OMC:END -->';
 
+const OMC_DIGEST_RECORD = /^<!-- OMC:DIGEST:([0-9a-f]{64}) -->\n/m;
+const OMC_DIGEST_RECORDS = /^<!-- OMC:DIGEST:[0-9a-f]{64} -->\n/gm;
+
+/**
+ * Reads the text between the OMC markers: the digest OMC recorded when it wrote the block, the digest of the block
+ * as it stands, and the body both digests cover. The body is BOM-free LF text without the DIGEST line, so a line-ending
+ * or byte-order change alone is not a hand edit.
+ */
+export function omcBlockDigestState(content: string): { recorded: string | null; actual: string; body: string } {
+  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const body = normalized.replace(OMC_DIGEST_RECORDS, '');
+  return { recorded: normalized.match(OMC_DIGEST_RECORD)?.[1] ?? null, actual: createHash('sha256').update(body, 'utf8').digest('hex'), body };
+}
+
+/** Line diff of two block bodies: "- " for a line only in before, "+ " for a line only in after, in order. */
+export function omcBlockLineDiff(before: string, after: string): string[] {
+  const a = before.split('\n');
+  const b = after.split('\n');
+  if (a.length * b.length > 1_000_000) return [`- ${a.length} lines`, `+ ${b.length} lines`];
+  const width = b.length + 1;
+  const common = new Uint32Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      common[i * width + j] = a[i] === b[j] ? common[(i + 1) * width + j + 1] + 1 : Math.max(common[(i + 1) * width + j], common[i * width + j + 1]);
+    }
+  }
+  const changes: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) { i += 1; j += 1; }
+    else if (j === b.length || (i < a.length && common[(i + 1) * width + j] >= common[i * width + j + 1])) { changes.push(`- ${a[i]}`); i += 1; }
+    else { changes.push(`+ ${b[j]}`); j += 1; }
+  }
+  return changes;
+}
+
 export interface ClaudeMdLine {
   start: number;
   contentEnd: number;

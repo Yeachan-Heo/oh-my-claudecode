@@ -8,9 +8,11 @@
  */
 
 import { z } from "zod";
-import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
-import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
+import { execFileSync } from "child_process";
+import { join, extname, resolve, normalize, relative, isAbsolute, dirname, sep } from "path";
 import { createRequire } from "module";
+import { spawnSync } from "node:child_process";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import {
   formatGroupedFiles,
@@ -164,12 +166,157 @@ export function toLangEnum(
   return lang;
 }
 
+/** Wall-clock budget for listing and searching the files of one ast tool call, in milliseconds. */
+export const AST_GREP_TIME_BUDGET_MS = 20_000;
+
+export interface AstToolRunOptions {
+  /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
+  timeBudgetMs?: number;
+  /** Clock in milliseconds since the epoch; defaults to Date.now. */
+  now?: () => number;
+}
+
+// @ast-grep/napi 0.31.x aborts the whole process when Pattern::try_new finds no
+// node or more than one node, because it unwraps the error inside a
+// non-unwinding Rust frame. The language's expando character must be applied
+// before parsing so meta-variables in languages where `$` is not an identifier
+// character (for example Python `$X = $Y`) still parse to the same nodes.
+const PATTERN_EXPANDO_CHAR: Record<string, string> = {
+  c: "_",
+  cpp: "_",
+  css: "_",
+  csharp: "µ",
+  go: "µ",
+  html: "z",
+  kotlin: "µ",
+  python: "µ",
+  ruby: "µ",
+  rust: "µ",
+  swift: "µ",
+};
+
+export function preProcessAstPattern(language: string, pattern: string): string {
+  const expando = PATTERN_EXPANDO_CHAR[language];
+  if (!expando) return pattern;
+
+  let processed = "";
+  let dollarCount = 0;
+  for (const char of pattern) {
+    if (char === "$") {
+      dollarCount++;
+      continue;
+    }
+    const codePoint = char.codePointAt(0) ?? 0;
+    const needsExpando =
+      (codePoint >= 65 && codePoint <= 90) || char === "_" || dollarCount === 3;
+    processed += (needsExpando ? expando : "$").repeat(dollarCount);
+    dollarCount = 0;
+    processed += char;
+  }
+  const trailing = dollarCount === 3 ? expando : "$";
+  return processed + trailing.repeat(dollarCount);
+}
+
+// True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
+function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
+  if (node.kind() === "ERROR") return true;
+  const children = node.children();
+  if (children.length === 0) return node.kind() !== "" && node.text() === "";
+  return children.some(hasParseError);
+}
+
+// Verdict of the child-process check, keyed by language and pattern: at most one process per pair.
+// Only "accepted" and "rejected" are cached; an "inconclusive" probe (could not start or timed out) runs again next time.
+type ProbeVerdict = "accepted" | "rejected" | "inconclusive";
+const patternVerdicts = new Map<string, ProbeVerdict>();
+
+const PATTERN_PROBE_TIMEOUT_MS = 5_000;
+
+// Runs in a child process: parses the sample text and calls findAll() with the pattern read from stdin.
+// An abort of @ast-grep/napi ends the process with a signal, so only a clean exit counts as accepted.
+const PATTERN_PROBE_SCRIPT = `const chunks = [];
+process.stdin.on("data", (chunk) => chunks.push(chunk));
+process.stdin.on("end", () => {
+  const { lang, pattern, text } = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  const sg = require(process.argv[1]);
+  sg.parse(sg.Lang[lang], text).root().findAll(pattern);
+});`;
+
+/**
+ * Sample text for the probe: each meta-variable becomes a plain node, so the text has the shape of the pattern.
+ */
+function patternProbeText(pattern: string): string {
+  return pattern.replace(/\$\$\$[A-Z_0-9]*/g, "a").replace(/\$[A-Z_][A-Z_0-9]*/g, "x");
+}
+
+/**
+ * Runs findAll() with the pattern in a child process that loads the same @ast-grep/napi.
+ * "accepted" when the child exits cleanly, "rejected" when it exits non-zero or aborts (SIGABRT), and
+ * "inconclusive" when the child could not start, hit PATTERN_PROBE_TIMEOUT_MS (spawnSync reports both through
+ * probe.error), or was killed by any other signal, such as SIGKILL from outside.
+ */
+function patternRunsInChild(
+  sg: typeof import("@ast-grep/napi"),
+  lang: import("@ast-grep/napi").Lang,
+  pattern: string,
+): ProbeVerdict {
+  const langName = Object.entries(sg.Lang).find(([, value]) => value === lang)?.[0];
+  if (langName === undefined) return "rejected";
+  let napiPath: string;
+  try {
+    napiPath = createRequire(import.meta.url || __filename || process.cwd() + "/").resolve("@ast-grep/napi");
+  } catch {
+    return "rejected";
+  }
+  const probe = spawnSync(process.execPath, ["-e", PATTERN_PROBE_SCRIPT, napiPath], {
+    input: JSON.stringify({ lang: langName, pattern, text: patternProbeText(pattern) }),
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: PATTERN_PROBE_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  if (probe.error !== undefined) return "inconclusive";
+  if (probe.status === 0) return "accepted";
+  if (probe.status === null && probe.signal !== "SIGABRT") return "inconclusive";
+  return "rejected";
+}
+
+/**
+ * Reject patterns that @ast-grep/napi would abort on before calling findAll().
+ * A pattern with one top-level node and no parse error goes straight to findAll(). Any other pattern is
+ * checked once per language in a child process and rejected unless that process exits cleanly.
+ */
+export function assertValidAstPattern(
+  sg: typeof import("@ast-grep/napi"),
+  lang: import("@ast-grep/napi").Lang,
+  language: string,
+  pattern: string,
+): void {
+  const root = sg.parse(lang, preProcessAstPattern(language, pattern)).root();
+  // The empty node that ends the line is not a pattern node.
+  const topLevel = root.children().filter((node) => node.text() !== "");
+  if (!hasParseError(root) && topLevel.length === 1) return;
+
+  const key = `${language}\n${pattern}`;
+  let verdict = patternVerdicts.get(key);
+  if (verdict === undefined) {
+    verdict = patternRunsInChild(sg, lang, pattern);
+    if (verdict !== "inconclusive") patternVerdicts.set(key, verdict);
+  }
+  if (verdict === "inconclusive") {
+    throw new Error("Pattern check did not finish: the validation process could not start or timed out. Try again.");
+  }
+  if (verdict === "rejected") {
+    throw new Error("Patterns must be valid AST nodes for the language");
+  }
+}
+
 export interface AstToolDefinition<T extends z.ZodRawShape> {
   name: string;
   description: string;
   schema: T;
   handler: (
     args: z.infer<z.ZodObject<T>>,
+    options?: AstToolRunOptions,
   ) => Promise<{ content: Array<{ type: "text"; text: string }> }>;
 }
 
@@ -234,60 +381,81 @@ export const EXT_TO_LANG: Record<string, string> = {
   ".yml": "yaml",
 };
 
+export interface FilesForLanguageResult {
+  /** The files found for the language, in walk order. */
+  files: string[];
+  /** True when the walk stopped at its limit before visiting every directory entry. */
+  truncated: boolean;
+}
+
 /** A bound on a directory walk: it stops at the deadline (ms since the epoch) or after maxEntries entries. `seen` counts across calls that share the object. */
 export interface WalkLimit {
   deadline: number;
   maxEntries: number;
   seen: number;
+  /** Clock in milliseconds since the epoch; defaults to Date.now. */
+  now?: () => number;
   /** Set when the walk stopped at the limit, so the listing is incomplete. */
   stopped?: boolean;
 }
 
 /**
- * Get files matching the language in a directory
+ * Get files matching the language in a directory, bounded by `limit` (a deadline or entry count).
  */
 export function getFilesForLanguage(
   dirPath: string,
   language: string,
-  maxFiles = 1000,
   limit?: WalkLimit,
-): string[] {
-  return getFilesForLanguages(dirPath, [language], maxFiles, limit).get(language) ?? [];
+): FilesForLanguageResult {
+  const listing = listFilesForLanguages(dirPath, [language], limit);
+  return { files: listing.files.get(language) ?? [], truncated: listing.stopped };
 }
 
 /**
- * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * Get the files matching each language in a directory, in one walk. `limit` counts every entry
  * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
  */
 export function getFilesForLanguages(
   dirPath: string,
   languages: readonly string[],
-  maxFiles = 1000,
   limit?: WalkLimit,
 ): Map<string, string[]> {
+  return listFilesForLanguages(dirPath, languages, limit).files;
+}
+
+interface LanguagesListing {
+  files: Map<string, string[]>;
+  stopped: boolean;
+}
+
+function listFilesForLanguages(
+  dirPath: string,
+  languages: readonly string[],
+  limit?: WalkLimit,
+): LanguagesListing {
   const files = new Map<string, string[]>(languages.map((lang) => [lang, []]));
   const langOf = new Map<string, string>();
   for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
     if (files.has(lang)) langOf.set(ext, lang);
   }
 
-  // The walk stops when every language is full or at the limit: checked before each directory is read and before each entry.
-  const done = (): boolean => {
-    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+  // The walk stops at the limit: checked before each directory is read and before each entry.
+  const limitReached = (): boolean => {
+    if (limit && (limit.seen > limit.maxEntries || (limit.now?.() ?? Date.now()) > limit.deadline)) {
       limit.stopped = true;
       return true;
     }
-    return [...files.values()].every((list) => list.length >= maxFiles);
+    return false;
   };
 
   function walk(dir: string) {
-    if (done()) return;
+    if (limitReached()) return;
 
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (limit) limit.seen += 1;
-        if (done()) return;
+        if (limitReached()) return;
 
         const fullPath = join(dir, entry.name);
 
@@ -328,11 +496,120 @@ export function getFilesForLanguages(
 
   if (stat.isFile()) {
     for (const lang of languages) files.set(lang, [resolvedPath]);
-    return files;
+    return { files, stopped: false };
   }
 
   walk(resolvedPath);
-  return files;
+  return { files, stopped: limit?.stopped === true };
+}
+
+/**
+ * Describe the files a tool searched. When the time budget cut the walk or the
+ * scan short, say so, so a "No matches found" result is not read as complete.
+ */
+function searchedFilesLine(
+  scope: FilesForLanguageResult,
+  searchedFiles: number,
+  timeLimited: boolean,
+  language: string,
+  path: string,
+): string {
+  if (!timeLimited) {
+    return `Searched ${searchedFiles} ${language} file(s) in ${path}`;
+  }
+  const count = scope.truncated
+    ? `${searchedFiles}`
+    : `${searchedFiles} of ${scope.files.length}`;
+  return (
+    `Searched ${count} ${language} file(s) in ${path} ` +
+    `(time limit reached; results may be incomplete)\nNarrow "path" to search the rest.`
+  );
+}
+
+/** Upper bound for the output of `git check-ignore`: one line per ignored file, and the walk bounds the file count. */
+const CHECK_IGNORE_MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
+ * The nearest directory at or above `dir` with a .git entry (a repository, submodule or worktree), or null outside git.
+ */
+function checkoutOf(dir: string, cache: Map<string, string | null>): string | null {
+  const known = cache.get(dir);
+  if (known !== undefined) return known;
+  const parent = dirname(dir);
+  const found = existsSync(join(dir, ".git"))
+    ? dir
+    : parent === dir
+      ? null
+      : checkoutOf(parent, cache);
+  cache.set(dir, found);
+  return found;
+}
+
+/**
+ * Files a repo-wide rewrite leaves alone, each with its reason. Git cannot restore changes made in a nested checkout
+ * (a submodule or another worktree below the searched directory), so those are excluded when the searched directory is
+ * inside git. A searched directory outside git is a workspace: the repositories below it are rewritten. A file named as
+ * the path is never excluded.
+ */
+function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, string> {
+  const excluded = new Map<string, string>();
+  const root = resolve(searchRoot);
+  if (statSync(root).isFile()) return excluded;
+
+  const checkouts = new Map<string, string | null>();
+  const inNestedCheckout = (dir: string): boolean =>
+    dir !== root &&
+    dir.startsWith(root + sep) &&
+    (existsSync(join(dir, ".git")) || inNestedCheckout(dirname(dir)));
+  const rootInGit = checkoutOf(root, checkouts) !== null;
+
+  const candidates: string[] = [];
+  for (const file of files) {
+    if (rootInGit && inNestedCheckout(dirname(file))) {
+      excluded.set(file, "inside a nested checkout");
+    } else {
+      candidates.push(file);
+    }
+  }
+
+  // Each file is asked of the nearest checkout above it: its own repository's .gitignore decides.
+  const byCheckout = new Map<string, string[]>();
+  for (const file of candidates) {
+    const repo = checkoutOf(dirname(file), checkouts);
+    if (repo === null) continue;
+    const group = byCheckout.get(repo);
+    if (group) group.push(file);
+    else byCheckout.set(repo, [file]);
+  }
+
+  for (const [repo, group] of byCheckout) {
+    const relToFile = new Map(group.map((file): [string, string] => [relative(repo, file), file]));
+    let ignored = "";
+    try {
+      ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+        cwd: repo,
+        input: [...relToFile.keys()].join("\0"),
+        encoding: "utf-8",
+        maxBuffer: CHECK_IGNORE_MAX_BUFFER,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      // Exit 1 means no path is ignored. Any other failure means git gave no answer: the error stops the
+      // rewrite before it writes a file.
+      const { status, stderr } = error as { status?: number | null; stderr?: string };
+      if (status !== 1) {
+        throw new Error(
+          `git check-ignore failed in ${repo} (exit ${status ?? "unknown"}): ${String(stderr ?? "").trim()}`,
+        );
+      }
+    }
+    for (const path of ignored.split("\0")) {
+      const file = relToFile.get(path);
+      if (file !== undefined) excluded.set(file, "ignored by git");
+    }
+  }
+  return excluded;
 }
 
 /**
@@ -408,7 +685,7 @@ Note: Patterns must be valid AST nodes for the language.`,
       .optional()
       .describe("Maximum results to return (default: 20)"),
   },
-  handler: async (args) => {
+  handler: async (args, options = {}) => {
     const {
       pattern,
       language,
@@ -431,70 +708,98 @@ Note: Patterns must be valid AST nodes for the language.`,
           ],
         };
       }
-      const files = getFilesForLanguage(validatedPath, language);
+      const now = options.now ?? Date.now;
+      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
+      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const scope = getFilesForLanguage(validatedPath, language, limit);
+      const { files } = scope;
 
       if (files.length === 0) {
+        const text = scope.truncated
+          ? `No ${language} files found in ${path}\n\n${searchedFilesLine(scope, 0, true, language, path)}`
+          : `No ${language} files found in ${path}`;
         return {
           content: [
             {
               type: "text" as const,
-              text: `No ${language} files found in ${path}`,
+              text,
             },
           ],
         };
       }
       const lang = toLangEnum(sg, language);
+      assertValidAstPattern(sg, lang, language, pattern);
 
       const hits: { file: string; startLine: number; body: string }[] = [];
+      let searchedFiles = 0;
+      let timeLimited = false;
 
       for (const filePath of files) {
         if (hits.length >= maxResults) break;
+        if (now() > deadline) {
+          timeLimited = true;
+          break;
+        }
+        searchedFiles += 1;
 
+        let content: string;
+        let root: import("@ast-grep/napi").SgNode;
         try {
-          const content = readFileSync(filePath, "utf-8");
-          const root = sg.parse(lang, content).root();
-          const matches = root.findAll(pattern);
-
-          for (const match of matches) {
-            if (hits.length >= maxResults) break;
-
-            const range = match.range();
-            const startLine = range.start.line + 1;
-            const endLine = range.end.line + 1;
-
-            hits.push({
-              file: filePath,
-              startLine,
-              body: formatMatchLines(startLine, endLine, context, content),
-            });
-          }
+          content = readFileSync(filePath, "utf-8");
+          root = sg.parse(lang, content).root();
         } catch {
           // Skip files that fail to parse
+          continue;
+        }
+        // Pattern errors are reported by the handler catch, not swallowed per file.
+        const matches = root.findAll(pattern);
+
+        for (const match of matches) {
+          if (hits.length >= maxResults) break;
+
+          const range = match.range();
+          const startLine = range.start.line + 1;
+          const endLine = range.end.line + 1;
+
+          hits.push({
+            file: filePath,
+            startLine,
+            body: formatMatchLines(startLine, endLine, context, content),
+          });
         }
       }
+      const timeLimitReached = scope.truncated || timeLimited;
 
       if (hits.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
+              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path)}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
             },
           ],
         };
       }
 
-      const header = `Found ${hits.length} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+      const header = `Found ${hits.length} match(es) in ${searchedFiles} file(s)\nPattern: ${pattern}\n\n`;
       const body = isGroupedOutputEnabled()
         ? formatGroupedFiles(hits, { root: groupedOutputRoot() })
         : hits
             .map((hit) => `${hit.file}:${hit.startLine}\n${hit.body}`)
             .join("\n\n---\n\n");
+      const notices = [
+        ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
+        ...(hits.length >= maxResults
+          ? [
+              `Showing the first ${hits.length} match(es) (result limit reached; more matches may exist — raise maxResults or narrow "path")`,
+            ]
+          : []),
+      ].join("\n\n");
       return {
         content: [
           {
             type: "text" as const,
-            text: header + body,
+            text: header + body + (notices ? `\n\n${notices}` : ""),
           },
         ],
       };
@@ -549,7 +854,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       .optional()
       .describe("Preview only, don't apply changes (default: true)"),
   },
-  handler: async (args) => {
+  handler: async (args, options = {}) => {
     const { pattern, replacement, language, path = ".", dryRun = true } = args;
 
     try {
@@ -566,19 +871,27 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ],
         };
       }
-      const files = getFilesForLanguage(validatedPath, language);
+      const now = options.now ?? Date.now;
+      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
+      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const scope = getFilesForLanguage(validatedPath, language, limit);
+      const { files } = scope;
 
       if (files.length === 0) {
+        const text = scope.truncated
+          ? `No ${language} files found in ${path}\n\n${searchedFilesLine(scope, 0, true, language, path)}`
+          : `No ${language} files found in ${path}`;
         return {
           content: [
             {
               type: "text" as const,
-              text: `No ${language} files found in ${path}`,
+              text,
             },
           ],
         };
       }
       const lang = toLangEnum(sg, language);
+      assertValidAstPattern(sg, lang, language, pattern);
       // getMultipleMatches() also returns no nodes for a name that the pattern
       // does not capture with $$$; such a $$$NAME keeps the getMatch() lookup.
       // A meta-variable is a whole node, so the $$$USD in price$$$USD is not one.
@@ -596,27 +909,52 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         line: number;
       }[] = [];
       let totalReplacements = 0;
+      let searchedFiles = 0;
+      let timeLimited = false;
       const failed: { file: string; message: string }[] = [];
+      const unchanged: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
+      const excluded = rewriteExcludedFiles(validatedPath, files);
+      const searched = files.filter((file) => !excluded.has(file));
 
-      for (const filePath of files) {
+      for (const filePath of searched) {
+        if (now() > deadline) {
+          timeLimited = true;
+          break;
+        }
+        searchedFiles += 1;
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.
           const fd = openSync(filePath, "r");
-          let content: string;
+          let bytes: Buffer;
           let snapshot: UserFileSnapshot;
           try {
             const stats = fstatSync(fd, { bigint: true });
             snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-            content = readFileSync(fd, "utf-8");
+            bytes = readFileSync(fd);
           } finally {
             closeSync(fd);
+          }
+          // Text that is not UTF-8 (cp1250, latin-1) cannot be written back as UTF-8 without losing bytes. It is searched
+          // as decoded with replacement characters; a match is reported and the file is left unchanged.
+          // ignoreBOM keeps a byte order mark in the text, as readFileSync did.
+          let utf8 = true;
+          let content: string;
+          try {
+            content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          } catch {
+            utf8 = false;
+            content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
           }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
 
           if (matches.length === 0) continue;
+          if (!utf8) {
+            unchanged.push({ file: filePath, message: "not valid UTF-8" });
+            continue;
+          }
 
           // Collect all edits for this file
           const edits: {
@@ -732,19 +1070,25 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         }
       }
 
-      if (changes.length === 0 && failed.length === 0) {
+      // Files left out of the search, each with its reason. They are not counted as searched.
+      const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+
+      const timeLimitReached = scope.truncated || timeLimited;
+      if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}`,
+              text:
+                `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path)}` +
+                (skippedNotes.length > 0 ? `\n${skippedNotes.join("\n")}` : ""),
             },
           ],
         };
       }
 
       const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
-      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
+      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${searchedFiles} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
       const shownChanges = changes.slice(0, 50);
       const changeList = isGroupedOutputEnabled()
@@ -765,8 +1109,11 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           : "";
 
       const notices = [
+        ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+        ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),
+        ...skippedNotes,
       ].join("\n");
 
       return {

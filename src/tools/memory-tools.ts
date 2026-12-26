@@ -14,7 +14,6 @@ import {
   saveProjectMemory,
   withProjectMemoryLock,
   addDirective,
-  type CustomNote,
   type ProjectMemory,
   type UserDirective,
 } from '../hooks/project-memory/index.js';
@@ -32,10 +31,10 @@ import {
   activeDirectives,
   directiveId,
   listDirectives,
-  removeDirectiveById,
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -128,7 +127,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
-    const { memory, merge = false, workingDirectory } = args;
+    const { merge = false, workingDirectory } = args;
+    const memory = maskForStorage(args.memory);
 
     try {
       const root = memoryRootOf(workingDirectory);
@@ -181,72 +181,6 @@ export const projectMemoryWriteTool: ToolDefinition<{
 };
 
 // ============================================================================
-// project_memory_add_note - Add a custom note
-// ============================================================================
-
-export const projectMemoryAddNoteTool: ToolDefinition<{
-  category: z.ZodString;
-  content: z.ZodString;
-  workingDirectory: z.ZodOptional<z.ZodString>;
-}> = {
-  name: 'project_memory_add_note',
-  description: 'Add a custom note to project memory. Notes are categorized and persisted across sessions.',
-  schema: {
-    category: z.string().max(50).describe('Note category (e.g., "build", "test", "deploy", "env", "architecture")'),
-    content: z.string().max(1000).describe('Note content'),
-    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-  },
-  handler: async (args) => {
-    const { category, content, workingDirectory } = args;
-
-    try {
-      const root = memoryRootOf(workingDirectory);
-
-      return await withProjectMemoryLock(root, async () => {
-        // Ensure memory exists
-        const memory = await loadProjectMemory(root);
-        if (!memory) {
-          return {
-            content: [{
-              type: 'text' as const,
-              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
-            }]
-          };
-        }
-
-        const note: CustomNote = { timestamp: Date.now(), source: 'manual', category, content };
-        memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
-        memory.customNotes.push(note);
-        // Limit to 20 entries, as addCustomNote does
-        if (memory.customNotes.length > 20) {
-          memory.customNotes = memory.customNotes.slice(-20);
-        }
-
-        const id = `note:${note.timestamp}`;
-        const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
-        const decision = await judgeMemoryWrite(wikiRoot, root, inputOf(note), memory, id);
-        settleMemoryWrite(wikiRoot, memory, id, decision);
-        await saveProjectMemory(root, memory);
-
-        return {
-          content: [{
-            type: 'text' as const,
-            text: `Successfully added note to project memory.\n\n- **Category:** ${category}\n- **Content:** ${content}${guardLine(decision)}`
-          }]
-        };
-      });
-    } catch (error) {
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Error adding note: ${error instanceof Error ? error.message : String(error)}`
-        }]
-      };
-    }
-  }
-};
-
-// ============================================================================
 // project_memory_add_directive - Add a user directive
 // ============================================================================
 
@@ -264,7 +198,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'project_memory_add_directive',
-  description: 'Add a user directive to project memory. Directives are instructions that persist across sessions and survive compaction.',
+  description: 'Add a user directive to OMC project memory. Use only for a rule that has an expiry or a priority, or when the user explicitly asks for project memory. Ordinary remember requests belong in Claude Code auto memory, and stable team rules in CLAUDE.md. When auto memory is disabled (the session gives no auto memory store), use CLAUDE.md instead.',
   schema: {
     directive: z.string().max(500).describe('The directive (e.g., "Always use TypeScript strict mode")'),
     context: z.string().max(500).optional().describe('Additional context for the directive'),
@@ -274,7 +208,9 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
-    const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
+    const { priority = 'normal', ttl, expiresAt, workingDirectory } = args;
+    const directive = maskForStorage(args.directive);
+    const context = maskForStorage(args.context ?? '');
 
     try {
       const root = memoryRootOf(workingDirectory);
@@ -343,66 +279,11 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   }
 };
 
-// ============================================================================
-// project_memory_remove_directive - Remove a user directive by id
-// ============================================================================
-
-export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
-  id: z.ZodString;
-  workingDirectory: z.ZodOptional<z.ZodString>;
-}> = {
-  name: 'project_memory_remove_directive',
-  description: 'Remove a user directive from project memory by the id listed in project_memory_read (section: directives).',
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  schema: {
-    id: z.string().max(20).describe('Directive id (e.g. dir-1a2b3c4d)'),
-    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-  },
-  handler: async (args) => {
-    const { id, workingDirectory } = args;
-
-    try {
-      const root = memoryRootOf(workingDirectory);
-
-      return await withProjectMemoryLock(root, async () => {
-        const memory = await loadProjectMemory(root);
-        if (!memory) {
-          return {
-            content: [{
-              type: 'text' as const,
-              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
-            }]
-          };
-        }
-
-        memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-        await saveProjectMemory(root, memory, { throwOnError: true });
-
-        return {
-          content: [{
-            type: 'text' as const,
-            text: `Removed directive ${id} from project memory.`
-          }]
-        };
-      });
-    } catch (error) {
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Error removing directive: ${error instanceof Error ? error.message : String(error)}`
-        }]
-      };
-    }
-  }
-};
-
 /**
- * Memory tools of the default registry. projectMemoryRemoveDirectiveTool is not here: it is registered only by the
- * opt-in memory-directives group (see opt-in-tools.ts).
+ * Memory tools of the default registry.
  */
 export const memoryTools = [
   projectMemoryReadTool,
   projectMemoryWriteTool,
-  projectMemoryAddNoteTool,
   projectMemoryAddDirectiveTool,
 ];
