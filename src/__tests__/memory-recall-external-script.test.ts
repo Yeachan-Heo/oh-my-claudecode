@@ -105,6 +105,20 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     expect(context).toContain('\\u003cb>bold');
   });
 
+  it('does not send a search for past wording inside a pasted host block', async () => {
+    const cwd = tempDir('recall-external-pasted-');
+    const config = tempDir('recall-external-pasted-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-external-pasted', cwd, prompt },
+      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+  });
+
   it('answers in time and adds no external context when the service never responds', async () => {
     const cwd = tempDir('recall-external-hang-');
     const config = tempDir('recall-external-hang-config-');
@@ -134,6 +148,26 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     return home;
   }
 
+  it('masks stored secret labels and values in one pass before the external search sends the query', async () => {
+    const cwd = tempDir('recall-secret-union-');
+    const config = tempDir('recall-secret-union-config-');
+    const home = mkdtempSync(join(tmpdir(), 'recall-secret-union-home-'));
+    tempDirs.push(home);
+    const dir = secretsDir({ OMC_HOME: home });
+    mkdirSync(dir, { recursive: true });
+    setSecret(dir, { name: 'LABEL', value: 'password' });
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-secret-union', cwd, prompt: `${PAST_PROMPT} password=Hunter2Value` },
+      { OMC_MEMORY_RECALL: 'on', OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: home, ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].body).not.toContain('Hunter2Value');
+    expect(service.requests[0].body).not.toContain('password');
+    expect(service.requests[0].body).toContain('[REDACTED]');
+  });
+
   it('masks a stored secret value in the prompt before the external search sends the query', async () => {
     const cwd = tempDir('recall-secret-prompt-');
     const config = tempDir('recall-secret-prompt-config-');
@@ -157,6 +191,33 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     const result = await runHook(
       { hook_event_name: 'UserPromptSubmit', session_id: 's-secret-2', cwd, prompt: PAST_PROMPT },
       { OMC_MEMORY_RECALL: 'on', OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: home, ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('keeps a private block out of the external search when OMC_PRIVATE_TAGS=1', async () => {
+    const cwd = tempDir('recall-private-prompt-');
+    const config = tempDir('recall-private-prompt-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-private-1', cwd, prompt: `${PAST_PROMPT} <private>acquisition date is Friday</private>` },
+      { OMC_MEMORY_RECALL: 'on', OMC_PRIVATE_TAGS: '1', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].body).not.toContain('acquisition date');
+    expect(service.requests[0].body).not.toContain('Friday');
+  });
+
+  it('sends nothing when the prompt is only a private block with OMC_PRIVATE_TAGS=1', async () => {
+    const cwd = tempDir('recall-private-only-');
+    const config = tempDir('recall-private-only-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-private-2', cwd, prompt: '<private>Remember the acquisition date is Friday</private>' },
+      { OMC_MEMORY_RECALL: 'on', OMC_PRIVATE_TAGS: '1', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
     );
     expect(result.status).toBe(0);
     expect(service.requests).toHaveLength(0);

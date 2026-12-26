@@ -7,8 +7,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { compressSessionDir } from './tool-output-compress.mjs';
+import { dirname } from 'node:path';
+import { resolveSessionStateWritePathSync } from './state-root.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 
 const PRESSURE_STATIC_CHARS_DEFAULT = 25000;
@@ -46,25 +46,31 @@ export function pressureBudgetChars({ totalInputTokens, windowTokens, autoCompac
  */
 export function fitToBudget(text, budget, path) {
   if (text.length <= budget) return text;
-  if (budget < POINTER_BELOW_CHARS) {
-    const pointer = `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`;
-    return pointer.length < text.length ? pointer : text;
-  }
+  const pointer = `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`;
+  const pointerOrText = pointer.length < text.length ? pointer : text;
+  if (budget < POINTER_BELOW_CHARS) return pointerOrText;
   const markerFor = (kept) => `\n${MARKER}: kept ${kept} of ${text.length} chars, full output: ${path}`;
+  // A deep state path can make the marker alone longer than the budget: below zero kept, slice(0, kept) would keep
+  // almost the whole text. Use the pointer fallback whenever even an empty prefix does not fit.
+  if (markerFor(0).length > budget) return pointerOrText;
   let kept = budget;
-  while (kept + markerFor(kept).length > budget) kept--;
+  while (kept > 0 && kept + markerFor(kept).length > budget) kept--;
   return text.slice(0, kept) + markerFor(kept);
 }
 
-const pressureFile = (stateRoot, session) => join(compressSessionDir(stateRoot, session), 'pressure.json');
+// The pressure ledger and its mutation lock live in the canonical session directory (state/sessions/<session>/pressure.json),
+// resolved with the same session id validation and layout as resolveSessionStatePaths.
+const pressureFile = (stateRoot, session) =>
+  resolveSessionStateWritePathSync(stateRoot, 'pressure-output', session, { fileName: 'pressure.json' });
 
 /**
  * Runs `callback` under the state lock of the session's accepted count, so parallel results of one session share the budget. When the
  * lock is not acquired the callback does not run and the result stays as it was.
  */
 export function withPressureLock(stateRoot, session, callback) {
-  mkdirSync(compressSessionDir(stateRoot, session), { recursive: true, mode: 0o700 });
-  return withStateFileLockSync(pressureFile(stateRoot, session), callback);
+  const path = pressureFile(stateRoot, session);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withStateFileLockSync(path, callback);
 }
 
 /** The tokens this session has accepted so far. A new input token count of the HUD starts the count again. */
@@ -80,8 +86,8 @@ export function readAcceptedTokens(stateRoot, session, totalInputTokens) {
 
 /** Writes the accepted count atomically (a temporary file, then a rename). */
 export function recordAcceptedTokens(stateRoot, session, totalInputTokens, acceptedTokens) {
-  mkdirSync(compressSessionDir(stateRoot, session), { recursive: true, mode: 0o700 });
   const path = pressureFile(stateRoot, session);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(temp, JSON.stringify({ totalInputTokens, acceptedTokens }), { mode: 0o600 });
   renameSync(temp, path);

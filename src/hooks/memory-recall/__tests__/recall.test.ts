@@ -3,21 +3,25 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { deletePage, serializePage, writePage } from '../../wiki/storage.js';
-import { globalWikiDir } from '../../wiki/memory-index.js';
+import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
+import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
+import { findMemoryDoc, globalWikiDir, searchMemoryWiki } from '../../wiki/memory-index.js';
+import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
-import { isPastQuestion, isUserPrompt, sanitizeQuery } from '../gate.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { isPastQuestion, isUserPrompt, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState } from '../state.js';
 import { loadApprovedCandidates } from '../candidates.js';
-import { endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
+import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -29,6 +33,7 @@ let root: string;
 let home: string;
 let savedHome: string | undefined;
 let savedConfig: string | undefined;
+let savedOmcEnv: Record<string, string | undefined> = {};
 
 function wikiPage(filename: string, title: string, content: string, extra: Partial<WikiPageFrontmatter> = {}): WikiPage {
   return {
@@ -64,6 +69,7 @@ beforeEach(async () => {
   home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-home-'));
   savedHome = process.env.HOME;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
+  savedOmcEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS, OMC_DISABLE_TOOLS: process.env.OMC_DISABLE_TOOLS };
   process.env.HOME = home;
   process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude');
 });
@@ -73,6 +79,10 @@ afterEach(async () => {
   else process.env.HOME = savedHome;
   if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedConfig;
+  for (const [name, value] of Object.entries(savedOmcEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   await fsp.rm(root, { recursive: true, force: true });
   await fsp.rm(home, { recursive: true, force: true });
 });
@@ -101,19 +111,132 @@ describe('gate and query', () => {
     expect([...query].length).toBeLessThanOrEqual(512);
   });
 
-  it('removes a code block longer than 4096 characters before the query is cut', () => {
-    // Short words, so only the block removal (not the long-token rule) takes them out.
-    const query = sanitizeQuery('```\n' + 'const x; '.repeat(600) + '\n```\nhow did we deploy?');
-    expect(query).not.toContain('const x');
-    expect(query).toContain('how did we deploy?');
-  });
-
   it('masks a token that crosses the old 4096-character cut before the cut', () => {
     const token = 'Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6';
     // The token starts at index 4090, so its first six characters are the last six of the old 4096-character window.
     expect(sanitizeQuery('```x```' + ' '.repeat(4083) + token)).toBe('[redacted]');
   });
+
+  it('removes a fenced block that closes beyond the query scan limit', () => {
+    const prompt = 'please remember the deploy procedure\n```ts\nconst configSecret = "do-not-leak";\n' + 'a'.repeat(5000) + '\n```';
+    const query = sanitizeQuery(prompt);
+    expect(query).toBe('please remember the deploy procedure');
+    expect(query).not.toContain('configSecret');
+    expect(query).not.toContain('do-not-leak');
+  });
+
+  it('redacts quoted secret values with backslash escapes', () => {
+    expect(sanitizeQuery('run --password "violet \\"amber meadow\\" harbor" now')).toBe('run --password [redacted] now');
+    expect(sanitizeQuery('{"password": "violet \\"amber meadow\\" harbor"}')).toBe('{"[redacted]}');
+  });
+
+  it('redacts an unterminated quoted secret value to the end of the scanned text', () => {
+    expect(sanitizeQuery('run --password "violet amber meadow')).toBe('run --password [redacted]');
+    expect(sanitizeQuery('PASSWORD="violet amber meadow')).toBe('[redacted]');
+    expect(sanitizeQuery('run --password "violet \\"amber meadow')).toBe('run --password [redacted]');
+  });
+
+  it('redacts a quoted secret cut open by the scan window to the end of the scanned text', () => {
+    const secretStart = 4060;
+    const fenced = '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n';
+    const secret = 'run --password "violet ' + 'amber '.repeat(30) + 'meadow" now';
+    const query = sanitizeQuery(fenced + secret);
+    expect(query).toBe('run --password [redacted]');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+  });
+
+  it('redacts credential patterns cut by the scan window', () => {
+    const at = (secretStart: number, secret: string): string =>
+      '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n' + secret;
+    const url = sanitizeQuery(at(4076, 'postgres://app:Haslo1234567890@db/prod tail'));
+    expect(url).not.toContain('Haslo');
+    expect(url).toContain('[redacted]');
+
+    const jwt = sanitizeQuery(at(4080, 'eyJhbGciOiJIUzI1NiJ9.payload.signature tail'));
+    expect(jwt).not.toContain('eyJhbGci');
+    expect(jwt).toContain('[redacted]');
+
+    const aws = sanitizeQuery(at(4088, 'AKIAIOSFODNN7EXAMPLE tail'));
+    expect(aws).not.toContain('AKIAIOSF');
+    expect(aws).toContain('[redacted]');
+
+    const token = sanitizeQuery(at(4080, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl tail'));
+    expect(token).not.toContain('ABCDEFGH');
+    expect(token).toContain('[redacted]');
+  });
+
+  it('keeps redacting hostile quotes and backslashes in linear time', () => {
+    const hostile = 'password="' + '\\"'.repeat(20_000) + ' tail';
+    const started = Date.now();
+    const query = sanitizeQuery(hostile);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect([...query].length).toBeLessThanOrEqual(512);
+    expect(query).not.toContain('tail');
+  });
+
+  it('masks the credential patterns that the query sends out, and keeps the words of the question', () => {
+    const curl = sanitizeQuery('Dlaczego curl -u admin:Zmyslone123 http://localhost zwraca 401?');
+    expect(curl).not.toContain('Zmyslone123');
+    expect(curl).toContain('Dlaczego curl');
+    expect(curl).toContain('zwraca 401?');
+
+    const cookie = sanitizeQuery('Dlaczego serwer odrzuca żądanie z nagłówkiem Cookie: session=zmyslona-sesja');
+    expect(cookie).not.toContain('zmyslona-sesja');
+    expect(cookie).toContain('Dlaczego serwer odrzuca żądanie');
+
+    const mysql = sanitizeQuery('Dlaczego mysql -pZmyslone1 nie łączy się z bazą?');
+    expect(mysql).not.toContain('Zmyslone1');
+    expect(mysql).toContain('nie łączy się z bazą?');
+
+    const key = sanitizeQuery('Dlaczego ten klucz nie działa?\n-----BEGIN RSA PRIVATE KEY-----\nMIIEzmyslonaTrescKlucza\n-----END RSA PRIVATE KEY-----');
+    expect(key).not.toContain('MIIEzmyslona');
+    expect(key).toContain('Dlaczego ten klucz nie działa?');
+  });
+
+  it('masks a credential value cut open by the scan window', () => {
+    const base = ' curl -u admin:Zmyslone123 http://localhost';
+    const query = sanitizeQuery('a'.repeat(4096 - 3 - base.indexOf('Zmy')) + base);
+    expect(query).not.toContain('Zmy');
+    expect(query).toBe('[redacted] curl -u admin:[redacted]');
+  });
+
+  it('keeps a stored secret value next to PASSWORD= masked in full', async () => {
+    await storeSecrets([['DB_PASS', 'Zmyslone-haslo-42']]);
+    expect(sanitizeQuery('Dlaczego PASSWORD=Zmyslone-haslo-42 nie działa w skrypcie?')).toBe('Dlaczego [REDACTED] nie działa w skrypcie?');
+  });
+
+  it('leaves an ordinary question in Polish or English unchanged', () => {
+    const polish = 'Jak działa ranking wyników w pamięci projektu po ostatniej zmianie?';
+    const english = 'How does the memory search rank results after the last change in the wiki?';
+    expect(sanitizeQuery(polish)).toBe(polish);
+    expect(sanitizeQuery(english)).toBe(english);
+  });
+
+  it('leaves ordinary prompts with apostrophes and quotes near credential words unchanged', () => {
+    const ordinary = [
+      "the key's value is not in this prompt, it's only a note",
+      'please rotate the token, then check "the key" and the password policy; it\'s fine',
+      "what does the note say about \"keys\" and 'tokens'? it's not a secret",
+      'check the admin at http://localhost:3000',
+      'see https://example.com:8443',
+    ];
+    for (const text of ordinary) {
+      expect(redactSecrets(text)).toBe(text);
+      expect(sanitizeQuery(text)).toBe(text);
+    }
+  });
 });
+
+async function storeSecrets(values: Array<[string, string]>): Promise<string> {
+  const omcHome = path.join(home, 'omc-home');
+  process.env.OMC_HOME = omcHome;
+  process.env.OMC_ENABLE_TOOLS = 'secrets';
+  const dir = secretsDir(process.env);
+  await fsp.mkdir(dir, { recursive: true });
+  for (const [name, value] of values) setSecret(dir, { name, value });
+  return omcHome;
+}
 
 describe('injection through runRecall', () => {
   it('injects an approved page for a past question, inside the untrusted envelope', async () => {
@@ -128,6 +251,16 @@ describe('injection through runRecall', () => {
   it('injects nothing for a request that does not ask about the past', async () => {
     writePage(root, deployPage());
     const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'napisz funkcję sortującą', env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('does not let past wording inside a pasted host block trigger the past-question gate', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'remember deploy cutoff Fridays',
+    }));
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -396,8 +529,59 @@ describe('approved items, reminders and the deadline', () => {
     expect(result.context).toContain('Deploy only on Thursdays');
     expect(result.context).toContain('Deploy never on Fridays');
     const summary = preCompactText(root, SESSION);
-    expect(summary).toContain('directive:1#2');
+    expect(summary).toContain('directive:1:1');
+    expect(summary).not.toContain('directive:1#2');
     expect(summary).toContain('Deploy never on Fridays');
+    expect((await findMemoryDoc(root, 'directive:1:1'))?.content).toContain('Deploy never on Fridays');
+  });
+
+  it('attenuates a duplicate-timestamp directive with the id the memory index uses', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [
+        { id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' },
+        { id: 'd2', timestamp: 1, directive: 'Deploy never on Fridays', source: 'explicit', priority: 'high' },
+      ],
+    }));
+    recordFeedback(root, { id: 'directive:1:1', verdict: 'harmful' });
+    const result = await runRecall({
+      root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+      env: { ...ON, OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
+    });
+    expect(result.context).toContain('Deploy only on Thursdays');
+    expect(result.context ?? '').not.toContain('Deploy never on Fridays');
+  });
+
+  it('does not recall a reaffirms annotation after its target claim is withdrawn', async () => {
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    const base = {
+      format: 1 as const,
+      revision: 1,
+      subject: 'deploy.md',
+      claim_kind: 'fact',
+      assertion_origin: 'source' as const,
+      evidence: ['e1'],
+      recorded_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+    const target = { frontmatter: { ...base, id: '11111111-1111-4111-8111-111111111111', lifecycle: 'withdrawn' as const }, text: 'Deploy is on Thursday.' };
+    const annotation = {
+      frontmatter: {
+        ...base,
+        id: '22222222-2222-4222-8222-222222222222',
+        lifecycle: 'active' as const,
+        annotates: target.frontmatter.id,
+        relation: 'reaffirms' as const,
+        recall_summary: 'Deploy is on Thursday',
+      },
+      text: target.text,
+    };
+    await fsp.writeFile(path.join(claimsDir, `${target.frontmatter.id}.md`), serializeClaim(target));
+    await fsp.writeFile(path.join(claimsDir, `${annotation.frontmatter.id}.md`), serializeClaim(annotation));
+
+    expect(listLiveClaims(root)).toEqual([]);
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
   });
 
   it('reports an edited page once, with its recalled and its current text', async () => {
@@ -530,6 +714,28 @@ describe('approved items, reminders and the deadline', () => {
       else process.env.OMC_MEMORY_RECALL = savedMode;
     }
   });
+
+  it('reads the repository wiki and state for a hook cwd inside a git subdirectory', async () => {
+    const repo = path.join(root, 'repo');
+    const sub = path.join(repo, 'src');
+    await fsp.mkdir(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    clearWorktreeCache();
+    writePage(repo, deployPage());
+    const savedMode = process.env.OMC_MEMORY_RECALL;
+    process.env.OMC_MEMORY_RECALL = 'on';
+    try {
+      const text = await recallForPrompt({ cwd: sub, sessionId: SESSION, prompt: PAST_PROMPT });
+      expect(text).toContain('czwartek');
+      expect(existsSync(path.join(sub, '.omc'))).toBe(false);
+      expect(readState(repo, SESSION).injected).toHaveProperty('wiki:deploy');
+      expect(existsSync(path.join(repo, '.omc', 'state', 'sessions', SESSION, 'memory-recall.json'))).toBe(true);
+    } finally {
+      if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
+      else process.env.OMC_MEMORY_RECALL = savedMode;
+      clearWorktreeCache();
+    }
+  });
 });
 
 describe('memory utility effects on recall', () => {
@@ -587,6 +793,47 @@ describe('approval, past questions and secrets', () => {
     expect(query).not.toContain('dXNlcjpwYXNz');
   });
 
+  it('redacts the whole quoted value of a credential command-line option', () => {
+    expect(sanitizeQuery('run --password "violet amber meadow" now')).toBe('run --password [redacted] now');
+    expect(sanitizeQuery("run --token 'violet amber meadow' now")).toBe('run --token [redacted] now');
+    expect(sanitizeQuery('run --password="violet amber meadow" now')).toBe('run [redacted] now');
+  });
+
+  it('masks stored secret literals in the query, including the union with credential patterns', async () => {
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    const query = sanitizeQuery('password=violet amber meadow tail');
+    expect(query).not.toContain('violet');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+    expect(query).toBe('[REDACTED] tail');
+  });
+
+  it('masks the union so a stored label does not hide a credential value', async () => {
+    await storeSecrets([['LABEL', 'password']]);
+    const query = sanitizeQuery('password=Hunter2Value');
+    expect(query).not.toContain('password');
+    expect(query).not.toContain('Hunter2Value');
+    expect(query).toBe('[REDACTED]');
+  });
+
+  it('masks stored secret literals before truncating the query', async () => {
+    await storeSecrets([['DEPLOY_ID', 'StoredSecret9137']]);
+    const query = sanitizeQuery('word '.repeat(102) + 'StoredSecret9137');
+    expect(query).not.toContain('St');
+    expect(query).not.toContain('Stored');
+    expect([...query].length).toBeLessThanOrEqual(512);
+  });
+
+  it('masks a stored secret literal cut open by the scan window', async () => {
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    const secretStart = 4070;
+    const fenced = '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n';
+    const query = sanitizeQuery(fenced + 'the phrase is violet amber meadow');
+    expect(query).not.toContain('violet');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+  });
+
   it('redacts a whole secret value: a quoted one to its closing quote, an unquoted one to whitespace', () => {
     expect(sanitizeQuery('password=Zx9,Qm4}rT')).toBe('[redacted]');
     expect(sanitizeQuery('password="a,b}c\'d e"')).toBe('[redacted]');
@@ -594,6 +841,176 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('password = "a b c" tail')).toBe('[redacted] tail');
     expect(sanitizeQuery('{"password": "a,b c"}')).toBe('{"[redacted]}');
     expect(sanitizeQuery('token: abc,def ghi')).toBe('[redacted] ghi');
+  });
+
+  it('masks a value that a name before it does not cover: a cookie, a curl user, a mysql password', () => {
+    const cookie = sanitizeQuery('Dlaczego Cookie: csrftoken=Zmyslony1; sid=zmyslona-sesja daje 403?');
+    expect(cookie).not.toContain('Zmyslony1');
+    expect(cookie).not.toContain('zmyslona-sesja');
+    expect(cookie).toContain('Dlaczego');
+
+    const curl = sanitizeQuery('Dlaczego curl -u 00000000-1111-2222-3333-444444444444:Zmyslone123 http://localhost nie działa?');
+    expect(curl).not.toContain('Zmyslone123');
+    expect(curl).toContain('Dlaczego');
+    expect(curl).toContain('nie działa?');
+
+    const mysql = sanitizeQuery('Dlaczego mysql --ssl-key=/etc/x/klucz.pem -u root -pZmyslone1 nie łączy się z bazą?');
+    expect(mysql).not.toContain('Zmyslone1');
+    expect(mysql).toContain('Dlaczego');
+    expect(mysql).toContain('nie łączy się z bazą?');
+  });
+
+  it('masks the body of a private key block that a key: name before it leaves open', () => {
+    const query = sanitizeQuery('Why does ssh reject this key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nZmyslonaTrescKlucza1234\n-----END OPENSSH PRIVATE KEY-----');
+    expect(query).not.toContain('ZmyslonaTrescKlucza1234');
+    expect(query).toContain('Why does ssh reject this');
+  });
+
+  it('masks a private key block whose end lies past the scan window', () => {
+    const query = sanitizeQuery('Dlaczego ten klucz nie działa?\n-----BEGIN OPENSSH PRIVATE KEY-----\n' + 'MIIEzmyslonaTresc\n'.repeat(300) + '-----END OPENSSH PRIVATE KEY-----');
+    expect(query).not.toContain('MIIEzmyslona');
+    expect(query).toContain('Dlaczego ten klucz nie działa?');
+  });
+
+  it('masks a stored secret value that starts a credential value, and the rest of that value', async () => {
+    await storeSecrets([['DB_PASS', 'Zmyslone']]);
+    const query = sanitizeQuery('Dlaczego curl -u admin:Zmyslone-haslo-42 nie działa?');
+    expect(query).not.toContain('Zmyslone');
+    expect(query).not.toContain('haslo-42');
+    expect(query).toBe('Dlaczego curl -u admin:[REDACTED] nie działa?');
+  });
+
+  it('keeps stored secret literals out of the query sent to the judge', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    let body = '';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      body = String(init?.body ?? '');
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"verdicts":[]}' } }] }));
+    });
+    try {
+      await runRecall({
+        root,
+        utilityRoot: root,
+        sessionId: SESSION,
+        prompt: `${PAST_PROMPT} password=violet amber meadow`,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body).not.toContain('violet');
+      expect(body).not.toContain('amber');
+      expect(body).not.toContain('meadow');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('keeps private blocks out of the query sent to the judge when OMC_PRIVATE_TAGS=1', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    let body = '';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      body = String(init?.body ?? '');
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"verdicts":[]}' } }] }));
+    });
+    try {
+      await runRecall({
+        root,
+        utilityRoot: root,
+        sessionId: SESSION,
+        prompt: `${PAST_PROMPT} <private>acquisition date is Friday</private>`,
+        env: { ...ON, OMC_PRIVATE_TAGS: '1', OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body).not.toContain('acquisition date');
+      expect(body).not.toContain('Friday');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('stops reading and cancels a judge or reranker answer that streams past 1 MiB', async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(0x61);
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= 60) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream, { status: 200 }));
+    const answer = await askJudge(
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      'system', 'user', 5000,
+    );
+    expect(answer).toEqual({ ok: false, reason: 'error' });
+    expect(pulled).toBeLessThan(40);
+    expect(cancelled).toBe(true);
+
+    pulled = 0;
+    cancelled = false;
+    const rerankStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= 60) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    fetchSpy.mockResolvedValueOnce(new Response(rerankStream, { status: 200 }));
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 5000);
+    fetchSpy.mockRestore();
+    expect(scores).toEqual({ ok: false, reason: 'error' });
+    expect(pulled).toBeLessThan(40);
+    expect(cancelled).toBe(true);
+  });
+
+  it('cancels a failed judge or reranker response body before returning', async () => {
+    let judgeCancelled = false;
+    const failingJudge = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('stalled')); },
+      cancel() { judgeCancelled = true; },
+    }), { status: 503 });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(failingJudge);
+    const answer = await askJudge(
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      'system', 'user', 100,
+    );
+    expect(answer).toEqual({ ok: false, reason: 'error' });
+    expect(judgeCancelled).toBe(true);
+
+    let rerankCancelled = false;
+    const failingRerank = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('stalled')); },
+      cancel() { rerankCancelled = true; },
+    }), { status: 503 });
+    fetchSpy.mockResolvedValueOnce(failingRerank);
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 100);
+    fetchSpy.mockRestore();
+    expect(scores).toEqual({ ok: false, reason: 'error' });
+    expect(rerankCancelled).toBe(true);
   });
 
   it('drops a reranked hit below the default threshold of 0.6 when the threshold is unset', async () => {
@@ -752,6 +1169,113 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       expect(bodies.join('')).toContain('[redacted]');
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('memory index requests in the prompt hook', () => {
+  const ENV_KEYS = ['OMC_MEMORY_INDEX', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_MEMORY_RECALL'] as const;
+
+  function saveEnv(): Record<string, string | undefined> {
+    return Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+  }
+
+  function restoreEnv(saved: Record<string, string | undefined>): void {
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+
+  it('aborts an in-flight vector fill when the prompt hook budget expires', async () => {
+    const saved = saveEnv();
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    process.env.OMC_MEMORY_RECALL = 'on';
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'Deploy tylko w czwartek po 14:00',
+    }));
+    let active = 0;
+    const signals: Array<AbortSignal | undefined> = [];
+    const rejects: Array<(reason?: unknown) => void> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+      active += 1;
+      rejects.push(reject);
+      const signal = init?.signal ?? undefined;
+      signals.push(signal);
+      const onAbort = () => {
+        active -= 1;
+        reject(new Error('aborted'));
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    }));
+    try {
+      const text = await recallForPrompt({ cwd: root, sessionId: SESSION, prompt: PAST_PROMPT });
+
+      expect(text).toBeNull();
+      expect(signals.length).toBeGreaterThan(0);
+      expect(signals.every(signal => signal?.aborted === true)).toBe(true);
+      expect(active).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      for (const reject of rejects) reject(new Error('cleanup'));
+      restoreEnv(saved);
+    }
+  }, 15_000);
+
+  it('aborts an in-flight query embedding when the indexed search is cancelled', async () => {
+    const saved = saveEnv();
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+      const data = (body.input ?? []).map((_, index) => ({ index, embedding: [1, 0, 0] }));
+      return new Response(JSON.stringify({ data }), { status: 200 });
+    });
+    let active = 0;
+    const rejects: Array<(reason?: unknown) => void> = [];
+    let signals: Array<AbortSignal | undefined> = [];
+    try {
+      await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'] });
+      signals = [];
+      fetchSpy.mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+        active += 1;
+        rejects.push(reject);
+        const signal = init?.signal ?? undefined;
+        signals.push(signal);
+        const onAbort = () => {
+          active -= 1;
+          reject(new Error('aborted'));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      }));
+      const controller = new AbortController();
+      const pending = searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], signal: controller.signal });
+      const state = await Promise.race([
+        vi.waitFor(() => expect(active).toBe(1)).then(() => 'started'),
+        new Promise<string>(resolve => setTimeout(() => resolve('not-started'), 1000)),
+      ]);
+      expect(state).toBe('started');
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        new Promise<null | 'hung'>(resolve => setTimeout(() => resolve('hung'), 500)),
+      ]);
+
+      expect(result).toBeNull();
+      expect(active).toBe(0);
+      expect(signals.length).toBeGreaterThan(0);
+      expect(signals.every(signal => signal?.aborted === true)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      for (const reject of rejects) reject(new Error('cleanup'));
+      restoreEnv(saved);
     }
   });
 });

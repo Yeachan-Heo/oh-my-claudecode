@@ -11,14 +11,14 @@
  */
 
 import { createRequire } from 'module';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
-import { redactToolResponse } from './lib/tool-output-redact.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -31,6 +31,7 @@ const recallSwitch = String(process.env.OMC_MEMORY_RECALL ?? '').trim().toLowerC
 const recallOn = recallSwitch === 'on' || recallSwitch === 'shadow';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
+const UTILITY_BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs');
 
 const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', import.meta.url));
 
@@ -38,7 +39,7 @@ const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', im
 function loadUtilityBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs'));
+    return require(UTILITY_BRIDGE);
   } catch {
     return null;
   }
@@ -96,9 +97,11 @@ async function promptTurn(bridge, data) {
     console.error(secrets.notice);
     return console.log(SILENT);
   }
-  // The prompt is masked before it reaches the bridge: a query may leave the process (judge, reranker, external source). The stored
-  // secret values are masked as well as the credential patterns.
-  const prompt = typeof data.prompt === 'string' ? redactToolResponse('memory-recall', data.prompt, { literals: secrets.literals }).value : '';
+  // The query may leave the process (judge, reranker, embedding endpoint, external source): sanitizeQuery in the bridge
+  // masks the stored secret values, the credential patterns and the private key blocks before truncation. With
+  // OMC_PRIVATE_TAGS=1 its private tag blocks are removed first.
+  const promptText = typeof data.prompt === 'string' ? data.prompt : '';
+  const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(promptText) : promptText;
   if (!prompt.trim()) return console.log(SILENT);
   // The worker of async delivery answers nothing: no recursion.
   if (bridge.recallWorkerGuard(process.env)) return console.log(SILENT);

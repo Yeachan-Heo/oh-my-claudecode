@@ -52,6 +52,8 @@ export interface TranscriptChunk {
   starts: number[];
   /** The byte offset after the last complete line; the next run starts here. */
   offset: number;
+  /** True when the read began after `offset` because the backlog was longer than maxBytes. */
+  capped: boolean;
 }
 
 /**
@@ -65,7 +67,7 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
   const capped = size - start > maxBytes;
   if (capped) start = size - maxBytes;
   const length = size - start;
-  if (length === 0) return { lines: [], starts: [], offset: start };
+  if (length === 0) return { lines: [], starts: [], offset: start, capped };
 
   const buffer = Buffer.alloc(length);
   const fd = openSync(path, 'r');
@@ -84,12 +86,12 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
   let base = start;
   if (capped) {
     const first = text.indexOf(0x0a);
-    if (first === -1) return { lines: [], starts: [], offset: start + read };
+    if (first === -1) return { lines: [], starts: [], offset: start + read, capped };
     text = text.subarray(first + 1);
     base = start + first + 1;
   }
   const lastNewline = text.lastIndexOf(0x0a);
-  if (lastNewline === -1) return { lines: [], starts: [], offset: base };
+  if (lastNewline === -1) return { lines: [], starts: [], offset: base, capped };
   const complete = text.subarray(0, lastNewline + 1);
   const lines: string[] = [];
   const starts: number[] = [];
@@ -102,7 +104,7 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
     }
     cursor = end + 1;
   }
-  return { lines, starts, offset: base + lastNewline + 1 };
+  return { lines, starts, offset: base + lastNewline + 1, capped };
 }
 
 /** The text parts of a message content: a string, or the text blocks of a content array. */
@@ -152,25 +154,35 @@ export function userWords(line: string): string | null {
 }
 
 export interface TriggerLine {
+  /** The full trimmed line before the character cap, for checks that must see all of it. */
+  full: string;
   /** The line, trimmed and cut to MAX_CANDIDATE_CHARS. */
   text: string;
   /** The text the trigger matched. */
   trigger: string;
+  /** Character range of `full` in the input text. */
+  start: number;
+  end: number;
 }
 
 /** The lines of the user's words that match a trigger, in order. */
 export function triggerLines(words: string, triggers: RegExp[]): TriggerLine[] {
   const found: TriggerLine[] = [];
-  for (const raw of words.split(/\r?\n/)) {
+  let offset = 0;
+  for (const segment of words.split('\n')) {
+    const raw = segment.endsWith('\r') ? segment.slice(0, -1) : segment;
     const line = raw.trim();
-    if (line === '') continue;
-    for (const pattern of triggers) {
-      const match = pattern.exec(line);
-      if (match) {
-        found.push({ text: line.slice(0, MAX_CANDIDATE_CHARS), trigger: match[0] });
-        break;
+    if (line !== '') {
+      const start = offset + (raw.length - raw.trimStart().length);
+      for (const pattern of triggers) {
+        const match = pattern.exec(line);
+        if (match) {
+          found.push({ full: line, text: line.slice(0, MAX_CANDIDATE_CHARS), trigger: match[0], start, end: start + line.length });
+          break;
+        }
       }
     }
+    offset += segment.length + 1;
   }
   return found;
 }
