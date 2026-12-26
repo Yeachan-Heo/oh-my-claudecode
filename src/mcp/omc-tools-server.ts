@@ -83,10 +83,13 @@ export function createOmcToolsServer(context?: OmcToolContext) {
   // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
   for (const t of enabledTools) {
     const def = bindToSession(t, context);
-    const registered = server.instance.tool(
+    const registered = server.instance.registerTool(
       def.name,
-      def.description,
-      def.schema as Parameters<typeof tool>[2],
+      {
+        description: def.description,
+        inputSchema: def.schema as Parameters<typeof tool>[2],
+        ...(def._meta ? { _meta: def._meta } : {}),
+      },
       async (args: unknown) => await def.handler(args, context)
     );
     const describe = def.describe;

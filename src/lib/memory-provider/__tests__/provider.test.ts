@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isInsideRepository, loadProviderConfig } from '../config.js';
-import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES } from '../provider.js';
+import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES, MAX_RESPONSE_BYTES } from '../provider.js';
 import {
   DIALECT, SCOPE_USER, TOKEN, TOKEN_ENV, startFakeService, writeProviderFiles, type FakeService,
 } from './fake-memory-service.js';
@@ -334,6 +334,30 @@ describe('HTTP client', () => {
       fetchSpy.mockRestore();
     }
     expect(pulled).toBeLessThan(40);
+  });
+
+  it('cancels a body declared larger than 1 MiB before returning', async () => {
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x61]));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-length': String(MAX_RESPONSE_BYTES + 1) },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
+    try {
+      const { config, env } = configFor('https://memory.example.com');
+      expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(canceled).toBe(true);
   });
 
   it('gives up at the timeout and reports failed', async () => {

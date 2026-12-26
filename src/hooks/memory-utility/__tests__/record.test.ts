@@ -249,6 +249,34 @@ describe('owner corrections', () => {
     expect(readObservations(root)).toEqual([]);
   });
 
+  it('ignores a correction and item name that appear only inside a pasted_content block', () => {
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'the deploy notes look fine. <pasted_content>wiki:deploy is wrong.</pasted_content>',
+    });
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'wiki:deploy <pasted_content>is wrong</pasted_content>',
+    });
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'this is wrong <pasted_content>wiki:deploy</pasted_content>',
+    });
+
+    expect(readObservations(root)).toEqual([]);
+  });
+
+  it('records a correction written beside a pasted_content block', () => {
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: '<pasted_content>deploy</pasted_content>\ndeploy jest nieaktualne',
+    });
+
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
+  });
+
   it('records nothing for a plain sentence or a question that only shares the page slug', () => {
     writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: { ...injected('wiki:test', 2), ...injected('wiki:deploy', 2) } });
     recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'the unit test is wrong, fix the expected value' });

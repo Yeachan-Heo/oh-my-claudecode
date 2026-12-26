@@ -44,16 +44,23 @@ const SYSTEM_PREFIXES = ['<task-notification', '<scheduled-task', '<cross-sessio
 const MIN_PROMPT_CHARS = 12;
 
 /**
+ * The user's words of a prompt, with host blocks cut, or null when the prompt is not words the user typed: a slash
+ * command, too short, or a host-generated message. The host rule is the one memory capture applies to the transcript
+ * (userWords): host blocks and notices are not the user's words.
+ */
+export function userPromptWords(prompt: string): string | null {
+  const text = prompt.trim();
+  if (text.startsWith('/')) return null;
+  if ([...text].length < MIN_PROMPT_CHARS) return null;
+  if (SYSTEM_PREFIXES.some(prefix => text.startsWith(prefix))) return null;
+  return userWords(JSON.stringify({ type: 'user', message: { content: text } }));
+}
+
+/**
  * Whether the prompt is words the user typed: not a slash command, long enough, and not a host-generated message.
- * The host rule is the one memory capture applies to the transcript (userWords): host blocks and notices are not the
- * user's words.
  */
 export function isUserPrompt(prompt: string): boolean {
-  const text = prompt.trim();
-  if (text.startsWith('/')) return false;
-  if ([...text].length < MIN_PROMPT_CHARS) return false;
-  if (SYSTEM_PREFIXES.some(prefix => text.startsWith(prefix))) return false;
-  return userWords(JSON.stringify({ type: 'user', message: { content: text } })) !== null;
+  return userPromptWords(prompt) !== null;
 }
 
 const QUERY_CHARS = 512;

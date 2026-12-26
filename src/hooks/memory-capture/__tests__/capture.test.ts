@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -269,6 +269,41 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     }
   });
 
+  it('keeps off-record state across a capped backlog instead of capturing discarded private lines', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('omc: off-record'),
+        assistantLine('x'.repeat(8 * 1024 * 1024 + 1024)),
+        userLine('zapamiętaj prywatna notatka'),
+        userLine('omc: on-record'),
+      ]);
+
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+
+      appendFileSync(transcript, userLine('zapamiętaj jawna notatka'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj jawna notatka']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('keeps one checkpoint for a session when the working directory changes inside the repository', async () => {
+    const repo = join(tempDir, 'repo');
+    const sub = join(repo, 'src');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    writeTranscript(transcript, [userLine('zapamiętaj regułę repozytorium')]);
+
+    expect((await captureMemoryCandidates({ cwd: sub, sessionId: 'sess-1', transcriptPath: transcript })).added).toBe(1);
+    expect((await captureMemoryCandidates({ cwd: repo, sessionId: 'sess-1', transcriptPath: transcript })).added).toBe(0);
+
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(true);
+    expect(existsSync(join(sub, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(false);
+  });
+
   it('reads omc: off-record from the first line of a message that also has untrusted data', async () => {
     process.env.OMC_OFF_RECORD = '1';
     try {
@@ -358,6 +393,16 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     ]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
+  });
+
+  it('checks a stored secret that crosses the candidate character cap on the full line', async () => {
+    storeSecret(false);
+    const prefix = `zapamiętaj ${'ok '.repeat(160)}abc`;
+    expect(prefix).toHaveLength(494);
+    writeTranscript(transcript, [userLine(`${prefix}${SECRET_VALUE} do deploy`)]);
+
+    expect((await capture()).added).toBe(0);
+    expect(readInbox(project)).toEqual([]);
   });
 
   it('writes nothing and moves no offset while the secret store cannot be read', async () => {

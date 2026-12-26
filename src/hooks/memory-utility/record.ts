@@ -13,7 +13,7 @@ import { appendObservation, observationId } from '../../lib/memory-utility/obser
 import { rebuildProjection } from '../../lib/memory-utility/projection.js';
 import { OBSERVATION_SCHEMA } from '../../lib/memory-utility/types.js';
 import { ensureSessionStateDir, getSessionStateDir } from '../../lib/worktree-paths.js';
-import { isUserPrompt } from '../memory-recall/gate.js';
+import { userPromptWords } from '../memory-recall/gate.js';
 import { readState as readRecallState } from '../memory-recall/state.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
 import { readPage } from '../wiki/storage.js';
@@ -250,10 +250,11 @@ function namesItem(prompt: string, id: string): boolean {
  * records nothing.
  */
 export function recordOwnerCorrection(root: string, recallRoot: string, input: { sessionId: string; prompt: string }): void {
-  if (!isUserPrompt(input.prompt) || !CORRECTION.test(input.prompt)) return;
+  const words = userPromptWords(input.prompt);
+  if (words === null || !CORRECTION.test(words)) return;
   const recall = readRecallState(recallRoot, input.sessionId);
   const injectedIds = unique([...Object.keys(recall.injected), ...Object.keys(recall.freeInjected)]);
-  const named = injectedIds.filter(id => namesItem(input.prompt, id));
+  const named = injectedIds.filter(id => namesItem(words, id));
   for (const id of named) {
     appendObservation(root, {
       schema: OBSERVATION_SCHEMA,

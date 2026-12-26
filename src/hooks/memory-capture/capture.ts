@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -125,13 +125,13 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
   const root = resolveProjectMemoryRoot(input.cwd);
   const everyTurns = captureEveryTurns();
   return withInboxLock(root, () => {
-    const statePath = resolveOmcPath(`state/sessions/${input.sessionId}/memory-capture.json`, root);
-    const state = readState(statePath);
+    const statePaths = resolveSessionStatePaths('memory-capture', input.sessionId, root, { fileName: 'memory-capture.json' });
+    const state = readState(statePaths.effectiveRead);
     const turns = state.turns + 1;
     // An off-record session keeps nothing. Its new lines are passed over, so they do not come back after `omc: on-record`.
     const marked = offRecordMarkedSync(input.sessionId);
     if (!marked && turns % everyTurns !== 0) {
-      writeState(statePath, { ...state, turns });
+      writeState(statePaths.effectiveWrite, { ...state, turns });
       return { added: 0 };
     }
 
@@ -147,7 +147,9 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     // it, so a turn that never reached its Stop hook (interrupted, API error) stays off-record. The run starts from the
     // switch stored at the offset.
     const recording = offRecordSwitchOn();
-    let off = state.offRecord;
+    // A capped read skips the prefix between the checkpoint and the first line read, so the switch it left is unknown.
+    // Stay off-record until an explicit `omc: on-record` in the text read establishes the status of later lines.
+    let off = state.offRecord || (recording && chunk.capped);
     // The next run starts at the first candidate this run did not examine. A candidate that was added, skipped as known
     // or held a secret counts as examined, so an accepted or rejected candidate never comes back.
     let offset = chunk.offset;
@@ -176,7 +178,8 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
         const item = items[at];
         const key = normalizedText(item.text);
         // A line that holds a secret is not kept: the inbox is a plain file in the project. A stored secret value counts as a secret.
-        if (known.has(key) || redactSecrets(item.text) !== item.text || maskStoredSecretsIn(item.text, secrets.literals) !== item.text) continue;
+        // The check reads the whole line, so a secret crossing the candidate character cap is still caught.
+        if (known.has(key) || redactSecrets(item.full) !== item.full || maskStoredSecretsIn(item.full, secrets.literals) !== item.full) continue;
         known.add(key);
         rows.push({
           id: candidateIdOf(item.text),
@@ -191,7 +194,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
 
     // The rows go in before the offset moves on: a run that stops between the two adds nothing twice.
     appendInboxRows(root, rows);
-    writeState(statePath, { offset, skip, turns, offRecord: off });
+    writeState(statePaths.effectiveWrite, { offset, skip, turns, offRecord: off });
     return { added: rows.length };
   });
 }
