@@ -2938,6 +2938,25 @@ async function main() {
       } catch {}
     }
 
+    // Retired settings in use (they change nothing): one line from the table in dist/config/retired-keys.js. A missing build or an
+    // unreadable file names nothing. The raw user and project files and the environment are read; values are never printed.
+    try {
+      const retiredKeys = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'config', 'retired-keys.js')).href);
+      const { stripJsoncComments } = await import(pathToFileURL(join(__dirname, 'lib', 'agent-model-config.mjs')).href);
+      const readJsoncFile = (path) => {
+        try { return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8'))); } catch { return null; }
+      };
+      const userConfigBase = process.platform === 'win32'
+        ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
+        : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config'));
+      const retiredNotice = retiredKeys.retiredKeyNotice({
+        user: readJsoncFile(join(userConfigBase, 'claude-omc', 'config.jsonc')),
+        project: readJsoncFile(join(directory, '.claude', 'omc.jsonc')),
+        env: process.env,
+      });
+      if (retiredNotice) userMessages.push(retiredNotice);
+    } catch { /* best-effort: a missing build names nothing */ }
+
     // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
     // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.
     const hudCheck = leanStart ? null : await checkHudInstallation();
