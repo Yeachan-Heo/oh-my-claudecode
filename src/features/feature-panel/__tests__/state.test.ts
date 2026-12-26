@@ -491,18 +491,21 @@ describe('second sources, and the variable of a command', () => {
 
   const listItem: Switch = { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'homeassistant' };
   const envItem: Switch = { kind: 'env', env: 'OMC_HOMEASSISTANT', on: '1', off: '0' };
-  const homeassistant = (id: string, sw: Switch): FeatureEntry =>
-    feature(id, sw, { reader: 'HOMEASSISTANT', whenUnset: { state: 'depends', note: 'Also on through OMC_HOMEASSISTANT=1.' } });
+  // The tool group and the channel read different second sources: see readers.ts.
+  const group = (id: string): FeatureEntry =>
+    feature(id, listItem, { reader: 'HOMEASSISTANT_TOOLS', whenUnset: { state: 'depends', note: 'Also on through OMC_HOMEASSISTANT=1.' } });
+  const channel = (id: string): FeatureEntry =>
+    feature(id, envItem, { reader: 'HOMEASSISTANT', whenUnset: { state: 'depends', note: 'Also on through a list that names homeassistant.' } });
 
   it('a list switch that is off reads the second source in settings.json, so OMC_HOMEASSISTANT=1 turns it on', () => {
     userSettings({ OMC_HOMEASSISTANT: '1' });
-    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     expect(viewIn(deps, 'ha-group')).toMatchObject({ state: 'on' });
   });
 
   it('a list that names another tool keeps the second source of Home Assistant, and the note says so', () => {
     userSettings({ OMC_ENABLE_TOOLS: 'other', OMC_HOMEASSISTANT: '1' });
-    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     const view = viewIn(deps, 'ha-group');
     expect(view.state).toBe('on');
     expect(view.note).toContain('Also on through another variable');
@@ -510,7 +513,7 @@ describe('second sources, and the variable of a command', () => {
 
   it('OMC_HOMEASSISTANT=0 does not turn Home Assistant off while the list names it, and disable is refused naming the variable', async () => {
     userSettings({ OMC_HOMEASSISTANT: '0', OMC_ENABLE_TOOLS: 'homeassistant' });
-    const deps = depsOf([homeassistant('ha-group', listItem), homeassistant('ha-notify', envItem)], reading('off'));
+    const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     const before = settingsText();
     const view = viewIn(deps, 'ha-notify');
     expect(view.state).toBe('on');
@@ -521,6 +524,35 @@ describe('second sources, and the variable of a command', () => {
     expect(result.message).toContain('still on');
     expect(result.message).toContain('OMC_ENABLE_TOOLS');
     expect(settingsText()).toBe(before);
+  });
+
+  it('a tool group that OMC_HOMEASSISTANT=1 switches on is refused when disabled, and the note names that variable alone', async () => {
+    userSettings({ OMC_HOMEASSISTANT: '1' });
+    const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
+    const view = viewIn(deps, 'ha-group');
+    expect(view).toMatchObject({ state: 'on', source: 'settings' });
+    expect(view.note).toContain('OMC_HOMEASSISTANT=1');
+    expect(view.note).not.toContain('OMC_CHANNEL_SOURCES');
+
+    const before = settingsText();
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-group' }, to: 'off', expected: view.revision }]);
+    expect(result.status).toBe('refused');
+    expect(result.message).toContain('OMC_HOMEASSISTANT');
+    expect(settingsText()).toBe(before);
+  });
+
+  it('a list in OMC_CHANNEL_SOURCES does not switch the tool group on, and it does switch the channel on', () => {
+    userSettings({ OMC_ENABLE_TOOLS: 'ssh', OMC_CHANNEL_SOURCES: 'homeassistant' });
+    const model = loadPanelWith(depsOf([group('ha-group'), channel('ha-notify')], reading('off')));
+    expect(viewOf(model, 'ha-group')).toMatchObject({ state: 'off' });
+    expect(viewOf(model, 'ha-notify')).toMatchObject({ state: 'on' });
+  });
+
+  it('OMC_HOMEASSISTANT=0 does not stop the channel while OMC_CHANNEL_SOURCES names it, and the tool group stays off', () => {
+    userSettings({ OMC_HOMEASSISTANT: '0', OMC_CHANNEL_SOURCES: 'homeassistant' });
+    const model = loadPanelWith(depsOf([group('ha-group'), channel('ha-notify')], reading('off')));
+    expect(viewOf(model, 'ha-notify')).toMatchObject({ state: 'on' });
+    expect(viewOf(model, 'ha-group')).toMatchObject({ state: 'off' });
   });
 
   it('a command whose variable is on, but whose registration is off, is off and says the feature is not running', () => {

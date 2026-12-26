@@ -188,6 +188,22 @@ describe('READERS: on, off and unset', () => {
     expect(reader('HOMEASSISTANT')(readCtx())).toEqual({ on: false, source: 'default' });
   });
 
+  it('HOMEASSISTANT_TOOLS is on only for OMC_HOMEASSISTANT=1, and the source is the layer of that value', () => {
+    expect(reader('HOMEASSISTANT_TOOLS')({ ...readCtx(), lookup: layers({ OMC_HOMEASSISTANT: '1' }, 'settings') })).toEqual({
+      on: true,
+      source: 'settings',
+    });
+  });
+
+  it('HOMEASSISTANT_TOOLS is off for 0, for another value, for a list that names homeassistant, and when nothing is set', () => {
+    expect(reader('HOMEASSISTANT_TOOLS')(readCtx({ OMC_HOMEASSISTANT: '0' }))).toEqual({ on: false, source: 'default' });
+    expect(reader('HOMEASSISTANT_TOOLS')(readCtx({ OMC_HOMEASSISTANT: 'true' }))).toEqual({ on: false, source: 'default' });
+    expect(
+      reader('HOMEASSISTANT_TOOLS')(readCtx({ OMC_CHANNEL_SOURCES: 'homeassistant', OMC_ENABLE_TOOLS: 'homeassistant' })),
+    ).toEqual({ on: false, source: 'default' });
+    expect(reader('HOMEASSISTANT_TOOLS')(readCtx())).toEqual({ on: false, source: 'default' });
+  });
+
   it('the panel has no reader for the budget or the git guard: their whenUnset state is shown', () => {
     expect(READERS.BUDGET_ENFORCE).toBeUndefined();
     expect(READERS.GIT_GUARDRAILS).toBeUndefined();
