@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Deprecated Names](#unreleased-deprecated-names)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,18 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: Deprecated Names
+
+These names are deprecated and keep working until the next major release. Exports are marked `@deprecated` in the source. Skills, commands and agents are announced here only: their files stay. Move to the replacement now.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Export `processSetupInit` | `processSetup({ trigger: 'init', ... })`, which calls the same function | #6221 |
+| Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | #6221 |
+| Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
 
 ---
 
