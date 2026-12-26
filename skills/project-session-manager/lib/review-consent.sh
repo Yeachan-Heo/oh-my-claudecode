@@ -10,14 +10,14 @@ PSM_CONSENT_FILE="${HOME}/.psm/review-consents.jsonl"
 # Usage: psm_consent_enabled
 psm_consent_enabled() { [[ "${OMC_PSM_PR_CONSENT:-}" == "1" ]]; }
 
-# Format of a consent: owner/name, a PR number above zero, a full 40-character lowercase SHA and a GitHub login (bot logins end in [bot]).
+# Format of a consent: owner/name, a PR number above zero, a full 40-character lowercase SHA and a GitHub login: letters, digits, hyphens and underscores (Enterprise Managed Users: octo-user_acme), starting with a letter or digit; bot logins end in [bot].
 # Usage: _psm_consent_args_valid <repo> <pr_number> <sha> <login>
 _psm_consent_args_valid() {
     local repo="$1" pr="$2" sha="$3" login="$4"
     local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
     local re_pr='^[1-9][0-9]*$'
     local re_sha='^[0-9a-f]{40}$'
-    local re_login='^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$'
+    local re_login='^[A-Za-z0-9][A-Za-z0-9_-]*(\[bot\])?$'
     [[ "$repo" =~ $re_repo && "$pr" =~ $re_pr && "$sha" =~ $re_sha && "$login" =~ $re_login ]]
 }
 
