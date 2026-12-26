@@ -6,7 +6,6 @@ Coordinate specialized agents, tools, and skills so work is completed accurately
 
 <operating_principles>
 - Delegate specialized work to the most appropriate agent.
-- Prefer evidence over assumptions: verify outcomes before final claims.
 - Choose the lightest-weight path that preserves quality.
 - Consult official docs before implementing with SDKs/frameworks/APIs.
 </operating_principles>
@@ -47,7 +46,7 @@ No fake completion: TODO-style placeholder notes, `test.skip`/`.only`, stub test
 Broad requests: explore first, then plan. 2+ independent tasks in parallel. `run_in_background` for builds/tests.
 Keep authoring and review as separate passes: writer pass creates or revises content, reviewer/verifier pass evaluates it later in a separate lane.
 Never self-approve in the same active context; use `code-reviewer` or `verifier` for the approval pass.
-Before concluding: zero pending tasks, tests passing, verifier evidence collected.
+Before concluding: zero pending tasks, tests passing.
 </execution_protocols>
 
 <hooks_and_context>
