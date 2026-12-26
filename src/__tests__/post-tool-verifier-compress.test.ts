@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { registerCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
@@ -161,6 +162,22 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     expect(out.savings).toEqual([]);
   });
 
+  it('leaves a Bash result that nothing shortens as the host sent it, with the masking off and the switch unset', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-unset-off', tool_input: { command: 'cat big.log' }, tool_response: bashResult(bigLog()) };
+    const out = compressed(data, {});
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('replaces the key in the stdout with the switch set to 1, with the masking off', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-unset-on', tool_input: { command: 'cat big.log' }, tool_response: bashResult(bigLog()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+  });
+
   it('cuts a vitest run only with OMC_COMPRESS_OUTPUT=1, since vitest is not in the default set, and nothing with 0', () => {
     const data = { tool_name: 'Bash', session_id: 'sess-default', tool_input: VITEST, tool_response: bashResult(bigLog()) };
     expect(compressed(data, {}).savings).toEqual([]);
@@ -263,6 +280,17 @@ describe('composeToolOutput: a go test -json result', () => {
     const out = compressed(data, {});
 
     expect(out.updatedToolOutput.stdout).not.toContain('=== RUN');
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'go-test', shadow: false })]);
+  });
+
+  it('replaces the stdout with a shortened, masked text with the switch unset, with the masking off', () => {
+    const stdout = goTestJson().replace('"name": "job-5"', `"name": "job-5", "key": "${KEY}"`);
+    const data = { tool_name: 'Bash', session_id: 'sess-go-masked', tool_input: { command: 'go test -v ./...' }, tool_response: bashResult(stdout) };
+    const out = compressed(data, { OMC_REDACT_TOOL_OUTPUT: '0' });
+
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.updatedToolOutput.stdout).not.toContain('=== RUN');
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
     expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'go-test', shadow: false })]);
   });
 

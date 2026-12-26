@@ -1691,14 +1691,14 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliver
 }
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) Unless OMC_REDACT_TOOL_OUTPUT=0, or with OMC_COMPRESS_OUTPUT set for a tool
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) Unless OMC_REDACT_TOOL_OUTPUT=0, or with OMC_COMPRESS_OUTPUT on (unset counts as on) for a tool
  * that the compression or the element tree cut takes, or with OMC_PRESSURE_OUTPUT on a Bash result, the tool result is masked first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
  * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
  * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. With OMC_PRESSURE_OUTPUT a Bash result is then cut
  * to the free share of the context window (see pressureStage). (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
  * `contentRules` already matched. (5) Unless OMC_REDACT_TOOL_OUTPUT=0, or with a stored literal the message, now with that text, is masked with the profile of
- * the result. (6) The replacement of the tool result is present only when a cut or the masking changed something. A failure of the
+ * the result. (6) The replacement of the tool result is present only when a cut changed something, or when the masking changed something and the replacement is masked: with the masking on, with a stored literal, or with OMC_COMPRESS_OUTPUT=1 for a tool the compression takes. With OMC_COMPRESS_OUTPUT unset and the masking off, a result that no filter or rule shortens stays as the host sent it. A failure of the
  * element tree cut skips it, with a notice and a log row, and the result stays masked unless OMC_REDACT_TOOL_OUTPUT=0. A failed
  * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
  * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
@@ -1753,9 +1753,11 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // replacement, so the result stays as the host sent it.
   if (redactOn || pressureOn || literals.length > 0 || (mode && (compressTools().has(toolName) || (computerUseEnabled() && isComputerTool(toolName))))) {
     // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
-    // unless OMC_REDACT_TOOL_OUTPUT=0, with OMC_PRESSURE_OUTPUT (the cut stores the original), for a tool on the compression list in either mode (shadow masks what on would replace), or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
+    // unless OMC_REDACT_TOOL_OUTPUT=0, with OMC_PRESSURE_OUTPUT (the cut stores the original), for a tool on the compression list in either mode (shadow, and the unset default, mask what `1` would replace), or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
     const listed = mode !== null && compressTools().has(toolName);
-    const compressing = mode === 'on' && listed;
+    // Only an explicit OMC_COMPRESS_OUTPUT=1 lets the masked text replace the result on its own. With the switch unset the compression
+    // replaces a result only when it shortens it (compressResult), so a masking change alone is not published.
+    const compressing = process.env.OMC_COMPRESS_OUTPUT === '1' && listed;
     const patterns = redactOn || pressureOn || listed || (mode !== null && computerUseEnabled() && isComputerTool(toolName));
     const maskRequired = redactOn || literals.length > 0;
     try {
