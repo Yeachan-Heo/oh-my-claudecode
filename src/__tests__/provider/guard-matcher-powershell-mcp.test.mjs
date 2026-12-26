@@ -1,4 +1,4 @@
-/* global process */
+/* global URL */
 // Reproduces the hook matcher gap of scripts/provider/lib/settings.cjs (GUARD_MATCHER): the guard entry of the launcher copy
 // and of the accounts copy names neither the PowerShell tool nor the mcp__ tools (D04743, D04759).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';

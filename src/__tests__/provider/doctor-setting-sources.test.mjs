@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // Reproduces D04835. provider-task doctor starts `claude -p` without `--setting-sources user`, so the hooks and the project
 // settings of the directory the doctor runs in are loaded with the provider token in the child environment. Correct
 // behaviour: the smoke test starts claude with `--setting-sources user`, as the worker does. The fake claude only records
