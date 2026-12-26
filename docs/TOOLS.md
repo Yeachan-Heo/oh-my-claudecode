@@ -701,7 +701,7 @@ Analyze agent flow trace data for debugging and performance analysis.
 
 #### `trace_timeline`
 
-Displays keywords, skills, agents, modes, and tool errors in chronological order.
+Displays hooks, keywords, skills, agents, and tools in chronological order.
 
 ```
 trace_timeline()
@@ -709,7 +709,7 @@ trace_timeline()
 
 #### `trace_summary`
 
-Aggregates keyword frequency, skill activations, mode transitions, and agent activity.
+Aggregates hook statistics, keyword frequency, skill activations, mode transitions, and tool bottlenecks.
 
 ```
 trace_summary()

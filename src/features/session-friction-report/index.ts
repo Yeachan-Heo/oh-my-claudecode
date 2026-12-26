@@ -61,6 +61,8 @@ interface MutableSessionStats {
   replayEvents: number;
   replayAgentsSpawned: number;
   replayAgentsFailed: number;
+  replayToolCalls: number;
+  replayHooksFired: number;
   hygiene?: MutableHygiene;
 }
 
@@ -226,6 +228,8 @@ function getStats(map: Map<string, MutableSessionStats>, sessionId: string): Mut
       replayEvents: 0,
       replayAgentsSpawned: 0,
       replayAgentsFailed: 0,
+      replayToolCalls: 0,
+      replayHooksFired: 0,
     };
     map.set(sessionId, stats);
   }
@@ -435,6 +439,11 @@ function computeSignals(
     addSignal(signals, 'warn', 'agent-failures', 'Replay logs include failed agent completions.', { replayAgentsFailed: stats.replayAgentsFailed });
   }
 
+  if (stats.replayHooksFired > 30) {
+    score += 5;
+    addSignal(signals, 'info', 'hook-noise', 'Replay logs show frequent hook activity.', { replayHooksFired: stats.replayHooksFired });
+  }
+
   if (hygiene && (hygiene.hookCharDensity ?? 0) > HOOK_CHAR_DENSITY_WARN) {
     addSignal(signals, 'warn', 'hook-context-density', 'Hook-injected context is a large share of the transcript bytes.', { hookCharDensity: hygiene.hookCharDensity });
   }
@@ -543,6 +552,8 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
         stats.replayEvents += 1;
         if (record.event === 'agent_start') stats.replayAgentsSpawned += 1;
         if (record.event === 'agent_stop' && record.success === false) stats.replayAgentsFailed += 1;
+        if (record.event === 'tool_end') stats.replayToolCalls += 1;
+        if (record.event === 'hook_fire') stats.replayHooksFired += 1;
       }
     }
   } catch (error) {
@@ -655,7 +666,7 @@ export async function generateSessionFrictionReportWithMatchCount(
       sessions: sessionReports.length,
       transcriptBytes: sessionReports.reduce((sum, session) => sum + session.transcriptBytes, 0),
       transcriptLines: sessionReports.reduce((sum, session) => sum + session.transcriptLines, 0),
-      toolCalls: sessionReports.reduce((sum, session) => sum + session.toolCalls, 0),
+      toolCalls: sessionReports.reduce((sum, session) => sum + session.toolCalls + session.replayToolCalls, 0),
       errorResults: sessionReports.reduce((sum, session) => sum + session.errorResults + session.replayAgentsFailed, 0),
       criticalSignals,
       warningSignals,

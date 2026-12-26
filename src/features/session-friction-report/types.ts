@@ -53,6 +53,8 @@ export interface SessionFrictionSession {
   replayEvents: number;
   replayAgentsSpawned: number;
   replayAgentsFailed: number;
+  replayToolCalls: number;
+  replayHooksFired: number;
   frictionScore: number;
   signals: SessionFrictionSignal[];
   hygiene?: SessionFrictionHygiene;

@@ -8,9 +8,7 @@
 import { appendReplayEvent } from './session-replay.js';
 
 /**
- * Record a hook fire event.
- *
- * @deprecated No code in OMC calls this. Removed in the next major release; see docs/MIGRATION.md.
+ * Record a hook fire event
  */
 export function recordHookFire(
   directory: string,
@@ -27,9 +25,7 @@ export function recordHookFire(
 }
 
 /**
- * Record a hook result event with timing and context info.
- *
- * @deprecated No code in OMC calls this. Removed in the next major release; see docs/MIGRATION.md.
+ * Record a hook result event with timing and context info
  */
 export function recordHookResult(
   directory: string,
