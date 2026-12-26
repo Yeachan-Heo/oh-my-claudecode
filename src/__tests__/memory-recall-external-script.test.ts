@@ -148,6 +148,26 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     return home;
   }
 
+  it('masks stored secret labels and values in one pass before the external search sends the query', async () => {
+    const cwd = tempDir('recall-secret-union-');
+    const config = tempDir('recall-secret-union-config-');
+    const home = mkdtempSync(join(tmpdir(), 'recall-secret-union-home-'));
+    tempDirs.push(home);
+    const dir = secretsDir({ OMC_HOME: home });
+    mkdirSync(dir, { recursive: true });
+    setSecret(dir, { name: 'LABEL', value: 'password' });
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-secret-union', cwd, prompt: `${PAST_PROMPT} password=Hunter2Value` },
+      { OMC_MEMORY_RECALL: 'on', OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: home, ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].body).not.toContain('Hunter2Value');
+    expect(service.requests[0].body).not.toContain('password');
+    expect(service.requests[0].body).toContain('[REDACTED]');
+  });
+
   it('masks a stored secret value in the prompt before the external search sends the query', async () => {
     const cwd = tempDir('recall-secret-prompt-');
     const config = tempDir('recall-secret-prompt-config-');

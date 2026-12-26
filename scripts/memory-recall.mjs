@@ -16,7 +16,6 @@ import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
-import { redactToolResponse } from './lib/tool-output-redact.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 
@@ -79,11 +78,11 @@ async function promptTurn(bridge, data) {
     console.error(secrets.notice);
     return console.log(SILENT);
   }
-  // The prompt is masked before it reaches the bridge: a query may leave the process (judge, reranker, external source). The stored
-  // secret values are masked as well as the credential patterns. With OMC_PRIVATE_TAGS=1 its private blocks are removed first.
+  // The query may leave the process (judge, reranker, embedding endpoint, external source): sanitizeQuery in the bridge
+  // masks the credential patterns and the stored secret values in one pass before truncation. With OMC_PRIVATE_TAGS=1
+  // its private blocks are removed first.
   const promptText = typeof data.prompt === 'string' ? data.prompt : '';
-  const keptPrompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(promptText) : promptText;
-  const prompt = redactToolResponse('memory-recall', keptPrompt, { literals: secrets.literals }).value;
+  const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(promptText) : promptText;
   if (!prompt.trim()) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
