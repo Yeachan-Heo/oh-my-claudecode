@@ -5,11 +5,11 @@
  * of the source's HEAD and the main HEAD for any other worktree. It is read from plumbing output as bytes, so no textconv,
  * prefix setting or text encoding alters it, and it is applied with `git apply --3way`. Every refusal runs before the main
  * tree is written: a merge, rebase or cherry-pick in progress, unmerged entries, unsaved or untracked files that overlap the
- * change, ignored files the source tracks, and a binary conflict. The merged result is left unstaged.
+ * change, a symbolic link above a changed path, ignored files the source tracks, and a binary conflict. The merged result is left unstaged.
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { posix, resolve, join } from 'path';
 import {
@@ -400,6 +400,30 @@ function undoCommands(main: string, snapshotId: string, files: readonly string[]
   return commands;
 }
 
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    // Missing, or a parent that is a file: nothing there to write through.
+    return false;
+  }
+}
+
+/**
+ * The symbolic link above `file` in the main tree, judged by lstat so a broken one counts. The directories are checked from
+ * the top down, so nothing below a link is looked at through it. A tracked link the change replaces (a type change to a
+ * directory) is removed before the new files are written, so it is not one.
+ */
+function linkAbove(main: string, file: string, tracked: ReadonlySet<string>): string | undefined {
+  const parts = file.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const dir = parts.slice(0, i).join('/');
+    if (!isSymlink(join(main, dir))) continue;
+    return tracked.has(dir) ? undefined : dir;
+  }
+  return undefined;
+}
+
 function writeUndoRecord(main: string, plan: MergePlan): void {
   const lines = [
     `snapshot ${plan.snapshot_id}`,
@@ -431,6 +455,16 @@ function mergeLocked(
     throw new SandboxError(
       'merge_dirty_overlap',
       `main tree has unsaved, untracked or ignored files at ${overlap.join(', ')}; save or revert them, then merge`,
+    );
+  }
+  const behindLink = diff.files
+    .map((file) => ({ file, link: linkAbove(main, file, tracked) }))
+    .filter((entry): entry is { file: string; link: string } => entry.link !== undefined);
+  if (behindLink.length > 0) {
+    throw new SandboxError(
+      'merge_dirty_overlap',
+      `main tree has a symbolic link above ${behindLink.map(({ file, link }) => `${file} (through ${link})`).join(', ')}; ` +
+        'the merge would write through it. Replace or remove the link, then merge',
     );
   }
   refuseBinaryConflicts(main, diff.patch);

@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, relative, resolve } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -99,6 +99,28 @@ function treeState(dir: string): string {
   lines.push(git(dir, ['ls-files', '-s']));
   lines.push(git(dir, ['status', '--porcelain']));
   return lines.join('\n');
+}
+
+/** Lists `dir`, or null when it does not exist, so a write through a link is seen even when it creates the directory. */
+function listing(dir: string): string[] | null {
+  return existsSync(dir) ? readdirSync(dir) : null;
+}
+
+/**
+ * A merge whose change would write through a link the main tree holds is refused with `merge_dirty_overlap`, naming the
+ * changed path. Nothing is written inside the repository or at `target`, and no snapshot or undo record is made.
+ */
+function expectLinkRefusal(repo: string, source: string, target: string, path: string): void {
+  const provider = createLocalWorktreeProvider(repo);
+  const statusBefore = git(repo, ['status', '--porcelain', '--ignored']);
+  const listingBefore = listing(target);
+  const snapshotsBefore = provider.list().snapshots.length;
+  expect(codeOf(() => mergeIntoMainTree(repo, source))).toBe('merge_dirty_overlap');
+  expect(messageOf(() => mergeIntoMainTree(repo, source))).toContain(path);
+  expect(listing(target)).toEqual(listingBefore);
+  expect(git(repo, ['status', '--porcelain', '--ignored'])).toBe(statusBefore);
+  expect(existsSync(resolve(repo, commonGitDir(repo), 'omc-merge-undo.txt'))).toBe(false);
+  expect(provider.list().snapshots.length).toBe(snapshotsBefore);
 }
 
 describe('omc sandbox merge', () => {
@@ -525,4 +547,71 @@ describe('omc sandbox merge', () => {
       expect(treeState(repo)).toBe(before);
     },
   );
+
+  it('refuses a change that would write through an untracked directory link outside the repo (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'vendor/new', 'N\n'));
+    symlinkSync(outside, join(repo, 'vendor'));
+    expectLinkRefusal(repo, sandbox.branch_isolation_id, outside, 'vendor/new');
+  });
+
+  it('refuses a change that would write through a broken untracked link (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const missing = join(outside, 'missing');
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'vendor/new', 'N\n'));
+    symlinkSync(missing, join(repo, 'vendor'));
+    expectLinkRefusal(repo, sandbox.branch_isolation_id, missing, 'vendor/new');
+  });
+
+  it('refuses a change that would write through a link the main tree ignores (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const repo = repoWithIgnore('vendor\n');
+    // The change drops the ignore rule, so its vendor/new is not ignored in the source.
+    const sandbox = sandboxWith(repo, (loc) => {
+      writeFileSync(join(loc, '.gitignore'), '.omc/\n');
+      put(loc, 'vendor/new', 'N\n');
+    });
+    symlinkSync(outside, join(repo, 'vendor'));
+    expectLinkRefusal(repo, sandbox.branch_isolation_id, outside, 'vendor/new');
+  });
+
+  it('refuses a change that would write through a link nested in the main tree (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const repo = repoWithIgnore('', { 'a/keep.txt': 'K\n' });
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'a/link/b/new', 'N\n'));
+    symlinkSync(outside, join(repo, 'a', 'link'));
+    expectLinkRefusal(repo, sandbox.branch_isolation_id, outside, 'a/link/b/new');
+  });
+
+  it('replaces a tracked directory link with a directory of files, written inside the repo (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('', { 'shared/k.txt': 'K\n' });
+    symlinkSync('shared', join(repo, 'vendor'));
+    git(repo, ['add', 'vendor']);
+    git(repo, ['commit', '-q', '-m', 'link']);
+    const sandbox = sandboxWith(repo, (loc) => {
+      unlinkSync(join(loc, 'vendor'));
+      put(loc, 'vendor/x.txt', 'X\n');
+    });
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(lstatSync(join(repo, 'vendor')).isDirectory()).toBe(true);
+    expect(readFileSync(join(repo, 'vendor', 'x.txt'), 'utf8')).toBe('X\n');
+  });
+
+  it('merges a change into a plain directory of the main tree (HIGH)', () => {
+    const repo = repoWithIgnore('', { 'dir/keep.txt': 'K\n' });
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'dir/sub/new.txt', 'N\n'));
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'dir', 'sub', 'new.txt'), 'utf8')).toBe('N\n');
+  });
 });
