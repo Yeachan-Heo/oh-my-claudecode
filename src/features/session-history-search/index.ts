@@ -1,12 +1,13 @@
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
-import { createReadStream, lstatSync, readdirSync, readFileSync, realpathSync } from 'fs';
+import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { Readable } from 'stream';
 import { gunzipSync } from 'zlib';
 import {
   OmcPaths,
+  WORKSPACE_MARKER,
   findWorkspaceRoot,
   probeGitTopLevel,
   resolveToWorktreeRoot,
@@ -252,10 +253,11 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   const stateRoot = join(projectRoot, OmcPaths.ROOT);
   let sharedRoot = true;
   try {
-    const workspaceAnchor = findWorkspaceRoot(projectRoot);
-    const isWorkspaceAnchor = workspaceAnchor !== null && pathKey(workspaceAnchor) === pathKey(projectRoot);
+    // Read the marker directly: OMC_DISABLE_MULTIREPO hides it from findWorkspaceRoot,
+    // but the root can still hold summaries that other repositories wrote.
+    const isWorkspaceAnchor = existsSync(join(projectRoot, WORKSPACE_MARKER));
     // A member repository of a multi-repo workspace keeps its own .omc directory.
-    const isWorkspaceMember = workspaceAnchor !== null && !isWorkspaceAnchor;
+    const isWorkspaceMember = !isWorkspaceAnchor && findWorkspaceRoot(projectRoot) !== null;
     sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
       || isWorkspaceAnchor
       || (!isWorkspaceMember && !isProjectStateRoot(projectRoot, stateRoot));

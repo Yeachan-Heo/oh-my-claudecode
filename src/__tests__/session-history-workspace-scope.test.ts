@@ -446,6 +446,17 @@ describe('workspace-only session history', () => {
     expect(vi.mocked(fs.createReadStream)).not.toHaveBeenCalled();
   });
 
+  it('keeps a marked workspace root shared when multi-repo support is disabled', async () => {
+    fs.writeFileSync(join(active, '.omc-workspace'), '{}');
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    canaries.push(writeJson(join(active, '.omc', 'sessions', 'shared.json'), { session_id: 'shared', summary: query }));
+    transcript(active, 'own');
+    clearReadEvidence();
+
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['own']);
+    expectNoForeignReads();
+  });
+
   it('fails closed when the current Git worktree cannot be established', async () => {
     const unknown = join(home, 'unknown');
     fs.mkdirSync(unknown);
