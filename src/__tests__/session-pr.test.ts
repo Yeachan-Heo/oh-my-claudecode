@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { prBindCommand, prListCommand, prUnbindCommand } from '../cli/commands/pr.js';
 import { sessionSearchCommand } from '../cli/commands/session-search.js';
 import { bindPullRequest, unbindPullRequest } from '../features/session-pr/bind.js';
-import { parsePrNumber, parsePrReference } from '../features/session-pr/refs.js';
+import { parsePrNumber, parsePrReference, repositoryOf } from '../features/session-pr/refs.js';
 import { listPullRequestBindings } from '../features/session-pr/store.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 
@@ -89,7 +89,7 @@ describe('pull request references', () => {
 });
 
 describe('binding a pull request to a session', () => {
-  it('resolves through gh once, writes one entry, and reports already bound on repeat', () => {
+  it('resolves through gh on every bind, writes one entry, and reports already bound on repeat', () => {
     const gh = ghStub();
     const reference = parsePrReference('123');
 
@@ -100,7 +100,7 @@ describe('binding a pull request to a session', () => {
 
     const second = bindPullRequest({ directory: root, sessionId: 'S1', reference, gh });
     expect(second.status).toBe('already-bound');
-    expect(gh).toHaveBeenCalledTimes(1);
+    expect(gh).toHaveBeenCalledTimes(2);
 
     const file = JSON.parse(readFileSync(bindingFile('S1'), 'utf-8')) as { bindings: unknown[] };
     expect(file.bindings).toHaveLength(1);
@@ -128,6 +128,30 @@ describe('binding a pull request to a session', () => {
 });
 
 describe('listing and unbinding', () => {
+  it('binds one number from two repositories as two pull requests', () => {
+    bindPullRequest({ directory: root, sessionId: 'S1', reference: parsePrReference('123'), gh: ghStub() });
+    const other = bindPullRequest({
+      directory: root,
+      sessionId: 'S1',
+      reference: parsePrReference('123'),
+      gh: ghStub({ number: 123, url: 'https://github.com/x/y/pull/123', state: 'OPEN' }),
+    });
+    expect(other.status).toBe('bound');
+    expect(listPullRequestBindings({ directory: root, sessionId: 'S1' }).map((entry) => entry.binding.repository))
+      .toEqual(['github.com/o/r', 'github.com/x/y']);
+
+    expect(() => unbindPullRequest({ directory: root, sessionId: 'S1', number: 123 })).toThrow('bound in 2 repositories');
+    expect(listPullRequestBindings({ directory: root, sessionId: 'S1' })).toHaveLength(2);
+    expect(unbindPullRequest({ directory: root, sessionId: 'S1', number: 123, repository: 'github.com/x/y' })).toBe(true);
+    expect(listPullRequestBindings({ directory: root, sessionId: 'S1' }).map((entry) => entry.binding.repository))
+      .toEqual(['github.com/o/r']);
+  });
+
+  it('names a repository from its pull request URL, lower-cased', () => {
+    expect(repositoryOf('https://GitHub.com/O/R/pull/1')).toBe('github.com/o/r');
+    expect(() => repositoryOf('https://github.com/o/r/issues/1')).toThrow('Not a pull request URL');
+  });
+
   it('lists sessions bound to a pull request and filters by number', () => {
     bindPullRequest({ directory: root, sessionId: 'S1', reference: parsePrReference('123'), gh: ghStub() });
     bindPullRequest({ directory: root, sessionId: 'S2', reference: parsePrReference('456'), gh: ghStub({ number: 456, url: 'https://github.com/o/r/pull/456', state: 'MERGED' }) });
