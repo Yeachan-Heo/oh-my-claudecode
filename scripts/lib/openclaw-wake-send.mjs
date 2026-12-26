@@ -3,7 +3,8 @@
 // ignores its stdio. With OMC_OPENCLAW_DEBUG=1 its console.error lines (the OpenClaw debug output and a failed wake) are
 // appended to <OMC state root>/state/openclaw-wake.log instead.
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { format } from 'node:util';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { repoRoot } from './change-window.mjs';
@@ -35,7 +36,7 @@ async function main() {
   const { event, context: { stateDir, ...rest } } = JSON.parse(await readStdin());
   const context = { ...rest, projectPath: worktreeRootOf(rest.projectPath) };
   await routeDebugLogToFile(context.projectPath);
-  const { wakeOpenClawForHook } = await import(new URL('../../dist/openclaw/hook-wake.js', import.meta.url));
+  const { wakeOpenClawForHook } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'openclaw', 'hook-wake.js')).href);
   if (event !== 'stop') {
     wakeOpenClawForHook(event, context);
     return;
