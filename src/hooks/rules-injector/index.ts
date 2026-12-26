@@ -40,6 +40,7 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+export { clearInjectedRules } from './storage.js';
 // Media understanding (scripts/lib/media-understanding.mjs) gets its functions from this loader, see its loadBuilt(). The
 // imports run only when that step asks: the hooks that load this module on every session do not pay for voice or frames.
 export async function loadMediaUnderstanding() {
