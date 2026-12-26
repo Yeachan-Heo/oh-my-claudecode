@@ -5,7 +5,8 @@
  * of the source's HEAD and the main HEAD for any other worktree. It is read from plumbing output as bytes, so no textconv,
  * prefix setting or text encoding alters it, and it is applied with `git apply --3way`. Every refusal runs before the main
  * tree is written: a merge, rebase or cherry-pick in progress, unmerged entries, unsaved or untracked files that overlap the
- * change, a symbolic link above a changed path, ignored files the source tracks, and a binary conflict. The merged result is left unstaged.
+ * change, a symbolic link above a changed path, ignored files the source tracks, a path that is not valid UTF-8, and a binary
+ * conflict. The merged result is left unstaged.
  */
 
 import { execFileSync } from 'child_process';
@@ -244,7 +245,11 @@ function diffFromBase(checkout: string, base: string): Diff {
         env,
       });
     }
-    const raw = gitText(checkout, ['diff', '--cached', '--raw', '-z', '--no-renames', base], { env });
+    const rawBytes = gitBytes(checkout, ['diff', '--cached', '--raw', '-z', '--no-renames', base], { env });
+    const raw = rawBytes.toString('utf8');
+    // Decoding replaces each byte of a path that is not valid UTF-8 with U+FFFD, a name no file has. The patch keeps the
+    // bytes, so such a change is refused here, before any name is checked.
+    if (!Buffer.from(raw, 'utf8').equals(rawBytes)) refuseInvalidPaths(rawBytes);
     const files: string[] = [];
     const fields = raw.split('\0');
     // A raw record is a header (`:oldmode newmode oldsha newsha status`) followed by one path.
@@ -263,6 +268,36 @@ function diffFromBase(checkout: string, base: string): Diff {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** Whether `bytes` is valid UTF-8: decoding and encoding it again returns the same bytes. */
+function isValidUtf8(bytes: Buffer): boolean {
+  return Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes);
+}
+
+/** `bytes` as printable text: each byte outside printable ASCII, and each backslash, becomes `\xHH`. */
+function printable(bytes: Buffer): string {
+  return [...bytes]
+    .map((byte) =>
+      byte >= 0x20 && byte < 0x7f && byte !== 0x5c ? String.fromCharCode(byte) : `\\x${byte.toString(16).padStart(2, '0')}`,
+    )
+    .join('');
+}
+
+/** Refuses a raw diff whose paths include one that is not valid UTF-8. `raw` is the NUL-separated output as bytes. */
+function refuseInvalidPaths(raw: Buffer): never {
+  // Latin-1 maps each byte to one character, so the fields hold the exact bytes; the raw header fields are ASCII.
+  const invalid = raw
+    .toString('latin1')
+    .split('\0')
+    .map((field) => Buffer.from(field, 'latin1'))
+    .filter((field) => !isValidUtf8(field))
+    .map(printable);
+  throw new SandboxError(
+    'merge_unsupported_change',
+    `the change touches a path that is not valid UTF-8: ${invalid.join(', ')}. ` +
+      'A path that is not valid UTF-8 is not merged; nothing was written. Rename it, then merge again.',
+  );
 }
 
 /** Paths the main tree has unsaved changes in: staged, unstaged or untracked. */
