@@ -570,6 +570,12 @@ describe('the default set, the refusals and the leading cd', () => {
     expect(runCommandFilter('go test ./...', go, { defaultOnly: true })?.id).toBe('go-test');
   });
 
+  it('leaves a cargo run out of the default set, and cuts it when defaultOnly is not set', () => {
+    const cargo = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
+    expect(runCommandFilter('cargo test', cargo, { defaultOnly: true })).toBeNull();
+    expect(runCommandFilter('cargo test', cargo)?.id).toBe('cargo');
+  });
+
   it('keeps the program output that follows a header line', () => {
     const text = ['=== RUN   TestA', 'shard_test.go:31: retrying', '--- PASS: TestA (0.00s)', ''].join('\n');
     expect(filterFor('go test -v ./...').apply(text)).toBe('=== RUN   TestA\nshard_test.go:31: retrying\n');

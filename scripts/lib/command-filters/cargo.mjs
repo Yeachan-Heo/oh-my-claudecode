@@ -58,7 +58,6 @@ function cutCargo(text) {
 export const CARGO_FILTERS = [
   {
     id: 'cargo',
-    defaultOn: true,
     match: /^cargo (test|build|check|clippy)(\s|$)/,
     refuse: /\s--(nocapture|show-output)(\s|$)/,
     apply: cutCargo,

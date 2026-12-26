@@ -2460,7 +2460,7 @@ stopomc
 
 ## Tool-Result Compression Rules
 
-Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run with `OMC_COMPRESS_OUTPUT` unset (`go test` and cargo only), with `OMC_COMPRESS_OUTPUT=1` (every known filter), or in `shadow` mode.
+Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run with `OMC_COMPRESS_OUTPUT` unset (`go test` only), with `OMC_COMPRESS_OUTPUT=1` (every known filter), or in `shadow` mode.
 
 Two files hold rules:
 
