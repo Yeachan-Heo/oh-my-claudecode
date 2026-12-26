@@ -191,7 +191,7 @@ describe('gate and query', () => {
     const base = ' curl -u admin:Zmyslone123 http://localhost';
     const query = sanitizeQuery('a'.repeat(4096 - 3 - base.indexOf('Zmy')) + base);
     expect(query).not.toContain('Zmy');
-    expect(query).toBe('[redacted] curl -u admin:***');
+    expect(query).toBe('[redacted] curl -u admin:[redacted]');
   });
 
   it('keeps a stored secret value next to PASSWORD= masked in full', async () => {
@@ -816,6 +816,43 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('password = "a b c" tail')).toBe('[redacted] tail');
     expect(sanitizeQuery('{"password": "a,b c"}')).toBe('{"[redacted]}');
     expect(sanitizeQuery('token: abc,def ghi')).toBe('[redacted] ghi');
+  });
+
+  it('masks a value that a name before it does not cover: a cookie, a curl user, a mysql password', () => {
+    const cookie = sanitizeQuery('Dlaczego Cookie: csrftoken=Zmyslony1; sid=zmyslona-sesja daje 403?');
+    expect(cookie).not.toContain('Zmyslony1');
+    expect(cookie).not.toContain('zmyslona-sesja');
+    expect(cookie).toContain('Dlaczego');
+
+    const curl = sanitizeQuery('Dlaczego curl -u 00000000-1111-2222-3333-444444444444:Zmyslone123 http://localhost nie działa?');
+    expect(curl).not.toContain('Zmyslone123');
+    expect(curl).toContain('Dlaczego');
+    expect(curl).toContain('nie działa?');
+
+    const mysql = sanitizeQuery('Dlaczego mysql --ssl-key=/etc/x/klucz.pem -u root -pZmyslone1 nie łączy się z bazą?');
+    expect(mysql).not.toContain('Zmyslone1');
+    expect(mysql).toContain('Dlaczego');
+    expect(mysql).toContain('nie łączy się z bazą?');
+  });
+
+  it('masks the body of a private key block that a key: name before it leaves open', () => {
+    const query = sanitizeQuery('Why does ssh reject this key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nZmyslonaTrescKlucza1234\n-----END OPENSSH PRIVATE KEY-----');
+    expect(query).not.toContain('ZmyslonaTrescKlucza1234');
+    expect(query).toContain('Why does ssh reject this');
+  });
+
+  it('masks a private key block whose end lies past the scan window', () => {
+    const query = sanitizeQuery('Dlaczego ten klucz nie działa?\n-----BEGIN OPENSSH PRIVATE KEY-----\n' + 'MIIEzmyslonaTresc\n'.repeat(300) + '-----END OPENSSH PRIVATE KEY-----');
+    expect(query).not.toContain('MIIEzmyslona');
+    expect(query).toContain('Dlaczego ten klucz nie działa?');
+  });
+
+  it('masks a stored secret value that starts a credential value, and the rest of that value', async () => {
+    await storeSecrets([['DB_PASS', 'Zmyslone']]);
+    const query = sanitizeQuery('Dlaczego curl -u admin:Zmyslone-haslo-42 nie działa?');
+    expect(query).not.toContain('Zmyslone');
+    expect(query).not.toContain('haslo-42');
+    expect(query).toBe('Dlaczego curl -u admin:[REDACTED] nie działa?');
   });
 
   it('keeps stored secret literals out of the query sent to the judge', async () => {

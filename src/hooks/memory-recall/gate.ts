@@ -5,7 +5,7 @@
 
 import { userWords } from '../memory-capture/transcript.js';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
-import { maskHighConfidenceSecrets, maskPrivateKeys } from '../../../scripts/lib/jev-mask.mjs';
+import { highConfidenceSecretParts } from '../../../scripts/lib/jev-mask.mjs';
 
 /** off: the hook does nothing. shadow: the same path, recorded instead of injected. on: injected. */
 export type RecallMode = 'off' | 'shadow' | 'on';
@@ -200,21 +200,6 @@ function redactRanges(text: string, ranges: SecretRange[]): string {
   return out + text.slice(at);
 }
 
-// The labels redactRanges writes. A credential rule reads a label as a value, so it must not run across one.
-const REDACTED_LABEL = /(\[redacted\]|\[REDACTED\])/;
-
-/**
- * The high-confidence profile on text that already has its labels. A private key block is masked as a whole first, so a
- * label inside it does not end the block early. Then the text between the labels is masked piece by piece, so no rule
- * rewrites a label.
- */
-function maskAfterRedaction(text: string): string {
-  return maskPrivateKeys(text)
-    .split(REDACTED_LABEL)
-    .map((piece, i) => (i % 2 === 1 ? piece : maskHighConfidenceSecrets(piece)))
-    .join('');
-}
-
 /** The text with every secret replaced by `[redacted]`. Used for queries and for captured candidates. */
 export function redactSecrets(text: string): string {
   return redactRanges(text, patternRanges(text));
@@ -222,9 +207,9 @@ export function redactSecrets(text: string): string {
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
- * Stored secret literals and the redaction patterns are masked first, which writes the labels; the high-confidence profile
- * (credential flags, URL passwords, cookies, private keys) then masks the rest without rewriting a label. Both run before
- * truncation.
+ * Every secret span is found on the same unfenced text: stored secret literals, the redaction patterns and the high-confidence
+ * profile (credential flags, URL passwords, cookies, private keys). The spans are merged and each is replaced once, so no span
+ * is searched in text another span already changed. Runs before truncation.
  */
 export function sanitizeQuery(prompt: string): string {
   const chars = Array.from(prompt);
@@ -239,6 +224,7 @@ export function sanitizeQuery(prompt: string): string {
   for (const [start, end] of cutLiteralRanges(unfenced, head, prompt, secrets.literals)) ranges.push({ start, end, literal: true });
   const cutToken = cutTokenRange(unfenced, head, prompt);
   if (cutToken) ranges.push({ start: cutToken[0], end: cutToken[1], literal: false });
-  const text = maskAfterRedaction(redactRanges(unfenced, ranges)).replace(/\s+/g, ' ').trim();
+  for (const [start, end] of highConfidenceSecretParts(unfenced)) ranges.push({ start, end, literal: false });
+  const text = redactRanges(unfenced, ranges).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }
