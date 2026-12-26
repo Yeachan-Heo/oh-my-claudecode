@@ -11,8 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { ownershipMode, releaseSession, resolveHostPid } from './lib/session-owner.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { recordTurnEnd } from './lib/session-recover.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
+
+// Reasons of a SessionEnd that the user caused. Esc cancels a turn without a Stop hook, so these ends close the turn here.
+const USER_ENDED_REASONS = new Set(['clear', 'logout', 'prompt_input_exit', 'resume']);
 
 // With the observation switch on, the events database of the project records that this session has ended: the observer then
 // processes its partial batch. Best effort: a failure leaves the session to the idle rule of the observer.
@@ -43,6 +47,9 @@ export async function runSessionEndHook() {
     foreground.recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
+  }
+  if (USER_ENDED_REASONS.has(frame.value.reason)) {
+    try { recordTurnEnd(await resolveOmcStateRoot(frame.value.cwd), frame.value.session_id); } catch { /* the turn record is advisory */ }
   }
   // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
   clearDeckEntry(frame.value.session_id);
@@ -78,6 +85,16 @@ export async function runSessionEndHook() {
     sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
+  }
+  if (process.env.OMC_WISHLIST === '1') {
+    // The questions of this session go to the next session of the project from now on, until it runs again (lib/wishlist.mjs).
+    try {
+      const wishlist = await import('./lib/wishlist.mjs');
+      const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+      wishlist.markAskSessionEnded(await resolveOmcStateRoot(wishlist.sharedProjectDir(frame.value.cwd)), frame.value.session_id);
+    } catch (error) {
+      console.error('[session-end] Question marker not written:', error?.message ?? error);
+    }
   }
   try {
     // With no loaded module the property read throws, and the catch prints the fallback.

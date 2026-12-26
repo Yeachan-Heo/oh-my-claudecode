@@ -36,7 +36,7 @@ import { repoMapTool } from '../tools/repo-map-tools.js';
 import { semanticSearchTool } from '../tools/semantic-tools.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
-import { wishCaptureTool } from '../tools/wish-tools.js';
+import { askLaterTool, wishCaptureTool } from '../tools/wish-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
@@ -134,9 +134,12 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(semanticIndexEnabled(env)
       ? [{ ...(semanticSearchTool as unknown as ToolDef), category: TOOL_CATEGORIES.SEMANTIC }]
       : []),
-    // Opt-in: the wish tool is registered only when OMC_WISHLIST=1 is set when the server starts.
+    // Opt-in: the wish and ask tools are registered only when OMC_WISHLIST=1 is set when the server starts.
     ...(env.OMC_WISHLIST === '1'
-      ? [{ ...(wishCaptureTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH }]
+      ? [
+        { ...(wishCaptureTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH },
+        { ...(askLaterTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH },
+      ]
       : []),
     // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
     ...(isExtManagerEnabled(env)

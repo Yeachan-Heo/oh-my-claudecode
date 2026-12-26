@@ -14,7 +14,7 @@ import { agentResultTool } from './agent-result-tools.js';
 import { reportMetricTool } from './report-metric-tools.js';
 import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
-import { wishCaptureTool } from './wish-tools.js';
+import { askLaterTool, wishCaptureTool } from './wish-tools.js';
 import { outputTools } from './output-tools.js';
 import { recallTools } from './recall-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
@@ -53,8 +53,10 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool as unknown as GenericToolDefinition] : []),
   // The report_metric tool joins the aggregate only when OMC_REPORT_METRIC=1 is set when the module loads, as the agent-result tool does.
   ...(process.env.OMC_REPORT_METRIC === '1' ? [reportMetricTool as unknown as GenericToolDefinition] : []),
-  // Opt-in with OMC_WISHLIST=1, as in the MCP registries: the wish tool is part of this aggregate only when set at load.
-  ...(process.env.OMC_WISHLIST === '1' ? [wishCaptureTool as unknown as GenericToolDefinition] : []),
+  // Opt-in with OMC_WISHLIST=1, as in the MCP registries: the wish and ask tools are part of this aggregate only when set at load.
+  ...(process.env.OMC_WISHLIST === '1'
+    ? [wishCaptureTool as unknown as GenericToolDefinition, askLaterTool as unknown as GenericToolDefinition]
+    : []),
   // Opt-in: the output tools are part of this aggregate with OMC_OUTPUT_INDEX=1 or the sandbox-run group, as in the MCP registry.
   ...(outputToolsEnabled(process.env) ? outputTools as unknown as GenericToolDefinition[] : []),
   // Opt-in: the recall tool is part of this aggregate only when OMC_RECALL_SEARCH=1 is set when the module loads.

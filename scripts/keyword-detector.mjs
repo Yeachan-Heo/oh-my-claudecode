@@ -2995,6 +2995,30 @@ async function answerSkipped(fallback) {
 }
 
 // Main
+// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation. Each is
+// confirmed once this hook wrote its output (printHookOutput). Loaded only with the switch on.
+let askConfirm = null;
+
+function printHookOutput(text) {
+  if (askConfirm === null) console.log(text);
+  else process.stdout.write(`${text}\n`, () => askConfirm());
+}
+
+async function askAnswerNotice(directory, sessionId) {
+  if (process.env.OMC_WISHLIST !== '1' || !sessionId) return '';
+  try {
+    const wishlist = await import('./lib/wishlist.mjs');
+    const omcRoot = await resolveOmcStateRoot(wishlist.sharedProjectDir(directory));
+    wishlist.reviveSession(omcRoot, sessionId);
+    const due = wishlist.takeAskAnswers(omcRoot, { sessionId, agentId: null });
+    if (due.length === 0) return '';
+    askConfirm = () => wishlist.confirmAskClaims();
+    return `[OMC ANSWERS]\n${due.map(wishlist.askAnswerText).join('\n')}\n\n`;
+  } catch (error) {
+    return `[OMC ANSWERS]\nOMC: the questions cannot be read or handed over (${error?.message ?? error}).\n\n`;
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3032,6 +3056,15 @@ async function main() {
     await setJevHookContext(data);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
+    // Turn start for the interrupted-session scan. Gated like recoverEnabled() in lib/session-recover.mjs, so no git probe runs without it.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { recordTurnStart } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        recordTurnStart(await resolveOmcStateRoot(directory), sessionId);
+      } catch {
+        // Advisory: a turn record never blocks a prompt.
+      }
+    }
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     if (process.env.OMC_KEEP_AWAKE === '1') {
       try {
@@ -3669,9 +3702,10 @@ async function main() {
         }
       }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
-      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+      const idleAskNotes = await askAnswerNotice(directory, sessionId);
+      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, idleAskNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
+      printHookOutput(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       idleQuota?.commit();
@@ -3732,7 +3766,8 @@ async function main() {
 
     // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    const askNotes = await askAnswerNotice(directory, sessionId);
+    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, askNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -3745,7 +3780,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();
@@ -3778,7 +3813,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();

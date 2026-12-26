@@ -380,6 +380,33 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+// Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other at iteration 1 without session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
+function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
+  if (next.active !== true) return false;
+  const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
+    ? next[key] !== current[key]
+    : !hasSessionId && next.iteration === 1 && current[key] !== undefined;
+  const otherRun = differs('prompt') || differs('task_description');
+  const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+  if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
+  return otherRun || restarted;
+}
+
+// Merges one ralph write into the stored state. An active run keeps the fields a write does not name (counters, prompt, start time) (D066-N1).
+// A run started after a finished one, or over an active one (startsNewRalphRun), takes only its own fields, so counters and
+// completion time do not carry over (1495).
+// Every active result carries started_at: the one the write names, else the start of the run already active, else now.
+function mergeRalphRunWrite(current: Record<string, unknown> | null | undefined, write: Record<string, unknown>, now: string, hasSessionId: boolean): Record<string, unknown> {
+  const continuesRun = current?.active === true && !startsNewRalphRun(current, write, hasSessionId);
+  const merged: Record<string, unknown> = { ...(continuesRun ? current : {}), ...write };
+  if (merged.active === true) {
+    merged.started_at = write.started_at ?? (continuesRun ? current?.started_at : undefined) ?? now;
+  }
+  return merged;
+}
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
@@ -1289,7 +1316,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A ralph write continues an active ralph run as an update: the fields it does not name are kept. An active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero, as does a write after a finished run. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1373,6 +1400,8 @@ export const stateWriteTool: ToolDefinition<{
       if (started_at !== undefined) builtState.started_at = started_at;
       if (completed_at !== undefined) builtState.completed_at = completed_at;
       if (error !== undefined) builtState.error = error;
+      // Ralph's Stop hook reads the owner and start time from the file itself, so ralph state stores both (D066-N1).
+      if (sessionId && mode === 'ralph') builtState.session_id = sessionId;
 
       // Merge custom state fields (explicit params take precedence)
       if (state) {
@@ -1490,7 +1519,13 @@ export const stateWriteTool: ToolDefinition<{
         const result = writeStateFileLockedCreateIf(
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
-          () => stateWithMeta,
+          (current) => {
+            // A ralph update within an active run keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
+            // A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
+            if (mode !== 'ralph') return stateWithMeta;
+            writtenState = mergeRalphRunWrite(current, stateWithMeta, new Date().toISOString(), Boolean(sessionId));
+            return writtenState;
+          },
         );
         if (result !== 'written') {
           throw new Error(result === 'failed'
