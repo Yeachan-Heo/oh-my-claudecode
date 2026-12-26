@@ -11,6 +11,8 @@ export interface SessionHistorySearchOptions {
   caseSensitive?: boolean;
   contextChars?: number;
   workingDirectory?: string;
+  /** Leave out the sessions that were switched off-record (the model-facing session_search sets it). */
+  skipOffRecord?: boolean;
 }
 
 export interface SessionHistoryMatch {

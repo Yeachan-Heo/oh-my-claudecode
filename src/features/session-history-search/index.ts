@@ -15,6 +15,7 @@ import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { archiveRoot } from '../session-archive/store.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
 import type {
   SessionHistoryMatch,
   SessionHistorySearchOptions,
@@ -517,6 +518,19 @@ interface MatchRetainer {
   readonly totalMatches: number;
 }
 
+/** Whether a session was ever switched off-record, memoized for one search: a session is checked once, not per line. */
+function offRecordChecker(): (sessionId: string) => boolean {
+  const known = new Map<string, boolean>();
+  return (sessionId) => {
+    let left = known.get(sessionId);
+    if (left === undefined) {
+      left = offRecordEverSync(sessionId);
+      known.set(sessionId, left);
+    }
+    return left;
+  };
+}
+
 function createMatchRetainer(limit: number): MatchRetainer {
   const maxMatches = Number.isNaN(limit) ? 0 : Math.max(0, Math.trunc(limit));
   const heap: RankedMatch[] = [];
@@ -553,6 +567,8 @@ async function collectMatchesFromFile(
     projectRoots?: string[];
     workspace?: WorkspaceScope;
     rejectText?: (text: string) => boolean;
+    /** True for a session that must be left out (switched off-record). */
+    isLeftOut?: (sessionId: string) => boolean;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
@@ -564,6 +580,7 @@ async function collectMatchesFromFile(
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
+      if (options.isLeftOut?.(entry.sessionId)) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
       const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
@@ -614,6 +631,7 @@ async function collectMatchesFromFile(
       if (!entry) continue;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
+      if (options.isLeftOut?.(entry.sessionId)) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
 
@@ -705,6 +723,7 @@ export async function searchSessionHistory(
   const targets = uniqueSortedTargets(candidates);
 
   const matchRetainer = createMatchRetainer(limit);
+  const leftOut = rawOptions.skipOffRecord ? offRecordChecker() : undefined;
   for (const target of targets) {
     try {
       await collectMatchesFromFile(target, {
@@ -717,6 +736,7 @@ export async function searchSessionHistory(
         projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
         workspace,
         rejectText,
+        isLeftOut: leftOut,
         onMatch: matchRetainer.add,
       });
     } catch (error) {
