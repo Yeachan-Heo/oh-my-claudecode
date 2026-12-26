@@ -2064,7 +2064,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `media-gen`               | Speech, music or video through Letta Cloud (explicit invocation only)           | `/oh-my-claudecode:media-gen`               |
-| `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
+| `mem-search`              | Answers a question about an earlier session of this project in a forked context, through `session_search` (masked excerpts, current session left out) | `/oh-my-claudecode:mem-search`              |
 | `follow-through`          | Track the owner's promises from authorized private chats; reads new messages with `omc commitments batch` and proposes entries. Manual only | `/oh-my-claudecode:follow-through`          |
 | `knowledge-agent`         | Answer a question about past work from the observations of earlier sessions (needs `OMC_OBSERVATIONS=1`). Manual only | `/oh-my-claudecode:knowledge-agent`          |
 | `memory-palace`           | Write the memory palace HTML page and report its path (behind `OMC_MEMORY_PALACE=1`) | `/oh-my-claudecode:memory-palace`        |

@@ -677,7 +677,7 @@ Searches session history and returns matching excerpts.
 session_search(query="authentication refactor")
 ```
 
-Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON.
+Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON, wrapped as untrusted data. Excerpts are masked for known credential shapes before they are cut; sessions switched off-record are left out, and `excludeSessionId` leaves out one session and its subagents; without it, the reply carries a `note` saying the current session was not excluded.
 
 ### Related CLI: `omc session friction report`
 
@@ -767,7 +767,7 @@ Persistent project knowledge pages, stored in the project's `.omc/wiki/` directo
 
 #### `wiki_ingest`
 
-Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references. A `file:<path>` source (path from the project root, e.g. `file:src/a.ts`) is hashed; each later read of the page adds a `**Check:**` line when that file changed or is gone. The result lists the file sources it could not hash, the sources taken off by `removeSources` (the only way a source leaves a page), and the kept file sources whose file is not found.
 
 ```
 wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")

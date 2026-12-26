@@ -209,6 +209,25 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   return rulesText ? { text: render(rulesText), commit } : null;
 }
 
+// A plain Read of a page file (<wiki dir>/<page>.md) gets the **Check:** lines of the page's file sources. The path is tested
+// first: any other path returns here without touching the disk or loading a module. The wiki root is the one of the call's
+// cwd, and the page must sit in that root's wiki directory, so OMC_STATE_DIR is followed.
+const WIKI_PAGE_PATH = /[\\/]wiki[\\/][^\\/]+\.md$/;
+
+async function wikiPageCheckFor(filePath, cwd) {
+  if (!WIKI_PAGE_PATH.test(filePath)) return '';
+  try {
+    const base = getRuntimeBaseDir();
+    const { resolveWikiRoot } = await import(pathToFileURL(join(base, 'dist', 'tools', 'wiki-root.js')).href);
+    const resolved = resolveWikiRoot(cwd);
+    if (!resolved.ok) return '';
+    const wiki = await import(pathToFileURL(join(base, 'dist', 'hooks', 'wiki', 'wiki-evidence.js')).href);
+    return wiki.staleLinesForPageFile(resolved.root, filePath).map((line) => `**Check:** ${line}`).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 async function main() {
   // Skip guard: honor the documented kill switches (see issues #838, #3253).
   // Both parts inject context on PostToolUse alongside post-tool-verifier.mjs, so they
@@ -250,6 +269,9 @@ async function main() {
     const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
     const args = { toolName, filePath, sessionId, cwd, transcriptPath, agentId };
 
+    // A plain Read of a project wiki page also gets the Check lines of its file sources (see wikiPageCheckFor).
+    const pageCheckText = toolName === 'Read' ? await wikiPageCheckFor(filePath, cwd) : '';
+
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
     if (readDedupEnabled()) {
       try {
@@ -280,14 +302,14 @@ async function main() {
       }
     }
     const hintText = await conflictHintFor(args, toolInput.offset, rawPath).catch(() => '');
-    const budget = [hashlineText, hintText].reduce((left, text) => left - (text ? text.length + PART_SEPARATOR.length : 0), CONTEXT_LIMIT_CHARS);
+    const budget = [pageCheckText, hashlineText, hintText].reduce((left, text) => left - (text ? text.length + PART_SEPARATOR.length : 0), CONTEXT_LIMIT_CHARS);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
     const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
     const rules = await rulesContextFor(args, budget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
     const directoryBudget = budget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hashlineText, hintText, rulesText, directoryText, formatterText].filter(Boolean);
+    const texts = [pageCheckText, hashlineText, hintText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
