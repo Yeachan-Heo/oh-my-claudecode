@@ -1978,6 +1978,29 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
   }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). The reservation of a
+// background call becomes a running record when the host's response names its task, and is dropped otherwise. The rule for a background call is
+// the one of isBackgroundCandidate, checked before the import. A response with no id records nothing. Fail-open.
+async function settleBackgroundLimitLaunch(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  const toolInput = payload.tool_input || payload.toolInput || {};
+  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
+  if (!candidate || typeof payload.session_id !== 'string') return;
+  try {
+    const lib = await import(pathToFileURL(join(__dirname, 'lib', 'background-limit.mjs')).href);
+    const directory = payload.cwd || payload.directory || process.cwd();
+    if (lib.backgroundTaskLimit(directory, process.env) === null) return;
+    lib.settleBackgroundLaunch({
+      omcRoot: await resolveOmcStateRoot(directory),
+      sessionId: payload.session_id,
+      toolName,
+      toolInput,
+      toolUseId: typeof payload.tool_use_id === 'string' ? payload.tool_use_id : undefined,
+      response: payload.tool_response ?? payload.toolOutput,
+    });
+  } catch { /* fail-open: the call stays uncounted */ }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1995,6 +2018,7 @@ async function main() {
     // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
     const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
+    await settleBackgroundLimitLaunch(parsed);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});

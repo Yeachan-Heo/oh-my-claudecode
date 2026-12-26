@@ -3329,27 +3329,53 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
   } catch { /* fail-open: the stop then sees no owned job */ }
 }
 
-// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). A background Bash, Task or
-// Agent call takes a slot; with the slots full the call is refused with the count and the key that sets the limit. Fail-open: a failure passes the call.
-async function evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId) {
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the call prepared here is
+// the one settleBackgroundLimit reserves. The library is imported only for a background-looking call. Fail-open.
+let backgroundLimitCall = null;
+
+async function prepareBackgroundLimit(data, directory, omcRoot) {
+  const toolName = data.tool_name || data.toolName || '';
   const toolInput = data.tool_input || data.toolInput || {};
-  if (toolInput.run_in_background !== true || !sessionId) return undefined;
+  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
+  const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
+  if (!candidate || !sessionId) return;
   try {
-    const { backgroundTaskLimit, takeBackgroundSlot } = await import('./lib/background-limit.mjs');
-    const setting = backgroundTaskLimit(directory, process.env);
-    if (setting === null) return undefined;
-    const outcome = takeBackgroundSlot({ omcRoot, sessionId, setting, toolName, toolInput, toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : undefined });
-    if (outcome?.taken !== false) return undefined;
-    return {
-      continue: true,
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: `Background task limit reached (${outcome.count}/${outcome.limit}, set by ${outcome.key}). Each running background Bash, Task or Agent call holds a slot: a finished agent frees its slot at its SubagentStop, a finished Bash command at the next Stop, and every slot after 30 minutes. Wait for a running task, or raise the limit.`,
-      },
-    };
+    const lib = await import('./lib/background-limit.mjs');
+    const setting = lib.backgroundTaskLimit(directory, process.env);
+    if (setting === null) return;
+    backgroundLimitCall = { lib, omcRoot, sessionId, setting, toolName, toolInput, toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : undefined };
+  } catch { /* fail-open */ }
+}
+
+// The reservation settleBackgroundLimit took for this call. The agent pool refuses a call after it (settlePoolReservation), and then the reservation
+// is released here, so a refused launch holds no slot.
+let backgroundReserved = null;
+
+function releaseBackgroundLimitReservation() {
+  const held = backgroundReserved;
+  backgroundReserved = null;
+  if (held === null) return;
+  try { held.lib.releaseBackgroundReservation(held); } catch { /* fail-open */ }
+}
+
+// Takes the slot of the prepared background call when the decision is not a deny, under the file lock, so the count and the reservation are one
+// step: a call with the slots full is refused here, with the count and the key that sets the limit. emitPreToolUseOutput runs it before the agent
+// pool, so a call the limit refuses never reaches the pool.
+function settleBackgroundLimit(output) {
+  const call = backgroundLimitCall;
+  backgroundLimitCall = null;
+  backgroundReserved = null;
+  if (call === null || output?.hookSpecificOutput?.permissionDecision === 'deny') return output;
+  try {
+    const outcome = call.lib.reserveBackgroundSlot(call);
+    if (outcome?.taken === true) {
+      backgroundReserved = { lib: call.lib, omcRoot: call.omcRoot, sessionId: call.sessionId, toolUseId: outcome.toolUseId };
+      return output;
+    }
+    if (outcome?.taken !== false) return output;
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: call.lib.backgroundLimitReason(outcome) } };
   } catch {
-    return undefined;
+    return output;
   }
 }
 
@@ -3463,7 +3489,11 @@ function withCheckpointNotice(output) {
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
-  output = settlePoolReservation(output, input);
+  // The background limit goes first: a call it refuses never reaches the agent pool, so the pool reserves nothing for it.
+  output = settleBackgroundLimit(output);
+  const afterPool = settlePoolReservation(output, input);
+  if (outputDeniesCall(afterPool)) releaseBackgroundLimitReservation();
+  output = afterPool;
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
   output = withCheckpointNotice(output);
@@ -4606,6 +4636,7 @@ async function main() {
     // resolver used by session-start.mjs and persistent-mode (issue #2518, PR #2532).
     const omcRoot = await resolveOmcStateRoot(directory);
     const stateDir = join(omcRoot, 'state');
+    await prepareBackgroundLimit(data, directory, omcRoot);
 
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
     await recordTurnTool(data);
@@ -5149,12 +5180,6 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
-    // Opt-in background limit (permissions.maxBackgroundTasks or OMC_MAX_BACKGROUND_TASKS): a background call takes a slot, or is refused when the slots are full.
-    const backgroundDeny = await evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId);
-    if (backgroundDeny) {
-      emitPreToolUseOutput(backgroundDeny, data);
-      return;
-    }
     // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
     if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
       await recordPermissionMode(directory, sessionId, data.permission_mode);
