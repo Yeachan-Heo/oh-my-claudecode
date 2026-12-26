@@ -9,7 +9,6 @@ import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { constants as osConstants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
@@ -436,22 +435,8 @@ async function runAction(
     ...(signal === undefined ? {} : { signal }),
   };
 
+  // A run that a signal kills keeps active: true, but its pid is dead by then, so the unattended modes do not count it.
   setGraphRunState(stateRoot, sealed.run_id, true, spend.spent, startedAt);
-  const onSignal = (name: NodeJS.Signals): void => {
-    setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
-    // With the runner's signal cleanup on (OMC_GRAPH_SIGNAL_CLEANUP=1), SIGINT and SIGTERM end the process once the runner
-    // has closed its children. The runner does not listen to SIGHUP, so SIGHUP ends the process here. A listener count
-    // cannot tell this: a once-listener is removed before it runs, so a sibling that already fired is not counted.
-    if (signal !== undefined && name !== 'SIGHUP') return;
-    // Without the cleanup the default action ends the process: the signal is re-raised, so the exit is by that signal.
-    process.kill(process.pid, name);
-    process.exit(128 + (osConstants.signals[name] ?? 0));
-  };
-  const signalHandlers = GRAPH_CLEAR_SIGNALS.map((name) => {
-    const handler = (): void => onSignal(name);
-    process.once(name, handler);
-    return { name, handler };
-  });
   try {
     const result: RunResult = await runGraph(sealed, options);
     process.exitCode = result.exit_code;
@@ -467,14 +452,10 @@ async function runAction(
     }
     fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
   } finally {
-    for (const { name, handler } of signalHandlers) process.off(name, handler);
     if (spend.exhausted()) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
   }
 }
-
-/** Signals that clear the run's state before the process ends. SIGKILL cannot be caught: the hooks see the dead pid instead. */
-const GRAPH_CLEAR_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 // The same window as RUN_LIMIT_SLACK_MS in scripts/lib/run-budget.mjs.
 const RUN_LIMIT_SLACK_MS = 10 * 60 * 1000;
