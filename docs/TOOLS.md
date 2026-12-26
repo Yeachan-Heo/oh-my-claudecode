@@ -338,7 +338,15 @@ A directive can expire. Pass `ttl` (a whole number and `s`, `m`, `h` or `d`, for
 project_memory_add_directive(directive="Freeze src/legacy/", ttl="2h")
 ```
 
-Remove a directive with `omc memory directives remove <id>`. `omc memory directives list` shows every directive with its `id` and an `active` flag, including expired ones.
+#### `project_memory_remove_directive`
+
+Removes one directive by the id shown in `project_memory_read` with `section: "directives"`. That section lists every directive with its `id` and an `active` flag, including expired ones.
+
+Opt-in: the tool is registered only when `OMC_ENABLE_TOOLS` names the `memory-directives` group (see [Enabling Tool Groups](#enabling-tool-groups)). Without it, remove a directive with `omc memory directives remove <id>`.
+
+```
+project_memory_remove_directive(id="dir-1a2b3c4d")
+```
 
 ### Notes vs Directives
 
@@ -1456,13 +1464,23 @@ An `outcome_unknown` effect is settled only by a later provider answer: a retry 
 
 ## Sandbox Worktrees
 
-The sandbox worktree commands snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`; the parent's tracked files are not changed. `omc sandbox snapshot`, `omc sandbox fork <snapshot-id>` and `omc sandbox release <snapshot-id>` need `OMC_SANDBOX=1`. The MCP tools `sandbox_destroy` and `sandbox_list` are registered with `OMC_ENABLE_TOOLS=sandbox`. The [`sandbox_run` tools](#sandbox) have their own group, `sandbox-run`. Every git command is bounded by a 60-second timeout; a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
+The sandbox worktree tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The [`sandbox_run` tools](#sandbox) have their own group, `sandbox-run`. Every git command is bounded by a 60-second timeout; a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
 
-`omc sandbox snapshot` takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and prints its snapshot id. A snapshot stays under `refs/omc/sandboxes/<registry key>/` until `omc sandbox release <snapshot-id>` drops the parent's hold; the `omc checkpoint` list and rollback never see it. A submodule worktree with uncommitted changes is refused as `submodule_dirty`, and a nested Git repository that is not a declared submodule is refused as `embedded_repository`. `omc sandbox fork <snapshot-id>` adds a detached worktree with the snapshot files, materializing initialized submodules, and prints the branch id and its location.
+#### `sandbox_snapshot`
+
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays under `refs/omc/sandboxes/<registry key>/` until `sandbox_release` drops the parent's hold; the `omc checkpoint` list and rollback never see it. A submodule worktree with uncommitted changes is refused as `submodule_dirty`, and a nested Git repository that is not a declared submodule is refused as `embedded_repository`.
+
+#### `sandbox_fork`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files, materializing initialized submodules, and returns the branch id and its location.
 
 #### `sandbox_destroy`
 
-Arguments: `branch_id` (the id that `omc sandbox fork` prints). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first (`omc sandbox destroy <branch-id>`, `omc sandbox release <snapshot-id>`).
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
+
+#### `sandbox_release`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its retention ref are removed once no branch holds it; a repeated call is a no-op.
 
 #### `sandbox_list`
 
@@ -2366,6 +2384,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` (and `output_search`, `output_fetch`) |
+| `memory-directives` | `project_memory_remove_directive` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `info` | `omc_info` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
@@ -2373,7 +2392,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `debug` | `debug` |
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
-| `sandbox` | `sandbox_destroy`, `sandbox_list` (snapshot, fork and release: `omc sandbox`) |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
@@ -2392,7 +2411,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
-| `secrets` | `secret_request`, `secret_list` (delete: `omc secret delete NAME`) |
+| `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
@@ -2588,7 +2607,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `python` or `python-repl` | `python_repl` |
 | `state` | all `state_*` tools |
 | `notepad` | all `notepad_*` tools |
-| `memory` or `project-memory` | all `project_memory_*` tools |
+| `memory` or `project-memory` | all `project_memory_*` tools except `project_memory_remove_directive` (group `memory-directives`) |
 | `trace` | `trace_timeline`, `trace_summary`, `session_search` |
 | `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
 | `shared-memory` | all `shared_memory_*` tools |
@@ -2600,6 +2619,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `channels` | `room_events`, `room_send` (opt-in group, rooms need `OMC_ROOM_EVENTS=1`) |
@@ -2612,7 +2632,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
 | `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
-| `sandbox` | `sandbox_destroy`, `sandbox_list` (snapshot, fork and release: `omc sandbox`) |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
