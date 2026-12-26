@@ -98,11 +98,6 @@ function withoutTokenOverlaps(text, parts) {
   return kept;
 }
 
-function storedLiteralParts(text, literals) {
-  if (literals.length === 0) return [];
-  return withoutTokenOverlaps(text, secretLiteralParts(text, literals));
-}
-
 // Collapse every whitespace run to one space and keep the original span of each collapsed character.
 const WHITESPACE = /\s/;
 function collapseWhitespaceWithMap(text) {
@@ -127,8 +122,9 @@ function collapseWhitespaceWithMap(text) {
   return { text: collapsed, starts, ends };
 }
 
-// Stored literal spans for screen matching: the literal pass sees the same whitespace equivalence as deckMatchText
-// (every whitespace run is one space, line wraps included), and the spans map back to the original text for union masking.
+// Stored literal spans for a deck question and for screen matching: the literal pass sees whitespace equivalence (every
+// whitespace run is one space, line wraps included), and the spans map back to the original text, so line breaks outside a
+// masked span stay in place.
 function whitespaceStoredLiteralParts(text, literals) {
   if (literals.length === 0) return [];
   const normalizedLiterals = literals
@@ -146,19 +142,13 @@ function whitespaceStoredLiteralParts(text, literals) {
 
 /**
  * Text with the credential patterns and the stored secret literals masked on the original text and their union replaced
- * once. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS in
- * PASSWORD=...) from hiding the value, and keeps a credential replacement from breaking a stored literal that holds a
+ * once. The stored literals match with whitespace equivalence, both for the question written to disk and for the screen it
+ * is compared with. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS
+ * in PASSWORD=...) from hiding the value, and keeps a credential replacement from breaking a stored literal that holds a
  * separator and leaving its tail behind. Existing [REDACTED] tokens stay intact: a stored literal that touches one is left
  * out, so a stored value such as `CTED` cannot cut into a token the hook already masked.
  */
 function maskDeckSource(source, literals) {
-  const parts = storedLiteralParts(source, literals);
-  return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
-}
-
-// The same union for screen matching, with whitespace equivalence applied to the stored-literal pass only. The stored
-// question on disk is masked by maskDeckSource above, strictly as before.
-function maskDeckMatchSource(source, literals) {
   const parts = whitespaceStoredLiteralParts(source, literals);
   return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
 }
@@ -175,7 +165,7 @@ function maskDeckQuestion(text) {
 /** Text as the operator compares it on a screen: secrets masked (stored literals included, with whitespace equivalence across line wraps), whitespace collapsed, ends trimmed. */
 export function deckMatchText(text, options = {}) {
   const source = String(text);
-  const masked = options.literals === false ? maskSecrets(source) : maskDeckMatchSource(source, loadSecretLiterals().literals);
+  const masked = options.literals === false ? maskSecrets(source) : maskDeckSource(source, loadSecretLiterals().literals);
   return masked.replace(/\s+/g, ' ').trim();
 }
 

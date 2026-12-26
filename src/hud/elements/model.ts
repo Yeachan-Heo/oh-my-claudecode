@@ -80,8 +80,9 @@ export function renderModel(
   modelId: string | null | undefined,
   format: ModelFormat = 'versioned',
   labels: Pick<HudLabels, 'model'> = DEFAULT_HUD_LABELS,
+  brackets: boolean = true,
 ): string | null {
   const name = formatModelName(modelId, format);
   if (!name) return null;
-  return cyan(`${labels.model}:[${name}]`);
+  return cyan(brackets ? `${labels.model}:[${name}]` : `${labels.model}: ${name}`);
 }

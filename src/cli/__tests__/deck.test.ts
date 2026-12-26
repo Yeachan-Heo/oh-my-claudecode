@@ -391,6 +391,99 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  it('masks a stored value with another whitespace run in the question before writing it, and matches the screen', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_SPACING', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet  harbor lantern now?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now?');
+    const raw = readFileSync(entryFile(), 'utf8');
+    const listedQuestion = deckStatus()[0].question ?? '';
+    for (const fragment of ['violet', 'harbor', 'lantern']) {
+      expect(raw).not.toContain(fragment);
+      expect(listedQuestion).not.toContain(fragment);
+    }
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet  harbor lantern now?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('masks a stored value that wraps across the first line of a multi-line question, keeping the other line breaks', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP_QUESTION', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet\nharbor lantern now?\nWhich env?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now?\nWhich env?');
+    const raw = readFileSync(entryFile(), 'utf8');
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(raw).not.toContain(fragment);
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet\nharbor lantern now?\n  1. yes\n  2. no';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('keeps an existing [REDACTED] token intact while masking a stored value with another whitespace run', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOKEN_SPACING', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOKEN_PART', kind: 'env', value: 'CTED', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use [REDACTED] now, not violet  harbor  lantern?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] now, not [REDACTED]?');
+  });
+
+  it('masks a stored value that crosses the question length cut without persisting a fragment', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_CUT', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const prefix = 'Use '.repeat(498);
+    const request = `${prefix}violet  harbor  lantern now?`;
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: request,
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toHaveLength(2000);
+    const raw = readFileSync(entryFile(), 'utf8');
+    const listedQuestion = deckStatus()[0].question ?? '';
+    for (const fragment of ['violet', 'harbor', 'lantern']) {
+      expect(raw).not.toContain(fragment);
+      expect(entry!.question).not.toContain(fragment);
+      expect(listedQuestion).not.toContain(fragment);
+    }
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = `${request}\n  1. yes`;
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
   it('refuses a different question when the stored value is wrapped on the screen', async () => {
     secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP_DIFFERENT', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
     process.env.OMC_ENABLE_TOOLS = 'secrets';
