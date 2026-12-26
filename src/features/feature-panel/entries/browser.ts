@@ -1,0 +1,653 @@
+import type { GroupFile } from '../types.js';
+
+/**
+ * Browser, media and tools: the features of the browser group, and the settings of the features that sit in other groups
+ * but are named here by the scan. Each entry is read from the code at the file named in its comment.
+ */
+const file: GroupFile = {
+  features: [
+    {
+      id: 'browser',
+      group: 'browser',
+      title: 'Controlled browser for Claude',
+      summary: 'Lets Claude drive a Chrome or Firefox browser of its own, with a profile you choose.',
+      // scripts/browser-mcp.mjs: enable adds the server with claude mcp add; run starts Chrome with a debugging port.
+      switch: { kind: 'command', adapter: 'browser' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Adds the omc-browser entry to the Claude config and keeps profile data under ~/.omc/browser.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts Chrome with a debugging port on 127.0.0.1 in the range 18800-18899, and runs npx to start Playwright.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'node', major: 22 },
+        { kind: 'program', anyOf: ['npx'] },
+      ],
+      docs: 'docs/TOOLS.md',
+    },
+    {
+      id: 'mobile',
+      group: 'browser',
+      title: 'Mobile device testing',
+      summary: 'Lets Claude test Android or iOS apps on a connected device through a mobile server.',
+      // src/cli/index.ts registers `omc mobile` only when OMC_MOBILE=1; src/cli/commands/mobile.ts enables the server.
+      switch: { kind: 'command', adapter: 'mobile', env: { env: 'OMC_MOBILE', on: '1', off: '0' } },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the mobile server entry to the MCP config, through the same code as omc mcp add.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Claude Code starts the mobile server through npx, pinned to @qwen-code/mobile-mcp 0.1.5.',
+        },
+      ],
+      surface: 'both',
+      needs: [{ kind: 'program', anyOf: ['npx'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'computer',
+      group: 'browser',
+      title: 'Computer use: screen and keyboard',
+      summary: 'Lets Claude see the screen and click or type through a computer-control driver.',
+      // scripts/lib/computer-use.mjs reads OMC_COMPUTER === '1'; the gui command installs the driver entry.
+      switch: { kind: 'command', adapter: 'gui', env: { env: 'OMC_COMPUTER', on: '1', off: '0' } },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the qwen-cua-driver server entry to the MCP config (omc gui install).',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Claude Code starts the qwen-cua-driver program, which can see and control the screen.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'program', anyOf: ['qwen-cua-driver'] },
+        { kind: 'command', run: 'omc gui install' },
+      ],
+      docs: 'docs/REFERENCE.md#omc-gui-install',
+    },
+    {
+      id: 'desktop',
+      group: 'browser',
+      title: 'Desktop windows on Linux',
+      summary: 'Lets Claude read and act on desktop windows through the Linux accessibility tree.',
+      // src/tools/desktop/index.ts reads OMC_DESKTOP === '1' when the server loads; atspi-backend.ts starts python3.
+      switch: { kind: 'env', env: 'OMC_DESKTOP', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The text of the windows Claude reads goes into the model context.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts python3 for each read and xdotool for each click or key press in your windows.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'platform', os: ['linux'] },
+        { kind: 'program', anyOf: ['python3'] },
+        { kind: 'program', anyOf: ['xdotool'] },
+      ],
+      docs: 'docs/TOOLS.md#desktop',
+    },
+    {
+      id: 'cookie-export',
+      group: 'browser',
+      title: 'Export browser cookies to a file',
+      summary: "Copies one site's login cookies from a browser profile to a private file.",
+      // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
+      switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes live session cookies to a file in the OMC state directory, mode 0600.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'page-recovery',
+      group: 'browser',
+      title: 'Recover blocked pages',
+      summary: 'When a web page is blocked, points Claude to a recovery script that tries other copies.',
+      // scripts/post-tool-use-failure.mjs and scripts/recover-page.mjs read OMC_PAGE_RECOVERY === '1'.
+      switch: { kind: 'env', env: 'OMC_PAGE_RECOVERY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Recovery sends the blocked page address to archive and reader services, when the recovery script runs.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'connectors',
+      group: 'browser',
+      title: 'GitHub source routing and evidence',
+      summary: 'Reads public GitHub issues and pull requests and keeps evidence cards with your gh login.',
+      // src/cli/commands/connectors.ts refuses every command unless OMC_CONNECTORS === '1'.
+      switch: { kind: 'env', env: 'OMC_CONNECTORS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Reads GitHub issues, pull requests and replies through the gh CLI with your login.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes evidence cards, cursors and the audit log under the OMC state directory.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'mcp-call',
+      group: 'browser',
+      title: 'Call MCP servers from the shell',
+      summary: 'Lets omc mcp commands start MCP servers and call their tools from a terminal.',
+      // src/cli/commands/mcp-call.ts refuses every omc mcp tool or call unless OMC_MCP_CALL === '1'.
+      switch: { kind: 'env', env: 'OMC_MCP_CALL', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Tool arguments go to the MCP server named in the Claude config, over the network when it is an http or sse server.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Creates the data folder of a plugin server before the server starts.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts the MCP server from the config, or the --stdio command you give, as a child process.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'mcp-health',
+      group: 'browser',
+      title: 'Check MCP servers at session start',
+      summary: 'Checks configured MCP servers in the background and warns when one has failed.',
+      // scripts/session-start.mjs reads OMC_MCP_HEALTH === '1'.
+      switch: { kind: 'env', env: 'OMC_MCP_HEALTH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the MCP health record under the project .omc folder.',
+        },
+      ],
+      surface: 'session',
+      needs: [{ kind: 'program', anyOf: ['claude'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'ext-manager',
+      group: 'browser',
+      title: 'Extension manager for dormant servers',
+      summary: 'Lets Claude start MCP servers you have not enabled yet, on request, from the MCP registry.',
+      // src/mcp/ext-manager.ts starts a stdio server from the registry on ext_enable; it writes no file.
+      switch: { kind: 'env', env: 'OMC_EXT_MANAGER', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'When Claude asks, starts a server from the MCP registry as a child process.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/TOOLS.md#extension-manager',
+    },
+    {
+      id: 'sparkshell',
+      group: 'browser',
+      title: 'Short summaries of command output',
+      summary: 'Runs one command and prints a short summary of its output, made by a model.',
+      // src/cli/commands/sparkshell.ts refuses to run unless OMC_SPARKSHELL === '1'.
+      switch: { kind: 'env', env: 'OMC_SPARKSHELL', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Each run sends the masked output of the command to a model for its summary.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each summary is one model call.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['claude'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'voice-call',
+      group: 'browser',
+      title: 'Voice calls for the owner',
+      summary: 'Lets Claude place and steer a phone call for you through a voice provider.',
+      // src/voice/calls/config.ts reads OMC_VOICE_CALL === '1'; the provider comes from calls.json.
+      switch: { kind: 'env', env: 'OMC_VOICE_CALL', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime mode also bills the model. The mock provider places no call.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'feature', anyOf: ['tools-voice'] },
+        { kind: 'env', anyOf: ['OMC_TWILIO_AUTH_TOKEN', 'OMC_TELNYX_API_KEY', 'OMC_PLIVO_AUTH_TOKEN'] },
+      ],
+      docs: 'docs/TOOLS.md#voice-calls',
+    },
+    {
+      id: 'voice-telegram',
+      group: 'browser',
+      title: 'Voice notes in Telegram',
+      summary: 'Turns Telegram voice notes into text for Claude to read.',
+      // src/notifications/reply-listener.ts reads OMC_VOICE_TELEGRAM === '1'.
+      switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Voice notes go to the speech-to-text URL in OMC_VOICE_STT_URL when it is set; otherwise a local recognizer reads them.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'feature', anyOf: ['telegram'] },
+        { kind: 'env', anyOf: ['OMC_VOICE_STT_URL', 'OMC_VOICE_STT_CMD'] },
+      ],
+      docs: 'docs/NOTIFICATIONS.md',
+    },
+    {
+      id: 'discord-voice',
+      group: 'browser',
+      title: 'Discord voice channels',
+      summary: 'Lets the bot follow voices in Discord channels and write them into meeting transcripts.',
+      // src/meetings/discord-voice.ts: discordVoiceEnabled needs OMC_MEETINGS and OMC_DISCORD_VOICE both '1'.
+      switch: { kind: 'env', env: 'OMC_DISCORD_VOICE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Voices from the followed channels go to the speech-to-text service you configure.',
+        },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'feature', anyOf: ['meetings'] },
+        { kind: 'feature', anyOf: ['discord'] },
+      ],
+      docs: 'docs/TOOLS.md#meetings',
+    },
+    {
+      id: 'media-understanding',
+      group: 'browser',
+      title: 'Read media named in a prompt',
+      summary: 'Adds the text of audio named in your prompt, and frames of video, to the context.',
+      // scripts/lib/media-understanding.mjs (called from scripts/skill-injector.mjs) reads OMC_MEDIA_UNDERSTANDING === '1'.
+      switch: { kind: 'env', env: 'OMC_MEDIA_UNDERSTANDING', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Audio named in a prompt goes to the speech-to-text URL in OMC_VOICE_STT_URL when that is set; otherwise a local recognizer runs, and whisper downloads its model on first use.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps transcripts under .omc/state/media-cache and video frames under .omc/artifacts/media, both in the project.',
+        },
+      ],
+      surface: 'session',
+      // Video needs ffmpeg; audio needs one of the local recognizers unless OMC_VOICE_STT_CMD or _URL is set.
+      needs: [{ kind: 'program', anyOf: ['ffmpeg', 'parakeet-mlx', 'whisper'] }],
+      docs: 'docs/TOOLS.md#media-frames',
+    },
+    {
+      id: 'meetings',
+      group: 'browser',
+      title: 'Meeting transcripts and notes',
+      summary: "Records a meeting's spoken lines and writes notes on it at a set interval.",
+      // src/cli/commands/meet.ts requireEnabled reads OMC_MEETINGS === '1'.
+      switch: { kind: 'env', env: 'OMC_MEETINGS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each notes pass runs a claude -p call, which uses model usage.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the transcript and the notes of each meeting under the OMC state directory.',
+        },
+      ],
+      surface: 'both',
+      needs: [{ kind: 'program', anyOf: ['claude'] }],
+      docs: 'docs/TOOLS.md#meetings',
+    },
+    {
+      id: 'image-downscale',
+      group: 'browser',
+      title: 'Smaller copies of large PNG files',
+      summary: 'Reads a large PNG as a smaller copy, so the image uses less of the context window.',
+      // scripts/pre-tool-enforcer.mjs and scripts/lib/png-resize.mjs read OMC_IMAGE_DOWNSCALE === '1'.
+      switch: { kind: 'env', env: 'OMC_IMAGE_DOWNSCALE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes a smaller copy of each large PNG that is read, under the OMC state directory.',
+        },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude reads a smaller copy of each large PNG, so the image has fewer pixels than the file.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'vision-bridge',
+      group: 'browser',
+      title: 'Image descriptions for text models',
+      summary: 'Describes images and PDF pages with a vision model; add one in providers.jsonc first.',
+      // scripts/vision-bridge.mjs reads OMC_VISION_BRIDGE === '1'; the vision model is set in providers.jsonc.
+      switch: { kind: 'env', env: 'OMC_VISION_BRIDGE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Images and PDF pages that Claude reads go to the vision model of the provider profile; none are sent when disableExternalLLM is set or OMC_SECURITY is strict.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each described image or PDF is one paid call to the vision model.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/TOOLS.md#vision',
+    },
+    {
+      id: 'webchat',
+      group: 'browser',
+      title: 'Code context for a web chat',
+      summary: 'Copies project files to the clipboard for a web chat and applies the answer you paste back.',
+      // src/cli/commands/webchat.ts webchatEnabled reads OMC_WEBCHAT === '1'.
+      switch: { kind: 'env', env: 'OMC_WEBCHAT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Applies the edits in the answer you paste back to the project files.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'enable-legacy-office',
+      group: 'browser',
+      title: 'Legacy Office files (.doc, .xls)',
+      summary: 'Opens old Word, Excel and PowerPoint files with LibreOffice installed on this computer.',
+      // src/tools/document/legacy.ts converts the file in a temporary directory that is removed afterwards.
+      switch: { kind: 'env', env: 'OMC_ENABLE_LEGACY_OFFICE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs LibreOffice (soffice) to convert each legacy Office file in a temporary directory.',
+        },
+      ],
+      surface: 'session',
+      needs: [{ kind: 'program', anyOf: ['soffice'] }],
+      docs: 'docs/TOOLS.md',
+    },
+    // Features outside the closed list of this group. Each is a real switch with no parent feature in the closed list.
+    {
+      id: 'exa',
+      group: 'browser',
+      title: 'Exa web search',
+      summary: 'Lets Claude search the web with Exa; needs an Exa API key.',
+      // src/index.ts reads config.mcpServers.exa.enabled through getDefaultMcpServers.
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.enabled', on: true, off: false },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Search queries go to the Exa search service.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Exa searches are billed by Exa under your key.',
+        },
+      ],
+      surface: 'session',
+      needs: [{ kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.apiKey' }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'context7',
+      group: 'browser',
+      title: 'Context7 library documentation',
+      summary: 'Lets Claude look up current library documentation through the Context7 server.',
+      // src/index.ts reads config.mcpServers.context7.enabled through getDefaultMcpServers.
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.context7.enabled', on: true, off: false },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Library names and questions go to the Context7 documentation service.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'host-load-gate',
+      group: 'long-running',
+      title: 'Host load gate for heavy jobs',
+      summary: 'Makes heavy jobs wait while the computer is busy or many sessions are running.',
+      // src/lib/host-load-gate.ts reads OMC_HOST_LOAD_GATE_DISABLED; any value turns the gate off.
+      switch: {
+        kind: 'manual',
+        env: 'OMC_HOST_LOAD_GATE_DISABLED',
+        howTo: 'Set OMC_HOST_LOAD_GATE_DISABLED to any value to turn the gate off. Leave it unset to keep the gate on.',
+      },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'off',
+          text: 'With the gate off, heavy jobs start even when the host is saturated.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md#host-load-gate',
+    },
+  ],
+  settings: [
+    {
+      kind: 'option',
+      name: 'OMC_DISCORD_VOICE_AUTOJOIN',
+      feature: 'discord-voice',
+      title: 'Join channels by itself',
+      summary: 'The bot joins the allowed Discord voice channels without a command.',
+      // src/meetings/discord-voice.ts reads OMC_DISCORD_VOICE_AUTOJOIN === '1'.
+      switch: { kind: 'env', env: 'OMC_DISCORD_VOICE_AUTOJOIN', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Voices in a channel the bot joins by itself go to the speech-to-text service.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_HA_WATCH_ALL',
+      feature: 'homeassistant',
+      title: 'Watch every Home Assistant entity',
+      summary: 'Passes every Home Assistant entity state change to the session, not only the listed ones.',
+      // src/mcp/sources/homeassistant.ts reads OMC_HA_WATCH_ALL === '1'.
+      switch: { kind: 'env', env: 'OMC_HA_WATCH_ALL', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_VOICE_REWRITE',
+      feature: 'voice-telegram',
+      title: 'Speech text rewritten by a model',
+      summary: 'A model rewrites the text before it is spoken. Off uses the plain rules.',
+      // src/voice/speech-text.ts reads OMC_VOICE_REWRITE === 'model'.
+      switch: { kind: 'env', env: 'OMC_VOICE_REWRITE', on: 'model', off: 'rules' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each spoken text runs a claude -p call to rewrite it.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The text to speak is sent to the model for the rewrite.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_VOICE_TELEGRAM_REPLY',
+      feature: 'voice-telegram',
+      title: 'Voice note after a reply',
+      summary: 'Sends a voice note after the text of each finished session reply in Telegram.',
+      // src/notifications/index.ts reads OMC_VOICE_TELEGRAM_REPLY === '1' on session-idle.
+      switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM_REPLY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The reply text is turned into speech and sent to the Telegram chat.',
+        },
+      ],
+    },
+    { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
+    { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },
+    { kind: 'value', name: 'OMC_VOICE_LANG', feature: 'discord-voice' },
+    { kind: 'value', name: 'OMC_FREE_MEMORY_THRESHOLD', feature: 'host-load-gate' },
+    { kind: 'value', name: 'OMC_HOST_LOAD_THRESHOLD', feature: 'host-load-gate' },
+    { kind: 'value', name: 'OMC_GBRAIN_BIN', feature: 'memory-publish' },
+    { kind: 'value', name: 'OMC_GBRAIN_SLUG_PREFIX', feature: 'memory-publish' },
+    { kind: 'value', name: 'OMC_GEMINI_DEFAULT_MODEL', feature: 'provider-model-catalog' },
+    { kind: 'value', name: 'OMC_GROK_DEFAULT_MODEL', feature: 'provider-model-catalog' },
+    { kind: 'value', name: 'OMC_HA_COOLDOWN_SECONDS', feature: 'homeassistant' },
+    { kind: 'value', name: 'OMC_HA_IGNORE_ENTITIES', feature: 'homeassistant' },
+    { kind: 'value', name: 'OMC_HA_WATCH_DOMAINS', feature: 'homeassistant' },
+    { kind: 'value', name: 'OMC_HA_WATCH_ENTITIES', feature: 'homeassistant' },
+    { kind: 'value', name: 'OMC_IMAGE_API_KEY', feature: 'tools-image' },
+    { kind: 'value', name: 'OMC_IMAGE_BASE_URL', feature: 'tools-image' },
+    { kind: 'value', name: 'OMC_IMAGE_MODEL', feature: 'tools-image' },
+    { kind: 'value', name: 'OMC_IMAGE_PROVIDER', feature: 'tools-image' },
+    { kind: 'value', name: 'OMC_IMAGE_MAX_PX', feature: 'image-downscale' },
+    { kind: 'value', name: 'OMC_INJECTION_CLASSIFIER_ENDPOINT', feature: 'security' },
+    { kind: 'value', name: 'OMC_INJECTION_CLASSIFIER_TOKEN', feature: 'security' },
+    { kind: 'value', name: 'OMC_VISION_MODEL', feature: 'vision-bridge' },
+    { kind: 'value', name: 'OMC_VOICE_STT_CMD', feature: 'media-memory' },
+    { kind: 'value', name: 'OMC_VOICE_STT_KEY', feature: 'voice-telegram' },
+    { kind: 'value', name: 'OMC_VOICE_STT_URL', feature: 'voice-telegram' },
+    { kind: 'value', name: 'OMC_VOICE_TTS_WAV_CMD', feature: 'voice-telegram' },
+    { kind: 'value', name: 'OMC_WEBCHAT_COPY_CMD', feature: 'webchat' },
+    { kind: 'value', name: 'OMC_WEBCHAT_PASTE_CMD', feature: 'webchat' },
+    { kind: 'value', name: 'OMC_WEBCHAT_MAP_BYTES', feature: 'webchat' },
+    { kind: 'value', name: 'omc-jsonc:browser.profiles', feature: 'browser' },
+    { kind: 'value', name: 'omc-jsonc:mcpServers.exa.apiKey', feature: 'exa' },
+  ],
+  internal: [
+    {
+      name: 'OMC_MCP_SDK',
+      reason: 'Selects the SDK 2.x path of the standalone server (src/mcp/standalone-server.ts) for the tests and probes.',
+    },
+    {
+      name: 'OMC_ENABLE_TOOLS',
+      reason: 'Written through the tool-group list entries in tool-groups.ts, which hold the switch of each group.',
+    },
+  ],
+};
+
+export default file;
