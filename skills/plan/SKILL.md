@@ -185,6 +185,21 @@ Plans are saved to `.omc/plans/`:
 - Consensus/ralplan mode: `.omc/plans/ralplan-{slug}.md` (where slug is a kebab-case identifier)
 
 Drafts go to `.omc/drafts/`.
+
+**Plan copy (`planOutput`)**: after the final save, in every mode, including when the plan is marked `pending approval`, copy the plan only if a raw config file sets `planOutput.directory` explicitly. Defaults do not count. The original always stays in `.omc/plans/`.
+1. Read `.claude/omc.jsonc` (project), then `claude-omc/config.jsonc` in the config dir (`$XDG_CONFIG_HOME`, else `~/.config`; `%APPDATA%` on Windows). The project file wins. No explicit key: no copy.
+2. Directory: trim it. Empty means not set: no copy. Reject it (no copy, report the rejection) when it is absolute, starts with `~`, contains `..`, or resolves through symlinks outside the repository root. The plan output rules fall back to `.omc/plans` in that case, so nothing is copied.
+3. Filename: kind = the plan file name without `.md` (`ralplan-<slug>`, `autopilot-impl`, or `<name>`). Sanitize kind: lowercase; drop `..`; `/` becomes `-`; each run of characters outside `a-z0-9_-` becomes `-`; collapse repeated `-`; trim `-` at both ends; empty becomes `plan`. Template = `planOutput.filenameTemplate` trimmed, default `{{name}}.md`; a template containing `/`, `\`, or `..` falls back to the default. Replace `{{name}}` and `{{kind}}` with the sanitized kind. A result containing `/`, `\`, or `..` becomes `<sanitized kind>.md`.
+4. Target = directory + filename. Same path as the original: no copy. Target exists and is byte-identical to the plan: report it as present. Target exists and differs: never overwrite; report the path and that another file holds the name. Otherwise create the directory and copy the plan with create-only semantics (for example `cp -n`).
+5. Print the copy path next to the saved plan path.
+
+| kind | template | result with `planOutput.directory: docs/plans` |
+| --- | --- | --- |
+| `Autopilot Impl` | `{{name}}.md` | `docs/plans/autopilot-impl.md` |
+| `ralplan-x` | `plan-{{name}}.md` | `docs/plans/plan-ralplan-x.md` |
+| `a/../b` | `{{kind}}.plan.md` | `docs/plans/a-b.plan.md` |
+| `x` | `../bad.md` | `docs/plans/x.md` |
+| `!!!` | `{{name}}.md` | `docs/plans/plan.md` |
 </Steps>
 
 <Tool_Usage>
