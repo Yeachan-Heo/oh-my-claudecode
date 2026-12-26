@@ -164,17 +164,22 @@ describe('masking of credential assignments', () => {
   });
 });
 
-// The write refusal compares lines after trimming and without a trailing comma or semicolon; OMC_REDACT_TOOL_OUTPUT=0 turns it off.
+// The write refusal compares lines after trimming and without a trailing comma or semicolon. The masked form (`***`) is checked only
+// with OMC_REDACT_TOOL_OUTPUT=1, so the switch is set to 1 for these tests and restored after them.
 // A new line that starts with the masked form of a file line (`DB_PASSWORD=*** # db`) is refused too.
 describe('refusal of a write that repeats a masked line', () => {
   let dir;
   let envFile;
+  let savedSwitch;
   beforeAll(() => {
+    savedSwitch = process.env.OMC_REDACT_TOOL_OUTPUT;
+    process.env.OMC_REDACT_TOOL_OUTPUT = '1';
     dir = mkdtempSync(join(tmpdir(), 'jev-mask-review-'));
     envFile = join(dir, '.env');
     writeFileSync(envFile, 'PORT=3000\nDB_PASSWORD=hunter2!\n');
   });
   afterAll(() => {
+    if (savedSwitch === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT; else process.env.OMC_REDACT_TOOL_OUTPUT = savedSwitch;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -361,22 +366,58 @@ describe('refusal of a write that puts [REDACTED] or a masked assignment in plac
     expect(maskedLineWriteRefusal('Edit', { file_path: file, old_string: 'API_KEY=realvalue1\n', new_string: '' }, STORE)).toBeNull();
   });
 
-  it('lets every case pass when OMC_REDACT_TOOL_OUTPUT is 0', () => {
+  it('refuses a Write of API_KEY=[REDACTED] over a stored value when OMC_REDACT_TOOL_OUTPUT is 0', () => {
+    process.env.OMC_REDACT_TOOL_OUTPUT = '0';
+    const file = fileWith('off-assign.env', 'API_KEY=stored-test-value-7\nPORT=3000\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=[REDACTED]\nPORT=3000\n' }, STORE))
+      .toMatch(/^\[REDACT\] Refused: the new text repeats the line "API_KEY=\[REDACTED\]"/);
+  });
+
+  it('refuses a new [REDACTED] line when the secret store cannot be read and OMC_REDACT_TOOL_OUTPUT is 0', () => {
+    process.env.OMC_REDACT_TOOL_OUTPUT = '0';
+    const file = fileWith('off-unread.env', 'PORT=3000\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'PORT=3000\nSERVICE_NAME=[REDACTED]\n' }, UNREADABLE)).toMatch(/could not be read/);
+  });
+
+  it('lets a Write of API_KEY=*** over a pattern value pass when OMC_REDACT_TOOL_OUTPUT is 0, and refuses it when the switch is 1', () => {
+    const file = fileWith('off-pattern.env', 'API_KEY=abc123\n');
+    process.env.OMC_REDACT_TOOL_OUTPUT = '0';
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=***\n' }, STORE)).toBeNull();
+    process.env.OMC_REDACT_TOOL_OUTPUT = '1';
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=***\n' }, STORE)).not.toBeNull();
+  });
+
+  it('keeps refusing the stored values and lets the credential-pattern write pass when OMC_REDACT_TOOL_OUTPUT is 0', () => {
     process.env.OMC_REDACT_TOOL_OUTPUT = '0';
     const stored = fileWith('off-stored.env', 'SERVICE_NAME=stored-test-value-7\n');
     const both = fileWith('off-both.env', 'API_KEY=***\nAPI_KEY=realvalue1\n');
-    expect(maskedLineWriteRefusal('Write', { file_path: stored, content: 'SERVICE_NAME=[REDACTED]\n' }, STORE)).toBeNull();
-    expect(maskedLineWriteRefusal('Write', { file_path: stored, content: 'SERVICE_NAME=[REDACTED]\n' }, UNREADABLE)).toBeNull();
+    expect(maskedLineWriteRefusal('Write', { file_path: stored, content: 'SERVICE_NAME=[REDACTED]\n' }, STORE)).toMatch(/^\[REDACT\] Refused: the new text repeats the line "SERVICE_NAME=\[REDACTED\]"/);
+    expect(maskedLineWriteRefusal('Write', { file_path: stored, content: 'SERVICE_NAME=[REDACTED]\n' }, UNREADABLE)).toMatch(/could not be read/);
     expect(maskedLineWriteRefusal('Write', { file_path: both, content: 'API_KEY=***\n' }, STORE)).toBeNull();
   });
 });
 
 describe('storage of a memory value', () => {
+  let previous;
+  beforeEach(() => {
+    previous = process.env.OMC_REDACT_TOOL_OUTPUT;
+    process.env.OMC_REDACT_TOOL_OUTPUT = '1';
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT; else process.env.OMC_REDACT_TOOL_OUTPUT = previous;
+  });
+
   it('stores the masked value', () => {
     expect(maskForStorage('DB_PASSWORD=hunter2!')).toBe('DB_PASSWORD=***');
   });
 
   it('throws instead of storing a withheld marker when the scan runs out of time', () => {
     expect(() => maskForStorage('plain text', 0)).toThrow(/not fully scanned/);
+  });
+
+  it.each([['unset', undefined], ['0', '0']])('returns the value unchanged when the switch is %s', (_name, value) => {
+    if (value === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT;
+    else process.env.OMC_REDACT_TOOL_OUTPUT = value;
+    expect(maskForStorage('DB_PASSWORD=hunter2!')).toBe('DB_PASSWORD=hunter2!');
   });
 });

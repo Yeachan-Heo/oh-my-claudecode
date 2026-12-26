@@ -197,6 +197,13 @@ describe('PostToolUse with secrets stored', () => {
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 
+  it('replaces the stored value in stdout while OMC_REDACT_TOOL_OUTPUT is empty', () => {
+    const out = postHook({ stdout: `secret=${VALUE}`, stderr: '', interrupted: false, isImage: false }, true, {}, { OMC_REDACT_TOOL_OUTPUT: '' });
+    const replaced = (out.hookSpecificOutput as { updatedToolOutput: { stdout: string } }).updatedToolOutput;
+    expect(replaced.stdout).toBe('secret=[REDACTED]');
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
   it('masks a value before the summary of a TaskOutput is cut, so no part of it reaches the model', () => {
     const out = postHook(`${'a'.repeat(330)}${VALUE}${'b'.repeat(20)}`, true, { tool_name: 'TaskOutput', tool_input: { task_id: 't1' } });
     const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;

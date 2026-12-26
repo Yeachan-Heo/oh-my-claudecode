@@ -90,13 +90,13 @@ export function parseNeed(text, literals = []) {
 /**
  * The reminder for the parent, at most NEED_REMINDER_MAX_BYTES bytes. The question and the options are the subagent's text:
  * they are quoted as JSON strings and labelled as data, so they read as what the subagent wrote and not as an instruction.
- * The stored secret literals and, unless OMC_REDACT_TOOL_OUTPUT=0, the credential patterns are found on the whole text and
+ * The stored secret literals and, with OMC_REDACT_TOOL_OUTPUT=1, the credential patterns are found on the whole text and
  * their union is masked before the cut, so a value cut in half cannot reach the parent.
  * The options go first when the budget is short, then the question is cut; the agent id and the way to answer always stay.
  */
 export function needReminder({ agentId, question, options = [] }, literals = []) {
   const mask = (value) => plainText(
-    process.env.OMC_REDACT_TOOL_OUTPUT !== '0'
+    process.env.OMC_REDACT_TOOL_OUTPUT === '1'
       ? maskStoredSecretsWith(String(value), literals, maskHighConfidenceSecrets)
       : maskSecretLiterals(value, literals),
   );
