@@ -37,11 +37,12 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // Chrome comes from CHROME_PATH or a Chrome-family program. A firefox profile needs no Chrome, only Playwright's Firefox.
+      // Node 22 and npx are needed in every mode: enable and run refuse Node below 22, and Playwright MCP starts through npx.
+      // The browser check follows the launcher's search; a firefox profile does not need Chrome, so the check is not exact for it.
       needs: [
         { kind: 'node', major: 22 },
         { kind: 'program', anyOf: ['npx'] },
-        { kind: 'program', anyOf: ['google-chrome', 'chromium', 'chromium-browser', 'brave-browser', 'microsoft-edge', 'opera'] },
+        { kind: 'check', name: 'browser-found' },
       ],
       docs: 'skills/browser/SKILL.md',
     },
@@ -57,7 +58,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the mobile server entry to the MCP config, through the same code as omc mcp add.',
+          text: 'Writes the mobile entry: to the OMC registry and Claude config for user scope, or to .mcp.json for project scope. disable removes it; the npx package stays in the npm cache.',
         },
         {
           kind: 'runs-program',
@@ -66,14 +67,17 @@ const file: GroupFile = {
         },
       ],
       surface: 'both',
-      needs: [{ kind: 'program', anyOf: ['npx'] }],
+      needs: [
+        { kind: 'program', anyOf: ['npx'] },
+        { kind: 'program', anyOf: ['adb', 'xcrun'] },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
       id: 'computer',
       group: 'browser',
       title: 'Computer use: screen and keyboard',
-      summary: 'Lets Claude see the screen and click or type through a computer-control driver.',
+      summary: 'Lets Claude see the screen and click or type; disabling does not remove the driver entry.',
       // scripts/lib/computer-use.mjs reads OMC_COMPUTER === '1'; the gui command installs the driver entry.
       switch: { kind: 'command', adapter: 'gui', env: { env: 'OMC_COMPUTER', on: '1', off: '0' } },
       whenUnset: { state: 'off' },
@@ -81,12 +85,27 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the qwen-cua-driver server entry to the MCP config (omc gui install).',
+          text: 'Writes qwen-cua-driver to the OMC MCP registry and syncs it to the Claude and Codex MCP configs (omc gui install).',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Claude Code starts the qwen-cua-driver program, which can see and control the screen.',
+          text: 'Claude Code starts qwen-cua-driver, which can see and control the screen.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'The computer-guard hook denies launching a terminal or password manager, and typing text that holds a credential.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'The driver starts in standard mode, with no permission prompts before it acts.',
+        },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'The element tree of each computer result is cut to a budget, keeping the focused rows; screenshots are not cut.',
         },
       ],
       surface: 'session',
@@ -113,14 +132,14 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Starts python3 for each read and xdotool for each click or key press in your windows.',
+          text: 'Starts python3 for each read; click and key run xdotool, which acts on the window under the pointer or the focused window.',
         },
       ],
       surface: 'session',
+      // xdotool is needed only for click and key; reads work without it.
       needs: [
         { kind: 'platform', os: ['linux'] },
         { kind: 'program', anyOf: ['python3'] },
-        { kind: 'program', anyOf: ['xdotool'] },
       ],
       docs: 'docs/TOOLS.md#desktop',
     },
@@ -179,12 +198,12 @@ const file: GroupFile = {
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Reads GitHub issues, pull requests and replies through the gh CLI with your login.',
+          text: 'Reads GitHub issues, pull requests and replies with gh api GET, using your gh login; nothing is posted.',
         },
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes evidence cards, cursors and the audit log under the OMC state directory.',
+          text: 'Writes evidence cards and cursors under the OMC state directory; publish-gate appends the draft body to audit.jsonl there.',
         },
       ],
       surface: 'cli',
@@ -195,7 +214,7 @@ const file: GroupFile = {
       id: 'mcp-call',
       group: 'browser',
       title: 'Call MCP servers from the shell',
-      summary: 'Lets omc mcp commands start MCP servers and call their tools from a terminal.',
+      summary: 'Lets omc mcp tools and omc mcp call reach MCP servers from a terminal; omc mcp servers needs no switch.',
       // src/cli/commands/mcp-call.ts refuses every omc mcp tool or call unless OMC_MCP_CALL === '1'.
       switch: { kind: 'env', env: 'OMC_MCP_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -258,8 +277,18 @@ const file: GroupFile = {
           when: 'on',
           text: 'When Claude asks, starts a server from the MCP registry as a child process.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'At the next omc setup, dormant servers are left out of the Claude and Codex MCP configs.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'off',
+          text: 'At the next omc setup, dormant servers are written back to the Claude and Codex MCP configs.',
+        },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md#extension-manager',
     },
@@ -425,7 +454,17 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the transcript and the notes of each meeting under the OMC state directory.',
+          text: 'Writes the transcript and notes of each meeting under the Claude config folder (.omc/meetings).',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Each notes pass sends the meeting lines to a claude -p run.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'meet transcript start runs a loop until stop; join and slack-huddle start a Playwright browser profile.',
         },
       ],
       surface: 'both',
@@ -460,7 +499,7 @@ const file: GroupFile = {
       id: 'vision-bridge',
       group: 'browser',
       title: 'Image descriptions for text models',
-      summary: 'Describes images and PDF pages with a vision model; add one in providers.jsonc first.',
+      summary: 'Describes images and PDF pages with a vision model when the session model cannot read them.',
       // scripts/vision-bridge.mjs reads OMC_VISION_BRIDGE === '1'; the vision model is set in providers.jsonc.
       switch: { kind: 'env', env: 'OMC_VISION_BRIDGE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -468,16 +507,21 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Images and PDF pages that Claude reads go to the vision model of the provider profile; none are sent when disableExternalLLM is set or OMC_SECURITY is strict.',
+          text: 'Images and PDF pages that Claude reads go to the vision model of the provider profile, only when the session model has no image input; none are sent when disableExternalLLM is set or OMC_SECURITY is strict.',
         },
         {
           kind: 'costs-money',
           when: 'on',
           text: 'Each described image or PDF is one paid call to the vision model.',
         },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude gets a text description in place of an image or PDF, when the session model has no image input.',
+        },
       ],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'check', name: 'vision-model' }],
       docs: 'docs/TOOLS.md#vision',
     },
     {
@@ -492,7 +536,17 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Applies the edits in the answer you paste back to the project files.',
+          text: 'Paste writes the edits from the answer to the project files; paste --dry-run writes nothing.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Copy puts the chosen files and the map into the clipboard; sending them to the web chat is your step.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Copy and paste run the system clipboard program (pbcopy, wl-copy, xclip, xsel or PowerShell), or OMC_WEBCHAT_COPY_CMD and OMC_WEBCHAT_PASTE_CMD.',
         },
       ],
       surface: 'cli',
@@ -511,7 +565,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs LibreOffice (soffice) to convert each legacy Office file in a temporary directory.',
+          text: 'Runs soffice, LibreOffice converter, on each legacy file; its profile and output sit in a temporary folder removed afterwards.',
         },
       ],
       surface: 'session',
@@ -536,7 +590,7 @@ const file: GroupFile = {
       id: 'exa',
       group: 'browser',
       title: 'Exa web search',
-      summary: 'Exa web search, only for sessions built with createOmcSession; plugin sessions ignore it.',
+      summary: 'Exa web search; it works only in SDK sessions (createOmcSession), not in Claude Code.',
       // src/index.ts (createOmcSession) reads config.mcpServers.exa.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.enabled', on: true, off: false },
       whenUnset: { state: 'on' },
@@ -560,7 +614,7 @@ const file: GroupFile = {
       id: 'context7',
       group: 'browser',
       title: 'Context7 library documentation',
-      summary: 'Context7 library docs, only for sessions built with createOmcSession; plugin sessions ignore it.',
+      summary: 'Context7 library docs; it works only in SDK sessions (createOmcSession), not in Claude Code.',
       // src/index.ts (createOmcSession) reads config.mcpServers.context7.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.context7.enabled', on: true, off: false },
       whenUnset: { state: 'on' },
@@ -574,29 +628,6 @@ const file: GroupFile = {
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
-    },
-    {
-      id: 'host-load-gate',
-      group: 'long-running',
-      title: 'Host load gate for heavy jobs',
-      summary: 'Makes heavy jobs wait while the computer is busy or many sessions are running.',
-      // src/lib/host-load-gate.ts reads OMC_HOST_LOAD_GATE_DISABLED; any value turns the gate off.
-      switch: {
-        kind: 'manual',
-        env: 'OMC_HOST_LOAD_GATE_DISABLED',
-        howTo: 'Set OMC_HOST_LOAD_GATE_DISABLED to any value to turn the gate off. Leave it unset to keep the gate on.',
-      },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'off',
-          text: 'With the gate off, heavy jobs start even when the host is saturated.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md#host-load-gate',
     },
   ],
   settings: [
@@ -670,8 +701,6 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_VOICE_LANG', feature: 'discord-voice' },
-    { kind: 'value', name: 'OMC_FREE_MEMORY_THRESHOLD', feature: 'host-load-gate' },
-    { kind: 'value', name: 'OMC_HOST_LOAD_THRESHOLD', feature: 'host-load-gate' },
     { kind: 'value', name: 'OMC_GBRAIN_BIN', feature: 'memory-publish' },
     { kind: 'value', name: 'OMC_GBRAIN_SLUG_PREFIX', feature: 'memory-publish' },
     { kind: 'value', name: 'OMC_GEMINI_DEFAULT_MODEL', feature: 'provider-model-catalog' },
@@ -702,6 +731,18 @@ const file: GroupFile = {
     {
       name: 'OMC_ENABLE_TOOLS',
       reason: 'Written through the tool-group list entries in tool-groups.ts, which hold the switch of each group.',
+    },
+    {
+      name: 'OMC_HOST_LOAD_GATE_DISABLED',
+      reason: 'checkHostLoadGate in src/lib/host-load-gate.ts reads it, but its refusal reaches no decision: the one caller, src/team/worker-launch-ack.ts, ignores it (fail-open, the log line is commented out). Listed as to be connected.',
+    },
+    {
+      name: 'OMC_HOST_LOAD_THRESHOLD',
+      reason: 'Read by checkHostLoadGate in src/lib/host-load-gate.ts; the refusal reaches no decision (see OMC_HOST_LOAD_GATE_DISABLED). Listed as to be connected.',
+    },
+    {
+      name: 'OMC_FREE_MEMORY_THRESHOLD',
+      reason: 'Read by checkHostLoadGate in src/lib/host-load-gate.ts; the refusal reaches no decision (see OMC_HOST_LOAD_GATE_DISABLED). Listed as to be connected.',
     },
   ],
 };
