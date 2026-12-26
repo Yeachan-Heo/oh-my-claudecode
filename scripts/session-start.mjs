@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
@@ -2591,6 +2592,7 @@ async function main() {
     // OpenClaw wake for session-start (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
     if (sessionId && !offRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId, projectPath: directory }), () => {});
     const omcRoot = await resolveOmcStateRoot(directory);
+    keepOmcOutOfGitOnCreate(omcRoot);
     // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
     if (existsSync(join(omcRoot, 'state', 'fts'))) {
       try {
