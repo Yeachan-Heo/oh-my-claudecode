@@ -70,8 +70,9 @@ const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands'
 const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
 // Settings keys (env names, in particular) that hold secrets; export removes them. A name ends in one of
-// these words, or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
-const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
+// these words (APIKEY, GHTOKEN, PGPASSWORD and clientSecret included; MONKEY matches KEY too, as on dev), or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK).
+// WEBHOOK(_URL), DSN, PAT and COOKIE count only as the last word after `_` or `-`, so COOKIE_JAR_PATH and WEBHOOK_TIMEOUT_MS do not match. MAX_OUTPUT_TOKENS does not match.
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:WEBHOOK(?:_URL)?|DSN|PAT|COOKIE)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
 
 // Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
 // `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
@@ -325,25 +326,121 @@ function listProfiles(root: string): string[] {
     .sort();
 }
 
+// A shell expansion becomes MARK, a NUL character: `$NAME`, `${NAME}`, `${NAME:-}` (empty default), `$(...)` and backticks.
+// The text of `$(...)` and backticks is checked on its own; `${NAME:-text}` stays text.
+const MARK = '\0';
+const SHELL_SUBSTITUTION = /\$\(([^)]*)\)|`([^`]*)`/g;
+const SHELL_VARIABLE = /\$\{[A-Za-z_]\w*(?::-)?\}|\$[A-Za-z_]\w*/g;
+// Secret names, without regard to case. `[-_]key=` needs a separator before KEY, so `primaryKey=id` and `--sort=key=name` pass.
+const SECRET_NAME_WORDS =
+  'token|secret|passw|credential|authorization|bearer|webhook|api[-_]?key|(?:access|private|signing|encryption)[-_]?key|[-_](?:key|auth|headers)(?==)';
+const SECRET_NAME = new RegExp(SECRET_NAME_WORDS, 'i');
+// Secret names, a separator and the marker: `Authorization: Bearer ${T}`, `SLACK_TOKEN=${T}`, `--token "$T"`.
+// Literal text glued to the marker (`Bearer $A-literal`) fails the lookahead, so the name stays in the scan. No `+` repeat: it backtracks exponentially on long runs.
+const MARKED_VALUE = new RegExp(`(?<![\\w:-])[\\w-]*(?:${SECRET_NAME_WORDS}|dsn|pat|cookie)[\\w-]*(?:\\s*[:=]\\s*|\\s+)["']*(?:(?:bearer|basic|token|api-?key)\\s+["']*)?\\0(?!["'\\0]*(?:[^\\s"';&|)@\\0]|(?<!://[^\\s/]*)@))`, 'gi');
+// `dsn`, `pat` and `cookie` are names only as a whole word before `=` or `:`.
+const SHORT_NAME = /(?:^|[^a-z0-9])(?:dsn|pat|cookie)(?=[:=])/i;
+// `--max-token 100`: a flag with max, min or limit as a word of its name and a number as its value is not a secret.
+const LIMIT_FLAG = /--(?:[\w-]*-)?(?:max|min|limit)(?:-[\w-]*)?(?:=|\s+)\d+\b/gi;
+// A Slack or Discord webhook URL with a literal part after its fixed prefix.
+const WEBHOOK_URL = /hooks\.slack\.com\/[a-z]+\/[^\s"'\0]|discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/[^\s"'\0]/i;
+// A curl command up to the next shell separator outside quotes; a backslash before a newline continues it.
+const CURL_COMMAND = /\bcurl\b(?:\\\r?\n|"(?:\\.|[^"\\])*"|'[^']*'|[^;&|\n"'])*/gi;
+// `-u user:password`, `-su user:password`, `-uuser:password` and `--user user:password`; group 1 is the password.
+const CURL_USER = /(?:^|\s)(?:-[a-z]*u(?:=|\s+)?|--user(?:=|\s+))["']?[^\s:"';&|]*:["']?([^\s"';&|]*)/gi;
+// `https://user:password@host`; group 1 is the password.
+const URL_PASSWORD = /:\/\/[^\s:/@'"]*:([^\s/@'"]*)@/g;
+
+/** True when `text` has a character other than the marker and quotes, so it is a literal value. */
+const isLiteral = (text: string): boolean => /[^\0\s"']/.test(text);
+
 /**
- * Removes secret env values and apiKeyHelper from a staged settings file. A file
- * that is not a JSON object cannot be checked, so it is left out of the archive.
+ * True for a hook command that names a secret next to a literal value, or carries a literal password in a curl `-u`,
+ * a `--user` or a URL, or a webhook URL with a literal path. A secret name left in the command after the variable
+ * references are removed omits the hook, even when it holds no secret: the rule cannot tell the two apart.
  */
-function redactSettings(file: string): void {
-  if (!existsSync(file)) return;
+function hasSecretInCommand(command: string): boolean {
+  for (const [, substitution, backticks] of command.matchAll(SHELL_SUBSTITUTION)) {
+    if (hasSecretInCommand(substitution ?? backticks)) return true;
+  }
+  const text = command
+    .replace(SHELL_SUBSTITUTION, MARK)
+    .replace(SHELL_VARIABLE, MARK)
+    .replace(LIMIT_FLAG, '')
+    .replace(MARKED_VALUE, '');
+  if (SECRET_NAME.test(text) || SHORT_NAME.test(text) || WEBHOOK_URL.test(text)) return true;
+  for (const curl of text.matchAll(CURL_COMMAND)) {
+    for (const user of curl[0].matchAll(CURL_USER)) {
+      if (isLiteral(user[1])) return true;
+    }
+  }
+  for (const url of text.matchAll(URL_PASSWORD)) {
+    if (isLiteral(url[1])) return true;
+  }
+  return false;
+}
+
+/** True for a hook whose command, URL or header values carry a literal credential. */
+function hookHasSecret(hook: Record<string, unknown>): boolean {
+  if (typeof hook.command === 'string' && hasSecretInCommand(hook.command)) return true;
+  if (typeof hook.url === 'string' && hasSecretInCommand(hook.url)) return true;
+  return (
+    isJsonObject(hook.headers) &&
+    Object.entries(hook.headers).some(
+      ([name, value]) => typeof value === 'string' && hasSecretInCommand(`${name}: ${value}`),
+    )
+  );
+}
+
+/**
+ * Drops the hook entries whose command carries a literal credential and adds one line per removed hook to `removed`,
+ * without the command text. Only the whole entry can be removed safely: the command is not parsed to find the secret part.
+ */
+function redactHookCommands(settings: Record<string, unknown>, removed: string[]): void {
+  const hooks = settings.hooks;
+  if (!isJsonObject(hooks)) return;
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!isJsonObject(group) || !Array.isArray(group.hooks)) continue;
+      group.hooks = group.hooks.filter((hook: unknown) => {
+        if (!isJsonObject(hook) || !hookHasSecret(hook)) return true;
+        const matcher = typeof group.matcher === 'string' ? ` matcher ${group.matcher}` : '';
+        removed.push(`hook ${event}${matcher}`);
+        return false;
+      });
+    }
+  }
+}
+
+/**
+ * Removes secret env values, apiKeyHelper and hooks that carry a literal credential from a staged settings file. A file
+ * that is not a JSON object cannot be checked, so it is left out of the archive. Returns one line per removal, without values.
+ */
+function redactSettings(file: string): string[] {
+  if (!existsSync(file)) return [];
   const settings = readSettingsObject(file);
   if (!settings) {
     rmSync(file, { force: true });
-    return;
+    return ['file is not a JSON object; left out'];
   }
-  delete settings.apiKeyHelper;
+  const removed: string[] = [];
+  if ('apiKeyHelper' in settings) {
+    delete settings.apiKeyHelper;
+    removed.push('apiKeyHelper');
+  }
+  redactHookCommands(settings, removed);
   const env = settings.env;
   if (isJsonObject(env)) {
     for (const key of Object.keys(env)) {
-      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) delete env[key];
+      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) {
+        delete env[key];
+        removed.push(`env ${key}`);
+      }
     }
   }
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  return removed;
 }
 
 /**
@@ -379,7 +476,9 @@ function exportProfile(root: string, name: string, file: string): void {
   withTempDir(root, 'export', (tmp) => {
     cloneProfile(source, join(tmp, name), { all: true, plugins: true });
     for (const settings of ['settings.json', 'settings.local.json']) {
-      redactSettings(join(tmp, name, settings));
+      for (const item of redactSettings(join(tmp, name, settings))) {
+        console.log(chalk.yellow(`Removed from ${settings}: ${item}`));
+      }
     }
     execFileSync(tarBinary(), ['-czf', resolve(file), '-C', tmp, name]);
   });
@@ -617,7 +716,8 @@ Without a sticky profile or --profile, omc launch uses the default Claude config
     .command('export <name> <file>')
     .description(
       'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups, settings copies or notification settings. ' +
-        'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH or HEADERS or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password',
+        'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH, HEADERS, WEBHOOK(_URL), DSN, PAT or COOKIE or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password. ' +
+        'A hook entry is removed as a whole when its command, url or headers name a secret next to text that is not a shell expansion: an Authorization or Bearer value, a --token or --api-key value, an X-API-Key style header, a NAME_KEY, NAME_AUTH or NAME_HEADERS assignment, curl -u password, a password in a URL or a Slack or Discord webhook URL. Shell expansions such as $VAR are not secrets, but literal text glued to one, as in Bearer $A-literal, still counts. Review the archive before sharing it. Each removed hook or key is printed without its value',
     )
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));

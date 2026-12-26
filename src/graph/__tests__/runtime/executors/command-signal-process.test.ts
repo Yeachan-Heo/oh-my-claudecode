@@ -223,11 +223,12 @@ afterEach(() => {
 });
 
 describe.runIf(process.platform !== "win32")("graph run with real signals (switch off)", () => {
-  // The CLI survives SIGTERM here because of an unrelated handler, not because of the graph code: the LSP
-  // client manager registers SIGTERM, SIGINT and SIGHUP listeners at startup, and they stop the language
-  // servers without exiting. This test only checks that the graph adds no exit of its own while the switch
-  // is off. It does not test the LSP handler, and it can change if that handler or the import order changes.
-  it("without the switch SIGTERM neither ends the run nor stops its running step", async () => {
+  // With the switch off the graph installs no SIGTERM handler, so the CLI ends by the default SIGTERM action, as
+  // any process without a handler does. Before a1021430a2 the LSP client manager registered SIGTERM, SIGINT and
+  // SIGHUP listeners at import, and they kept this CLI alive; now it registers them only when it starts a language
+  // server, and this run starts none. The step runs in its own process group, so the signal does not reach it and
+  // it outlives the run. afterEach stops it.
+  it("without the switch SIGTERM ends the run by its default action and leaves its running step alive", async () => {
     const fx = fixture("no-switch");
     writeDescriptor(fx, chainDescriptor("sig-no-switch", stepCommand(fx, "step-1", false), NODE_OK));
     const started = startRun(fx, false);
@@ -235,14 +236,10 @@ describe.runIf(process.platform !== "win32")("graph run with real signals (switc
     const stepPid = pidOf(fx, "step-1");
 
     started.child.kill("SIGTERM");
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
-    // The signal cleanup is not installed, and the run itself does not end on SIGTERM. The step is in its own
-    // process group, so the signal does not reach it either. The run is stopped here so that nothing is left behind.
-    expect(started.child.exitCode, "the run ended on SIGTERM").toBeNull();
-    expect(started.child.signalCode, "the run was killed by SIGTERM").toBeNull();
+    const result = await started.done;
+    expect(result.signal, result.out).toBe("SIGTERM");
+    expect(result.code, result.out).toBeNull();
     expect(isAlive(stepPid), "the step was stopped without the switch").toBe(true);
-    started.child.kill("SIGKILL");
-    await started.done;
   }, STEP_TIMEOUT_MS);
 });
 
