@@ -13,15 +13,16 @@ import {
   terminateWorkerLaunchProvider,
   type WorkerLaunchAttempt,
 } from '../worker-launch-ack.js';
-import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';
+import * as ownerEpoch from '../team-owner-epoch.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import * as teamInstanceModule from '../team-instance.js';
 import * as processIdentityLockModule from '../process-identity-lock.js';
 import * as processUtilsModule from '../../platform/process-utils.js';
-import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
+import { resolveRuntimeCliPath, startServiceOwner } from '../runtime-owner-client.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { readShutdownAck } from '../monitor.js';
+import { readRevisionedTeamConfig, readShutdownAck } from '../monitor.js';
 
 const TEAM_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 const REPLACEMENT_INSTANCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -1128,6 +1129,68 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(persisted.state_revision).toBe(6);
     expect(persisted.active_recovery).toBeUndefined();
   });
+
+  async function seedServiceTeam(teamName: string) {
+    await reserveFixtureInstance(teamName, repoDir);
+    const teamRoot = fixtureTeamRoot(repoDir, teamName);
+    mkdirSync(teamRoot, { recursive: true });
+    writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+      name: teamName, instance_id: TEAM_INSTANCE_ID, tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      task: 'demo', agent_type: 'claude', worker_launch_mode: 'interactive',
+      worker_count: 1, max_workers: 20,
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+      created_at: new Date().toISOString(), tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 1,
+      next_task_id: 1, service_descriptor: {
+        schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+        workspace_root: repoDir, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+      },
+    }));
+    return (await readRevisionedTeamConfig(teamName, repoDir))!.config;
+  }
+
+  it('lets the service owner retry a thrown shutdown only after the first call has settled', async () => {
+    const name = 'shutdown-owner-retry';
+    const config = await seedServiceTeam(name);
+    config.runtime_owner_epoch = publishOwnerEpoch(repoDir, name, 1);
+    writeFileSync(join(fixtureTeamRoot(repoDir, name), 'config.json'), JSON.stringify(config));
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    const retry = () => shutdownTeamV2(name, repoDir, { force: true, timeoutMs: 0 });
+    monitorMocks.readShutdownAck.mockImplementationOnce(async () => {
+      await expect(retry()).rejects.toThrow('shutdown_in_progress');
+      throw new Error('interrupted_after_admission');
+    });
+    await expect(shutdownTeamV2(name, repoDir, { timeoutMs: 1_000 })).rejects.toThrow('interrupted_after_admission');
+    expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('shutting_down');
+    await expect(retry()).resolves.toEqual({ outcome: 'cleaned' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('forces local cleanup of a stalled service owner only with a matching strict identity', async () => {
+    const name = 'shutdown-stalled-owner';
+    const config = await seedServiceTeam(name);
+    const child = join(repoDir, 'stalled-owner.cjs');
+    writeFileSync(child, "process.once('message', input => process.send(input.attemptId)); setInterval(() => {}, 1000);");
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    try {
+      await startServiceOwner(config, repoDir, {});
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      const owner = config.runtime_owner_epoch!;
+      const force = () => shutdownTeamV2(name, repoDir, { force: true, timeoutMs: 0 });
+      const probe = vi.spyOn(ownerEpoch, 'observeProcessIdentity').mockReturnValue('unknown');
+      try {
+        await expect(force()).rejects.toThrow('runtime_owner_fence_lost');
+        expect(isProcessIdentityDead(owner)).toBe(false);
+        expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('active');
+      } finally {
+        probe.mockRestore();
+      }
+      await expect(force()).resolves.toEqual({ outcome: 'cleaned' });
+      expect(isProcessIdentityDead(owner)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      const owner = config.runtime_owner_epoch;
+      if (owner && currentProcessStartIdentity(owner.pid) === owner.process_started_at) process.kill(owner.pid, 'SIGKILL');
+    }
+  }, 30_000);
 
   it('does not roll back a shutdown fence owned by another concurrent invocation', async () => {
     const teamName = 'shutdown-concurrent-owner';

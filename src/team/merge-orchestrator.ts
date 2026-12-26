@@ -94,6 +94,7 @@ export interface OrchestratorConfig {
   /** Persistent owner generation; stale attempts must not tear down its services. */
   serviceGeneration?: number;
   serviceAttemptId?: string;
+  ownsService?: () => boolean;
 }
 
 export interface OrchestratorHandle {
@@ -410,8 +411,11 @@ export async function startMergeOrchestrator(
     throw new Error('auto_merge_service_owned_by_live_generation');
   }
   if (service) liveServiceOwners.set(config.teamName, service);
-  const ownsService = (): boolean => !service || liveServiceOwners.get(config.teamName)?.generation === service.generation
-    && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
+  const ownsService = (): boolean => {
+    const current = liveServiceOwners.get(config.teamName);
+    if (service && (current?.generation !== service.generation || current.attemptId !== service.attemptId)) return false;
+    return config.ownsService?.() ?? true;
+  };
 
   const workers = new Map<string, WorkerEntry>();
   const mutex = createMutex();
@@ -879,9 +883,9 @@ export async function startMergeOrchestrator(
     },
 
     async drainAndStop(): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
-      if (!ownsService()) return { unmerged: [] };
       stopped = true;
       clearInterval(interval);
+      if (!ownsService()) return { unmerged: [] };
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];

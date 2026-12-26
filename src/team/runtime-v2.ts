@@ -17,7 +17,7 @@
  */
 
 import { dirname, join, resolve } from "path";
-import { existsSync } from "fs";
+import { existsSync, readFileSync as readConfigFileSync } from "fs";
 import {
   link,
   lstat,
@@ -39,6 +39,7 @@ import {
 import {
   TeamPaths,
   absPath,
+  assertTeamStatePathSafe,
   canonicalTeamStatePath,
   teamStateRoot,
   canonicalTeamCwd,
@@ -214,6 +215,9 @@ import {
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
   resolveLeaderBranch,
+  getBranchName,
+  getWorktreePath,
+  getRegisteredWorktreeBranch,
   isStackBaseEnabled,
 } from "./git-worktree.js";
 export { resolveLeaderBranch } from "./git-worktree.js";
@@ -277,7 +281,9 @@ import {
 
 import {
   parseRecoveryIntent,
+  requestOwnerShutdown,
   resolveRuntimeCliPath,
+  startServiceOwner,
   teamRecoveryState,
   type RecoverDeadWorkerOwnerInput,
 } from "./runtime-owner-client.js";
@@ -611,6 +617,7 @@ const orchestratorByTeam = new Map<
     serviceGeneration?: number;
     serviceAttemptId?: string;
     registeredWorkers: Set<string>;
+    scaleReceipt?: string;
   }
 >();
 
@@ -765,6 +772,7 @@ async function removeStaleTeamCadence(
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
+  startupBases?: Record<string, string>,
 ): Promise<"synced" | "repair_required"> {
   registerTeamCustomProviders(cwd);
   // Only truly active (non-committed) scale-up fences block service repair.
@@ -828,11 +836,59 @@ export async function reconcileCommittedTeamServices(
     config.worktree_mode !== "named"
   )
     return "repair_required";
+  const owner = config.runtime_owner_epoch;
+  const scale = config.active_scale_up;
+  const receipt = owner && config.instance_id && scale?.phase === "committed" && scale.instance_id === config.instance_id
+    ? JSON.stringify([config.instance_id, scale.operation_id, owner.epoch, owner.nonce,
+        descriptor.service_generation, descriptor.service_attempt_id])
+    : undefined;
+  const receiptPath = () => join(teamStateRoot(cwd, config.name), "scale-up-services.json");
+  if (receipt && owner && owner.pid !== process.pid && scale?.pid === process.pid && !startupBases) {
+    const path = receiptPath();
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await assertTeamStatePathSafe(cwd, path);
+      const fence = checkOwnerFence(cwd, config.name, owner);
+      if (!fence.ok || fence.record.pid !== owner.pid || fence.record.process_started_at !== owner.process_started_at)
+        return "repair_required";
+      if (await readFile(path, "utf8").catch(() => null) === receipt) {
+        return currentProcessStartIdentity(owner.pid) === owner.process_started_at && await assertLifecycleStillActive()
+          ? "synced"
+          : "repair_required";
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return "repair_required";
+  }
+  // Pollers can fire between loop iterations, including while recovery is busy.
+  const ownsService = owner ? (): boolean => {
+    try {
+      if (owner.pid !== process.pid || !checkOwnerFence(cwd, config.name, owner).ok) return false;
+      const live = JSON.parse(readConfigFileSync(absPath(cwd, TeamPaths.config(config.name)), "utf8")) as TeamConfig;
+      return live.instance_id === config.instance_id &&
+        live.runtime_owner_epoch?.epoch === owner.epoch &&
+        live.runtime_owner_epoch.nonce === owner.nonce &&
+        live.service_descriptor?.service_generation === descriptor.service_generation &&
+        live.service_descriptor.service_attempt_id === descriptor.service_attempt_id &&
+        live.lifecycle_state !== "stopped";
+    } catch {
+      return false;
+    }
+  } : undefined;
+  if (ownsService && !ownsService()) return "repair_required";
   try {
     for (const worker of config.workers) {
       const launch = validateWorkerLaunchDescriptor(worker.launch_descriptor);
       if (worker.worker_cli !== launch.provider || !worker.worktree_path)
         return "repair_required";
+      if (startupBases) {
+        const branch = getBranchName(config.name, worker.name);
+        if (descriptor.workspace_root !== cwd ||
+            worker.worktree_path !== getWorktreePath(cwd, config.name, worker.name) ||
+            worker.worktree_branch !== branch ||
+            getRegisteredWorktreeBranch(cwd, worker.worktree_path) !== branch)
+          return "repair_required";
+      }
     }
     const localService = orchestratorByTeam.get(config.name);
     if (
@@ -855,6 +911,7 @@ export async function reconcileCommittedTeamServices(
         cwd,
         serviceGeneration: descriptor.service_generation,
         serviceAttemptId: descriptor.service_attempt_id,
+        ownsService,
       });
       registerTeamOrchestrator(config.name, orchestrator, {
         serviceGeneration: descriptor.service_generation,
@@ -897,7 +954,9 @@ export async function reconcileCommittedTeamServices(
     );
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        await orchestrator.registerWorker(worker.name);
+        const base = worker.worktree_created && startupBases?.[worker.name];
+        if (base) await orchestrator.registerWorker(worker.name, base);
+        else await orchestrator.registerWorker(worker.name);
         local.registeredWorkers.add(worker.name);
       }
     }
@@ -915,7 +974,7 @@ export async function reconcileCommittedTeamServices(
         config.name,
         context,
         installedCadence.method === "fallback-poll"
-          ? startFallbackPoller(context.worktreePath, context.workerName)
+          ? startFallbackPoller(context.worktreePath, context.workerName, { ownsService })
           : undefined,
       );
     }
@@ -927,15 +986,21 @@ export async function reconcileCommittedTeamServices(
           cadenceContextMatches(candidate, context),
         ),
       );
-    return cadenceRemovalsConverged &&
+    const synced = (!ownsService || ownsService()) &&
+      cadenceRemovalsConverged &&
       !staleOrchestratorRemovalFailed &&
       exactCadence &&
       local.registeredWorkers.size === expectedWorkers.size &&
       [...expectedWorkers].every((workerName) =>
         local.registeredWorkers.has(workerName),
-      )
-      ? "synced"
-      : "repair_required";
+      );
+    if (synced && receipt && local.scaleReceipt !== receipt) {
+      const path = receiptPath();
+      await assertTeamStatePathSafe(cwd, path);
+      await writeAtomic(path, receipt);
+      local.scaleReceipt = receipt;
+    }
+    return synced ? "synced" : "repair_required";
   } catch {
     return "repair_required";
   }
@@ -1516,6 +1581,8 @@ export interface StartTeamV2Config {
    * branch. See merge-orchestrator.ts.
    */
   autoMerge?: boolean;
+  /** Short-lived CLI launchers delegate services to a detached owner. */
+  persistentOwner?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -9058,7 +9125,8 @@ export async function startTeamV2(
           cwd: leaderCwd,
           workerCwd: workerInfo.working_dir ?? leaderCwd,
           worktreePath: workerInfo.worktree_path,
-          autoMerge: Boolean(config.autoMerge),
+          // Claude reads its hook at launch. Only the persistent owner starts fallback watchers.
+          autoMerge: Boolean(config.autoMerge && (!config.persistentOwner || prepared.agentType === "claude")),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
@@ -9236,28 +9304,36 @@ export async function startTeamV2(
           );
         }
 
-        const orchestrator = await startMergeOrchestrator({
-          teamName: sanitized,
-          repoRoot: leaderCwd,
-          leaderBranch: autoMergeLeaderBranch,
-          cwd: leaderCwd,
-          serviceGeneration: teamConfig.service_descriptor!.service_generation,
-          serviceAttemptId: teamConfig.service_descriptor!.service_attempt_id,
-        });
-        registerTeamOrchestrator(sanitized, orchestrator, {
-          serviceGeneration: teamConfig.service_descriptor!.service_generation,
-          serviceAttemptId: teamConfig.service_descriptor!.service_attempt_id,
-        });
+        if (config.persistentOwner) {
+          const bases: Record<string, string> = {};
+          for (const [name, worktree] of workerWorktrees) {
+            if (worktree.created && worktree.baseCommit) bases[name] = worktree.baseCommit;
+          }
+          await startServiceOwner(teamConfig, leaderCwd, bases);
+        } else {
+          const orchestrator = await startMergeOrchestrator({
+            teamName: sanitized,
+            repoRoot: leaderCwd,
+            leaderBranch: autoMergeLeaderBranch,
+            cwd: leaderCwd,
+            serviceGeneration: teamConfig.service_descriptor!.service_generation,
+            serviceAttemptId: teamConfig.service_descriptor!.service_attempt_id,
+          });
+          registerTeamOrchestrator(sanitized, orchestrator, {
+            serviceGeneration: teamConfig.service_descriptor!.service_generation,
+            serviceAttemptId: teamConfig.service_descriptor!.service_attempt_id,
+          });
 
-        // Register every spawned worker (named worktree mode is enforced above
-        // when autoMerge is on, so worker branches exist). A single failed
-        // registration makes the auto-merge contract unsafe, so fail loudly.
-        for (const w of workersInfo) {
-          const worktree = workerWorktrees.get(w.name);
-          await orchestrator.registerWorker(
-            w.name,
-            worktree?.created ? worktree.baseCommit : undefined,
-          );
+          // Register every spawned worker (named worktree mode is enforced above
+          // when autoMerge is on, so worker branches exist). A single failed
+          // registration makes the auto-merge contract unsafe, so fail loudly.
+          for (const w of workersInfo) {
+            const worktree = workerWorktrees.get(w.name);
+            await orchestrator.registerWorker(
+              w.name,
+              worktree?.created ? worktree.baseCommit : undefined,
+            );
+          }
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
@@ -10958,6 +11034,8 @@ export async function cleanupStaleReservations(
 // shutdownTeam — graceful shutdown with gate, ack, force kill
 // ---------------------------------------------------------------------------
 
+const activeShutdownNonces = new Set<string>();
+
 /**
  * Graceful team shutdown:
  * 1. Shutdown gate check (unless force)
@@ -10970,6 +11048,21 @@ export async function shutdownTeamV2(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
+): Promise<ShutdownTeamV2Result> {
+  const nonce = randomUUID();
+  activeShutdownNonces.add(nonce);
+  try {
+    return await runShutdownTeamV2(teamName, cwd, options, nonce);
+  } finally {
+    activeShutdownNonces.delete(nonce);
+  }
+}
+
+async function runShutdownTeamV2(
+  teamName: string,
+  cwd: string,
+  options: ShutdownOptionsV2,
+  ownedShutdownNonce: string,
 ): Promise<ShutdownTeamV2Result> {
   const logEventFailure = createSwallowedErrorLogger(
     "team.runtime-v2.shutdownTeamV2 appendTeamEvent failed",
@@ -11069,9 +11162,8 @@ export async function shutdownTeamV2(
       `shutdown_gate_blocked:pending=${gate.pending},blocked=${gate.blocked},in_progress=${gate.in_progress},failed=${gate.failed}`,
     );
   };
-  let ownedShutdownNonce: string | null = null;
   let instance!: TeamInstanceBinding;
-  let config: TeamConfig | null = await withTeamInstanceLifecycleLock(
+  const admission = await withTeamInstanceLifecycleLock(
     cwd,
     sanitized,
     async () => {
@@ -11107,6 +11199,23 @@ export async function shutdownTeamV2(
       });
       instance = boundInstance;
       await assertTeamInstanceUnderLock(boundInstance);
+      const owner = current.config.runtime_owner_epoch;
+      if (
+        current.config.service_descriptor?.auto_merge_enabled &&
+        current.config.lifecycle_state !== "stopped" &&
+        owner &&
+        !isProcessIdentityDead(owner)
+      ) {
+        const record = requireOwnerFence(cwd, sanitized, owner);
+        requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
+        if (owner.pid !== process.pid) {
+          const retryLocally = record.service_owner_started_at
+            ? () => shutdownTeamV2(sanitized, cwd, { ...options, instanceId: boundInstance.instance_id })
+            : undefined;
+          return requestOwnerShutdown(boundInstance, owner, options, retryLocally);
+        }
+        requireOwnerProcessIdentity(record);
+      }
       if (
         !current.config.tmux_session ||
         (!current.config.tmux_session.startsWith("cmux:") &&
@@ -11155,17 +11264,16 @@ export async function shutdownTeamV2(
           pid: attempt.pid,
           process_started_at: attempt.process_started_at,
         });
-        // Allow the exact same owner to adopt/resume their own all-dead-expiry
-        // attempt (same pid + start identity). This handles the case where the
-        // expiry and shutdown run in the same process. Also allow adoption when
-        // the owner is dead. Reject all other live owners.
         const isSameOwner =
           attempt.pid === process.pid &&
           attempt.process_started_at === currentProcessStartIdentity();
-        if (!ownerIsDead && !isAllDeadExpiry) {
-          throw new Error("shutdown_in_progress");
-        }
-        if (isAllDeadExpiry && !ownerIsDead && !isSameOwner) {
+        const settledOwnerAttempt =
+          current.config.service_descriptor?.auto_merge_enabled &&
+          owner?.pid === process.pid &&
+          owner.process_started_at === attempt.process_started_at &&
+          attempt.state_revision === current.config.state_revision &&
+          !activeShutdownNonces.has(attempt.nonce);
+        if (!ownerIsDead && !(isSameOwner && (isAllDeadExpiry || settledOwnerAttempt))) {
           throw new Error("shutdown_in_progress");
         }
       } else if (current.config.lifecycle_state !== "stopped") {
@@ -11174,7 +11282,6 @@ export async function shutdownTeamV2(
       const processStartedAt = currentProcessStartIdentity();
       if (!processStartedAt)
         throw new Error("process_start_identity_unavailable");
-      ownedShutdownNonce = randomUUID();
       const nextRevision = current.stateRevision + 1;
       const next = {
         ...current.config,
@@ -11211,6 +11318,9 @@ export async function shutdownTeamV2(
       return next;
     },
   );
+  // The owner needs the lifecycle lock to run the same shutdown transaction.
+  if (typeof admission === "function") return admission();
+  let config: TeamConfig | null = admission;
   const revalidateShutdownFence = async (): Promise<TeamConfig> =>
     withTeamInstanceLifecycleLock(cwd, sanitized, async () => {
       const current = await readRevisionedTeamConfig(sanitized, cwd);
