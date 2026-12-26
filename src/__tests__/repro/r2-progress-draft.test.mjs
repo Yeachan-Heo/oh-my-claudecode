@@ -1,3 +1,4 @@
+/* global process */
 // Audit position P02384 on scripts/lib/progress-draft.mjs: the tool-argument mask lets a password through when it is
 // given with a space after -p, or as a quoted KEY=value whose value holds a space. Each row goes to the session's
 // progress.jsonl, the file the chat draft is built from. The control writes a row with no secret, so the red result
