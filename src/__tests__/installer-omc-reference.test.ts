@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -170,6 +171,32 @@ describe('installer bundled + standalone skill sync', () => {
     }
 
     expect(existsSync(join(claudeConfigDir, 'skills', 'plan', 'SKILL.md'))).toBe(false);
+  });
+
+  it('runs the map helper from a standalone --no-plugin install without plugin environment metadata', async () => {
+    const installer = await loadInstallerWithEnv(claudeConfigDir, homeDir);
+    const result = installer.install({
+      skipClaudeCheck: true,
+      skipHud: true,
+      noPlugin: true,
+    });
+
+    expect(result.success).toBe(true);
+    const mapDir = join(claudeConfigDir, 'skills', 'map');
+    expect(existsSync(join(mapDir, 'select.mjs'))).toBe(true);
+    expect(existsSync(join(mapDir, 'playbooks', 'index.json'))).toBe(true);
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: claudeConfigDir, HOME: homeDir };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_PLUGIN_ROOT;
+    const args = '--playbook multi-phase-plan plan the release';
+    const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+      input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+      encoding: 'utf8',
+      env,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(run.stdout).dispatch).toEqual({ skill: 'oh-my-claudecode:omc-plan', args });
   });
 
   it('installs bundled skills when no enabled OMC plugin is configured', async () => {

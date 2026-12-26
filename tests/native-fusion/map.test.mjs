@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -121,4 +123,63 @@ test('unmatched task prose delimiters do not reject a valid selection', () => {
   }
   assert.equal(invoke('fix the 6" display layout', { intent: 'work' }), null);
   assert.equal(invoke('fix the ` display layout', { intent: 'work' }), null);
+});
+
+test('standalone skill copies resolve the helper without plugin environment metadata', (t) => {
+  assert.match(skill, /\$\{CLAUDE_SKILL_DIR\}\/select\.mjs/);
+  const workspace = mkdtempSync(join(tmpdir(), 'omc-map-standalone-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const installedSkills = join(workspace, 'skills');
+  const skillsRoot = fileURLToPath(new URL('..', root));
+  cpSync(join(skillsRoot, 'map'), join(installedSkills, 'map'), { recursive: true });
+  cpSync(join(skillsRoot, 'plan'), join(installedSkills, 'omc-plan'), { recursive: true });
+  const standaloneSelector = join(installedSkills, 'map', 'select.mjs');
+  const env = { ...process.env };
+  delete env.CLAUDE_SKILL_DIR;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  delete env.OMC_PLUGIN_ROOT;
+  const args = '--playbook multi-phase-plan plan the release';
+  const result = spawnSync(process.execPath, [standaloneSelector], {
+    input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).dispatch,
+    { skill: 'oh-my-claudecode:omc-plan', args });
+});
+
+test('manual-only owners select their recipe while returning no dispatch', (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'omc-map-manual-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const mapDir = join(workspace, 'skills', 'map');
+  const ownerDir = join(workspace, 'skills', 'manual-owner');
+  mkdirSync(join(mapDir, 'playbooks'), { recursive: true });
+  mkdirSync(ownerDir, { recursive: true });
+  cpSync(selector, join(mapDir, 'select.mjs'));
+  writeFileSync(join(mapDir, 'playbooks', 'index.json'), JSON.stringify({
+    recipes: {
+      'manual-fixture': {
+        owner: 'manual-owner',
+        resource: 'skills/map/playbooks/manual-fixture.md',
+        source: 'skills/poteto-mode/playbooks/manual-fixture.md',
+      },
+    },
+  }));
+  writeFileSync(join(mapDir, 'playbooks', 'manual-fixture.md'),
+    'Native owner: [manual-owner](../../manual-owner/SKILL.md)\n');
+  writeFileSync(join(ownerDir, 'SKILL.md'),
+    '---\nname: manual-owner\ndescription: Manual-only fixture owner.\ndisable-model-invocation: true\n---\n');
+  const args = '--playbook manual-fixture do this task';
+  const result = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+    input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    id: 'manual-fixture',
+    owner: 'manual-owner',
+    resource: 'skills/map/playbooks/manual-fixture.md',
+    dispatch: null,
+  });
 });
