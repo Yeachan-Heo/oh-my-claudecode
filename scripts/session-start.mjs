@@ -2463,6 +2463,16 @@ async function main() {
         // never breaks the hook
       }
     }
+    // Stall warning (OMC_STALL_WARNING=log|warn, scripts/lib/stall-warning.mjs): after a compact or clear the host may have dropped the
+    // earlier results, so the count of responses that brought nothing new starts again. The same state root as the PostToolUse hook.
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId && ['log', 'warn'].includes(String(process.env.OMC_STALL_WARNING ?? '').trim())) {
+      try {
+        const { clearStallWarningSession } = await import(pathToFileURL(join(__dirname, 'lib', 'stall-warning.mjs')).href);
+        await clearStallWarningSession(rawDirectory, deltaSessionId);
+      } catch {
+        // never breaks the hook
+      }
+    }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
