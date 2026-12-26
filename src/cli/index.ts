@@ -123,7 +123,6 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
-import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { instructionsCommand } from './commands/instructions.js';
@@ -2031,7 +2030,6 @@ memorySkillsCmd
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
 
-registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 
