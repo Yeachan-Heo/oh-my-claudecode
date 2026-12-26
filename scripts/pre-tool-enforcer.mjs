@@ -32,7 +32,8 @@ import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
-import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
+import { loadSecretLiterals } from './lib/secret-literals.mjs';
+import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
@@ -4514,8 +4515,10 @@ async function main() {
           ? data.sessionId
           : '';
 
-    // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
-    const maskedRefusal = maskedLineWriteRefusal(data.tool_name || data.toolName || '', data.tool_input || data.toolInput || {});
+    // A Write, Edit or MultiEdit that would put masked text in place of a real value is refused: the real value would be overwritten.
+    // The stored secret literals are read for these tools only.
+    const writeToolName = data.tool_name || data.toolName || '';
+    const maskedRefusal = MASKED_WRITE_TOOLS.has(writeToolName) ? maskedLineWriteRefusal(writeToolName, data.tool_input || data.toolInput || {}, loadSecretLiterals()) : null;
     if (maskedRefusal) {
       emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
       return;

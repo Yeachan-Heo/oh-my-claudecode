@@ -95,10 +95,10 @@ function filesHoldingSecret(root: string): string[] {
 }
 
 describe("post-tool-use template with stored secrets", () => {
-  it("replaces a tool result that holds a stored value, in the verifier's field", () => {
+  it.each([["unset", undefined], ["empty", ""], ["0", "0"]])("replaces a tool result that holds a stored value when the switch is %s, in the verifier's field", (_name, redactOutput) => {
     const sb = sandbox();
     const out = JSON.parse(
-      runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_input: { command: "env" }, tool_response: `token=${SECRET} ok` }, "secrets", undefined, "0"),
+      runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_input: { command: "env" }, tool_response: `token=${SECRET} ok` }, "secrets", undefined, redactOutput),
     );
     expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", updatedToolOutput: `token=${MASK} ok` });
     expect(filesHoldingSecret(sb.root)).toEqual([]);
@@ -125,9 +125,15 @@ describe("post-tool-use template with stored secrets", () => {
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
   });
 
-  it("masks the credential patterns by default when the secrets group is off", () => {
+  it("keeps a credential pattern as the host sent it when the switch is unset and the secrets group is off", () => {
     const sb = sandbox();
     const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: "token=sk-live-abcdef123456" });
+    expect(JSON.parse(out)).toEqual(DEV_ANSWER);
+  });
+
+  it("masks the credential pattern when OMC_REDACT_TOOL_OUTPUT is 1 and the secrets group is off", () => {
+    const sb = sandbox();
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: "token=sk-live-abcdef123456" }, undefined, undefined, "1");
     expect(out).not.toContain("abcdef123456");
     expect(JSON.parse(out).hookSpecificOutput.updatedToolOutput).toBe("token=sk-***");
   });

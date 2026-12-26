@@ -247,7 +247,7 @@ describe('pressure stage in composeToolOutput', () => {
 
   it('budgets and accounts the unchanged raw result when a masking-only change is not published', () => {
     const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
-    // The masking, on by default, publishes a masking change, so this case switches it off.
+    // A masking change would be published with the masking on, so this case keeps it off.
     const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0' };
     // Under the budget: no replacement, so the raw result is what the accepted count must record.
     const underSession = 'pressure-masked-under';

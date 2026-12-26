@@ -77,9 +77,9 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     expect(out.updatedToolOutput).toBeUndefined();
   });
 
-  it('masks the output when the variable is not set (masking is on by default)', () => {
+  it('keeps the output as the host sent it when the variable is not set (masking is off by default)', () => {
     const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
-    expect(out.updatedToolOutput).toBeDefined();
+    expect(out.updatedToolOutput).toBeUndefined();
   });
 
   it('returns no replacement for a result without a secret', () => {
@@ -117,6 +117,13 @@ describe('composeToolOutput: the replacement of an MCP result', () => {
     expect(out.updatedToolOutput[0].type).toBe('text');
     expect(out.updatedToolOutput[0].text).not.toContain(GITHUB_TOKEN);
     expect(out.updatedToolOutput[0].text).toContain('in src');
+  });
+});
+
+describe('composeToolOutput: a stored value is masked whatever the switch says', () => {
+  it.each([['unset', undefined], ['empty', ''], ['0', '0']])('replaces the stored value in a Bash result when the switch is %s', (_name, value) => {
+    const out = withSwitch(value, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('token=stored-value-7 ok') }, '', { literals: ['stored-value-7'] }));
+    expect(out.updatedToolOutput.stdout).toBe('token=[REDACTED] ok');
   });
 });
 
@@ -289,6 +296,25 @@ describe('the hook process', () => {
       }));
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(out.hookSpecificOutput.updatedToolOutput.stdout).not.toContain(AWS_SECRET);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a large Bash result as the host sent it when the switch is not set', () => {
+    const home = mkdtempSync(join(tmpdir(), 'tool-output-redact-unset-'));
+    try {
+      const env = { ...process.env, HOME: home, USERPROFILE: home, OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '', DISABLE_OMC: '', OMC_SKIP_HOOKS: '' };
+      delete env.OMC_REDACT_TOOL_OUTPUT;
+      const out = JSON.parse(execFileSync('node', [SCRIPT_PATH], {
+        cwd: home,
+        input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'cat big.txt' }, tool_response: bashResult(largeOutputWithSecret()), session_id: 'redact-unset', cwd: home }),
+        encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
+        env,
+        timeout: 10_000,
+      }));
+      expect(out.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

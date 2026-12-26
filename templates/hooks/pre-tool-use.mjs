@@ -17,7 +17,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
+import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 
 hardenWindowsExeSearch();
 
@@ -1698,6 +1698,20 @@ async function loadSecretHook() {
   }
 }
 
+// The stored secret literals of the write check, read the way the PostToolUse hook reads them: none while the secrets group is off. A
+// module that cannot be loaded is reported as an unreadable store while the group is on, so the check refuses what it cannot match.
+async function loadWriteSecrets() {
+  if (!process.env.OMC_ENABLE_TOOLS) return { literals: [], notice: '' };
+  try {
+    const { isToolGroupEnabled } = await import(pathToFileURL(path.join(__dirname, 'lib', 'tool-groups.mjs')).href);
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return { literals: [], notice: '' };
+    const { loadSecretLiterals } = await import(pathToFileURL(path.join(__dirname, 'lib', 'secret-literals.mjs')).href);
+    return loadSecretLiterals();
+  } catch {
+    return { literals: [], notice: 'the secret store cannot be read' };
+  }
+}
+
 // A deny or an ask from another guard is kept: the secrets ask only fills an answer that no guard has given.
 function isDecidedOutput(output) {
   return output?.continue === false || output?.decision === 'block' ||
@@ -1789,8 +1803,9 @@ async function main() {
 
   // Extract tool name (handle both cases)
   const toolName = data.tool_name || data.toolName || '';
-  // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
-  const maskedRefusal = maskedLineWriteRefusal(toolName, data.tool_input || data.toolInput || {});
+  // A Write, Edit or MultiEdit that would put masked text in place of a real value is refused: the real value would be overwritten.
+  // The stored secret literals are read for these tools only.
+  const maskedRefusal = MASKED_WRITE_TOOLS.has(toolName) ? maskedLineWriteRefusal(toolName, data.tool_input || data.toolInput || {}, await loadWriteSecrets()) : null;
   if (maskedRefusal) {
     emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
     return;
