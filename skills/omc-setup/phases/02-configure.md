@@ -97,7 +97,7 @@ fi
 
 **Note:** Never write a new `defaultExecutionMode` value. Generic keywords no longer route through a configured execution mode; invoke `/oh-my-claudecode:execute` or `/oh-my-claudecode:team` directly instead.
 
-**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
+**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup, except Step 2.4b below, which still runs. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
 
 ## Step 2.4a: Contained-Filesystem Addon (macOS)
 
@@ -110,6 +110,16 @@ fi
 ```
 
 Show the script's output to the user. On other platforms this step does nothing and asks nothing.
+
+## Step 2.4b: SQLite Native Module
+
+The full-text and code indexes load the `better-sqlite3` native module for the Node that runs Claude Code. Claude Code installs the plugin's dependencies from `bun.lock` and never runs build scripts; without Bun it does not fall back to npm, so the module can be absent in a new plugin version directory. This step builds it when it is missing and prints one status line: `ready`, `built`, `not built`, or `package missing`.
+
+```bash
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/rebuild-better-sqlite3.mjs"
+```
+
+Run it with a Bash timeout of 600000 ms and show the output. Setup goes on when the status is `not built` or `package missing`; the line says how to fix it.
 
 ## Step 2.5: OMC CLI Hint
 
