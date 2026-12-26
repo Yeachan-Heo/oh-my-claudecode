@@ -3,26 +3,24 @@ import { exited, registerWriter, reservationExited } from './drain-process.js';
 import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
 import { releaseNestedIndex } from './drain-nested-index.js';
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
+import {
+  DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, hasBatchIntents,
+  hasPendingBatches, releaseRefPins, remaining, sameFile,
+} from './drain-batch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  opendirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
 import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
 
-export class DrainTimeout extends Error {}
+export { DrainTimeout };
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
-
-function remaining(deadline: number): number {
-  const ms = deadline - Date.now();
-  if (ms <= 0) throw new DrainTimeout();
-  return ms;
-}
 
 function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | undefined, deadline: number): void {
   // An interrupted drain from a private Git directory may still have its
@@ -43,131 +41,6 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | 
     }
   }
   renameSync(join(scratch, 'index'), join(dir, 'index'));
-}
-
-function sameFile(a: string, b: string): boolean {
-  const left = lstatSync(a, { bigint: true, throwIfNoEntry: false });
-  const right = lstatSync(b, { bigint: true, throwIfNoEntry: false });
-  return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
-}
-
-// Reject unacknowledged transactions early enough for Git to roll back.
-// A partial capture must never acknowledge the batch or be replayed at timeout.
-function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number; exhausted: boolean }, allowCancelled = false): void {
-  const checkBudget = () => {
-    if (Date.now() >= deadline - 100) {
-      budget.exhausted = true;
-      throw new DrainTimeout();
-    }
-  };
-  const dir = dirname(scratch);
-  let files: string[];
-  try {
-    files = readdirSync(scratch);
-  } catch {
-    return; // A missing reservation must not prevent deadline enforcement.
-  }
-  for (const file of files) {
-    if (!/^transaction-\d+\.pending$/.test(file)) continue;
-    const pending = join(scratch, file);
-    const cancelPath = pending.replace(/pending$/, 'cancel');
-    const cancelled = existsSync(cancelPath);
-    if (cancelled && !allowCancelled) continue;
-    const cancelStat = cancelled ? lstatSync(cancelPath, { bigint: true, throwIfNoEntry: false }) : undefined;
-    try {
-      checkBudget();
-      const common = commonDir(dir);
-      // The hook publishes its validated private pin prefix before .pending.
-      const prefix = readFileSync(pending.replace(/pending$/, 'writer'), 'utf8');
-      if (prefix && prefix !== 'main/' && !/^worktrees\/(?!\.{1,2}\/)[^/\\]+\/$/.test(prefix)) {
-        throw new Error('Invalid batch worktree');
-      }
-      const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dir;
-      const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
-      const pin = (source: string, target: string) => {
-        if (cancelled) {
-          const sourceStat = lstatSync(source, { bigint: true, throwIfNoEntry: false });
-          if (!sourceStat?.isFile()) return;
-          // A lock created after cancellation belongs to another writer.
-          if (cancelStat?.isFile() && sourceStat.mtimeNs > cancelStat.mtimeNs) return;
-        }
-        if (sameFile(source, target)) return;
-        const evidence = join(scratch, 'open', relative(common, source));
-        mkdirSync(dirname(target), { recursive: true });
-        if (existsSync(evidence)) {
-          if (!sameFile(source, evidence) && !cancelled) throw new Error('Batch lock changed before acknowledgement');
-          renameSync(evidence, target);
-        } else {
-          if (existsSync(target)) unlinkSync(target);
-          try {
-            linkSync(source, target);
-          } catch (error) {
-            if (cancelled && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
-            throw error;
-          }
-        }
-        budget.pins++;
-      };
-      for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
-        checkBudget();
-        const [, , name] = line.split(' ');
-        if (operationRefs.includes(name)) {
-          // Git may report HEAD alongside the leader without a separate lock.
-          const pseudo = join(writer, name + '.lock');
-          if (existsSync(pseudo)) pin(pseudo, join(scratch, pseudoPrefix + name + '-pin'));
-          continue;
-        }
-        const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
-        const root = privateRef ? writer : common;
-        const lock = checkoutFile(root, name + '.lock');
-        if (!lock || !name.startsWith('refs/')) throw new Error('Invalid batch ref');
-        if (cancelled && !lstatSync(lock, { throwIfNoEntry: false })) continue;
-        pin(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
-        if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
-            (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
-          pin(join(writer, 'HEAD.lock'), join(scratch, pseudoPrefix + 'HEAD-pin'));
-        }
-      }
-      checkBudget();
-      if (cancelled) {
-        try { unlinkSync(pending); } catch { /* Scratch cleanup will remove it. */ }
-        try { unlinkSync(cancelPath); } catch { /* Scratch cleanup will remove it. */ }
-      } else {
-        renameSync(pending, pending.replace(/pending$/, 'pinned'));
-      }
-    } catch (error) {
-      // Cancel the handoff so the hook rejects and Git rolls back. Keep the
-      // metadata when cancellation interrupts capture so timeout cleanup can
-      // account for every remaining lock before releasing the reservation.
-      try { writeFileSync(cancelPath, ''); } catch { /* The timer still terminates Git. */ }
-      if (!(error instanceof DrainTimeout)) {
-        try { unlinkSync(pending); } catch { /* Never remove a lock by name alone. */ }
-      }
-    }
-  }
-}
-
-function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch), prefix = 'refs'): void {
-  const directory = join(scratch, prefix);
-  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
-  const entries = opendirSync(directory);
-  try {
-    for (let entry; (entry = entries.readSync());) {
-      remaining(deadline);
-      const name = `${prefix}/${entry.name}`;
-      if (entry.isDirectory()) releaseRefPins(scratch, deadline, dir, name);
-      if (!entry.isFile() || !name.endsWith('.lock')) continue;
-      // Descriptor pins mirror paths relative to the common Git directory.
-      const root = /^(open\/|refs\/(bisect|worktree|rewritten)\/)/.test(name) ? dir : commonDir(dir);
-      const lock = checkoutFile(root, name.replace(/^open\//, ''));
-      const pin = join(scratch, name);
-      if (lock && sameFile(pin, lock)) unlinkSync(lock);
-      // Consume completed pins so the next claimant resumes at remaining locks.
-      unlinkSync(pin);
-    }
-  } finally {
-    entries.closeSync();
-  }
 }
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
@@ -403,10 +276,6 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
   rmSync(scratch, { recursive: true, force: true });
 }
 
-function commonDir(dir: string): string {
-  return resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
-}
-
 export function recoverDrainReservation(dir: string, leaderRef: string, deadline = Infinity): void {
   const lock = join(dir, 'index.lock');
   const stat = lstatSync(lock, { throwIfNoEntry: false });
@@ -418,6 +287,9 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
     const scratch = join(dir, name);
     if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
     if (!sameFile(join(scratch, 'deferred'), lock) && !reservationExited(owner)) return;
+    // Reservation-marked writers, including detached setsid children, can
+    // outlive both the runtime and its original process group.
+    if (trackedWriters(scratch).length > 0) return;
     // A detached POSIX group or the Windows Job host can outlive the runtime.
     const child = join(scratch, 'git-pid');
     const prior = readdirSync(scratch).find(name => name.startsWith('recovering-'));
@@ -438,6 +310,11 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
     renameSync(source, claim);
     try {
       remaining(deadline);
+      const budget = { pins: 0, exhausted: false };
+      captureBatches(scratch, leaderRef, deadline, budget, true);
+      captureBatchIntents(scratch, leaderRef, deadline, budget, true);
+      if (budget.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) throw new DrainTimeout();
+      if (budget.pins > 4096 && Date.now() >= deadline) throw new DrainTimeout();
       if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir, undefined, deadline);
       releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'), deadline);
     } catch (error) {
@@ -448,21 +325,6 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
     if (error instanceof DrainTimeout) throw error;
     // An unrecognized lock or an unverifiable owner is never ours to remove.
   }
-}
-
-// Never follow a directory symlink out of the merger when inspecting an
-// incoming Git path. A blocked path cannot be a new checkout file.
-function checkoutFile(root: string, name: string): string | undefined {
-  const parts = name.split('/');
-  if (parts.some(part => !part || part === '.' || part === '..' ||
-      (process.platform === 'win32' && /[\\:]/.test(part)))) return;
-  let parent = root;
-  for (const part of parts.slice(0, -1)) {
-    parent = join(parent, part);
-    const stat = lstatSync(parent, { throwIfNoEntry: false });
-    if (stat && !stat.isDirectory()) return;
-  }
-  return join(root, name);
 }
 
 // A cancelled smudge can leave new files on disk before Git installs the
@@ -549,7 +411,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       const force = () => {
         // TERM handlers can start new writers during the grace period.
         if (scratch) {
-          captureBatches(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, true);
+          const settleDeadline = Math.max(deadline, Date.now() + 250);
+          captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
+          captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, false);
           captureOpenLocks(scratch, pid);
         }
         try {
@@ -794,24 +658,31 @@ exec git "$@"`;
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
-      // Settle any handoff whose capture was interrupted before the reservation
-      // is released. Cancelled transactions may already have lost locks to a
-      // concurrent Git rollback, so pin every lock that still exists.
-      const settledBatches = readdirSync(scratch).some(name => /^transaction-\d+\.pending$/.test(name));
-      if (settledBatches) {
-        captureBatches(scratch, leaderRef, Infinity, cleanup, true);
+      // Settle residual handoffs with a bounded cleanup budget. Keep their
+      // metadata when the budget expires so restart recovery can resume.
+      const hadPending = hasPendingBatches(scratch);
+      const hadIntents = hasBatchIntents(scratch);
+      const hadBatchWork = hadPending || hadIntents;
+      if (hadBatchWork) {
+        const settleDeadline = Date.now() + 250;
+        if (hadPending) captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
+        if (hadIntents) captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, true);
+      }
+      if (cleanup.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) {
+        linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+        return;
       }
       // Large batches can take longer to unlink than the entire reap window.
       // Leave ownership intact for restart rather than walking the pin tree
       // after the shutdown deadline. Small batches still release immediately.
-      if (cleanup.pins > 4096 && (cleanup.exhausted || Date.now() >= deadline)) {
+      if (cleanup.pins > 4096 && Date.now() >= deadline) {
         linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
         return;
       }
       // Bound the whole journal walk, not just the Git index probe.
       recoverDrainIndex(scratch, dir, mergerPath, Date.now() + 200);
       // Closing a Windows Job also kills redirected writers after Git exits normally.
-      releaseReservation(scratch, expired || windows || cleanup.exhausted || settledBatches ? leaderLock : undefined);
+      releaseReservation(scratch, expired || windows || cleanup.exhausted || hadBatchWork ? leaderLock : undefined);
     } catch (error) {
       try {
         const owner = join(scratch, 'owner');

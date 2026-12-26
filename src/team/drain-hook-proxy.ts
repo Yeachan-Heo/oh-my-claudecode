@@ -52,6 +52,50 @@ case "$GIT_CONFIG_PARAMETERS" in
     if [ -z "$before" ]; then after=\${after# }; fi
     export GIT_CONFIG_PARAMETERS="$before$after" ;;
 esac`;
+  const captureIntent = process.platform === 'linux' ? `
+        if [ "$capture_batch" = 1 ] && [ -n "\${OMC_DRAIN_RESERVATION:-}" ] && [ -n "$writer_git_dir" ]; then
+          capture_scratch="$OMC_DRAIN_RESERVATION"
+          capture_prefix=
+          if [ "$writer_git_dir" -ef ${pathArg(common)} ]; then
+            capture_prefix=main/
+          elif ! [ "$writer_git_dir" -ef ${pathArg(dirname(scratch))} ]; then
+            capture_relative="worktrees/\${writer_git_dir##*/}"
+            [ "$writer_git_dir" -ef ${pathArg(common)}/"$capture_relative" ] && capture_prefix="$capture_relative/"
+          fi
+          if [ -d "$capture_scratch" ]; then
+            capture_intent="$capture_scratch/transaction-$$.input"
+            capture_pipe="$capture_scratch/transaction-$$.pipe"
+            rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_pipe"
+            if printf %s "$capture_prefix" > "$capture_intent.prefix"; then
+              if [ -f /proc/$$/fd/0 ]; then
+                cat /proc/$$/fd/0 > "$capture_intent" 2>/dev/null || :
+                { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
+                git "$@"
+                capture_status=$?
+                if [ "$capture_status" = 0 ]; then
+                  rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start"
+                fi
+                exit "$capture_status"
+              fi
+              { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
+              if mkfifo "$capture_pipe" 2>/dev/null; then
+                tee "$capture_intent" <&0 > "$capture_pipe" &
+                capture_tee=$!
+                git "$@" < "$capture_pipe"
+                capture_status=$?
+                kill "$capture_tee" 2>/dev/null || :
+                wait "$capture_tee" 2>/dev/null || :
+                rm -f "$capture_pipe"
+                if [ "$capture_status" = 0 ]; then
+                  rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start"
+                fi
+                exit "$capture_status"
+              fi
+            fi
+            rm -f "$capture_intent.prefix" "$capture_intent.start" "$capture_pipe"
+          fi
+        fi
+` : '';
   writeFileSync(join(bin, 'git'), `#!/bin/sh
 # Strip only our inherited include before probing the user's configuration.
 ${stripScope}
@@ -76,6 +120,9 @@ fi
 select_hooks() {
   shift "$remaining"
   [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] || return 1
+  if [ "$capture_batch" = 1 ]; then
+    writer_git_dir=$(git "$@" rev-parse --path-format=absolute --absolute-git-dir) || return 1
+  fi
 }
 needs_tracking() {
   command_name=$1
@@ -164,6 +211,12 @@ track_writer() {
       -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
       *)
         needs_tracking "$@" || return
+        capture_batch=0
+        if [ "$command_name" = update-ref ]; then
+          for capture_arg in "$@"; do
+            case "$capture_arg" in --stdin) capture_batch=1 ;; esac
+          done
+        fi
         if [ -n "$alias_options" ]; then
           shift
           remaining=$((remaining-1))
@@ -189,7 +242,7 @@ track_writer() {
             ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=${trace2Fallback} ;;
           esac
         fi
-        exec git "$@" ;;
+${captureIntent}        exec git "$@" ;;
     esac
   done
 }
