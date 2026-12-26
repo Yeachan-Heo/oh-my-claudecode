@@ -38,6 +38,10 @@ Most non-trivial software tasks require coordinated phases: understanding requir
 </Execution_Policy>
 
 <Workflow_Profiles>
+## Run cost limit
+
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Skip the question when OMC_RUN_BUDGET_USD is already set in the settings env block, or when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+
 ## Named stage profiles (v1)
 
 Select a configured profile only with `/autopilot --workflow <name> <task>`. A profile is an autopilot-owned stage schedule, not a command, mode, plugin, filename, or separate state identity. Without `--workflow`, autopilot retains its legacy lifecycle and behavior.

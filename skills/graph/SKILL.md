@@ -13,6 +13,10 @@ The runtime consumes the sealed-descriptor and pure-scheduler contracts in
 `src/graph/*` and executes through an independent OS process (`omc graph run`),
 so crash recovery (kill mid-run, rerun, resume from journal) works for real.
 
+## Run cost limit
+
+Before the first run, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Skip the question when OMC_RUN_BUDGET_USD is already set in the settings env block, or when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+
 ## Usage
 
 ```

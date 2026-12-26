@@ -129,6 +129,10 @@ The handoff format, its rules and an example are in `reference.md`, section `Sta
 
 The native Windows check for the psmux multiplexer is in `reference.md`, section `Windows psmux tmux-compatible gate`.
 
+## Run cost limit
+
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Skip the question when OMC_RUN_BUDGET_USD is already set in the settings env block, or when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+
 ## Workflow
 
 ### Resume Check (Before Initialization)
