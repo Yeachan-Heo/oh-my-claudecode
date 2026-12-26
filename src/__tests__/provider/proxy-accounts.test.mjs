@@ -917,8 +917,10 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(backup.seen).toHaveLength(1);
     expect(backup.seen[0].account).toBe('gamma');
     expect(backup.seen[0].body).toBe(toBackupModel(FALLBACK_BODY));
-    expect(fake.count('alpha')).toBe(9);
-    expect(fake.count('beta')).toBe(3);
+    // The session keeps the account that got the last try: request 1 starts on alpha (alpha x3, beta x1), request 2 on beta (beta x3,
+    // alpha x1), request 3 on alpha (alpha x3, beta x1). 3 + 1 + 3 = 7 on alpha, 1 + 3 + 1 = 5 on beta.
+    expect(fake.count('alpha')).toBe(7);
+    expect(fake.count('beta')).toBe(5);
 
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
     expect(backup.seen).toHaveLength(2);
@@ -935,8 +937,9 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await start(c)).code).toBe(0);
     for (let i = 0; i < 4; i += 1) expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
     expect(backup.seen).toHaveLength(0);
-    expect(fake.count('alpha')).toBe(12);
-    expect(fake.count('beta')).toBe(4);
+    // Four requests alternate the starting account: 3 + 1 + 3 + 1 = 8 on alpha, 1 + 3 + 1 + 3 = 8 on beta.
+    expect(fake.count('alpha')).toBe(8);
+    expect(fake.count('beta')).toBe(8);
     expect(logOf(c)).not.toContain('outage:');
   });
 
@@ -996,8 +999,9 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(logOf(c)).toContain('outage: the main provider answers again; requests go to the main provider');
 
     fake.answer = () => OK;
+    // The probe ran on beta, so the session stays on beta: the next request starts there.
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
-    expect(fake.seen.at(-1).account).toBe('alpha');
+    expect(fake.seen.at(-1).account).toBe('beta');
     expect(backup.seen).toHaveLength(2);
   }, 120_000);
 
@@ -1164,29 +1168,43 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(backup.seen).toHaveLength(1);
   });
 
-  it('(OUT-13) a probe whose key Node refuses goes on to the next account; its verdict closes the breaker after 60 s, and the key refusal alone is no verdict', async () => {
+  // Alpha's key is refused by Node (it never reaches the provider); beta answers 529. The refusal of alpha is no verdict of its own,
+  // but beta's 529 on the same request is an infra failure, whatever the last answer of the request is.
+  // Trace: request 1 starts on alpha (refused), then beta (529): client 529. Request 2 starts on beta (3 x 529), then alpha (refused):
+  // client 502, the refusal's own answer. Request 3 starts on alpha (refused), then beta (529): the breaker opens, and the fallback answers 200.
+  it('(OUT-13) an account whose key Node refuses does not hide the 529 of the other account: three such requests open the breaker', async () => {
     const fake = await makeFake();
     const backup = await makeFake();
-    const c = withBackup(newCase(fake, 'outage-probe-invalid', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    const c = withBackup(newCase(fake, 'outage-invalid-529', ['alpha', 'beta'], OUTAGE_POOL), backup);
     writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
-    let mainUp = false;
-    fake.answer = () => (mainUp ? OK : OVERLOADED);
+    fake.answer = () => OVERLOADED;
     backup.answer = () => OK;
     expect((await start(c)).code).toBe(0);
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
-    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
-    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
-    expect(backup.seen).toHaveLength(1);
-
-    mainUp = true;
-    await sleep(61_000);
-    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
-    expect(logOf(c)).toContain('outage: the main provider answers again; requests go to the main provider');
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(502);
+    expect(backup.seen).toHaveLength(0);
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
     expect(backup.seen).toHaveLength(1);
     expect(fake.count('alpha')).toBe(0);
-    expect(fake.count('beta')).toBeGreaterThan(0);
-  }, 120_000);
+    expect(fake.count('beta')).toBe(5);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row');
+  });
+
+  // Alpha's key is refused by Node; beta answers 200. The refusal is no failure of the provider, and the 200 is a verdict: the breaker stays closed.
+  it('(OUT-15) an account whose key Node refuses, and a second account that answers 200: no infra failure, the breaker stays closed', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-invalid-ok', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    fake.answer = () => OK;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    for (let i = 0; i < 4; i += 1) expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(4);
+    expect(backup.seen).toHaveLength(0);
+    expect(logOf(c)).not.toContain('outage:');
+  });
 
   it('(OUT-14) an open breaker with an exhausted fallback pool: the request stays on the main provider, and the client gets the main answer', async () => {
     const fake = await makeFake();
@@ -1204,7 +1222,9 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(third.text).toBe(OVERLOADED.body);
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
     expect(backup.seen).toHaveLength(0);
-    expect(fake.count('alpha')).toBe(12);
+    // Four requests alternate the starting account (3 + 1 each): 8 on alpha, 8 on beta.
+    expect(fake.count('alpha')).toBe(8);
+    expect(fake.count('beta')).toBe(8);
     expect(logOf(c)).toContain('outage: 3 requests failed in a row');
     expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
   });

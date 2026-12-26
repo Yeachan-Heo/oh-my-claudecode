@@ -2224,6 +2224,9 @@ function startServer(opts, auth, clientToken, onReady) {
     let final = null; // the last infra answer; sent when the request has no account left
     let previous = null;
     let attempts = 0;
+    // A provider answer of this request failed (an infra answer that is not a key the transport refuses). It decides the verdict of the
+    // request when its final answer is a refused key: the failure of the provider is not hidden by that answer.
+    let providerFailed = false;
     const dropFinal = () => {
       if (final && final.held) final.held.upstreamRes.destroy();
       final = null;
@@ -2239,8 +2242,8 @@ function startServer(opts, auth, clientToken, onReady) {
     // held answer is dropped and the request runs there: no answer has reached the client. Otherwise the held answer is sent as it is.
     // The fallback is checked again right before the request goes there (no await in between), so its pool cannot be exhausted by then.
     const answerFinal = async () => {
-      if (watch !== null && !watch.reported) {
-        const open = reportOutage(watch, final.invalid ? 'abandoned' : 'infra');
+      if (watch !== null) {
+        const open = reportOutage(watch, providerFailed ? 'infra' : 'abandoned');
         const via = open && fallbackTakes(session) ? await outageVia(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
         if (via && fallbackTakes(session)) {
           dropFinal();
@@ -2273,8 +2276,9 @@ function startServer(opts, auth, clientToken, onReady) {
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
         const via = allowFallback && pick.reason === 'exhausted' ? await toFallback(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
         if (via) {
-          // No provider answer came for this request: the probe it may hold is freed.
-          if (watch !== null) reportOutage(watch, 'abandoned');
+          // The request leaves the main pool here. Its verdict is the provider's failure when one of its attempts failed, else none: the
+          // probe it may hold is freed.
+          if (watch !== null) reportOutage(watch, providerFailed ? 'infra' : 'abandoned');
           via.commit();
           return goVia(via);
         }
@@ -2352,6 +2356,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // A header value Node refuses (this account's key) fails the same way on a retry, so it goes straight to the next account.
       infraFirst = infraFirst ?? account;
       count.infra += 1;
+      if (!outcome.invalid) providerFailed = true;
       if (!outcome.invalid && count.infra < (account === infraFirst ? 3 : 1)) {
         drop();
         counters.retry_attempts += 1;
