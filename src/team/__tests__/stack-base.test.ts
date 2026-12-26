@@ -391,6 +391,40 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     });
   });
 
+  describe('reclaiming a completed base task', () => {
+    it('drops the stale completion commit when the reclaimed base completes with a refusal', async () => {
+      writeTeamConfig(repo, 'named');
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
+      ensureWorkerWorktree(teamName, 'worker-2', repo, { mode: 'named', requireCleanLeader: false });
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const firstClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!firstClaim.ok) throw new Error(`base claim failed: ${firstClaim.error}`);
+      commitFile(base.path, 'base.txt', 'base\n', 'Base work');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', firstClaim.claimToken, repo);
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: expect.any(String) },
+      });
+
+      const reclaimed = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      expect(reclaimed).toMatchObject({ ok: true });
+      if (!reclaimed.ok) throw new Error(`base reclaim failed: ${reclaimed.error}`);
+      writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', reclaimed.claimToken, repo);
+
+      const task = await teamReadTask(teamName, '1', repo);
+      expect(task?.metadata?.worktree_completion_commit).toBeUndefined();
+      expect(task?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
+      });
+      await teamCreateTask(teamName, {
+        subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: false, error: 'stack_base_unavailable' });
+      expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
+    });
+  });
+
   describe('completion checks of the base worktree', () => {
     it('refuses a base that completes in an unfinished rebase, before committing or recording HEAD', async () => {
       const { base, baseCommit } = await completedBaseWithDependent((worker) => {
