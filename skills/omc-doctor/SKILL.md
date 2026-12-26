@@ -14,7 +14,7 @@ You are the OMC Doctor - diagnose and fix installation issues.
 
 ### Guide: the details on request
 
-This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `step-9`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
+This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-5`, `step-7`, `step-8`, `step-9`, `step-10`, `report-issue`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
 
 ```bash
 # Print one section of the guide (cross-platform)
@@ -151,12 +151,7 @@ node "$S" claude-md-version
 
 Ralph is an agent-driven persistence loop, not a compiled program: its only hard runtime prerequisites are the Node runtime that executes OMC's hook scripts (`persistent-mode.mjs`, `keyword-detector.mjs`) and a writable config directory for `.omc/state/` state files such as `ralph-state.json`.
 
-```bash
-node --version || echo "Node for Ralph: MISSING"
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { command -v node >/dev/null 2>&1 && { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; }; if [ -n "$H" ] && [ -f "$H/config-dir.sh" ]; then . "$H/config-dir.sh"; else C="${CLAUDE_CONFIG_DIR:-}"; case "$C" in *[![:space:]]*);; *) C="${OMC_CLAUDE_CONFIG_DIR:-}";; esac; C=${C#"${C%%[![:space:]]*}"}; C=${C%"${C##*[![:space:]]}"}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${C#??};; esac; case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; O=; R=$C; while [ -n "$R" ]; do P=${R%%/*}; case $R in */*) R=${R#*/};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${O%/*};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${O:-/};; *) C=${O#/}; C=${C:-.};; esac;; esac; fi
-mkdir -p "$C" 2>/dev/null
-touch "$C/.omc-write-probe" 2>/dev/null && rm -f "$C/.omc-write-probe" && echo "Config dir writable" || echo "Config dir NOT writable"
-```
+Print guide section `step-5` with the Guide block above, then run the Ralph commands of that section and apply the diagnosis below.
 
 **Diagnosis**:
 - If Node runs and prints a version: OK - Ralph runtime prerequisite present
@@ -213,6 +208,12 @@ Print guide section `step-9` with the Guide block above, then run the secret-sca
 
 ---
 
+### Step 10: Check That the Plugin Loads
+
+Print guide section `step-10` with the Guide block above, then run the load check of that section and apply its diagnosis.
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -233,6 +234,7 @@ After running all checks, output a report:
 | CLAUDE.md | OK/INFO/WARN/CRITICAL | ... |
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
+| Plugin load (hooks, dist, MCP server) (Step 10) | OK/WARN/CRITICAL | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |
@@ -249,6 +251,10 @@ After running all checks, output a report:
 ```
 
 ---
+
+## Report for an issue
+
+Print guide section `report-issue` with the Guide block above, then run its command and give the user the output, as that section says.
 
 ## Auto-Fix (if user confirms)
 
