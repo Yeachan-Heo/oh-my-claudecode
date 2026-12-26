@@ -1,5 +1,21 @@
 Third-party notices
 
+This file lists third-party material whose text or data is used in this repository, as required by the licenses of that material.
+
+scripts/lib/tool-output-compress.mjs follows the documented behaviour of the following projects. No code is copied; the
+module is written in JavaScript from that description.
+
+- headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, its
+  documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
+- rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result, and the
+  list of commands and the output each one cuts (docs/guide/resources/what-rtk-covers.md) for scripts/lib/command-filters/.
+  The filters are written in JavaScript from that list; no rtk text or fixture is copied.
+
+scripts/lib/code-skeleton.mjs follows the documented code compression of headroom (Apache License, Version 2.0): imports and
+signatures kept, bodies longer than five lines cut, and a syntax check after the cut. No code is copied.
+
+oh-my-claudecode includes the following third-party work.
+
 aider (https://github.com/Aider-AI/aider), Apache License 2.0
   The repository map in src/tools/repo-map-tools.ts follows the ranking described
   in aider's repository map article: files are nodes of a graph linked by the
@@ -9,3 +25,45 @@ aider (https://github.com/Aider-AI/aider), Apache License 2.0
 hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
+
+loopx (https://github.com/loopx-project/loopx), Apache License 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0), created by huangruiteng, copyright 2026 LoopX contributors.
+  src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts are ported from
+  examples/ssh_reverse_proxy_supervisor.py. The code is rewritten in TypeScript on the Node.js network API,
+  and the sudo branch of the stale-listener cleanup is left out.
+
+Security patterns (scripts/lib/security-patterns.mjs)
+  Source:    anthropics/claude-plugins-official, plugins/security-guidance/hooks/patterns.py
+             (the copy in the hermes-agent plugins/security-guidance directory is a verbatim fork)
+  Copyright: Anthropic, PBC. and the security-guidance contributors
+  License:   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  Used:      rule names, path filters and regular expressions; the fix hints are written for this repository.
+  Changes:   the Python expressions are written as JavaScript regular expressions; the upstream rule telemetry is not included.
+
+Injection patterns (scripts/lib/injection-scan.mjs)
+  Source:    block/goose, crates/goose/src/security/patterns.rs
+  Copyright: the goose authors
+  License:   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  Used:      regular expressions of eight threat patterns; the risk levels are mapped to weights.
+  Changes:   the Rust regular expressions are written as JavaScript regular expressions; only the patterns named in the source file are included.
+
+claude-octopus (https://github.com/nyldn/claude-octopus), MIT License, Copyright (c) 2026 nyldn
+  The refine skill (skills/refine/SKILL.md) and its rubric profiles
+  (skills/refine/references/rubrics.json) are adapted from claude-octopus's
+  refinement rubrics; the PRD categories come from its prd-score command.
+
+gajae-code (https://github.com/Yeachan-Heo/gajae-code), MIT License
+  The parts listed below are ported from or adapted from gajae-code. Copyright 2025-2026 Yeachan-Heo and
+  Gajae Code Contributors.
+  - src/cli/aside.ts (the aside helper);
+  - src/features/session-import/ (claude, codex, detect, discover, render, types);
+  - src/lib/github-view-cache.ts, src/lib/research-ledger.ts, src/lib/ssh-host-info.ts;
+  - src/tools/archive-reader.ts, src/tools/codegraph-tools.ts, src/tools/github-tools.ts,
+    src/tools/sqlite-sql.ts, src/tools/ssh-tools.ts;
+  - skills/ui-design-qa/SKILL.md (adapted from docs/ui-design-visual-qa.md).
+
+loopx (https://github.com/loopx-project/loopx), Apache License 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0), created by huangruiteng, copyright 2026 LoopX contributors.
+  src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts are ported from
+  examples/ssh_reverse_proxy_supervisor.py. The code is rewritten in TypeScript on the Node.js network API,
+  and the sudo branch of the stale-listener cleanup is left out.

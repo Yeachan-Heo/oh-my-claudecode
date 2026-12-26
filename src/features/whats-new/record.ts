@@ -6,13 +6,12 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { getRuntimePackageRoot } from '../../installer/index.js';
-import { parseJevCore } from '../../hooks/jev/config.js';
-import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { atomicWriteFileSync, userFileWriteTarget } from '../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { WhatsNewEntry } from './types.js';
 
@@ -23,20 +22,6 @@ const SettingsObjectSchema = z
   .object({ env: z.record(z.string(), z.unknown()).optional() })
   .passthrough();
 
-/** Follow a settings.json symlink to its target so writes keep the link intact; a missing file stays at its path. */
-function settingsWriteTarget(settingsPath: string): string {
-  try {
-    if (!lstatSync(settingsPath).isSymbolicLink()) return settingsPath;
-  } catch {
-    return settingsPath;
-  }
-  try {
-    return realpathSync(settingsPath);
-  } catch {
-    return resolve(dirname(settingsPath), readlinkSync(settingsPath));
-  }
-}
-
 function currentEnvValue(settingsPath: string, name: string): unknown {
   const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, ''));
   const parsed = SettingsObjectSchema.safeParse(settings);
@@ -44,21 +29,15 @@ function currentEnvValue(settingsPath: string, name: string): unknown {
   return parsed.data.env?.[name];
 }
 
-/** Whether the current value already achieves the manifest switch, including semantic Jev point lists. */
+/** Whether settings.json already holds the manifest value of the switch. */
 function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown): boolean {
-  if (typeof current !== 'string') return false;
-  if (current === entry.value) return true;
-  if (entry.env === 'OMC_JEV' && entry.value === 'compaction') {
-    const config = parseJevCore({ OMC_JEV: current });
-    return !config.masterOff && !config.offPoints.has('compaction') && config.points.has('compaction');
-  }
-  return false;
+  return current === entry.value;
 }
 
 export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
   const settingsPath = join(getClaudeConfigDir(), 'settings.json');
   const backupPath = `${settingsPath}.bak`;
-  const targetPath = settingsWriteTarget(settingsPath);
+  const targetPath = userFileWriteTarget(settingsPath);
   const current = existsSync(targetPath) ? currentEnvValue(targetPath, entry.env) : undefined;
   if (switchAlreadySatisfied(entry, current)) return;
   if (current !== undefined && options.force !== true) {

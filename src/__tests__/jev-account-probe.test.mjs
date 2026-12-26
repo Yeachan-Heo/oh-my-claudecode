@@ -95,16 +95,6 @@ describe('account probe', () => {
     expect(probeRows(f).map((row) => row.alarm)).toEqual([true, false]);
   });
 
-  it('a trace of a successful answer in compact.jsonl also clears the alarm', () => {
-    for (const row of [{ ts: iso(NOW - 5 * MIN), jev_noul: 0.3 }, { ts: iso(NOW - 5 * MIN), event: 'compact', result: 'jev' }]) {
-      const f = fixture();
-      opening(f, NOW - 30 * MIN);
-      appendRows(join(f.logs, 'shadow.jsonl'), [skipped(NOW - 20 * MIN)]);
-      appendRows(join(f.logs, 'compact.jsonl'), [row]);
-      expect(run(f).code).toBe(0);
-    }
-  });
-
   it('rule A: an expired breaker and only held-back requests after the 402 give exit 3', () => {
     const f = fixture();
     opening(f, NOW - 30 * MIN);
@@ -140,11 +130,6 @@ describe('account probe', () => {
     appendRows(join(sameSecond.logs, `shadow-${stamp(NOW - 10 * MIN)}-9.jsonl`), [success(NOW - 15 * MIN)]);
     appendRows(join(sameSecond.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
     expect(run(sameSecond).code).toBe(0);
-    // a compact.jsonl archive carries the answer too
-    const compact = fixture();
-    appendRows(join(compact.logs, 'shadow.jsonl'), [error402(NOW - 30 * MIN)]);
-    appendRows(join(compact.logs, `compact-${stamp(NOW - 10 * MIN)}-77.jsonl`), [{ ts: iso(NOW - 15 * MIN), jev_noul: 0.3 }]);
-    expect(run(compact).code).toBe(0);
     // an archive rotated more than two days ago holds nothing that can matter and is not read; another name is never read
     const old = fixture();
     appendRows(join(old.logs, 'shadow.jsonl'), [skipped(NOW - 5 * MIN)]);
@@ -227,5 +212,36 @@ describe('account probe', () => {
     for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'slop-warning', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
     appendRows(join(f.logs, 'shadow.jsonl'), rows);
     expect(run(f).code).toBe(0);
+  });
+});
+
+describe('account probe with empty state variables', () => {
+  it('empty OMC_JEV_BREAKER_DIR and OMC_JEV_LOG_DIR fall back to the default state directory, as the writers do', () => {
+    const home = join(root, 'home-empty-env');
+    const state = join(home, '.omc', 'state', 'jev', 'breaker');
+    const cwd = join(root, 'empty-cwd');
+    mkdirSync(cwd, { recursive: true });
+    writeJson(join(state, 'abcdef0123456789', 'breaker.json'), { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN, since_all: NOW - 20 * MIN });
+    const result = spawnSync(process.execPath, [PROBE, '--now', String(NOW)], {
+      cwd,
+      env: { ...process.env, HOME: home, OMC_JEV_BREAKER_DIR: '', OMC_JEV_LOG_DIR: '' },
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
+  });
+
+  it('an empty OMC_JEV_LOG_DIR alone reads the Jev logs of the default directory', () => {
+    const home = join(root, 'home-empty-log');
+    const state = join(root, 'empty-log-state');
+    const cwd = join(root, 'empty-log-cwd');
+    mkdirSync(state, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    appendRows(join(home, '.omc', 'state', 'jev', 'shadow.jsonl'), [error402(NOW - 10 * MIN)]);
+    const env = { ...process.env, HOME: home, OMC_JEV_LOG_DIR: '' };
+    delete env.OMC_JEV_BREAKER_DIR;
+    const result = spawnSync(process.execPath, [PROBE, '--state-dir', state, '--now', String(NOW)], { cwd, env, encoding: 'utf8' });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
   });
 });

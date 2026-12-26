@@ -132,6 +132,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(rows[0]).toMatchObject({ point: 'role-bash-guard', agent_type: EXPLORE, profile: 'readonly', decision: 'would-deny' });
   });
 
+  it('deny: offload_task with a target is refused for a read-only role, and a call without a target passes', () => {
+    resetLog();
+    const tool = 'mcp__omc__offload_task';
+    expect(verdictOf(callTool(tool, { task: 'gen', text: 'spec', files: ['tpl.md'], target: 'out.md' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool(tool, { task: 'sum', text: 'q', files: ['package.json'] }, EXPLORE))).toBe('allow');
+  });
+
   it('shadow: a call without agent_type passes without a row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', null, { OMC_ROLE_BASH_GUARD: 'shadow' }))).toBe('allow');
@@ -212,6 +219,32 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b', apply: true }, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses oc_path set unless dryRun is true, for the read-only profile only', () => {
+    const set = { action: 'set', address: 'oc://a.json/x', value: '1' };
+    expect(verdictOf(callTool('mcp__t__oc_path', set, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__oc_path', { ...set, dryRun: false }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__oc_path', { ...set, dryRun: true }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'resolve', address: 'oc://a.json/x' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'find', address: 'oc://a.json/*' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'validate', address: 'oc://a.json' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', set, SCIENTIST))).toBe('allow');
+  });
+
+  it('deny: the debug tool of the read-only profile allows only the inspection actions', () => {
+    for (const name of ['mcp__t__debug', 'mcp__plugin_oh-my-claudecode_t__debug', 'debug']) {
+      expect(verdictOf(callTool(name, { action: 'launch', program: 'x' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'evaluate', expression: '1' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'continue' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'terminate' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'set_breakpoint', file: 'a.ts', line: 1 }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'remove_breakpoint' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, {}, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'variables', variable_ref: 1 }, EXPLORE))).toBe('allow');
+      expect(verdictOf(callTool(name, { action: 'stack_trace' }, EXPLORE))).toBe('allow');
+    }
+    expect(verdictOf(callTool('mcp__t__debug', { action: 'launch', program: 'x' }, VERIFIER))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
@@ -225,5 +258,18 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
   it('deny: the Monitor command is read like a Bash command', () => {
     expect(verdictOf(callTool('Monitor', { command: 'rm x' }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('Monitor', { command: 'tail -f log.txt' }, EXPLORE))).toBe('allow');
+  });
+
+  it('deny: a python or node sandbox run is refused for a guarded role; its bash run is read under the profile', () => {
+    const sandbox = (language: string, code: string, agentType: string) => callTool('mcp__t__sandbox_run', { language, code }, agentType);
+    expect(verdictOf(sandbox('python', "open('src/a.ts','w').write('x')", EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('node', "require('fs').writeFileSync('a.txt','x')", VERIFIER))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'echo x > src/a.ts', EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'ls', EXPLORE))).toBe('allow');
+    expect(verdictOf(sandbox('python', '1+1', SCIENTIST))).toBe('deny');
+    expect(verdictOf(sandbox('node', '1+1', EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'rm -rf src', VERIFIER))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['rm -rf src'] }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['ls'] }, EXPLORE))).toBe('allow');
   });
 });

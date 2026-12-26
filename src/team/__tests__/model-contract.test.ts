@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
+import { realpathSync } from 'fs';
+import { homedir } from 'os';
+import { join, sep } from 'path';
 import {
   getContract,
   buildLaunchArgs,
@@ -22,6 +25,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { cliHomeEnv } from '../stage-router.js';
 import type { CliAgentType } from '../model-contract.js';
 
 vi.mock('child_process', async (importOriginal) => {
@@ -29,6 +33,14 @@ vi.mock('child_process', async (importOriginal) => {
   return {
     ...actual,
     spawnSync: vi.fn(actual.spawnSync),
+  };
+});
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    realpathSync: vi.fn(actual.realpathSync),
   };
 });
 
@@ -112,6 +124,32 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
+    it('resolveCliBinaryPath takes a name pattern from the caller, and the default still refuses g++', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/g++\n', stderr: '', pid: 0, output: [], signal: null });
+
+      clearResolvedPathCache();
+      expect(() => resolveCliBinaryPath('g++')).toThrow('Invalid CLI binary name');
+      expect(resolveCliBinaryPath('g++', { namePattern: /^[A-Za-z0-9._+-]+$/ })).toBe('/usr/local/bin/g++');
+      clearResolvedPathCache();
+    });
+
+    it('resolveCliBinaryPath rejects a PATH entry that symlinks into /tmp', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      const mockRealpath = vi.mocked(realpathSync);
+      // Trusted-looking PATH entry whose link target sits in /tmp; realpath is mocked so no files are created.
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/claude\n', stderr: '', pid: 0, output: [], signal: null });
+      mockRealpath.mockReturnValueOnce('/tmp/omc-untrusted-target/claude' as any);
+      try {
+        clearResolvedPathCache();
+        expect(() => resolveCliBinaryPath('claude')).toThrow('untrusted location');
+      } finally {
+        clearResolvedPathCache();
+        mockSpawnSync.mockRestore();
+        mockRealpath.mockRestore();
+      }
+    });
+
     it('validateCliBinaryPath returns compatibility result object', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/claude\n', stderr: '', pid: 0, output: [], signal: null });
@@ -135,6 +173,8 @@ describe('model-contract', () => {
 
     it('exposes compatibility test internals for path policy', () => {
       expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/tmp/evil'))).toBe(true);
+      expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/private/tmp/evil'))).toBe(true);
+      expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/private/var/tmp/evil'))).toBe(true);
       expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/usr/local/bin/claude'))).toBe(false);
       const prefixes = _testInternals.getTrustedPrefixes();
       expect(prefixes).toContain('/usr/local/bin');
@@ -621,6 +661,37 @@ describe('model-contract', () => {
       expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     });
 
+    it('passes the account session of the lead (the seven gateway keys) to a Claude worker and to no other worker', () => {
+      const session = {
+        OMC_ACCOUNT_POOL: 'anthropic',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+        OMC_ACCOUNTS_GUARD: '{}',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude).toMatchObject(session);
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_ACCOUNT_POOL).toBeUndefined();
+      expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    });
+
+    it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
+      const lead = {
+        ANTHROPIC_BASE_URL: 'https://proxy.corp.example/anthropic',
+        ANTHROPIC_CUSTOM_HEADERS: 'Authorization-Proxy: secret',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(claude.ANTHROPIC_BASE_URL).toBe('https://proxy.corp.example/anthropic');
+      expect(claude.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect(claude.OMC_ACCOUNTS_STATE_DIR).toBeUndefined();
+      expect(claude.OMC_ACCOUNTS_PROFILE).toBeUndefined();
+    });
+
     it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
         CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
@@ -629,6 +700,48 @@ describe('model-contract', () => {
 
       expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
       expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory of a lead that has only OMC_CLAUDE_CONFIG_DIR (scrubbed CLAUDE_CONFIG_DIR)', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: join(homedir(), '.claude') });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude with a trailing separator', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `${join(homedir(), '.claude')}${sep}` });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory when OMC_CLAUDE_CONFIG_DIR is another directory', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `/home/tester/.claude-work${sep}` }).CLAUDE_CONFIG_DIR).toBe(`/home/tester/.claude-work${sep}`);
+    });
+
+    it('takes OMC_CLAUDE_CONFIG_DIR for a Claude worker when CLAUDE_CONFIG_DIR is empty, and keeps CLAUDE_CONFIG_DIR when set', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '/home/tester/.claude-own',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-own');
+    });
+
+    it('does not turn OMC_CLAUDE_CONFIG_DIR into CLAUDE_CONFIG_DIR for a non-Claude worker', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
     });
 
     it('rejects invalid team names', () => {
@@ -693,6 +806,55 @@ describe('model-contract', () => {
 
       expect(buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: '/tmp' })[0]).toBe('/usr/local/bin/codex');
       mockSpawnSync.mockRestore();
+    });
+
+    it('rejects a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        expect(() => buildWorkerArgv('claude', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/claude',
+        })).toThrow('untrusted location');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        expect(buildWorkerArgv('codex', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/codex',
+        })[0]).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('rejects a PATH lookup that resolves into an untrusted location', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: '/tmp/evil/codex\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      expect(() => buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: '/repo' })).toThrow('untrusted location');
+      mockSpawnSync.mockRestore();
+    });
+
+    it('selects the PATHEXT candidate over an npm extensionless shim on win32', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      const restorePlatform = setProcessPlatform('win32');
+      vi.stubEnv('PATHEXT', '.COM;.EXE;.BAT;.CMD');
+      mockSpawnSync.mockReturnValueOnce({
+        status: 0,
+        stdout: 'C:\\Users\\dev\\AppData\\Roaming\\npm\\codex\r\nC:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd\r\n',
+        stderr: '', pid: 0, output: [], signal: null,
+      } as any);
+      try {
+        expect(buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: 'C:\\repo' })[0])
+          .toBe('C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd');
+      } finally {
+        vi.unstubAllEnvs();
+        restorePlatform();
+        mockSpawnSync.mockRestore();
+      }
     });
   });
 
@@ -832,6 +994,23 @@ describe('model-contract', () => {
       vi.stubEnv('CLAUDE_CODE_BEDROCK_SONNET_MODEL', 'us.anthropic.claude-sonnet-4-6-v1:0');
       vi.stubEnv('OMC_MODEL_MEDIUM', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0');
       expect(resolveClaudeWorkerModel()).toBeUndefined();
+      vi.unstubAllEnvs();
+    });
+
+    it('detects Bedrock and Vertex from the env argument, not process.env', () => {
+      vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '');
+      vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '');
+      expect(resolveClaudeWorkerModel({ CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_MODEL: 'us.anthropic.claude-sonnet-4-6-v1' }))
+        .toBe('us.anthropic.claude-sonnet-4-6-v1');
+      expect(resolveClaudeWorkerModel({ CLAUDE_CODE_USE_VERTEX: '1', ANTHROPIC_MODEL: 'vertex_ai/claude-sonnet-4-6@20250514' }))
+        .toBe('vertex_ai/claude-sonnet-4-6@20250514');
+      vi.unstubAllEnvs();
+    });
+
+    it('ignores Bedrock set only in process.env when the env argument is standard', () => {
+      vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
+      vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '');
+      expect(resolveClaudeWorkerModel({ ANTHROPIC_MODEL: 'sonnet' })).toBeUndefined();
       vi.unstubAllEnvs();
     });
 
@@ -989,6 +1168,27 @@ describe('model-contract', () => {
       expect(() => validateWorkerLaunchDescriptor(value)).toThrow();
     });
 
+    it('rejects a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        for (const binary of ['/tmp/evil/claude', '/private/tmp/evil/claude']) {
+          expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow('untrusted location');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        const validated = validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'codex', model: null, binary: '/tmp/evil/codex', args: [] });
+        expect(validated.binary).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('returns a defensive argv copy', () => {
       const source = { schema_version: 1 as const, provider: 'codex' as const, model: null,
         binary: '/usr/bin/codex', args: ['--flag'] };
@@ -1078,6 +1278,23 @@ describe('model-contract', () => {
           chain: [{ path: '/usr/local/bin', dev: '66305' }],
         },
       })).toThrow('Invalid worker launch descriptor');
+    });
+  });
+
+  describe('cliHomeEnv (cli account of a role)', () => {
+    const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+
+    it('gives the worker of a role with an account its CLI home variable', () => {
+      expect(cliHomeEnv(home)).toEqual({ CODEX_HOME: '/home/tester/.codex-2' });
+    });
+
+    it('adds nothing for a role without an account', () => {
+      expect(cliHomeEnv(undefined)).toEqual({});
+    });
+
+    it('does not carry an inherited CODEX_HOME into a role without an account', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', { CODEX_HOME: '/home/tester/.codex' }, 'executor');
+      expect(env.CODEX_HOME).toBeUndefined();
     });
   });
 

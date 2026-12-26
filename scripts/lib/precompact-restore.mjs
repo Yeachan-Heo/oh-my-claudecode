@@ -21,7 +21,7 @@ import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 
-// Exported for the retention of the Jev checkpoint in jev-compaction-state.mjs.
+// Exported for the retention of a PreCompact checkpoint.
 export const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_MAX_BYTES = 256 * 1024;
 const RESTORE_CONTEXT_MAX_CHARS = 1200;
@@ -31,6 +31,8 @@ const restoreContextMaxChars = () => (process.env.OMC_JEV_CHECKPOINT === 'active
 // With the cleaning writers a path or a mode name whose written form is longer than this is replaced by a notice.
 const MAX_RESTORE_PATH_CHARS = 250;
 const MAX_RESTORE_NAME_CHARS = 80;
+const RESTORE_STORY_CHARS = 80;
+const RESTORE_ARTIFACT_CHARS = 240;
 const RESTORE_MARKER_MAX_BYTES = 16 * 1024;
 const RESTORE_LOCK_RETRY_ATTEMPTS = 100;
 const RESTORE_LOCK_RETRY_MS = 10;
@@ -513,10 +515,15 @@ function formatRestoreContext(checkpoint, path, writers) {
     for (const [key, mode] of entries) {
       if (mode === null || typeof mode !== 'object' || Array.isArray(mode)) continue;
       const name = identifier(key, MAX_RESTORE_NAME_CHARS);
-      if ('iteration' in mode && typeof mode.iteration === 'number') lines.push(`- ${name} (iteration ${mode.iteration})`);
-      else if ('cycle' in mode && typeof mode.cycle === 'number') lines.push(`- ${name} (cycle ${mode.cycle})`);
-      else if ('phase' in mode && typeof mode.phase === 'string') lines.push(`- ${name} (phase ${mode.phase})`);
-      else lines.push(`- ${name}`);
+      let line;
+      if ('iteration' in mode && typeof mode.iteration === 'number') line = `- ${name} (iteration ${mode.iteration})`;
+      else if ('cycle' in mode && typeof mode.cycle === 'number') line = `- ${name} (cycle ${mode.cycle})`;
+      else if ('phase' in mode && typeof mode.phase === 'string') line = `- ${name} (phase ${mode.phase})`;
+      else line = `- ${name}`;
+      // A story (the active history of an ultragoal plan) and the plan artifact path, each bounded, so the block stays within 400 bytes.
+      if (typeof mode.story === 'string' && mode.story) line += ` story ${identifier(mode.story.slice(0, RESTORE_STORY_CHARS), RESTORE_STORY_CHARS)}`;
+      if (typeof mode.artifact === 'string' && mode.artifact) line += ` artifact ${identifier(mode.artifact.slice(0, RESTORE_ARTIFACT_CHARS), RESTORE_ARTIFACT_CHARS)}`;
+      lines.push(line);
     }
   }
   const todos = checkpoint.todo_summary || {};
@@ -534,7 +541,7 @@ function formatRestoreContext(checkpoint, path, writers) {
     lines.push(`Plan file: ${identifier(boulder.active_plan, MAX_RESTORE_PATH_CHARS)}`);
   }
   if (checkpoint.wisdom_exported) lines.push('', 'Plan wisdom was exported before compaction (see .omc/state/checkpoints/wisdom-*.md).');
-  // The current-work block (last user request, last action, recent files) written by a PreCompact or Jev checkpoint under OMC_JEV_CHECKPOINT=active.
+  // The current-work block (last user request, last action, recent files) written by a PreCompact checkpoint under OMC_JEV_CHECKPOINT=active.
   const work = checkpoint.current_work;
   if (work && typeof work === 'object' && !Array.isArray(work) && (work.last_user_message || work.last_tool_call || Array.isArray(work.recent_files))) {
     // Host text from a transcript is data: cleaned with the writers when they are given, and cut to its length in any case.

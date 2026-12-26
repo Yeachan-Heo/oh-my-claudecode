@@ -4,9 +4,7 @@
  * to it. `localhost` is not a literal address here: it is treated as a remote
  * endpoint. URL parsing normalizes the other spellings of an IPv4 address (127.1,
  * 0x7f.1) first, so the check sees the address the request goes to. Anything
- * that does not parse as a URL is not loopback. Mirror of
- * isLoopbackJevEndpoint in hooks/jev-compaction.mjs, which pins its imports to
- * two files and so cannot import this one.
+ * that does not parse as a URL is not loopback.
  */
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "[::1]"]);
 

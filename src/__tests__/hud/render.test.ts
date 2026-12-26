@@ -1,14 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { limitOutputLines } from '../../hud/render.js';
+import { dirname, join } from 'node:path';
+import { collectAttention } from '../../features/attention/index.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { alignHudOutput, limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
 import { renderJev } from '../../hud/elements/jev.js';
 import type { JevLiveState } from '../../hooks/jev/live-state.js';
 import { stringWidth, stripAnsi } from '../../utils/string-width.js';
 import { red, yellow } from '../../hud/colors.js';
+import type { CostForecastView } from '../../hud/cost-forecast.js';
 
 // Force non-local so the OMC banner omits the "L" local-build suffix under test.
 vi.mock('../../lib/version.js', async (importOriginal) => ({
@@ -634,9 +638,35 @@ describe('layout element ordering', () => {
 
     const inSession = stripAnsi(await render({
       ...createMockContext(),
-      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, gatewayDown: true },
+      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, notice: null, gatewayDown: true },
     }, createLayoutConfig()));
     expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
+  });
+
+  it('safeMode false: the resume command keeps its plain spaces and the other lines get non-breaking ones', async () => {
+    const command = "OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on b --session s2";
+    const context: HudRenderContext = {
+      ...createMockContext(),
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
+    };
+    const output = await render(context, createLayoutConfig());
+    expect(output.endsWith(`\n${command}`)).toBe(true);
+    const aligned = alignHudOutput(output, command);
+    expect(aligned.endsWith(`\n${command}`)).toBe(true);
+    expect(aligned.slice(0, -command.length)).toContain('pool:\u00A0a');
+    expect(alignHudOutput(`x y\n${command}`, command)).toBe(`x\u00A0y\n${command}`);
+    expect(alignHudOutput('x y', null)).toBe('x\u00A0y');
+  });
+
+  it('prints a resume command longer than maxWidth whole, as the last line of render()', async () => {
+    const command = "OMC_PROVIDER_PROFILE='acme' '/home/user/.local/share/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on spare-account-2 --session 0123abcd-4567-89ef-0123-456789abcdef";
+    expect(command.length).toBeGreaterThan(100);
+    const context: HudRenderContext = {
+      ...createMockContext(),
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
+    };
+    const output = await render(context, { ...createLayoutConfig(), maxWidth: 100 });
+    expect(output.split('\n').at(-1)).toBe(command);
   });
 
   it('leaves the login account label out of an account session, also when the pool line is off', async () => {
@@ -990,6 +1020,120 @@ describe('HUD model display', () => {
   });
 });
 
+describe('HUD attention queue', () => {
+  const NOW = '2026-12-18T10:00:00.000Z';
+
+  it('shows the queue while two sessions run missions and a third has a blocked one', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hud-attention-'));
+    try {
+      const repo = join(root, 'repo');
+      const bin = join(root, 'bin');
+      mkdirSync(repo);
+      mkdirSync(bin);
+      execFileSync('git', ['init', '-q', repo]);
+
+      const rows = join(root, 'rows.json');
+      writeFileSync(
+        rows,
+        JSON.stringify([
+          { sessionId: 'A', kind: 'interactive', status: 'busy', cwd: repo },
+          { sessionId: 'B', kind: 'interactive', status: 'busy', cwd: repo },
+          { sessionId: 'C', kind: 'interactive', status: 'busy', cwd: repo },
+        ]),
+      );
+      writeFileSync(join(bin, 'claude'), `#!/bin/sh\ncat "${rows}"\n`, { mode: 0o755 });
+
+      const writeMission = (sessionId: string, status: 'running' | 'blocked'): void => {
+        const path = resolveSessionStatePaths('mission-state', sessionId, repo).sessionScoped;
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(
+          path,
+          JSON.stringify({
+            updatedAt: NOW,
+            missions: [
+              {
+                id: `session:${sessionId}:ultrawork:0`,
+                source: 'session',
+                name: `${sessionId} ${status}`,
+                objective: 'Build the thing',
+                createdAt: NOW,
+                updatedAt: NOW,
+                status,
+                workerCount: 1,
+                taskCounts: {
+                  total: 1,
+                  pending: 0,
+                  blocked: status === 'blocked' ? 1 : 0,
+                  inProgress: status === 'running' ? 1 : 0,
+                  completed: 0,
+                  failed: 0,
+                },
+                agents: [],
+                timeline: [],
+              },
+            ],
+          }),
+        );
+      };
+      writeMission('A', 'running');
+      writeMission('B', 'running');
+      writeMission('C', 'blocked');
+
+      const result = await collectAttention({
+        cwd: repo,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      });
+      const config: HudConfig = {
+        ...DEFAULT_HUD_CONFIG,
+        elements: {
+          ...DEFAULT_HUD_CONFIG.elements,
+          omcLabel: false,
+          rateLimits: false,
+          model: false,
+          cwd: false,
+          gitRepo: false,
+          gitBranch: false,
+          attention: true,
+        },
+      };
+      const context: HudRenderContext = {
+        contextPercent: 30,
+        modelName: 'claude-sonnet-4-5',
+        ralph: null,
+        prd: null,
+        autopilot: null,
+        activeAgents: [],
+        todos: [],
+        backgroundTasks: [],
+        cwd: repo,
+        lastSkill: null,
+        rateLimitsResult: null,
+        customBuckets: null,
+        pendingPermission: null,
+        thinkingState: null,
+        sessionHealth: { durationMinutes: 10, messageCount: 5, health: 'healthy' },
+        omcVersion: '4.5.4',
+        updateAvailable: null,
+        toolCallCount: 0,
+        agentCallCount: 0,
+        skillCallCount: 0,
+        promptTime: null,
+        apiKeySource: null,
+        profileName: null,
+        sessionSummary: null,
+        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items, wishes: result.wishes },
+      };
+
+      const plain = stripAnsi(await render(context, config));
+
+      expect(result.host).toBe('ok');
+      expect(plain).toContain('ATTN 1: C worker-blocked');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('Jev element', () => {
   const createJevContext = (jevState: JevLiveState | null): HudRenderContext => ({
     contextPercent: 50,
@@ -1039,8 +1183,15 @@ describe('Jev element', () => {
     detail: DEFAULT_ELEMENT_ORDER.detail,
   };
 
-  it('adds only jev, as the last element of the default main line', () => {
-    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev']);
+  it('adds costForecast after enterpriseCost, then jev and attention as the last elements of the default main line', () => {
+    const enterpriseAt = beforeJevMain.indexOf('enterpriseCost') + 1;
+    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([
+      ...beforeJevMain.slice(0, enterpriseAt),
+      'costForecast',
+      ...beforeJevMain.slice(enterpriseAt),
+      'jev',
+      'attention',
+    ]);
   });
 
   // Noon on a fixed local date: the breaker times below are literal, and only Date is faked.
@@ -1211,5 +1362,59 @@ describe('Jev element', () => {
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
     const text = stripAnsi(renderJev({ points, breaker: undefined, open: low }) ?? '');
     expect(text).toMatch(/^[\x20-\x7e]+$/);
+  });
+});
+
+describe('cost forecast element', () => {
+  const forecast: CostForecastView = {
+    spentCents: 100,
+    done: 2,
+    total: 5,
+    forecastCents: 235,
+    overCeiling: false,
+    suggestCheaperModel: false,
+  };
+
+  const createCostContext = (costForecast: CostForecastView | null): HudRenderContext => ({
+    contextPercent: 50,
+    modelName: 'claude-sonnet-4-5',
+    ralph: null,
+    prd: null,
+    autopilot: null,
+    activeAgents: [],
+    todos: [],
+    backgroundTasks: [],
+    cwd: '/home/user/project',
+    lastSkill: null,
+    rateLimitsResult: null,
+    customBuckets: null,
+    pendingPermission: null,
+    thinkingState: null,
+    sessionHealth: { durationMinutes: 10, messageCount: 5, health: 'healthy' },
+    omcVersion: '4.5.4',
+    updateAvailable: null,
+    toolCallCount: 5,
+    agentCallCount: 1,
+    skillCallCount: 0,
+    promptTime: null,
+    apiKeySource: null,
+    profileName: null,
+    sessionSummary: null,
+    costForecast,
+  });
+
+  const costConfig = (): HudConfig => ({
+    ...DEFAULT_HUD_CONFIG,
+    elements: { ...DEFAULT_HUD_CONFIG.elements, omcLabel: true, rateLimits: false, ralph: false, jev: false },
+  });
+
+  it('renders the view on the main line when the context carries one', async () => {
+    const output = stripAnsi(await render(createCostContext(forecast), costConfig()));
+    expect(output).toContain('$1.00 -> ~$2.35 (2/5)');
+  });
+
+  it('renders no cost forecast when the context carries none', async () => {
+    const output = stripAnsi(await render(createCostContext(null), costConfig()));
+    expect(output).not.toContain('(2/5)');
   });
 });

@@ -26,18 +26,28 @@ function stripTrailingSep(p: string): string {
 }
 
 /**
+ * The default Claude Code configuration directory, ~/.claude, ignoring CLAUDE_CONFIG_DIR.
+ * Used where the host runs without a saved config dir and the environment of omc must not decide the path.
+ */
+export function getDefaultClaudeConfigDir(): string {
+  return stripTrailingSep(normalize(join(homedir(), '.claude')));
+}
+
+/**
  * Resolve the Claude Code configuration directory.
  *
- * Honours CLAUDE_CONFIG_DIR (absolute path, or ~-prefixed) with fallback
- * to ~/.claude.  Trailing separators are stripped; filesystem roots are
- * preserved.
+ * Honours CLAUDE_CONFIG_DIR (absolute path, or ~-prefixed), then
+ * OMC_CLAUDE_CONFIG_DIR (set by the provider worker wrapper for a child whose
+ * environment was scrubbed of CLAUDE_CONFIG_DIR), with fallback to ~/.claude.
+ * The shell helpers (scripts/lib/config-dir.sh, skills/omc-doctor/config-dir.sh) take the same fallback.
+ * Trailing separators are stripped; filesystem roots are preserved.
  */
 export function getClaudeConfigDir(): string {
   const home = homedir();
-  const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
+  const configured = process.env.CLAUDE_CONFIG_DIR?.trim() || process.env.OMC_CLAUDE_CONFIG_DIR?.trim();
 
   if (!configured) {
-    return stripTrailingSep(normalize(join(home, '.claude')));
+    return getDefaultClaudeConfigDir();
   }
 
   if (configured === '~') {

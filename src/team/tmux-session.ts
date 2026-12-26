@@ -13,8 +13,10 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
+import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
+import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -37,6 +39,12 @@ import {
   tmuxShell,
   tmuxCmdAsync,
 } from "../cli/tmux-utils.js";
+import {
+  cmuxCaptureSurface,
+  cmuxExecAsync,
+  cmuxSendSurface,
+  cmuxSendSurfaceKey,
+} from "./cmux.js";
 import type {
   MailboxNotificationTarget,
   MailboxTargetOwnership,
@@ -191,11 +199,11 @@ export function buildPrivateTmuxSocketPath(): string {
 }
 
 /**
- * Escape `#` before embedding a value into a tmux command string. Tmux
- * expands `#{...}` before invoking the condition shell, so shell quoting alone
- * is not sufficient for paths or encoded values containing that character.
+ * Escape `#` in a value that tmux format-expands itself (for example the
+ * `-c` start directory of new-window, split-window and new-session, or the
+ * `-T` title of select-pane). Literal arguments are not format-expanded and must not be escaped.
  */
-function tmuxFormatEscape(value: string): string {
+export function tmuxFormatEscape(value: string): string {
   return value.replace(/#/g, "##");
 }
 
@@ -261,16 +269,8 @@ function isRegularFile(path: string): boolean {
   }
 }
 
-function tmuxCommandString(
-  args: string[],
-  formatArgs: readonly string[] = [],
-): string {
-  const formats = new Set(formatArgs);
-  return args
-    .map((arg) =>
-      formats.has(arg) ? shellQuote(arg) : shellQuote(tmuxFormatEscape(arg)),
-    )
-    .join(" ");
+function tmuxCommandString(args: string[]): string {
+  return args.map((arg) => shellQuote(arg)).join(" ");
 }
 
 function parseExactPositivePid(value: string): number | null {
@@ -326,28 +326,37 @@ function buildTmuxServerIdentity(
 
 function parseTmuxCreationRecord(
   output: string,
-  resourceFields: 3 | 4,
+  resourceFields: 3 | 4 | 5,
   processIdentity: (
     pid: number,
   ) => string | null = currentStrictProcessStartIdentity,
   knownIdentity?: TmuxServerIdentity,
-): { resource: string; paneId: string; identity: TmuxServerIdentity } | null {
+): {
+  resource: string;
+  paneId: string;
+  identity: TmuxServerIdentity;
+  windowId?: string;
+} | null {
   const lines = output.split(/\r?\n/).filter((line) => line.length > 0);
   const candidates = lines.filter(
     (line) => line.split("\t").length === resourceFields,
   );
   if (candidates.length !== 1) return null;
   const fields = candidates[0]!.split("\t");
-  const resource = resourceFields === 4 ? fields[0]! : "";
+  // A 5-field record appends the window's native id after the pid.
+  const trailing = resourceFields === 5 ? 1 : 0;
+  const resource = resourceFields >= 4 ? fields[0]! : "";
   const paneIndex = resourceFields === 3 ? 0 : 1;
   const paneId = fields[paneIndex]!;
-  const socketPath = fields[resourceFields - 2]!;
-  const pid = parseExactPositivePid(fields[resourceFields - 1]!);
+  const socketPath = fields[resourceFields - 2 - trailing]!;
+  const pid = parseExactPositivePid(fields[resourceFields - 1 - trailing]!);
+  const windowId = trailing ? fields[resourceFields - 1]! : undefined;
   if (
-    (resourceFields === 4 && !resource) ||
+    (resourceFields >= 4 && !resource) ||
     !/^%\d+$/.test(paneId) ||
     !pid ||
-    !socketPath
+    !socketPath ||
+    (windowId !== undefined && !/^@\d+$/.test(windowId))
   )
     return null;
   const identity =
@@ -357,7 +366,9 @@ function parseTmuxCreationRecord(
       ? knownIdentity
       : buildTmuxServerIdentity(socketPath, pid, processIdentity);
   if (!identity) return null;
-  return { resource, paneId, identity };
+  return windowId === undefined
+    ? { resource, paneId, identity }
+    : { resource, paneId, identity, windowId };
 }
 
 /**
@@ -969,8 +980,14 @@ export function providerForTeamTarget(
 ): TeamPaneProvider {
   if (isHerdrSessionTarget(sessionName) || isHerdrPaneId(paneId ?? undefined))
     return "herdr";
+  // Issue #4261: a cmux:N session with a tmux-format pane is the tmux-compat
+  // layer, not a cmux surface (verifyTeamTargetOwnership agrees).
+  const tmuxFormatPane =
+    typeof paneId === "string" && /^%\d+$/.test(paneId.trim());
   if (
-    (typeof sessionName === "string" && sessionName.startsWith("cmux:")) ||
+    (typeof sessionName === "string" &&
+      sessionName.startsWith("cmux:") &&
+      !tmuxFormatPane) ||
     (typeof paneId === "string" &&
       paneId.trim().length > 0 &&
       !paneId.trim().startsWith("%"))
@@ -978,107 +995,6 @@ export function providerForTeamTarget(
     return "cmux";
   }
   return "tmux";
-}
-
-async function cmuxExecAsync(
-  args: string[],
-  timeoutMs?: number,
-): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("cmux", args, {
-    encoding: "utf-8",
-    ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
-  });
-  return {
-    stdout:
-      typeof result.stdout === "string"
-        ? result.stdout
-        : String(result.stdout ?? ""),
-    stderr:
-      typeof result.stderr === "string"
-        ? result.stderr
-        : String(result.stderr ?? ""),
-  };
-}
-
-function getCmuxErrorText(error: unknown): string {
-  if (error instanceof Error) {
-    const stderr =
-      typeof (error as { stderr?: unknown }).stderr === "string"
-        ? (error as { stderr?: string }).stderr
-        : "";
-    return `${error.message}\n${stderr}`.trim();
-  }
-  return String(error);
-}
-
-function isCmuxDialectFailure(error: unknown): boolean {
-  const text = getCmuxErrorText(error);
-  return /(?:unknown|unrecognized|invalid|unsupported) (?:command|subcommand|option)|no such (?:command|subcommand)|Found argument .*--surface.*wasn't expected|unexpected argument|unexpected option/i.test(
-    text,
-  );
-}
-
-function redactCmuxFailureMessage(
-  error: unknown,
-  argLists: string[][],
-): string {
-  let message = getCmuxErrorText(error);
-  const commandNames = new Set(argLists.map((args) => args[0]).filter(Boolean));
-  const sensitiveArgs = [
-    ...new Set(
-      argLists
-        .flatMap((args) => args)
-        .flatMap((arg) => {
-          if (!arg || commandNames.has(arg)) return [];
-          const fragments = arg.match(/[A-Za-z0-9_./:@=-]{4,}/g) ?? [];
-          return [arg, ...fragments];
-        }),
-    ),
-  ].sort((a, b) => b.length - a.length);
-
-  for (const arg of sensitiveArgs) {
-    message = message.split(arg).join("[redacted]");
-  }
-
-  return message;
-}
-
-async function cmuxExecPrimaryWithLegacyFallback(
-  primaryArgs: string[],
-  legacyArgs: string[],
-  timeoutMs?: number,
-): Promise<{ stdout: string; stderr: string }> {
-  try {
-    return await cmuxExecAsync(primaryArgs, timeoutMs);
-  } catch (primaryError) {
-    if (!isCmuxDialectFailure(primaryError)) {
-      const primaryMessage = redactCmuxFailureMessage(primaryError, [
-        primaryArgs,
-      ]);
-      const error = new Error(
-        `cmux command failed for current form: current=${primaryArgs[0] ?? "<unknown>"} (${primaryMessage})`,
-      );
-      (error as { cause?: unknown }).cause = primaryError;
-      throw error;
-    }
-
-    try {
-      return await cmuxExecAsync(legacyArgs, timeoutMs);
-    } catch (legacyError) {
-      const primaryMessage = redactCmuxFailureMessage(primaryError, [
-        primaryArgs,
-        legacyArgs,
-      ]);
-      const legacyMessage = redactCmuxFailureMessage(legacyError, [
-        primaryArgs,
-        legacyArgs,
-      ]);
-      throw new Error(
-        `cmux command failed for both current and legacy forms: current=${primaryArgs[0] ?? "<unknown>"} (${primaryMessage}); ` +
-          `legacy=${legacyArgs[0] ?? "<unknown>"} (${legacyMessage})`,
-      );
-    }
-  }
 }
 
 function parseCmuxSurfaceId(output: string): string {
@@ -1110,65 +1026,6 @@ async function cmuxSplitSurface(
     /* successful split with unparseable identity */
   }
   return { ...result, paneId };
-}
-
-async function cmuxSendSurface(surfaceId: string, text: string): Promise<void> {
-  // cmux releases expose either the dedicated command or the --surface form.
-  // Probe the CLI's actual behavior and fall back only on a dialect error;
-  // do not pin command syntax to a version string.
-  await cmuxExecPrimaryWithLegacyFallback(
-    ["send-surface", "--surface", surfaceId, text],
-    ["send", "--surface", surfaceId, text],
-  );
-}
-
-function normalizeCmuxKey(key: string): string {
-  const normalized = key.trim();
-  const lower = normalized.toLowerCase();
-  const controlKey = normalized.match(/^[Cc]-([A-Za-z])$/);
-  if (controlKey?.[1]) {
-    const character = controlKey[1].toLowerCase();
-    return character === "m" ? "enter" : `ctrl+${character}`;
-  }
-  switch (lower) {
-    case "enter":
-    case "return":
-    case "tab":
-    case "escape":
-    case "esc":
-    case "backspace":
-    case "delete":
-    case "up":
-    case "down":
-    case "left":
-    case "right":
-      return lower === "return" ? "enter" : lower === "esc" ? "escape" : lower;
-    default:
-      return normalized;
-  }
-}
-
-async function cmuxSendSurfaceKey(
-  surfaceId: string,
-  key: string,
-): Promise<void> {
-  // See cmuxSendSurface(): older and newer cmux releases use different
-  // surface-targeting commands. Normalize tmux-style control keys for both.
-  const normalizedKey = normalizeCmuxKey(key);
-  await cmuxExecPrimaryWithLegacyFallback(
-    ["send-key-surface", "--surface", surfaceId, normalizedKey],
-    ["send-key", "--surface", surfaceId, normalizedKey],
-  );
-}
-
-async function cmuxCaptureSurface(surfaceId: string): Promise<string> {
-  // A capture is a read: a hung `cmux read-screen` is killed rather than left running behind a caller that stopped waiting.
-  const result = await cmuxExecPrimaryWithLegacyFallback(
-    ["read-screen", "--surface", surfaceId],
-    ["capture-pane", "--surface", surfaceId, "--scrollback"],
-    5_000,
-  );
-  return result.stdout;
 }
 
 async function cmuxCloseSurface(surfaceId: string): Promise<void> {
@@ -1295,6 +1152,12 @@ export async function verifyTeamTargetOwnership(
   // remains tmux-format (%...). Determine provider by both session prefix AND pane id format:
   // Only use 'cmux' provider if session starts with 'cmux:' AND pane id is cmux-format.
   // If pane id is tmux-format (%...) then use tmux provider even if session is 'cmux:...'.
+  // A herdr session must pair with a herdr pane and nothing else pairs with one.
+  if (
+    isHerdrSessionTarget(target.providerTarget) !==
+    isHerdrPaneId(target.paneId)
+  )
+    return { kind: "provider_mismatch" };
   const isNativeCmuxPaneFormat = !TMUX_MAILBOX_PANE_ID.test(target.paneId);
   let expectedProvider: "tmux" | "cmux" | "herdr";
   if (
@@ -1448,6 +1311,7 @@ export async function verifyTeamTargetOwnership(
     );
     if (!panes || panes.length === 0) return { kind: "unavailable" };
 
+    let unparsedPane = false;
     for (const pane of panes) {
       const surfacesOutput = (
         await dependencies.cmuxExec([
@@ -1465,6 +1329,7 @@ export async function verifyTeamTargetOwnership(
       // Issue #4261: cmux new-split may return surface by ref (e.g., surface:1000060015)
       // while list-pane-surfaces returns both id (UUID) and ref.
       let surfaceList: { id: string; ref?: string }[] | null = null;
+      let skippedEntries = 0;
       try {
         const parsed = JSON.parse(surfacesOutput) as unknown;
         const entries = Array.isArray(parsed)
@@ -1477,8 +1342,10 @@ export async function verifyTeamTargetOwnership(
         if (entries && Array.isArray(entries)) {
           surfaceList = [];
           for (const entry of entries) {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry))
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              skippedEntries += 1;
               continue;
+            }
             const id = (entry as Record<string, unknown>).id;
             const ref = (entry as Record<string, unknown>).ref;
             if (isExactOpaqueCmuxIdentifier(id)) {
@@ -1488,6 +1355,8 @@ export async function verifyTeamTargetOwnership(
                   ? (ref as string)
                   : undefined,
               });
+            } else {
+              skippedEntries += 1;
             }
           }
         }
@@ -1495,8 +1364,14 @@ export async function verifyTeamTargetOwnership(
         // JSON parse error
       }
 
-      if (!surfaceList || surfaceList.length === 0)
-        return { kind: "unavailable" };
+      // An unreadable pane listing proves nothing. Neither does an empty one or
+      // one with entries that could not be read: the target may sit in one of
+      // those. Keep checking the remaining panes; without a match, only a
+      // fully readable listing from every pane proves the target is foreign.
+      if (!surfaceList) {
+        unparsedPane = true;
+        continue;
+      }
 
       // Match against both id (UUID) and ref fields
       if (
@@ -1512,8 +1387,9 @@ export async function verifyTeamTargetOwnership(
           paneId: target.paneId,
         };
       }
+      if (surfaceList.length === 0 || skippedEntries > 0) unparsedPane = true;
     }
-    return { kind: "foreign" };
+    return unparsedPane ? { kind: "unavailable" } : { kind: "foreign" };
   } catch {
     return { kind: "unavailable" };
   }
@@ -1955,11 +1831,11 @@ export function redactBoundedDiagnostic(
   const redacted = raw
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 <redacted>")
     .replace(
-      /("--?[A-Za-z0-9_-]*(?:api[-_]?key|token|secret|password|credential|auth)[A-Za-z0-9_-]*"\s*,\s*)"[^"]*"/gi,
+      /("--?[A-Za-z0-9_-]*(?:api[-_]?key|token|secret|password|credential|auth)[A-Za-z0-9_-]*"\s*,\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"<redacted>"',
     )
     .replace(
-      /("[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)"\s*:\s*)"[^"]*"/gi,
+      /("[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"<redacted>"',
     )
     .replace(
@@ -1967,7 +1843,10 @@ export function redactBoundedDiagnostic(
       "$1=<redacted>",
     )
     .replace(
-      /\b[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)=[^\s;]+/gi,
+      // Shell-quoted runs can nest (`'"'"'`), so consume quoted segments and
+      // plain characters until the token ends; a quoted alternative alone
+      // stops at the first closing quote and leaks the rest of the value.
+      /\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|[^\s;])+/gi,
       "<redacted>",
     )
     .replace(/\s+/g, " ")
@@ -2396,12 +2275,26 @@ function getLaunchWords(config: WorkerPaneConfig): string[] {
   );
 }
 
-export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
+// Variables that point a CLI at the home of a role's account (CODEX_HOME). They are exported again after the login shell and the rc file.
+const CLI_HOME_VARIABLES = new Set<string>(
+  Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
+);
+
+export function buildWorkerStartCommand(
+  config: WorkerPaneConfig,
+  authorityDigest?: string,
+): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
   const providerLaunchWords = getLaunchWords(config);
   const launchWords = config.launchAttempt
-    ? [process.execPath, config.launchAttempt.runtimeCliPath, "--worker-launch"]
+    ? [
+        process.execPath,
+        config.launchAttempt.runtimeCliPath,
+        "--worker-launch",
+        // A container worker can rewrite the descriptor file; this command line it cannot.
+        ...(authorityDigest ? [authorityDigest] : []),
+      ]
     : providerLaunchWords;
   const envVars = config.launchAttempt
     ? {
@@ -2470,13 +2363,19 @@ export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
       ? `${process.env.HOME}/.config/fish/config.fish`
       : `${process.env.HOME}/.${shellName}rc`;
   }
-  const script = isFish
-    ? shouldSourceRc && rcFile
-      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand
-    : shouldSourceRc && rcFile
-      ? `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand;
+  const sourceRc = shouldSourceRc && rcFile
+    ? isFish
+      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}`
+      : `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}`
+    : "";
+  // The env prefix runs before the login shell and the rc file, which can export the same variable again. The account home of the
+  // role is therefore exported after them, so the worker runs on the account the team configuration names.
+  const cliHomeExports = Object.entries(envVars)
+    .filter(([key]) => CLI_HOME_VARIABLES.has(key))
+    .map(([key, value]) =>
+      isFish ? `set -gx ${key} ${shellEscape(value)}` : `export ${key}=${shellEscape(value)}`,
+    );
+  const script = [sourceRc, ...cliHomeExports, execArgsCommand].filter((part) => part !== "").join("; ");
   const shellFlags = isFish ? ["-l", "-c"] : ["-lc"];
   return [
     shellEscape("env"),
@@ -2642,9 +2541,11 @@ function paneIdentityIsProviderNative(
   paneId: string,
 ): boolean {
   if (provider === "tmux") return /^%\d+$/.test(paneId);
+  if (provider === "herdr") return isHerdrPaneId(paneId);
   return (
     paneId.length <= 256 &&
     !paneId.startsWith("%") &&
+    !isHerdrPaneId(paneId) &&
     /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(paneId)
   );
 }
@@ -2953,12 +2854,12 @@ export async function splitTeamWorkerPaneWithEvidence(
       "-F",
       "#{pane_id}\t#{socket_path}\t#{pid}",
       "-c",
-      cwd,
+      tmuxFormatEscape(cwd),
       ...splitPaneShell.args,
     ];
     const splitResult = await runPaneCreationCommand(
       identity,
-      tmuxCommandString(splitArgs, ["#{pane_id}\t#{socket_path}\t#{pid}"]),
+      tmuxCommandString(splitArgs),
       splitPaneShell,
       3,
     );
@@ -3048,7 +2949,9 @@ export async function createTeamSession(
   const inTmux = multiplexerContext === "tmux";
   const inCmux = multiplexerContext === "cmux";
   const herdrBackend = resolveTeamMultiplexer(options.multiplexer) === "herdr";
-  const useDedicatedWindow = Boolean(options.newWindow && inTmux);
+  const useDedicatedWindow = Boolean(
+    options.newWindow && inTmux && !herdrBackend,
+  );
   if (multiplexerContext === "none" && !herdrBackend) {
     validateTmux();
   }
@@ -3066,7 +2969,10 @@ export async function createTeamSession(
   let detachedCreationKnown = false;
   let createdDetachedSession = false;
   let createdDedicatedWindow = false;
-  if (inTmux) {
+  let createdDedicatedWindowId: string | undefined;
+  // Herdr teams never touch the ambient tmux server, even when invoked inside
+  // tmux: a stale TMUX variable must not block a herdr workspace.
+  if (inTmux && !herdrBackend) {
     tmuxServerIdentity = (await captureTmuxServerIdentity()) ?? undefined;
     if (!tmuxServerIdentity)
       throw new Error("tmux_server_identity_unavailable");
@@ -3147,7 +3053,7 @@ export async function createTeamSession(
       "-s",
       detachedSessionName,
       "-c",
-      cwd,
+      tmuxFormatEscape(cwd),
       ...detachedPaneShell.args,
     ];
     const cleanupFreshDetachedServer = async (): Promise<boolean> => {
@@ -3183,7 +3089,7 @@ export async function createTeamSession(
       try {
         detachedResult = await runPaneCreationCommand(
           existingDetachedIdentity,
-          tmuxCommandString(detachedArgs, [detachedFormat]),
+          tmuxCommandString(detachedArgs),
           detachedPaneShell,
           4,
         );
@@ -3234,7 +3140,7 @@ export async function createTeamSession(
         freshDetachedServerIdentity = tmuxServerIdentity;
         detachedResult = await runPaneCreationCommand(
           tmuxServerIdentity,
-          tmuxCommandString(detachedArgs, [detachedFormat]),
+          tmuxCommandString(detachedArgs),
           detachedPaneShell,
           4,
         );
@@ -3396,7 +3302,7 @@ export async function createTeamSession(
     }
   }
 
-  if (inTmux && envPaneId) {
+  if (!herdrBackend && inTmux && envPaneId) {
     try {
       const targetedContextResult = await tmuxExecAsync(
         tmuxArgsForIdentity(tmuxServerIdentity!, [
@@ -3446,13 +3352,13 @@ export async function createTeamSession(
       "-d",
       "-P",
       "-F",
-      "#S:#I\t#{pane_id}\t#{socket_path}\t#{pid}",
+      "#S:#I\t#{pane_id}\t#{socket_path}\t#{pid}\t#{window_id}",
       "-t",
       `=${targetSession}`,
       "-n",
       windowName,
       "-c",
-      cwd,
+      tmuxFormatEscape(cwd),
       ...newWindowPaneShell.args,
     ];
     let newWindowResult: Awaited<
@@ -3461,9 +3367,7 @@ export async function createTeamSession(
     try {
       newWindowResult = await runPaneCreationCommand(
         tmuxServerIdentity!,
-        tmuxCommandString(newWindowArgs, [
-          "#S:#I\t#{pane_id}\t#{socket_path}\t#{pid}",
-        ]),
+        tmuxCommandString(newWindowArgs),
         newWindowPaneShell,
         4,
       );
@@ -3489,7 +3393,7 @@ export async function createTeamSession(
       newWindowResult.outcome === "executed"
         ? parseTmuxCreationRecord(
             newWindowResult.stdout,
-            4,
+            5,
             currentStrictProcessStartIdentity,
             tmuxServerIdentity,
           )
@@ -3524,12 +3428,13 @@ export async function createTeamSession(
     leaderPaneId = newWindowRecord.paneId;
     sessionMode = "dedicated-window";
     createdDedicatedWindow = true;
+    createdDedicatedWindowId = newWindowRecord.windowId;
   }
 
   const teamTarget = sessionAndWindow; // "session:window" or "cmux:workspace" form
   const resolvedSessionName = teamTarget.split(":")[0];
 
-  if (!inCmux && tmuxServerIdentity) {
+  if (!inCmux && !herdrBackend && tmuxServerIdentity) {
     try {
       await configureTmuxClipboardAtIdentity(
         tmuxServerIdentity,
@@ -3591,6 +3496,8 @@ export async function createTeamSession(
       return await killTeamSession(cleanupTarget, workerPaneIds, leaderPaneId, {
         sessionMode,
         ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
+        windowCreatedByCaller: createdDedicatedWindow,
+        createdWindowId: createdDedicatedWindowId,
       });
     } catch {
       return false;
@@ -3711,12 +3618,12 @@ export async function createTeamSession(
         "-F",
         "#{pane_id}\t#{socket_path}\t#{pid}",
         "-c",
-        cwd,
+        tmuxFormatEscape(cwd),
         ...splitPaneShell.args,
       ];
       const splitResult = await runPaneCreationCommand(
         tmuxServerIdentity!,
-        tmuxCommandString(splitArgs, ["#{pane_id}\t#{socket_path}\t#{pid}"]),
+        tmuxCommandString(splitArgs),
         splitPaneShell,
         3,
       );
@@ -3953,7 +3860,7 @@ export async function spawnWorkerInPane(
       });
       startCmd = nativeAttemptTransport
         ? materializedTransport.wrapperRelativePath
-        : buildWorkerStartCommand(config);
+        : buildWorkerStartCommand(config, materializedTransport.authorityDigest);
     } else {
       startCmd = buildWorkerStartCommand(config);
     }
@@ -4315,7 +4222,9 @@ export async function captureOwnedTeamPane(
   options: { joinWrappedLines?: boolean } = {},
 ): Promise<string> {
   if (ownership.provider === "cmux")
-    return captureTeamPane(ownership.paneId, options);
+    return isCmuxSurfaceTarget(ownership.paneId)
+      ? captureTeamPane(ownership.paneId, options)
+      : "";
   // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
   // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
   if (ownership.provider === "herdr")
@@ -4339,10 +4248,20 @@ export async function sendTeamPaneKey(
   tmuxServerIdentity?: TmuxServerIdentity,
 ): Promise<void> {
   if (isHerdrPaneId(paneId)) {
-    await herdrSendKey(
-      paneId,
-      key === "C-c" ? "ctrl+c" : (key as "enter" | "esc"),
-    );
+    // Herdr accepts only its logical keys; tmux key names are translated and
+    // any other name is refused rather than forwarded as an unknown key.
+    const herdrKey = new Map<string, "enter" | "esc" | "ctrl+c">([
+      ["Enter", "enter"],
+      ["Return", "enter"],
+      ["C-m", "enter"],
+      ["enter", "enter"],
+      ["Escape", "esc"],
+      ["Esc", "esc"],
+      ["esc", "esc"],
+      ["C-c", "ctrl+c"],
+    ]).get(key);
+    if (!herdrKey) throw new Error("herdr_unsupported_send_key");
+    await herdrSendKey(paneId, herdrKey);
     return;
   }
   if (isCmuxSurfaceTarget(paneId)) {
@@ -4453,10 +4372,13 @@ export async function capturePaneProcessTree(
     const readPaneRoot = async (): Promise<number | null> => {
       const result = await runGuardedNativeTmuxCommand(
         identity,
-        tmuxCommandString(
-          ["display-message", "-p", "-t", paneId, "#{pane_pid} #{pane_dead}"],
-          ["#{pane_pid} #{pane_dead}"],
-        ),
+        tmuxCommandString([
+          "display-message",
+          "-p",
+          "-t",
+          paneId,
+          "#{pane_pid} #{pane_dead}",
+        ]),
       );
       if (result.outcome !== "executed") return null;
       for (const line of result.stdout.split(/\r?\n/)) {
@@ -4635,6 +4557,8 @@ export async function killWorkerPaneProcessTree(
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
+  // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
+  if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {
       const records = new Map<number, { ppid: number }>();
@@ -4732,7 +4656,12 @@ export async function waitForPaneReady(
   paneId: string,
   opts: WaitForPaneReadyOptions = {},
 ): Promise<boolean> {
-  if (!isCmuxSurfaceTarget(paneId) && !opts.tmuxServerIdentity) return false;
+  if (
+    !isCmuxSurfaceTarget(paneId) &&
+    !isHerdrPaneId(paneId) &&
+    !opts.tmuxServerIdentity
+  )
+    return false;
   const timeoutMs =
     Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
       ? Number(opts.timeoutMs)
@@ -5748,9 +5677,16 @@ export async function getOwnedWorkerLiveness(
   // path fell through to the tmux identity guard below and always returned
   // 'unknown', so probeStartupPaneActivity could never see an active worker
   // and launch cleanup could never retire a proven-dead pane.
-  if (ownership.provider === "cmux") return getWorkerLiveness(ownership.paneId);
+  // Each arm only accepts the id shape of its own provider: an ambient tmux
+  // id under cmux, or a cmux id under herdr, must not reach another backend.
+  if (ownership.provider === "cmux")
+    return isCmuxSurfaceTarget(ownership.paneId)
+      ? getWorkerLiveness(ownership.paneId)
+      : "unknown";
   if (ownership.provider === "herdr")
-    return getWorkerLiveness(ownership.paneId);
+    return isHerdrPaneId(ownership.paneId)
+      ? getWorkerLiveness(ownership.paneId)
+      : "unknown";
   if (!isValidTmuxServerIdentity(ownership.tmuxServerIdentity))
     return "unknown";
   const serverState = await observeTmuxServerIdentityWithBoundedRecheck(
@@ -6075,6 +6011,10 @@ export async function killTeamSession(
   options: {
     sessionMode?: TeamSessionMode;
     tmuxServerIdentity?: TmuxServerIdentity;
+    /** True only when this run created the dedicated window itself. */
+    windowCreatedByCaller?: boolean;
+    /** Native `#{window_id}` recorded when this run created the window. */
+    createdWindowId?: string;
   } = {},
 ): Promise<boolean> {
   const sessionMode =
@@ -6172,6 +6112,34 @@ export async function killTeamSession(
       return true;
     }
 
+    // Matching session and index is not ownership. A window this run created
+    // is owned by its recorded native window id: an index reused by another
+    // window has a different id and is left alone. Without that id, the window
+    // must still hold one of this team's recorded panes before it is killed.
+    if (options.windowCreatedByCaller && options.createdWindowId) {
+      if (window.id !== options.createdWindowId) return false;
+    } else {
+      const recordedPaneIds = [leaderPaneId, ...(workerPaneIds ?? [])].filter(
+        (paneId): paneId is string => Boolean(paneId),
+      );
+      let ownedWindow = false;
+      for (const paneId of recordedPaneIds) {
+        const membership = await verifyTeamTargetOwnership({
+          provider: "tmux",
+          providerTarget: sessionName,
+          recipient: "worker",
+          recipientRole: "worker",
+          paneId,
+          tmuxServerIdentity: identity,
+        } as MailboxNotificationTarget);
+        if (membership.kind === "owned") {
+          ownedWindow = true;
+          break;
+        }
+      }
+      if (!ownedWindow) return false;
+    }
+
     const result = await runGuardedNativeTmuxCommand(
       identity!,
       tmuxCommandString(["kill-window", "-t", window.id]),
@@ -6188,21 +6156,35 @@ export async function killTeamSession(
   // arbitrary suffix or fall back to a name lookup on another server.
   const sessionTarget = normalizeDetachedSessionTarget(sessionName);
   if (!sessionTarget) return false;
+  const ambientTmux = process.env.TMUX;
   if (
     process.env.OMC_TEAM_ALLOW_KILL_CURRENT_SESSION !== "1" &&
-    process.env.TMUX
+    ambientTmux
   ) {
-    try {
-      const current = await tmuxCmdAsync(
-        tmuxArgsForIdentity(identity!, ["display-message", "-p", "#S"]),
-        { timeout: 2_000, stripTmux: true },
-      );
-      const currentLines = parseTmuxQueryLines(current.stdout);
-      if (!currentLines || currentLines.length !== 1) return false;
-      const currentSessionName = currentLines[0];
-      if (currentSessionName === sessionTarget) return false;
-    } catch {
-      return false;
+    // Only a caller attached to this same server can be inside the session.
+    // The caller's own pane names its session; an untargeted query names the
+    // server's most recently used session, which is not the caller's.
+    if (ambientTmux.split(",")[0] === identity!.socket_path) {
+      const callerPane = (process.env.TMUX_PANE ?? "").trim();
+      if (!/^%\d+$/.test(callerPane)) return false;
+      try {
+        const current = await tmuxCmdAsync(
+          tmuxArgsForIdentity(identity!, [
+            "display-message",
+            "-p",
+            "-t",
+            callerPane,
+            "#S",
+          ]),
+          { timeout: 2_000 },
+        );
+        const currentLines = parseTmuxQueryLines(current.stdout);
+        if (!currentLines || currentLines.length !== 1) return false;
+        const currentSessionName = currentLines[0];
+        if (currentSessionName === sessionTarget) return false;
+      } catch {
+        return false;
+      }
     }
   }
 

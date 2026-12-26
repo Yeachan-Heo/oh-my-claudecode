@@ -5,11 +5,12 @@
 // The term lists are written here. detectWorkContext reads and writes nothing; it only decides from its arguments.
 //
 // Exports: detectWorkContext (pure); the stored mode (workContextStatePath, readWorkContextMode, writeWorkContextMode);
-// the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor). Types are in
-// work-context.d.mts.
+// the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor); the stage hint
+// (suggestStageSkill, pure; stageHintNoteFor, once per session). Types are in work-context.d.mts.
 
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -29,29 +30,34 @@ export const KNOWLEDGE_WORK_NOTE = [
 ].join('\n');
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
-const KNOWLEDGE_TERMS = [
-  'raport', 'report', 'badawcz', 'research', 'literatur', 'literature', 'strategi', 'strategy',
+export const KNOWLEDGE_TERMS = [
+  'raport', 'report', 'badawcz', 'research', 'literatur', 'strategi', 'strategy',
   'prezentacj', 'presentation', 'podsumowani', 'summar', 'interview', 'market', 'stakeholder', 'proposal',
+  'zbadaj', 'źród', 'rynk',
 ];
-const DEV_TERMS = [
+export const DEV_TERMS = [
   'funkcj', 'function', 'błąd', 'bug', 'test', 'wdroż', 'deploy', 'implement', 'refactor', 'debug',
   'endpoint', 'api', 'kod', 'code', 'migrac', 'migration',
 ];
 
-// Root-level files that name a code project's package manager.
-const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml'];
+// Root-level files that name a code project's package manager or build system.
+const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'meson.build'];
 const DOC_EXTENSIONS = new Set(['.md', '.docx', '.pdf']);
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java']);
+const CODE_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
+  '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+]);
 
 function findTerms(text, stems) {
+  const matchedStems = [];
   const words = new Set();
   for (const stem of stems) {
     const found = text.match(new RegExp(`(?<!\\p{L})${stem}\\p{L}*`, 'gu'));
     if (!found) continue;
+    matchedStems.push(stem);
     for (const word of found) words.add(word);
   }
-  const uniqueWords = [...words];
-  return { count: uniqueWords.length, words: uniqueWords };
+  return { count: matchedStems.length, words: [...words] };
 }
 
 function fileSignals(files) {
@@ -98,8 +104,39 @@ export function writeWorkContextMode(omcRoot, mode) {
 }
 
 /**
+ * The project root for a directory: the nearest git root, then (only when no git root holds the directory) the nearest
+ * workspace marker, then the directory itself. The search stops before home, so a git repo at home is the root only for
+ * a directory that is home itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which
+ * files are scanned.
+ */
+export function projectScanDirectory(directory) {
+  const start = resolve(directory);
+  const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
+  let cursor = start;
+  for (;;) {
+    if (cursor === home && cursor !== start) break;
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (process.env.OMC_DISABLE_MULTIREPO !== '1') {
+    cursor = start;
+    for (;;) {
+      if (cursor === home) break;
+      if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  return start;
+}
+
+/**
  * Project file paths relative to the project root, with forward slashes. The scan is breadth first, so the root's files
- * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read.
+ * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and
+ * scheduled.
  * It goes two directory levels down; dot directories and node_modules are skipped.
  */
 export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
@@ -119,7 +156,7 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
       if (entry.isFile()) {
         if (files.length >= limit) return files;
         files.push(path);
-      } else if (entry.isDirectory() && depth < SCAN_DEPTH) {
+      } else if (entry.isDirectory() && depth < SCAN_DEPTH && queue.length < SCAN_DIRECTORY_LIMIT) {
         queue.push({ dir: join(dir, entry.name), prefix: path, depth: depth + 1 });
       }
     }
@@ -209,4 +246,93 @@ export function detectWorkContext({ prompt = '', files = [], state, override } =
     confidence: confidenceFor(Math.abs(lead)),
     signals,
   };
+}
+
+const STAGE_HINT_OFF = 'Off: unset OMC_STAGE_HINTS.';
+
+// Stage rules per work context, checked in order; the first rule that matches the prompt wins. The stage table follows
+// claude-octopus (MIT), skill-context-detection: the skill that fits the stage of the work, different for dev and knowledge.
+// Each rule names a skill that exists in skills/.
+const STAGE_RULES = new Map([
+  ['dev', [
+    {
+      skill: 'debug', label: 'debugging', purpose: 'runs a systematic investigation',
+      match: (text) => /(?<!\p{L})at\s.+:\d+:\d+|failing test|nie działa|błąd:/u.test(text),
+    },
+    {
+      skill: 'release', label: 'a release', purpose: 'runs the release checklist',
+      match: (text) => /(?<!\p{L})(?:release|ship|wydani)\p{L}*/u.test(text),
+    },
+    {
+      skill: 'get-pr-comments', label: 'PR review comments', purpose: 'reads and answers the PR comments',
+      match: (text) => /\/pull\/\d+|(?<!\p{L})pr\s*#\d+/u.test(text) && /(?<!\p{L})(?:comments|uwagi)(?!\p{L})/u.test(text),
+    },
+    {
+      skill: 'brainstorm', label: 'idea work', purpose: 'runs a guided brainstorm',
+      match: (text) => /(?<!\p{L})(?:brainstorm|ideas|burza mózg|pomysł)\p{L}*/u.test(text),
+    },
+    {
+      skill: 'plan', label: 'planning', purpose: 'writes a plan before any code',
+      match: (text) => /(?<!\p{L})(?:plan|zaplanuj)\p{L}*/u.test(text),
+    },
+  ]],
+  ['knowledge', [
+    {
+      skill: 'research', label: 'research', purpose: 'collects and cites sources',
+      match: (text) => /(?<!\p{L})(?:research|zbadaj|sources|źród)\p{L}*/u.test(text),
+    },
+    {
+      skill: 'external-context', label: 'a docs question', purpose: 'pulls outside documentation',
+      match: (text) => /(?<!\p{L})(?:docs|dokumentacj)\p{L}*/u.test(text),
+    },
+    {
+      skill: 'technical-writing', label: 'writing', purpose: 'drafts the technical text',
+      match: (text) => /(?<!\p{L})(?:write up|opisz)\p{L}*/u.test(text),
+    },
+  ]],
+]);
+
+/**
+ * The skill that fits the stage of a plain prompt, or null. The rules are the table of the work context: dev or knowledge.
+ * The note is one line of at most 160 bytes that names the skill and how to switch the hint off.
+ */
+export function suggestStageSkill({ prompt = '', context } = {}) {
+  const text = String(prompt).toLowerCase();
+  const rule = (STAGE_RULES.get(context) ?? []).find((candidate) => candidate.match(text));
+  if (!rule) return null;
+  return {
+    skill: rule.skill,
+    note: `Tip: this looks like ${rule.label}; /oh-my-claudecode:${rule.skill} ${rule.purpose}. ${STAGE_HINT_OFF}`,
+  };
+}
+
+/** The skills already hinted in this session, from the state file. A missing file is an empty list; any other error throws. */
+function readShownSkills(path) {
+  let raw;
+  try {
+    raw = readRegularFile(path);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const shown = JSON.parse(raw).shown;
+  if (!Array.isArray(shown)) throw new TypeError('stage hint state has no list of shown skills');
+  return shown;
+}
+
+/**
+ * The stage hint for this prompt with its trailing blank line, or '' when none is due. Each skill is hinted once per state
+ * file (one per session). statePath is the session's stage-hints state file. A read or write error gives no hint.
+ */
+export function stageHintNoteFor(statePath, { prompt = '', context } = {}) {
+  const suggestion = suggestStageSkill({ prompt, context });
+  if (!suggestion) return '';
+  try {
+    const shown = readShownSkills(statePath);
+    if (shown.includes(suggestion.skill)) return '';
+    atomicWriteFileSync(statePath, `${JSON.stringify({ shown: [...shown, suggestion.skill] })}\n`);
+  } catch {
+    return '';
+  }
+  return `${suggestion.note}\n\n`;
 }

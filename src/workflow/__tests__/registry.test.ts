@@ -83,18 +83,25 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 112 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 194 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 112 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new.
-    expect(skills).toHaveLength(112);
+    // execute/review/research and graph ship as real skill directories; 194 = annotate, effort-estimate, issue-create, mem-search, contribute-fix, knowledge-agent + 88 + brainstorm + content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot. + native-first. + design-extract. + migrate-config. + tune. + graph-design. + streamdeck-cmux. + api-debug + attach-debugger + visual-qa. + discipline, manager, one-three-one. + docs-audit + figma + tool-policy-draft + merge-gate
+    expect(skills).toHaveLength(194);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
+    expect(getEntry('test-audit', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     }
     expect(commands).toHaveLength(22);
     const keys = WORKFLOW_ENTRIES.map((e) => `${e.kind}:${e.name}`);
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('describes moonshot speed mode as running the target itself', () => {
+    const moonshot = getEntry('moonshot', 'skill');
+    expect(moonshot?.notes).toContain('speed mode runs the target itself');
+    expect(moonshot?.notes).not.toContain('never runs measurements');
   });
 
   it('resolves every merge/alias entry to a keep target without broken chains', () => {
@@ -110,7 +117,7 @@ describe('workflow registry — aliases and classification', () => {
   it('drops legacy execution modes retired in 5.0.0', () => {
     // Retired outright under the major-version carve-out — no registry entry,
     // so they no longer resolve to a canonical target at all.
-    for (const name of ['pipeline', 'ultrawork', 'swarm', 'ultrapilot']) {
+    for (const name of ['pipeline', 'swarm', 'ultrapilot']) {
       expect(getEntry(name, 'skill')).toBeUndefined();
       expect(resolveCanonical(name, 'skill')).toBeUndefined();
     }
@@ -129,9 +136,10 @@ describe('workflow registry — aliases and classification', () => {
     expect(getEntry('ralplan', 'skill')?.tier).toBe(0);
     expect(resolveCanonical('deep-interview', 'skill')?.name).toBe('deep-interview');
     expect(resolveCanonical('ralplan', 'skill')?.name).toBe('ralplan');
-    // ultraqa and merge-readiness were retired in 5.0.0; verify/review are canonical.
-    expect(getEntry('ultraqa', 'skill')).toBeUndefined();
-    expect(getEntry('merge-readiness', 'skill')).toBeUndefined();
+    // ultraqa and merge-readiness were retired in 5.0.0 and ship as manual stubs
+    // that announce the removal and carry out the task with their successor; verify/review are canonical.
+    expect(getEntry('ultraqa', 'skill')?.notes).toContain('stub');
+    expect(getEntry('merge-readiness', 'skill')?.notes).toContain('stub');
     expect(resolveCanonical('verify', 'skill')?.name).toBe('verify');
     expect(resolveCanonical('review', 'skill')?.name).toBe('review');
   });
@@ -228,6 +236,14 @@ describe('workflow registry — feature flag and resolver adapter seam', () => {
     expect(registryAliasLookup('learner')).toBeUndefined();
     process.env.OMC_WORKFLOW_REGISTRY = '0';
     expect(registryAliasLookup('autopilot')).toBeUndefined();
+  });
+});
+
+describe('workflow registry — refine note', () => {
+  it('describes refine as a snapshot of the shipped profile, not a frozen rubric', () => {
+    const refine = getEntry('refine', 'skill');
+    expect(refine?.notes).toContain('snapshots the shipped rubric profile at the first scoring call');
+    expect(refine?.notes).not.toMatch(/freezes a rubric|frozen/);
   });
 });
 

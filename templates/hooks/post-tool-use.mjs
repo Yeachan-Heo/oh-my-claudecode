@@ -4,8 +4,11 @@
 // Saves to .omc/notepad.md for compaction-resilient memory
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
+import { scanConflictLines } from './lib/conflict-scan.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { escapeIdentifier } from './lib/context-text-sanitize.mjs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -240,6 +243,46 @@ function processRememberTags(output, notepadPath) {
   }
 }
 
+// Conflict hint (opt-in, OMC_CONFLICT_HINT=1): a Read of a file with git conflict markers gets one line with its block count
+// and line ranges. The text and limits are those of conflictHintFor() in scripts/post-tool-rules-injector.mjs; change both together.
+const CONFLICT_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const CONFLICT_HINT_RANGES = 10;
+const CONFLICT_HINT_PATH_MAX = 300;
+
+function conflictHintFor(toolName, toolInput, cwd) {
+  if (process.env.OMC_CONFLICT_HINT !== '1' || toolName !== 'Read') return '';
+  const rawPath = toolInput.file_path || toolInput.path || null;
+  if (!rawPath) return '';
+  const offset = toolInput.offset;
+  if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
+  const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
+  let content;
+  try {
+    // Only a regular file is read: a named pipe or a device can report size 0 and would block the read.
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > CONFLICT_SCAN_MAX_BYTES) return '';
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+  // A bare marker (no label) is a valid conflict too; the same pre-check as conflictHintFor in post-tool-rules-injector.mjs.
+  if (!content.includes('<<<<<<<')) return '';
+  const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const blocks = scanConflictLines(lines, 1);
+  if (blocks.length === 0) return '';
+  // A removed character or a structure marker in the path is escaped, not written (see escapeIdentifier).
+  const shown = escapeIdentifier(rawPath.length > CONFLICT_HINT_PATH_MAX
+    ? `...${rawPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
+    : rawPath);
+  const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
+  const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
+  const word = blocks.length === 1 ? 'conflict' : 'conflicts';
+  const next = isToolGroupEnabled('conflict', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
+    ? 'Use conflict_list to see the blocks and conflict_resolve to replace one.'
+    : 'See the fix-merge-conflicts skill for the procedure.';
+  return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
+}
+
 async function main() {
   try {
     const input = await readStdin();
@@ -253,6 +296,12 @@ async function main() {
     const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, sessionId, toolName, toolInput);
+    }
 
     // Handle Skill("...:ralph") invocations so ralph handoffs activate persistent states.
     if (String(toolName).toLowerCase() === 'skill') {
@@ -279,6 +328,16 @@ async function main() {
         }, sessionId);
       }
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    // Conflict hint for a Read (OMC_CONFLICT_HINT=1). Without the switch or a conflict the output stays as before.
+    const conflictHint = conflictHintFor(toolName, toolInput, directory);
+    if (conflictHint) {
+      console.log(JSON.stringify({
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint },
+      }));
       return;
     }
 

@@ -1473,7 +1473,10 @@ describe('detached persistent recovery owner', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
-  it('completes terminal cleanup after all-dead expiry fences the detached owner into shutting_down', async () => {
+  it.each([
+    ['pending', { pending: 1, blocked: 0, in_progress: 0 }],
+    ['blocked only', { pending: 0, blocked: 1, in_progress: 0 }],
+  ])('completes terminal cleanup after all-dead expiry fences the detached owner into shutting_down (%s outstanding)', async (_name, tasks) => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-persistent-owner-shutdown-'));
     try {
       const teamName = 'persistent-team';
@@ -1493,7 +1496,7 @@ describe('detached persistent recovery owner', () => {
           lifecycle_state: 'stopped', runtime_owner_epoch: { ...owner, state_revision: 2 } })));
       });
       const monitor = vi.fn(async () => ({ workers: [{ liveness: 'alive', providerLiveness: 'dead' }],
-        tasks: { pending: 1, in_progress: 0 } } as never));
+        tasks } as never));
       await runPersistentRecoveryOwnerLoop({
         teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID,
       }, {
@@ -1513,6 +1516,31 @@ describe('detached persistent recovery owner', () => {
       expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('stopped');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('worker launch descriptor digest', () => {
+  it('runs nothing when the descriptor file is not the one the host put on the command line', async () => {
+    const argv = process.argv;
+    const run = vi.fn();
+    vi.resetModules();
+    vi.doMock('../worker-launch-ack.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
+      readAndConsumeWorkerLaunchDescriptor: async () => ({ authority_digest: 'rewritten' }),
+      runWorkerLaunchBootstrap: run,
+    }));
+    try {
+      const { runWorkerLaunchFromEnvironment } = await import('../runtime-cli.js');
+      process.argv = ['node', 'runtime-cli.cjs', '--worker-launch', 'written-by-host'];
+      process.env.OMC_WORKER_LAUNCH_SPEC_FILE = '/unused/bootstrap.json';
+      await expect(runWorkerLaunchFromEnvironment()).rejects.toThrow('worker_launch_descriptor_replaced');
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      process.argv = argv;
+      delete process.env.OMC_WORKER_LAUNCH_SPEC_FILE;
+      vi.doUnmock('../worker-launch-ack.js');
+      vi.resetModules();
     }
   });
 });

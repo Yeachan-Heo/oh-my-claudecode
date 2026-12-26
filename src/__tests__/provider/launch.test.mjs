@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, stubProxyProcess, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
@@ -30,6 +31,42 @@ function serveQuota(reply) {
     close: () => new Promise((closed) => server.close(() => closed())),
   })));
 }
+
+// A models.dev payload with one agent model of a first-party provider.
+const REGISTRY = { zai: { models: { 'glm-5': { id: 'glm-5', tool_call: true, modalities: { output: ['text'] }, limit: { context: 1000000, output: 131072 } } } } };
+
+// Model registry on loopback. `answer` gives the body of each request, or null to stay silent until the server closes
+// the connections. hits counts the requests.
+function serveRegistry(answer) {
+  const state = { hits: 0 };
+  const server = createServer((req, res) => {
+    state.hits += 1;
+    const body = answer();
+    if (body === null) return;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(json(body));
+  });
+  return new Promise((done) => server.listen(0, '127.0.0.1', () => done({
+    state,
+    url: `http://127.0.0.1:${server.address().port}/api.json`,
+    close: () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); }),
+  })));
+}
+
+// Command lines of the detached refresh child of one state directory (the child names the directory on its command line).
+const refreshChildLines = (stateDir) => spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout
+  .split('\n').filter((line) => line.includes('model-catalog.cjs') && line.includes(stateDir));
+
+// Polls a condition until it holds; throws after timeoutMs.
+async function waitUntil(check, timeoutMs = 15000) {
+  const until = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('the condition did not hold in time');
+    await wait(50);
+  }
+}
+
+const waitRefreshChildGone = (stateDir) => waitUntil(() => refreshChildLines(stateDir).length === 0);
 
 describe.skipIf(process.platform === 'win32')('provider session launcher', () => {
   let tmp;
@@ -130,7 +167,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     const at = r.argv.indexOf('--settings');
     const copy = r.argv[at + 1];
     expect(copy).not.toBe(f.original);
-    expect(dirname(copy)).toBe(dirname(f.original));
+    expect(dirname(copy)).toBe(join(f.dir, 'state', 'copies'));
     expect(statSync(copy).mode & 0o777).toBe(0o600);
     expect(readFileSync(f.original, 'utf8')).toBe(before);
     expect(r.argv.slice(0, at)).toEqual(['--bg', '--name', 'Lane A']);
@@ -162,7 +199,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(u.env.OMC_PROVIDER).toBe('acme');
     expect(u.env.OMC_PROVIDER_SETTINGS_FILE).toBe(file);
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
-    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
+    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
     expect('permissions' in u).toBe(false);
   });
 
@@ -188,13 +225,15 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     for (const name of ['PATH', 'HOME', 'LANG']) expect(r.env, name).toContain(name);
   });
 
-  it('(6) a repeated start on the same file (a repeat of the launcher without flags) overwrites the same copy, no new files', async () => {
+  it('(6) a repeated start on the same file gets its own copy, named for its launcher pid: two starts keep two copies, none is overwritten', async () => {
     const f = fixture();
-    const before = readdirSync(f.settingsDir).length;
     const a = await f.run(bg(f, 'p'));
     const b = await f.run(bg(f, 'p'));
-    expect(a.argv[a.argv.indexOf('--settings') + 1]).toBe(b.argv[b.argv.indexOf('--settings') + 1]);
-    expect(readdirSync(f.settingsDir).length).toBe(before + 1);
+    const copyA = a.argv[a.argv.indexOf('--settings') + 1];
+    const copyB = b.argv[b.argv.indexOf('--settings') + 1];
+    expect(copyA).not.toBe(copyB);
+    expect(existsSync(copyA)).toBe(true);
+    expect(existsSync(copyB)).toBe(true);
   });
 
   it('(7) the exit code of the child passes on (3 and 0); a missing binary gives 127', async () => {
@@ -215,19 +254,85 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.called).toBe(false);
   });
 
-  it('(4g) copies older than 2 days (-provider.json) are removed at the start, foreign files stay', async () => {
+  it('(4g) a stale copy of a dead launcher in the state directory is removed at the start; the user files next to --settings stay (task-definition.json, worker-config.json, foreign.json)', async () => {
     const f = fixture();
-    const old = join(f.settingsDir, 'old-provider.json');
-    const foreign = join(f.settingsDir, 'foreign.json');
-    writeFileSync(old, '{}');
-    writeFileSync(foreign, '{}');
+    const copies = join(f.dir, 'state', 'copies');
+    mkdirSync(copies, { recursive: true });
+    const stale = join(copies, 'acme-2147483646.json');
     const long = new Date(Date.now() - 3 * 86400_000);
-    utimesSync(old, long, long);
-    utimesSync(foreign, long, long);
+    writeFileSync(stale, '{}');
+    utimesSync(stale, long, long);
+    const userFiles = ['task-definition.json', 'worker-config.json', 'foreign.json'].map((name) => join(f.settingsDir, name));
+    for (const file of userFiles) { writeFileSync(file, '{}'); utimesSync(file, long, long); }
     const r = await f.run(bg(f, 'p'));
     expect(r.status).toBe(0);
-    expect(existsSync(old)).toBe(false);
-    expect(existsSync(foreign)).toBe(true);
+    expect(existsSync(stale)).toBe(false);
+    for (const file of userFiles) expect(existsSync(file)).toBe(true);
+  });
+
+  it('(N2) a main session refuses a profile with a model whose wireApi is not anthropic: exit 2, starter not called, the reason names wireApi', async () => {
+    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
+    const r = await f.run(bg(f, 'prompt'));
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('wireApi');
+    expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
+  });
+
+  // Runs body with a running gateway of the fixture: the pid, port and client token files that a started proxy leaves.
+  async function withGateway(f, body) {
+    const proxyDir = join(f.dir, 'state', 'proxy');
+    mkdirSync(proxyDir, { recursive: true });
+    const stub = stubProxyProcess(proxyDir);
+    try {
+      writeFileSync(join(proxyDir, 'proxy.pid'), String(stub.pid));
+      writeFileSync(join(proxyDir, 'proxy.port'), '33177');
+      writeFileSync(join(proxyDir, 'client-token'), `${'ab'.repeat(32)}\n`, { mode: 0o600 });
+      return await body();
+    } finally { await stub.stop(); }
+  }
+  const TRANSLATED_MODELS = { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } };
+
+  it('(N3) the probe switch lets a main session start with a translated wire format through a running gateway: the starter is called', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    const r = await withGateway(f, () => f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' }));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+  });
+
+  it('(N3b) a translated profile without a running gateway is refused even with the probe switch: exit 3, starter not called, the reason names the gateway', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('account gateway');
+  });
+
+  it('(N3c) a translated fallback profile of the account pool without a running gateway: a warning names it, the main session starts without it (exit 0, starter called)', async () => {
+    const f = fixture({ accountPool: { enabled: true, fallbackProfile: 'backup' } });
+    const doc = JSON.parse(readFileSync(f.file, 'utf8'));
+    doc.profiles.backup = { ...doc.profiles.acme, accountPool: { enabled: true }, models: TRANSLATED_MODELS, stateDir: join(f.dir, 'state-backup') };
+    writeFileSync(f.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const started = await f.run(bg(f, 'prompt'));
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
+    expect(started.stderr).toContain('fallback profile "backup"');
+    expect(started.stderr).toContain('account gateway');
+  });
+
+  it('(N3d) a translated fallback profile through a running gateway needs the probe switch: without it exit 2 and starter not called; with it the start goes on', async () => {
+    const f = fixture({ accountPool: { enabled: true, fallbackProfile: 'backup' } });
+    const doc = JSON.parse(readFileSync(f.file, 'utf8'));
+    doc.profiles.backup = { ...doc.profiles.acme, accountPool: { enabled: true }, models: TRANSLATED_MODELS, stateDir: join(f.dir, 'state-backup') };
+    writeFileSync(f.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const refused = await withGateway(f, () => f.run(bg(f, 'prompt')));
+    expect(refused.status).toBe(2);
+    expect(refused.called).toBe(false);
+    expect(refused.stderr).toContain('wireApi');
+    expect(refused.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
+    const started = await withGateway(f, () => f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' }));
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
   });
 
   it('(11) the env allow-list of the session starter: sensitive variables do not pass; TERM, COLORTERM, SSH_AUTH_SOCK, CLAUDE_CONFIG_DIR, XDG_RUNTIME_DIR and the OMC_JEV prefix do; OTHER_VARIABLE does not', async () => {
@@ -252,23 +357,10 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     }
   });
 
-  // Jev switches of the profile (launch.*): both are off by default.
+  // Jev switch of the profile (launch.disableJevInPrintMode): off by default.
   describe('Jev switches', () => {
-    const switches = { launch: { disableJevInPrintMode: true, jevWithoutCompaction: true } };
+    const switches = { launch: { disableJevInPrintMode: true } };
     const current = 'all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-    const afterwards = 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-
-    it('(14) the copy has OMC_JEV with compaction:off (inherited from the process env, the other entries as in the input); a value from the --settings file is transformed too; the process env wins over the file; inherited off stays off; empty: no entry', async () => {
-      const f = fixture(switches);
-      const r = await f.run(bg(f, 'p'), { OMC_JEV: current });
-      expect(r.status, r.stderr).toBe(0);
-      expect(f.copyOf(r).env.OMC_JEV).toBe(afterwards);
-      const withFile = fixture(switches, { settingsBody: { env: { SESSION_ROLE: 'lane', OMC_JEV: 'all:shadow,compaction:active' } } });
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'))).env.OMC_JEV).toBe('all:shadow,compaction:off');
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'), { OMC_JEV: 'all:active' })).env.OMC_JEV).toBe('all:active,compaction:off');
-      expect(f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: 'off' })).env.OMC_JEV).toBe('off');
-      expect('OMC_JEV' in f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: '' })).env).toBe(false);
-    });
 
     it('(14b) -p without an inherited value: OMC_JEV=off in the env block of the copy and in the child env; the arguments with -p untouched', async () => {
       const f = fixture(switches);
@@ -294,10 +386,11 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       expect(r.omcjev).toBe('off');
     });
 
-    it('(14e) without -p: an inherited all:active gives a copy with compaction:off and a child env with the inherited value unchanged', async () => {
+    it('(14e) without -p: an inherited all:active reaches the child env unchanged and the copy gets no OMC_JEV (the switch acts only with -p)', async () => {
       const f = fixture(switches);
       const r = await f.run(bg(f, 'prompt'), { OMC_JEV: 'all:active' });
-      expect(f.copyOf(r).env.OMC_JEV).toBe('all:active,compaction:off');
+      expect(r.status, r.stderr).toBe(0);
+      expect('OMC_JEV' in f.copyOf(r).env).toBe(false);
       expect(r.omcjev).toBe('all:active');
     });
 
@@ -484,10 +577,174 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     } finally { await stub.stop(); }
   });
 
+  it('the window probe: both levels get CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 in the env block of the settings the session reads, and the m-big window', () => {
+    const f = fixture();
+    const stub = join(f.dir, 'probe-claude');
+    writeFileSync(stub, `#!/bin/sh\necho "$CLAUDE_CONFIG_DIR|$OMC_PROVIDER_STATE_DIR|$OMC_STATE_DIR" >> "${f.dir}/env-seen.txt"\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub, CLAUDE_CONFIG_DIR: join(f.dir, 'real-config'), OMC_PROVIDER_STATE_DIR: join(f.dir, 'real-state'), OMC_STATE_DIR: join(f.dir, 'real-omc') } });
+    expect(r.status, r.stderr).toBe(0);
+    const seen = readdirSync(f.dir).filter((n) => /^seen-\d+\.json$/.test(n)).map((n) => JSON.parse(readFileSync(join(f.dir, n), 'utf8')));
+    expect(seen).toHaveLength(2);
+    expect(readFileSync(join(f.dir, 'env-seen.txt'), 'utf8').trim().split('\n')).toEqual(['||', '||']);
+    for (const copy of seen) {
+      expect(copy.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(copy.modelSettings['m-big'].autoCompactWindow).toBe(150000);
+    }
+  });
+
+  it('the copy of a start lives in the state directory, named for the profile and the launcher pid: a session removes it when it ends, a --bg session keeps it', async () => {
+    const f = fixture();
+    const r = await f.run(['--settings', f.original, 'p']);
+    const copy = r.argv[r.argv.indexOf('--settings') + 1];
+    expect(r.status, r.stderr).toBe(0);
+    expect(copy.startsWith(`${join(f.dir, 'state', 'copies')}/`)).toBe(true);
+    expect(copy).toMatch(/\/acme-\d+\.json$/);
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
+    const b = await f.run(bg(f, 'p'));
+    const kept = b.argv[b.argv.indexOf('--settings') + 1];
+    expect(b.status, b.stderr).toBe(0);
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  it('a start refused after its copy was written leaves no key copy, also with --bg', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'no-such-claude') });
+    expect(r.status).toBe(127);
+    expect(r.called).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
+  });
+
+  it('the session environment carries OMC_STATE_DIR, so the hooks of a provider session write the state of a plain session', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_STATE_DIR: join(f.dir, 'omc-state') });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.env).toContain('OMC_STATE_DIR');
+  });
+
+  it('a translated fallback profile without a running gateway: a warning names it with its role and wireApi, the healthy main profile starts (exit 0, claude called)', async () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = await f.run(bg(f, 'p'));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas"');
+    expect(r.stderr).toContain('wireApi');
+  });
+
+  // The account pool of the fixture falls back to a profile without baseUrl: its load fails, the main profile itself is sound.
+  const brokenFallback = (f) => {
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, baseUrl: undefined, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+  };
+
+  it('a broken fallback profile without a running gateway: a warning names it with its role, the session starts without it (exit 0, starter called)', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = await f.run(bg(f, 'p'));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the session starts without it');
+  });
+
+  it('a broken fallback profile through a running gateway: a warning names it and the fix, the start goes on (exit 0, starter called)', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = await withGateway(f, () => f.run(bg(f, 'p')));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the running gateway may still use the copy of "zapas" it read at its start');
+    expect(r.stderr).toContain('then stop and start the gateway');
+    expect(r.stderr).not.toContain('starts without it');
+  });
+
+  it('a --bg start whose starter exits non-zero leaves no key copy: the session did not start', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { FAKE_EXIT: '3' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(true);
+    expect(existsSync(r.argv[r.argv.indexOf('--settings') + 1])).toBe(false);
+  });
+
+  it('a translated main profile without a running gateway: exit 3, claude not called', async () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, models: translated } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
+  });
+
+  it('(N4) with both model catalog switches on, a refused start (no key) exits 3, does not call claude and sends the registry no request; a start goes on (exit 0, claude called) and the silent registry does not hold it', async () => {
+    const registry = await serveRegistry(() => null);
+    const switches = (url) => ({ OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: url });
+    try {
+      const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
+      const r = await refused.run(bg(refused, 'p'), switches(registry.url));
+      expect(r.status).toBe(3);
+      expect(r.called).toBe(false);
+      expect(registry.state.hits).toBe(0);
+
+      const f = fixture();
+      const began = Date.now();
+      const started = await f.run(bg(f, 'p'), switches(registry.url));
+      expect(started.status, started.stderr).toBe(0);
+      expect(started.called).toBe(true);
+      // The refresh gives up after 10 s; the launcher must not wait for it.
+      expect(Date.now() - began).toBeLessThan(5000);
+      // The refresh child reached the registry (the request is the positive control of the refused start above).
+      await waitUntil(() => registry.state.hits === 1);
+      await registry.close();
+      await waitRefreshChildGone(join(f.dir, 'state'));
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it('(N4b) a refresh against a loopback registry writes its payload to the catalog cache, and the refresh child exits before the test ends', async () => {
+    const registry = await serveRegistry(() => REGISTRY);
+    try {
+      const f = fixture();
+      const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: registry.url });
+      expect(r.status, r.stderr).toBe(0);
+      const cache = join(f.dir, 'state', 'catalog', 'models.json');
+      await waitUntil(() => existsSync(cache));
+      await waitRefreshChildGone(join(f.dir, 'state'));
+      expect(JSON.parse(readFileSync(cache, 'utf8')).models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+      expect(registry.state.hits).toBe(1);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {
     const f = fixture();
     const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'missing.jsonc') });
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
+  });
+
+  it('(N4) a failing provider catalog refresh does not fail the start; its one line goes to the refresh log', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json', OMC_PROVIDER_CATALOG_AUTO_UPDATE: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const log = join(f.dir, 'state', 'catalog', 'refresh.log');
+    for (let i = 0; i < 200 && !existsSync(log); i += 1) await wait(50);
+    expect(existsSync(log)).toBe(true);
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('(N5) without the auto switch the start starts no catalog refresh within one second', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json' });
+    expect(r.status, r.stderr).toBe(0);
+    await wait(1000);
+    expect(existsSync(join(f.dir, 'state', 'catalog'))).toBe(false);
   });
 });

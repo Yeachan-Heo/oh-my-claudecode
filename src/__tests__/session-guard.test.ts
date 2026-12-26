@@ -7,7 +7,7 @@ import { createHash } from 'crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -154,6 +154,18 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'out', 'x') }))).toBe('deny');
   });
 
+  it('judges the target of offload_task like a write, and passes a call without a target', () => {
+    const tool = 'mcp__t__offload_task';
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/new.ts' }))).toBe('deny');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'src/new.ts' }))).toBe('allow');
+    expect(decisionOf(callTool(tool, { task: 'sum', text: 'x', files: ['README.md'], target: '' }))).toBe('allow');
+    // The worker replaces the entry at the name, so a link outside the frozen directory that points into it is refused.
+    symlinkSync(join(projectDir, 'src', 'linked.ts'), join(projectDir, 'other', 'into-src.ts'));
+    writeFileSync(join(projectDir, 'src', 'linked.ts'), '');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/into-src.ts' }))).toBe('deny');
+  });
+
   it('denies NotebookEdit and MultiEdit outside the frozen directory', () => {
     setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
     expect(decisionOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'README.ipynb') }))).toBe('deny');
@@ -185,6 +197,34 @@ describe('session guard: freeze for the write tools', () => {
     setState('ses guard x', { careful: false, freeze: join(projectDir, 'src') });
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { sessionId: 'ses guard x' }))).toBe('deny');
     clearState('ses guard x');
+  });
+
+  it('denies conflict_resolve outside the frozen directory and passes it inside', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const outside = callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'README.md'), block: 1, hash: 'h', take: 'ours' });
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain(join(projectDir, 'src'));
+    expect(decisionOf(callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'src', 'a.ts'), block: 1, hash: 'h', take: 'ours' }))).toBe('allow');
+  });
+});
+
+describe('session guard: careful mode for Monitor', () => {
+  it('asks before a destructive Monitor command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    const result = callTool('Monitor', { command: 'rm -rf build' });
+    expect(decisionOf(result)).toBe('ask');
+    expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
+  });
+
+  it('gives no decision for a harmless Monitor command or for a Monitor without a command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'tail -f build.log' }))).toBe('allow');
+    expect(decisionOf(callTool('Monitor', { description: 'watch the build' }))).toBe('allow');
+  });
+
+  it('gives no decision for a destructive Monitor command without careful mode', () => {
+    setState(SESSION, { careful: false, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'rm -rf build' }))).toBe('allow');
   });
 });
 
@@ -360,6 +400,106 @@ describe('session guard: scope and switch', () => {
 
 });
 
+describe('standing consents: the consent log is out of the model reach', () => {
+  const consentLog = () => join(homeDir, '.claude', 'consents.jsonl');
+  const ON = { OMC_STANDING_CONSENTS: '1' };
+
+  beforeEach(() => {
+    // The freeze tests above leave a freeze on src for this session; these calls must not be judged by it.
+    clearState(SESSION);
+    mkdirSync(dirname(consentLog()), { recursive: true });
+    writeFileSync(consentLog(), '');
+  });
+
+  it('denies a Write, Edit, MultiEdit or NotebookEdit to the log while the switch is on', () => {
+    const calls: [string, Record<string, unknown>][] = [
+      ['Write', { file_path: consentLog(), content: '{}' }],
+      ['Edit', { file_path: consentLog(), old_string: 'a', new_string: 'b' }],
+      ['MultiEdit', { file_path: consentLog(), edits: [] }],
+      ['NotebookEdit', { notebook_path: consentLog(), new_source: 'x' }],
+    ];
+    for (const [toolName, input] of calls) {
+      const result = callTool(toolName, input, { env: ON });
+      expect(decisionOf(result), toolName).toBe('deny');
+      expect(reasonOf(result), toolName).toContain('consent');
+    }
+  });
+
+  it('denies a write through a link to the log', () => {
+    const link = join(projectDir, 'innocent.txt');
+    symlinkSync(consentLog(), link);
+    expect(decisionOf(callTool('Write', { file_path: link, content: '{}' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a Bash command that names the log or runs consent grant', () => {
+    const commands = [
+      `printf '{}' >> ${consentLog()}`,
+      'cat consents.jsonl',
+      'omc consent grant --bash "git push origin dev"',
+      'node dist/cli/index.js consent grant --bash "git push origin dev"',
+    ];
+    for (const command of commands) {
+      expect(decisionOf(callTool('Bash', { command }, { env: ON })), command).toBe('deny');
+    }
+  });
+
+  it('denies a PowerShell command that names the log or runs consent grant', () => {
+    const commands = [
+      `Add-Content -Path '${consentLog()}' -Value '{}'`,
+      'node dist/cli/index.js consent grant --bash "git push origin dev"',
+    ];
+    for (const command of commands) {
+      expect(decisionOf(callTool('PowerShell', { command }, { env: ON })), command).toBe('deny');
+    }
+  });
+
+  it('denies a write to the log before the first grant creates it', () => {
+    rmSync(consentLog());
+    expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a write to the log in another letter case before the first grant creates it', () => {
+    rmSync(consentLog());
+    const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
+    expect(decisionOf(callTool('Write', { file_path: upper, content: '{}' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a patch tool whose Add File or Update File header names the log', () => {
+    for (const header of ['Add File', 'Update File']) {
+      const input = `*** Begin Patch\n*** ${header}: ${consentLog()}\n+{}\n*** End Patch`;
+      const result = callTool('apply_patch', { input }, { env: ON });
+      expect(decisionOf(result), header).toBe('deny');
+      expect(reasonOf(result), header).toContain('consent');
+    }
+  });
+
+  it('denies a Bash or PowerShell command that names the log in another letter case', () => {
+    const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
+    expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${upper}` }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('PowerShell', { command: `Add-Content -Path '${upper}' -Value '{}'` }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a Monitor command that names the log or runs consent grant', () => {
+    expect(decisionOf(callTool('Monitor', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('Monitor', { command: 'omc consent grant --bash "git push origin dev"' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies text that names consent grant inside another command, by design', () => {
+    expect(decisionOf(callTool('Bash', { command: 'git commit -m "fix consent grant prompt"' }, { env: ON }))).toBe('deny');
+  });
+
+  it('allows the same calls with the switch off', () => {
+    expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'omc consent grant --bash "ls"' }))).toBe('allow');
+  });
+
+  it('allows an ordinary write and an ordinary command with the switch on', () => {
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md'), content: 'x' }, { env: ON }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'ls' }, { env: ON }))).toBe('allow');
+  });
+});
+
 describe('session guard CLI', () => {
   const CLI_PATH = join(process.cwd(), 'scripts', 'session-guard-cli.mjs');
   const CLI_SESSION = 'ses-cli';
@@ -499,6 +639,18 @@ describe('session guard in the standalone pre-tool-use template', () => {
       expect(decisionOf(result)).toBe('ask');
       expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
     }
+  });
+
+  it('judges an edit_file target against the writer root when the call runs in a frozen subdirectory', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const cwd = join(projectDir, 'src');
+    const env = { CLAUDE_PROJECT_DIR: projectDir };
+    const editFile = (input: string) => callTool('mcp__plugin_oh-my-claudecode_t__edit_file', { input }, { hookPath: standaloneHook, cwd, env });
+    // The writer resolves [a.ts] against the project root: projectDir/a.ts is outside the frozen src, whatever the cwd is.
+    const outside = editFile('[a.ts#AB]');
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain('Writes are frozen');
+    expect(reasonOf(editFile('[src/a.ts#AB]'))).not.toContain('Writes are frozen');
   });
 
   it('asks instead of failing open when the guard helper is missing from an older install', () => {

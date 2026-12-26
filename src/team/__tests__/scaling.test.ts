@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join, resolve } from 'path';
-import { tmpdir } from 'os';
+import { delimiter, join, resolve } from 'path';
+import { homedir, tmpdir } from 'os';
+import { execFileSync } from 'child_process';
 import {
   activateTeamInstanceUnderLock,
   createTeamInstanceBinding,
@@ -10,7 +11,9 @@ import {
   withTeamInstanceLifecycleLock,
 } from '../team-instance.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
   tmuxExec: vi.fn(),
@@ -195,11 +198,14 @@ vi.mock('../../cli/tmux-utils.js', () => ({
   tmuxSpawn: tmuxUtilsMocks.tmuxSpawn,
 }));
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  removeWorkerContainer: (await importOriginal<typeof import('../model-contract.js')>()).removeWorkerContainer,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
@@ -259,8 +265,13 @@ vi.mock('../git-worktree.js', () => ({
 }));
 
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
-vi.mock('../worker-launch-ack.js', () => workerLaunchMocks);
+vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
+  ...workerLaunchMocks,
+  // The guard environment (external-push-guard.ts) builds the worker env with the real function.
+  buildProviderEnvironment: (await importOriginal<typeof import('../worker-launch-ack.js')>()).buildProviderEnvironment,
+}));
 
+import { containerNameFor } from '../container-launch.js';
 import { scaleDown, scaleUp } from '../scaling.js';
 import type { TeamConfig, TeamScaleUpAttempt } from '../types.js';
 
@@ -340,7 +351,7 @@ describe('scaleUp duplicate worker guard', () => {
   }
 
   beforeEach(async () => {
-    cwd = await mkdtemp(join(tmpdir(), 'omc-scaling-duplicate-'));
+    cwd = await mkdtemp(join(homedir(), 'omc-scaling-duplicate-'));
     previousStateDir = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = join(await realpath(cwd), '.omc-state');
     vi.clearAllMocks();
@@ -474,8 +485,8 @@ describe('scaleUp duplicate worker guard', () => {
     await activateFixtureInstance('demo-team', cwd);
   });
 
-  afterEach(async () => {
-    if (cwd) await rm(cwd, { recursive: true, force: true });
+  afterEach(() => {
+    if (cwd) removeWithPushGuards(cwd);
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
   });
@@ -496,6 +507,32 @@ describe('scaleUp duplicate worker guard', () => {
     expect(tmuxUtilsMocks.tmuxSpawn).toHaveBeenCalledWith([
       'split-window', '-v', '-t', '%1', '-d', '-P', '-F', '#{pane_id}', '-c', resolve(cwd),
     ]);
+  });
+
+  it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
+    // git init moves the workspace to its project identity, so the fixture must be seeded there.
+    await activateFixtureInstance('demo-team', cwd);
+    const pkg = join(cwd, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    const pkgReal = await realpath(pkg);
+    config = makeConfig({ leader_cwd: pkgReal });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2, nextWorkerIndex: 3 });
+    expect(tmuxUtilsMocks.tmuxSpawn).toHaveBeenCalledWith([
+      'split-window', '-v', '-t', '%1', '-d', '-P', '-F', '#{pane_id}', '-c', pkgReal,
+    ]);
+    expect(existsSync(join(pkgReal, '.omc'))).toBe(false);
   });
 
   it('requires the immutable instance authority before scale-up effects', async () => {
@@ -1198,6 +1235,64 @@ describe('scaleUp duplicate worker guard', () => {
     expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
     expect(existsSync(worktreePath)).toBe(false);
     expect(existsSync(absPath(cwd, TeamPaths.workerDir('demo-team', 'worker-2')))).toBe(false);
+  });
+
+  it('keeps a pre-existing unregistered worktree directory when its creation is refused', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    const userFile = join(worktreePath, 'user-notes.txt');
+    await mkdir(worktreePath, { recursive: true });
+    await writeFile(userFile, 'keep me');
+    gitWorktreeMocks.ensureWorkerWorktree.mockImplementation(() => {
+      throw new Error('worktree_path_mismatch: existing path is not a registered git worktree');
+    });
+    gitWorktreeMocks.removeWorkerWorktree.mockImplementation(() => rmSync(worktreePath, { recursive: true, force: true }));
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(existsSync(userFile)).toBe(true);
+  });
+
+  it('does not report a reused worktree as a rollback failure when a later step of the scale-up fails', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    await mkdir(worktreePath, { recursive: true });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: worktreePath, branch: 'worker-2', detached: false, created: false });
+    gitWorktreeMocks.restoreWorktreeRootAgents.mockReturnValue({ restored: false, reason: 'no_backup' });
+    modelContractMocks.buildWorkerArgv.mockImplementation(() => { throw new Error('argv refused'); });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('rollback incomplete');
+    expect(existsSync(worktreePath)).toBe(true);
+  });
+
+  it('does not fail the rollback on a reused worktree of a worker already reserved in config', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    await mkdir(worktreePath, { recursive: true });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: worktreePath, branch: 'worker-2', detached: false, created: false });
+    gitWorktreeMocks.restoreWorktreeRootAgents.mockReturnValue({ restored: false, reason: 'no_backup' });
+    tmuxSessionMocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (
+      splitTarget: string,
+      direction: 'right' | 'down',
+      _cwd: string,
+    ) => ({
+      commandSucceeded: false as const, provider: 'tmux' as const, splitTarget, direction, rawOutput: '', stderr: 'split refused', paneId: null,
+    }));
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('rollback incomplete');
+    expect(config.active_scale_up?.phase).not.toBe('failed');
+    expect(existsSync(worktreePath)).toBe(true);
   });
 
   it('records durable orphan evidence when split succeeds without an addressable pane id', async () => {
@@ -2113,6 +2208,108 @@ describe('scaleUp duplicate worker guard', () => {
       expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
     } finally {
       if (previousSwitch !== undefined) process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
+    }
+  });
+
+  it('closes the Herdr pane of a worker whose agent is already dead before scale-down ends', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      tmux_session: 'herdr:w1',
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: 'w1:p1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'w1:p2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    // Earlier tests change these mocks (vi.clearAllMocks keeps implementations): the values this test needs are set here,
+    // and the previous implementations are put back afterwards so that no later test depends on this one.
+    const previousLiveness = tmuxSessionMocks.getWorkerLiveness.getMockImplementation();
+    const previousKill = tmuxSessionMocks.killOwnedWorkerPane.getMockImplementation();
+    const previousExec = tmuxUtilsMocks.tmuxExec.getMockImplementation();
+    const previousLaunch = workerLaunchMocks.loadWorkerLaunchAttempt.getMockImplementation();
+    tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
+    tmuxSessionMocks.getWorkerLiveness.mockReset();
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
+      attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
+    });
+
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
+    } finally {
+      if (previousLiveness) tmuxSessionMocks.getWorkerLiveness.mockImplementation(previousLiveness);
+      if (previousKill) tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(previousKill);
+      if (previousExec) tmuxUtilsMocks.tmuxExec.mockImplementation(previousExec);
+      if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
+      else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('removes a scaled-down container worker by its container name and keeps the host worker', async () => {
+    // The fake docker lives in <cwd>/bin; that directory goes first on PATH so the runtime resolves it, and PATH is restored after the test.
+    // vi.importActual gives the real model-contract module: the mocked clearResolvedPathCache would leave the real path cache filled.
+    const previousPath = process.env.PATH;
+    const actualModelContract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    actualModelContract.clearResolvedPathCache();
+    process.env.PATH = `${join(cwd, 'bin')}${delimiter}${previousPath ?? ''}`;
+    onTestFinished(() => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      actualModelContract.clearResolvedPathCache();
+    });
+    // Fake docker on disk: it appends its argv to a log, so the test sees exactly which runtime calls scale-down made.
+    const dockerLog = join(cwd, 'docker.log');
+    const fakeDocker = join(cwd, 'bin', 'docker');
+    await mkdir(join(cwd, 'bin'), { recursive: true });
+    await writeFile(fakeDocker, `#!/bin/sh\necho "$@" >> '${dockerLog}'\n`, 'utf-8');
+    await chmod(fakeDocker, 0o755);
+    const containerName = containerNameFor('demo-team', 'worker-2', cwd);
+    config = makeConfig({
+      state_revision: 4,
+      tmux_session: 'herdr:w1',
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: 'w1:p1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'w1:p2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2',
+          launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: fakeDocker, args: ['run', '--name', containerName] } },
+      ],
+    });
+    // Same mock setup as the Herdr scale-down test above; the previous implementations are put back afterwards.
+    const previousLiveness = tmuxSessionMocks.getWorkerLiveness.getMockImplementation();
+    const previousKill = tmuxSessionMocks.killOwnedWorkerPane.getMockImplementation();
+    const previousExec = tmuxUtilsMocks.tmuxExec.getMockImplementation();
+    const previousLaunch = workerLaunchMocks.loadWorkerLaunchAttempt.getMockImplementation();
+    tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
+    tmuxSessionMocks.getWorkerLiveness.mockReset();
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
+      attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
+    });
+
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, removedWorkers: ['worker-2'] });
+      // Without the removeWorkerContainer call in scale-down the log is missing and this assertion fails.
+      const dockerCalls = (await readFile(dockerLog, 'utf-8').catch(() => '')).trim().split('\n').filter(Boolean);
+      expect(dockerCalls).toEqual([`rm -f ${containerName}`]);
+    } finally {
+      if (previousLiveness) tmuxSessionMocks.getWorkerLiveness.mockImplementation(previousLiveness);
+      if (previousKill) tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(previousKill);
+      if (previousExec) tmuxUtilsMocks.tmuxExec.mockImplementation(previousExec);
+      if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
+      else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     }
   });
 });

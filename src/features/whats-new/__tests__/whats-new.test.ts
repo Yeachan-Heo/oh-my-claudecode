@@ -16,14 +16,23 @@ import {
   writeLedger,
   type WhatsNewEntry,
 } from '../index.js';
+import { JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');
 const CURRENT = '5.13.0';
 const NO_TOKEN = () => false;
 
+/** The point names an OMC_JEV value names that the registry does not declare; `all` and `off` are not point names. */
+function unknownOmcJevPoints(value: string): string[] {
+  return value
+    .split(',')
+    .map((part) => part.trim().split(':')[0])
+    .filter((name) => name !== '' && name !== 'all' && name !== 'off' && !JEV_POINT_NAMES.includes(name));
+}
+
 const TEST_MANIFEST: WhatsNewEntry[] = [
-  { id: 'OMC_JEV', env: 'OMC_JEV', value: 'compaction', since: CURRENT, summary: 'Test switch A', decision: 'required' },
+  { id: 'OMC_JEV', env: 'OMC_JEV', value: 'test-a', since: CURRENT, summary: 'Test switch A', decision: 'required' },
   { id: 'OMC_TEST_B', env: 'OMC_TEST_B', value: '1', since: CURRENT, summary: 'Test switch B', decision: 'required' },
   {
     id: 'OMC_TEST_C',
@@ -91,7 +100,7 @@ describe('whats-new consent', () => {
   }, 600_000);
 
   afterAll(() => {
-    if (buildRoot !== undefined) rmSync(buildRoot, { recursive: true, force: true });
+    if (buildRoot !== undefined) rmSync(buildRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
   let home: string;
@@ -117,8 +126,28 @@ describe('whats-new consent', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    rmSync(home, { recursive: true, force: true });
+    // A hook that was still starting when the test ended may create state in the directory after the first removal
+    // pass: retry ENOTEMPTY instead of failing the test on that race.
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
+
+  // The session notice reads the shipped manifest, whose only switch is OMC_REPLY_ENABLED. That switch is offered only
+  // with the telegram token, so these tests write one and leave that switch as the only undecided one.
+  function leaveOnlyReplyEnabledUndecided(): void {
+    writeFileSync(
+      join(config, '.omc-config.json'),
+      JSON.stringify({
+        notifications: {
+          enabled: true,
+          events: { 'session-end': { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } },
+        },
+      }),
+    );
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_REPLY_ENABLED').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+  }
 
   it('reads a missing ledger as version 0.0.0 with no answers', () => {
     expect(existsSync(ledgerPath())).toBe(false);
@@ -236,7 +265,7 @@ describe('whats-new consent', () => {
     expect(recorded.exitCode).toBe(0);
 
     const written = JSON.parse(readFileSync(settings, 'utf8'));
-    expect(written.env).toEqual({ OMC_JEV: 'compaction' });
+    expect(written.env).toEqual({ OMC_JEV: 'test-a' });
     expect(written.theme).toBe('dark');
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
 
@@ -279,7 +308,7 @@ describe('whats-new consent', () => {
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
     expect(result.exitCode).toBe(0);
     expect(lstatSync(settings).isSymbolicLink()).toBe(true);
-    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'test-a' });
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
 
@@ -295,9 +324,9 @@ describe('whats-new consent', () => {
     expect(existsSync(`${settings}.bak`)).toBe(false);
   });
 
-  it('record on accepts OMC_JEV already listing compaction and keeps the other points', () => {
+  it('record on accepts a value that already equals the switch', () => {
     const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,compaction"\n  }\n}\n';
+    const before = '{\n  "env": {\n    "OMC_JEV": "test-a"\n  }\n}\n';
     writeFileSync(settings, before);
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
@@ -305,6 +334,12 @@ describe('whats-new consent', () => {
     expect(readFileSync(settings, 'utf8')).toBe(before);
     expect(existsSync(`${settings}.bak`)).toBe(false);
     expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
+  });
+
+  it('the OMC_JEV checker flags an unknown point name and accepts the all, off and modifier words', () => {
+    expect(unknownOmcJevPoints('compaction')).toEqual(['compaction']);
+    expect(unknownOmcJevPoints('all:active,task-size:active')).toEqual([]);
+    expect(unknownOmcJevPoints('model-routing:shadow,off')).toEqual([]);
   });
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
@@ -339,7 +374,7 @@ describe('whats-new consent', () => {
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', force: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'test-a' });
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
 
@@ -352,7 +387,7 @@ describe('whats-new consent', () => {
     expect(whatsNewRecord({ id: 'OMC_TEST_B', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
 
     const written = JSON.parse(readFileSync(settings, 'utf8'));
-    expect(written.env).toEqual({ OMC_JEV: 'compaction', OMC_TEST_B: '1' });
+    expect(written.env).toEqual({ OMC_JEV: 'test-a', OMC_TEST_B: '1' });
     expect(written.theme).toBe('dark');
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
@@ -376,23 +411,19 @@ describe('whats-new consent', () => {
     expect(ledger.seenVersion).toBe(getRuntimePackageVersion());
   });
 
-  it('session notice is empty unless OMC_WHATS_NEW_NOTICE=1, then counts the offered switches', () => {
-    // Only OMC_JEV stays undecided; OMC_REPLY_ENABLED is blocked here (no token), so it is not offered either.
-    const answered = Object.fromEntries(
-      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
-    );
-    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+  it('session notice is empty unless OMC_WHATS_NEW_NOTICE=1, then counts the offered switches', async () => {
+    leaveOnlyReplyEnabledUndecided();
+    // The notice module reads the config file when it loads, so it is loaded again after the token is written.
+    vi.resetModules();
+    const { whatsNewNotice: noticeWithToken } = await import('../index.js');
 
-    expect(whatsNewNotice()).toBe('');
+    expect(noticeWithToken()).toBe('');
     process.env.OMC_WHATS_NEW_NOTICE = '1';
-    expect(whatsNewNotice()).toBe('1 new switch waits for a decision: /oh-my-claudecode:whats-new');
+    expect(noticeWithToken()).toBe('1 new switch waits for a decision: /oh-my-claudecode:whats-new');
   });
 
   it('session start adds the notice to additionalContext only with OMC_WHATS_NEW_NOTICE=1', () => {
-    const answered = Object.fromEntries(
-      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
-    );
-    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+    leaveOnlyReplyEnabledUndecided();
     const plugin = join(home, 'plugin');
     const project = join(home, 'project');
     mkdirSync(plugin, { recursive: true });
@@ -408,6 +439,8 @@ describe('whats-new consent', () => {
         CLAUDE_PLUGIN_ROOT: plugin,
         OMC_HOME: join(home, 'omc'),
         OMC_NOTIFY: '0',
+        // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
       const result = spawnSync(process.execPath, [join(scriptRoot, 'scripts', 'session-start.mjs')], {
@@ -461,19 +494,17 @@ describe('whats-new consent', () => {
           CLAUDE_PLUGIN_ROOT: root,
           OMC_HOME: join(home, 'omc'),
           OMC_NOTIFY: '0',
+          OMC_HOOK_BACKGROUND_CHILD: '1',
           OMC_WHATS_NEW_NOTICE: '1',
         },
       });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   }
 
   it('session start takes the notice from the shipped notifications module, with no dist/features file', () => {
-    const answered = Object.fromEntries(
-      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
-    );
-    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+    leaveOnlyReplyEnabledUndecided();
 
     const result = runSessionStartWithStubNotifications(
       "export const whatsNewNotice = () => 'notice from the shipped module';\n",
@@ -483,10 +514,7 @@ describe('whats-new consent', () => {
   }, 120000);
 
   it('session start keeps its normal output and adds no notice when the shipped module exports whatsNewNotice as a non-function', () => {
-    const answered = Object.fromEntries(
-      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
-    );
-    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+    leaveOnlyReplyEnabledUndecided();
 
     // A dist/features file from before the move would give a notice. The hook must not read it, so this test fails
     // against the literal dist/features path that the hook read before. A crash would leave stdout empty and fail the JSON parse.
@@ -501,10 +529,7 @@ describe('whats-new consent', () => {
   }, 120000);
 
   it('session start adds no notice when the shipped module has no whatsNewNotice export', () => {
-    const answered = Object.fromEntries(
-      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
-    );
-    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+    leaveOnlyReplyEnabledUndecided();
 
     const result = runSessionStartWithStubNotifications('export const notify = async () => null;\n');
     expect(result.status, result.stderr).toBe(0);
@@ -537,9 +562,12 @@ describe('whats-new consent', () => {
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
             OMC_WHATS_NEW_NOTICE: '1',
+            // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...env,
           },
         });
+      leaveOnlyReplyEnabledUndecided();
       const shown = run({});
       expect(shown.status, shown.stderr).toBe(0);
       expect(additionalContextOf(shown.stdout)).toContain('1 new switch waits for a decision');
@@ -547,7 +575,7 @@ describe('whats-new consent', () => {
       expect(additionalContextOf(off.stdout)).not.toContain('wait for a decision');
       writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), {
         seenVersion: CURRENT,
-        answered: { OMC_JEV: 'off' },
+        answered: { OMC_REPLY_ENABLED: 'off' },
       });
       const answered = run({});
       expect(additionalContextOf(answered.stdout)).not.toContain('wait for a decision');
@@ -563,6 +591,7 @@ describe('whats-new consent', () => {
           },
         }),
       );
+      writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), { seenVersion: CURRENT, answered: {} });
       const profiled = run({ OMC_NOTIFY_PROFILE: 'work' });
       expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
       writeFileSync(
@@ -578,7 +607,7 @@ describe('whats-new consent', () => {
       const disabledTop = run({});
       expect(additionalContextOf(disabledTop.stdout)).not.toContain('wait for a decision');
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   }, 120000);
 
@@ -596,6 +625,9 @@ describe('whats-new consent', () => {
         USERPROFILE: root,
         CLAUDE_CONFIG_DIR: join(root, '.claude'),
         OMC_HOME: join(root, 'omc'),
+        // The only manifest entry left, OMC_REPLY_ENABLED, is offered only once a Telegram token is present.
+        OMC_TELEGRAM_BOT_TOKEN: '123:abc',
+        OMC_TELEGRAM_CHAT_ID: '42',
       };
       delete env.NODE_PATH;
       const result = spawnSync(
@@ -610,7 +642,7 @@ describe('whats-new consent', () => {
       expect(result.status, result.stderr).toBe(0);
       expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   });
 

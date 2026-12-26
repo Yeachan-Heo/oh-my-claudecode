@@ -140,6 +140,7 @@ function runHookWithPlugin(
   payload: Record<string, unknown>,
   project: string,
   home: string,
+  extraEnv: Record<string, string> = {},
 ): RunResult {
   const stdout = execFileSync(NODE, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
@@ -149,6 +150,7 @@ function runHookWithPlugin(
       HOME: home,
       USERPROFILE: home,
       CLAUDE_PLUGIN_ROOT: join(__dirname, '..', '..'),
+      ...extraEnv,
     },
     timeout: 15000,
   });
@@ -235,6 +237,62 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     } else {
       expect(context).not.toContain('PRECOMPACT CHECKPOINT RESTORED');
     }
+  });
+
+  it.each([
+    ['without', {}],
+    ['with', { OMC_CONTEXT_TEXT_SANITIZE: '1' }],
+  ])('restores the ultragoal story and plan artifact when source=compact, %s the cleaning writers', (_label, env) => {
+    writeCheckpoint(project, new Date().toISOString(), {
+      session_id: `ultragoal-story-${_label}`,
+      active_modes: { ultragoal: { cycle: 0, story: 'G002-second', artifact: '.omc/ultragoal/goals.json' } },
+    });
+
+    const { stdout } = runHookWithPlugin(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: `ultragoal-story-${_label}`,
+        cwd: project,
+      },
+      project,
+      home,
+      env,
+    );
+
+    const context = parseContext(stdout);
+    expect(context).toContain('PRECOMPACT CHECKPOINT RESTORED');
+    expect(context).toContain('- ultragoal (cycle 0) story G002-second artifact .omc/ultragoal/goals.json');
+  });
+
+  it('restores the current work block (last request, last action, recent files) at compaction', () => {
+    writeCheckpoint(project, new Date().toISOString(), {
+      session_id: 'current-work-restore',
+      current_work: {
+        last_user_message: 'fix the login redirect',
+        last_tool_call: { tool: 'Edit', where: '/work/login.ts' },
+        recent_files: ['/work/login.ts', '/work/session.ts'],
+      },
+    });
+
+    const { stdout } = runHookWithPlugin(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'current-work-restore',
+        cwd: project,
+      },
+      project,
+      home,
+      {},
+    );
+
+    const context = parseContext(stdout);
+    expect(context).toContain('PRECOMPACT CHECKPOINT RESTORED');
+    expect(context).toContain('Current work at compaction time:');
+    expect(context).toContain('- Last user request: fix the login redirect');
+    expect(context).toContain('- Last action: Edit (/work/login.ts)');
+    expect(context).toContain('- Recent files: /work/login.ts, /work/session.ts');
   });
 
   it('does not restore on plain startup (no source)', () => {

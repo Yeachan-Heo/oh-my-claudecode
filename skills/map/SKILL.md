@@ -19,12 +19,12 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 | You are here | Skill |
 |---|---|
-| External work arrived (issues, PRs, reports) | `harbor` |
-| A non-engineer handed you a chat log as requirements | `intent` |
-| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator` |
+| External work arrived (issues, PRs, reports) | `harbor`; run `/oh-my-claudecode:harbor` manually |
+| A non-engineer handed you a chat log as requirements | `intent`; run `/oh-my-claudecode:intent` manually |
+| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator`; run `/oh-my-claudecode:ask-navigator` manually |
 | Vague idea; questions must come before anything else | `deep-interview` |
 | Requirements are clear; you need a plan | `plan` (multi-perspective consensus: `ralplan`) |
-| Approved plan; decompose and ship end to end with human checkpoints | `launch` |
+| Approved plan; decompose and ship end to end with human checkpoints | `launch`; run `/oh-my-claudecode:launch` manually |
 | One task; persistence until verified complete | `ralph` |
 | Hands-off idea-to-code | `autopilot` |
 | Work needs coordinated parallel workers | `team` |
@@ -37,7 +37,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Something claims to be done | `verify` |
 | Work is landing as a PR | `pr` |
 | An open PR needs driving to merge-ready | `babysit` |
-| The run taught the environment something | `refit` |
+| The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
 ## On-ramps (off the main loop)
 
@@ -47,6 +47,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The question is why the code is this way | `why` |
 | A subsystem needs explaining | `how`; as a lesson: `teach` |
 | A risky change needs its blast radius mapped | `blast-radius` |
+| A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
 | The same agent mistake keeps recurring | `correct` |
 | Long autonomous work needs an audit trail | `show-me-your-work` |
 | No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
@@ -55,20 +56,34 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
 | Roles should run on chosen models | `models` |
 | Tests should drive the implementation | `tdd` |
-| The codebase is getting harder to change | `architecture-survey` |
+| A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit`; run `/oh-my-claudecode:test-audit` manually |
+| The codebase is getting harder to change | `architecture-survey`; run `/oh-my-claudecode:architecture-survey` manually |
+| Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa`; run `/oh-my-claudecode:adversarial-qa` manually |
+| The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |
+| Code or exports nothing consumes is piling up | `find-simplifications` (maintainer-only: it targets this repository's dev branch); run `/oh-my-claudecode:find-simplifications` manually |
+| The repo needs a sweep for defects provable from its own code | `repo-hygiene`; the CI example workflow runs `/oh-my-claudecode:repo-hygiene` (no local mode) |
+| A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity); run `/oh-my-claudecode:agent-reproduce-feature` and `/oh-my-claudecode:agent-reproduce-align` manually |
 | An unfamiliar repo must be read in full before work starts | `learn-codebase` — run `/oh-my-claudecode:learn-codebase` manually |
-| Docs went stale after a change shipped | `doc-sync` |
-| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
-| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
+| Docs went stale after a change shipped | `doc-sync`; run `/oh-my-claudecode:doc-sync` manually |
+| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
+| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
+| Docs may disagree with the code | `docs-audit`; run `/oh-my-claudecode:docs-audit` manually |
+| A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
+| A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
+| Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
+| A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
+| A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
-| A project's design needs an audit against a fixed rubric | `design-audit` |
+| A project's design needs an audit against a fixed rubric | `design-audit`; run `/oh-my-claudecode:design-audit` manually |
+| Work touches a Figma file or Figma design | `figma` — run `/oh-my-claudecode:figma` manually |
 
 ## Utilities
 
@@ -76,23 +91,31 @@ Read the selected recipe before following it. Report its named unavailable-host 
 |---|---|
 | Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
 | Manage skills themselves | `skill` (local); `skillify` (extract from session) |
-| A change needs its companion files in the same PR | `co-change` |
+| A change needs its companion files in the same PR | `co-change`; run `/oh-my-claudecode:co-change` manually |
 | Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
 | Cancel a mode | `cancel` |
 | CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
 | The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
+| An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect` |
+| User-facing strings need a clarity review | `string-review` — run `/oh-my-claudecode:string-review` manually |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
+| The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
+| A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
-| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only: run `/oh-my-claudecode:connectors` manually, needs `OMC_CONNECTORS=1` |
 
 ## Rules
 

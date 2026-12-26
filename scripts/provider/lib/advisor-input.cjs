@@ -22,7 +22,9 @@
 const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { join, posix: posixPath, relative, win32: win32Path } = require('node:path');
+const nodePath = require('node:path');
+const { maskCredentialShapes, maskCredentialShapesExceptBearer } = require('./redact.cjs');
+const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
@@ -54,15 +56,59 @@ const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `$
 // On Windows the native realpath expands 8.3 short-name aliases (ENVPRO~1.LOC) to the long on-disk name; the JS realpath
 // resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
 const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
-// Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
-// certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name). Both compare without case on every platform.
+// Components refused under the worktree (like the file guard), compared without case on every platform: macOS and Windows
+// file systems treat .GIT and .git as one directory. Key files: .env and variants (.env, .env.name), certificates and PEM
+// keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name), also without case. This widens the refusal of the advisor input on
+// Linux too (a `Root.PEM` or a `.Claude` directory is refused there as well).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
-// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
-// the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
+// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped
+// before the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
+const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
+const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
+const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const ALIAS_REFUSAL = 'Windows alias of a protected name (a short 8.3 name such as GIT~1, or an alternate data stream such as .env::$DATA)';
+// A component with `:` is an alternate data stream on NTFS, and one with `~` and a digit may be a short 8.3 name.
+const NTFS_ALIAS = /~\d|:/;
+const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => caseless(re).test(raw)) ? CREDENTIAL_REFUSAL : null);
+// Fold a single path component for the name comparisons: without case on every platform, without trailing dots or spaces
+// everywhere (`.git.` and `.env ` name `.git` and `.env` on Windows, and the write rules refuse the same spelling on every
+// platform), and on Windows without a stream suffix (`.env::$DATA` and `.env:name` name `.env`).
+const foldName = (name, platform = process.platform) => {
+  const lower = trimTrailing(name.toLowerCase());
+  return platform === 'win32' ? lower.replace(/:.*/s, '') : lower;
+};
+// The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
+function locationRefusal(rel, platform = process.platform) {
+  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x, platform)))) return COMPONENT_REFUSAL;
+  if (KEY_NAME_PATTERN.test(foldName(basename(rel), platform))) return KEY_REFUSAL;
+  return null;
+}
+// The separators of the platform become `/`, so the rules above read one form.
+const slashed = (p, pathApi) => (pathApi.sep === '/' ? p : p.split(pathApi.sep).join('/'));
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
+// OMC state under the worktree is never part of a task's diff: the gate writes its round records under .omc/state and the
+// provider answers under .omc/artifacts while a review is running, and those writes must not make the diff hash stale or
+// enter the reviewed input. Other .omc paths (committed project skills under .omc/skills) stay in the diff.
+// The diff covers the whole repository, as `git diff` always has, whatever directory the base is: the pathspecs are anchored
+// at the top (`:/`, `:(top)`), so a base in a subdirectory neither narrows the diff nor misses the repository's own .omc/state.
+// The untracked files stay limited to the base directory (`.`), with the exclusions relative to it.
+const OMC_STATE_EXCLUDE = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
+const DIFF_PATHSPEC = [':/', ':(top,exclude).omc/state', ':(top,exclude).omc/artifacts'];
+const OMC_STATE_PATHS = [':(top).omc/state', ':(top).omc/artifacts'];
+// The diff text is parsed by prefix, so it must not depend on the user's git configuration (external diff tools, colour,
+// textconv, mnemonicPrefix or noprefix). Every `git diff` of the review passes these flags.
+// A rename is shown as a deletion and an addition with their lines (--no-renames), so a file moved without a change is reviewed.
+const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+// A blank context line is printed as a space, whatever diff.suppressBlankEmpty says: parseDiff keeps only rows that start with
+// ' ', '+' or '-', and the line numbers depend on every context row.
+const GIT_DIFF_CONFIG = ['-c', 'diff.suppressBlankEmpty=false'];
+
+// The drive letter of a Windows path in upper case, so containment compares c: and C: as the same volume. The rest of the path
+// keeps its case: a native realpath returns the on-disk casing, and case-sensitive directories can hold distinct siblings.
+const driveCase = (p, platform) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
@@ -70,32 +116,65 @@ const MARKER_RESERVE = 64;
 // key names are refused without case (and without trailing dots or spaces on win32).
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
-  const pathApi = platform === 'win32' ? win32Path : posixPath;
+// pathApi is the path module of the platform (node:path by default; path.win32 in tests of the Windows rules); platform
+// selects the path syntax and file-name rules (process.platform by default), so a win32 path is judged on any host.
+function verifyPath(raw, base, options = {}) {
+  const { realpathFn, env = process.env } = options;
+  const platform = options.platform || (options.pathApi === win32Path ? 'win32' : process.platform);
+  const pathApi = options.pathApi || (platform === 'win32' ? win32Path : posixPath);
   const resolveReal = realpathFn || realpathFor(platform);
   const credentials = credentialPatterns(env);
-  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: CREDENTIAL_REFUSAL };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  // Containment is separator-aware the way the platform names paths (native Windows realpath returns backslashes and
-  // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
-  if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
+  // Containment is separator-aware the way the platform names paths; segments compare case-sensitively (see driveCase).
+  if (!pathWithin(driveCase(real, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
-  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
   const rel = pathApi.relative(baseReal, real);
-  // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
-  // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
-  // opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
-  const foldName = (name) => {
-    const lower = name.toLowerCase();
-    return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
-  };
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  const location = locationRefusal(slashed(rel, pathApi), platform);
+  if (location) return { refusal: location };
   return { real };
+}
+
+// Verification of the target of a write (generate): the target need not exist yet. Its directory must resolve, symlinks followed,
+// under the real base, and the name, joined to that real directory, then passes the checks of verifyPath. The write replaces the
+// entry at the name (rename), so a link at the name is replaced and never followed. Returns { real } (the path to write) or
+// { refusal: reason }. Fail-closed, as verifyPath.
+function verifyTarget(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
+  const resolveReal = realpathFn || realpathFor(platform);
+  const credentials = credentialPatterns(env);
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: CREDENTIAL_REFUSAL };
+  const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
+  const lexical = pathApi.relative(base, absolute);
+  if (lexical === '' || lexical === '..' || lexical.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(lexical)) {
+    return { refusal: `outside the worktree (${base})` };
+  }
+  let baseReal;
+  let parent;
+  try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  try { parent = resolveReal(pathApi.dirname(absolute)); } catch { return { refusal: 'the directory of the target does not exist or cannot be resolved' }; }
+  if (!pathWithin(driveCase(parent, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) {
+    return { refusal: `the directory of the target leads outside the worktree (${base}) through a symlink` };
+  }
+  const real = pathApi.join(parent, pathApi.basename(absolute));
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
+  const location = locationRefusal(slashed(pathApi.relative(baseReal, real), pathApi), platform);
+  return location ? { refusal: location } : { real };
+}
+
+// The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
+// is no realpath). Without a realpath no Windows alias can be expanded, so 8.3 short names and alternate data streams are
+// refused on every platform. rel is the slash-separated path relative to the worktree; the caller refuses symbolic links
+// and paths outside it. Returns the refusal reason, or null when the path may be written.
+function writeRefusal(raw, rel, env = process.env) {
+  const refusal = credentialRefusal(raw, env) ?? locationRefusal(rel);
+  if (refusal !== null) return refusal;
+  return rel.split('/').some((x) => NTFS_ALIAS.test(x)) ? ALIAS_REFUSAL : null;
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -159,7 +238,38 @@ function rangesFromNumbers(nums) {
   return result;
 }
 
-// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
+// A path as git prints it in a diff header: a name containing a space is followed by a TAB, and a name with a quote, a
+// backslash, a control character or a non-ASCII byte is C-quoted (octal escapes are UTF-8 bytes). Returns the plain name.
+function gitPathName(raw) {
+  const s = String(raw).replace(/\t$/, '');
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const inner = s.slice(1, -1);
+  const simple = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== '\\') { bytes.push(...Buffer.from(c, 'utf8')); continue; }
+    const next = inner[i + 1] ?? '';
+    if (/^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) { bytes.push(parseInt(inner.slice(i + 1, i + 4), 8)); i += 3; }
+    else if (Object.hasOwn(simple, next)) { bytes.push(simple[next]); i += 1; }
+    else { bytes.push(...Buffer.from(next, 'utf8')); i += 1; }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+// The `diff --git a/<old> b/<new>` header. Git C-quotes each side on its own, so a side is either quoted or a plain path
+// with its a/ or b/ prefix; a plain path with a space is matched greedily here, and the `rename to` row or the `---` and `+++`
+// rows name it exactly. Returns the new name (the b side, prefix removed) or '' when the header does not match.
+const DIFF_QUOTED = '"(?:[^"\\\\]|\\\\.)*"';
+const DIFF_HEADER = new RegExp(`^diff --git (${DIFF_QUOTED}|a\\/.*) (${DIFF_QUOTED}|b\\/.*)$`);
+function diffHeaderName(line) {
+  const header = DIFF_HEADER.exec(line);
+  return header ? gitPathName(header[2]).replace(/^b\//, '') : '';
+}
+
+// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, header, hunks: [{ header, oldStart, newStart, lines: [{sign, text}] }] }].
+// `header` holds the rows before the first hunk (the `diff --git` row and the mode, new file and index rows): the whole content of a
+// file without hunks, such as a mode-only change or an empty file.
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
 // replace the file name and does not vanish from the hunk), and lines starting with `\` (the no-newline marker) are
 // skipped entirely: no number, no entry in shown.
@@ -168,30 +278,60 @@ function parseDiff(text) {
   let current = null;
   let hunk = null;
   for (const line of String(text).split('\n')) {
-    if (line.startsWith('diff --git ')) { current = { file: '', deleted: false, binary: false, hunks: [] }; files.push(current); hunk = null; continue; }
+    // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
+    if (line.startsWith('diff --git ')) {
+      current = { file: diffHeaderName(line), deleted: false, binary: false, header: [line], hunks: [] };
+      files.push(current);
+      hunk = null;
+      continue;
+    }
     if (!current) continue;
-    if (hunk === null && line.startsWith('+++ b/')) { current.file = line.slice(6); continue; }
+    if (hunk === null && !line.startsWith('@@ ')) current.header.push(line);
+    // A quoted name carries its a/ or b/ prefix inside the quotes, so the prefix is removed after the unquoting.
+    if (hunk === null && line.startsWith('--- ') && line !== '--- /dev/null' && !current.file) { current.file = gitPathName(line.slice(4)).replace(/^a\//, ''); continue; }
+    if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
-    if (hunk === null && line.startsWith('+++ ')) { current.file = line.slice(4); continue; }
+    const renamed = hunk === null ? /^(?:rename|copy) to (.*)$/.exec(line) : null;
+    if (renamed) { current.file = gitPathName(renamed[1]); continue; }
+    if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)).replace(/^b\//, ''); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
-    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (h) { hunk = { header: line, newStart: Number(h[1]), lines: [] }; current.hunks.push(hunk); continue; }
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (h) { hunk = { header: line, oldStart: Number(h[1]), newStart: Number(h[2]), lines: [] }; current.hunks.push(hunk); continue; }
     if (hunk && /^[ +\-]/.test(line)) { hunk.lines.push({ sign: line[0], text: line.slice(1) }); continue; }
     if (hunk && line.startsWith('\\')) continue; // `\ No newline at end of file`: no number and no shown entry
   }
   return files;
 }
 
+// The suffixes the builder appends to the name of a section header, by kind of section.
+const SECTION_SUFFIX = {
+  file: / \((?:untracked, )?\d+ lines?\)$/,
+  'diff file': / \((?:deleted|trimmed to the input budget)\)$/,
+};
+// The file of a section header `=== <kind> <name> ===`. Without the names of the input the suffix is taken off, as it always was.
+// With them, a name the input has is kept whole, so a file named `notes (deleted)` is its own file; a header that fits two of the
+// input's files (`notes` deleted, `notes (deleted)` not) gives no key, so its lines are not shown to the citation check.
+function sectionFile(kind, raw, files) {
+  const bare = raw.replace(SECTION_SUFFIX[kind], '');
+  if (!files) return bare;
+  const whole = files.includes(raw);
+  const stripped = bare !== raw && files.includes(bare);
+  if (whole && stripped) return null;
+  if (whole) return raw;
+  if (stripped) return bare;
+  return null;
+}
+
 // Line numbers actually present in the finished prompt (after the hard trimming): parsing the section headers
 // `=== file <name> ===` and `=== diff file <name> ===` and the rows `number<TAB>`. The hard cap trims the middle of the
 // prompt, so a shown list counted before trimming would name lines the advisor did not see; meta.shown counted from the
-// finished prompt always matches what was embedded.
-function shownFromPrompt(prompt) {
+// finished prompt always matches what was embedded. `files` is the list of the input's files (see sectionFile).
+function shownFromPrompt(prompt, files) {
   const map = Object.create(null); // keyed by file names from the prompt: no prototype, so a file named constructor or __proto__ is an entry of its own
   let current = null;
   for (const line of String(prompt).split('\n')) {
-    const m = /^=== (?:file|diff file) (.+?)(?: \([^)]*\))? ===$/.exec(line);
-    if (m) { current = m[1]; continue; }
+    const m = /^=== (file|diff file) (.+) ===$/.exec(line);
+    if (m) { current = sectionFile(m[1], m[2], files); continue; }
     if (!current) continue;
     const n = /^(\d+)\t/.exec(line);
     if (n) map[current] = [...(map[current] ?? []), Number(n[1])];
@@ -217,8 +357,15 @@ function embedFile(content, capChars) {
   return { lines, shown, trimmed, lineCount: rows.length };
 }
 
+// A file without hunks (a mode-only change, an empty file, an empty deletion) has no content line in the diff. Its header rows are
+// embedded and followed by a numbered row, so the file has a line that a citation can name: line 1.
+function headerOnlyFile(wp) {
+  return { lines: [...wp.header, '1\t[no content lines in the diff]'], shownNumbers: [1], trimmed: false };
+}
+
 // Embedding the diff of one file: hunk headers, numbered lines of the new file (`number<TAB>+code`), old lines (`-code`)
-// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap.
+// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap. The lines of a
+// deleted file have only the old side: they carry their old numbers, so a citation can name them.
 function embedDiffFile(wp, capChars) {
   if (wp.binary) return { lines: ['[binary file; content not embedded]'], shownNumbers: [], trimmed: false };
   const cap = capChars - MARKER_RESERVE;
@@ -236,12 +383,12 @@ function embedDiffFile(wp, capChars) {
     if (used + h.header.length + 1 > cap) { trimmed = true; stop = true; break; }
     lines.push(h.header);
     used += h.header.length + 1;
-    let nr = h.newStart;
+    let nr = wp.deleted ? h.oldStart : h.newStart;
     for (const l of h.lines) {
-      const hasNumber = l.sign === ' ' || l.sign === '+';
+      const hasNumber = wp.deleted ? l.sign === '-' : l.sign === ' ' || l.sign === '+';
       const w = l.text.length + (hasNumber ? String(nr).length + 1 : 0) + 1;
       if (used + w > cap) { trimmed = true; stop = true; break; }
-      if (l.sign === '-') { lines.push(`-${l.text}`); used += w; continue; }
+      if (!hasNumber) { lines.push(`-${l.text}`); used += w; continue; }
       lines.push(`${nr}\t${l.sign}${l.text}`);
       shownNumbers.push(nr);
       previous = nr;
@@ -281,9 +428,9 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git(['diff', diffBase, '--stat'])) : null;
-  const diffText = base ? gitOk(git(['diff', diffBase])) : null;
-  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard'])) || '').split('\n').filter(Boolean) : [];
+  const statText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', ...DIFF_PATHSPEC])) : null;
+  const diffText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC])) : null;
+  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
   if (context) sections.push(`WORKER CONTEXT:\n${context}\n`);
@@ -306,8 +453,13 @@ function buildInput({ env, question, planSection, context, token }) {
   const core = sections.join('\n');
   let left = S.input - core.length;
   const skippedDiff = [];
+  // Tracked changes under the excluded state paths are not in the diff. They are reported as omitted, so the gate refuses
+  // instead of approving a diff that holds files the reviewer did not see.
+  const excludedTracked = base ? (gitOk(git(['diff', '--name-only', '--no-renames', '-z', diffBase, '--', ...OMC_STATE_PATHS])) || '').split('\0').filter(Boolean) : [];
+  for (const name of excludedTracked) skippedDiff.push(`${name} (tracked under .omc/state or .omc/artifacts, excluded from the review)`);
   const skippedFiles = [];
   const skippedUntracked = [];
+  const partialFiles = []; // embedded only up to the input budget
   const shown = Object.create(null); // keyed by file names (see shownFromPrompt)
   const shownFiles = [];
   const addFile = (file) => { if (!shownFiles.includes(file)) shownFiles.push(file); };
@@ -326,9 +478,13 @@ function buildInput({ env, question, planSection, context, token }) {
     }
     for (const wp of parseDiff(diffText)) {
       if (wp.binary) { skippedDiff.push(`${wp.file} (binary)`); continue; }
-      const embedded = embedDiffFile(wp, Infinity);
+      // A file without hunks (a mode-only change or an empty file) has no numbered lines; its header rows are embedded as they are,
+      // so the reviewer sees the change and can cite it.
+      const embedded = wp.hunks.length === 0 ? headerOnlyFile(wp) : embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
+        // The same secret scan as a modified file: the removed lines of a deleted file are text of the diff and carry its secrets.
+        if (secretsInText(block).length > 0) { skippedDiff.push(`${wp.file} (suspected secret in the diff)`); continue; }
         if (block.length + 48 > left) { skippedDiff.push(`${wp.file} (input budget exhausted)`); continue; }
         diffParts.push(`=== diff file ${wp.file} (deleted) ===\n${block}`);
         left -= block.length + 48;
@@ -350,6 +506,7 @@ function buildInput({ env, question, planSection, context, token }) {
       if (cut.shownNumbers.length > 0) {
         diffParts.push(`=== diff file ${wp.file} (trimmed to the input budget) ===\n${cut.lines.join('\n')}`);
         addFile(wp.file);
+        partialFiles.push(`${wp.file} (trimmed to the input budget)`);
       } else {
         skippedDiff.push(`${wp.file} (input budget exhausted)`);
       }
@@ -361,7 +518,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? relative(baseReal, real) : real;
+    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };
@@ -421,6 +578,7 @@ function buildInput({ env, question, planSection, context, token }) {
     const embeddedUntracked = embedFile(content, Math.min(S.fileBytes * 4, left));
     if (!embeddedUntracked.lines.length) { skippedUntracked.push(`${name} (input budget exhausted)`); continue; }
     untrackedParts.push(`=== file ${name} (untracked, ${embeddedUntracked.lineCount} lines) ===\n${embeddedUntracked.lines.join('\n')}`);
+    if (embeddedUntracked.trimmed) partialFiles.push(`${name} (trimmed to the input budget)`);
     addFile(name);
     left -= embeddedUntracked.lines.join('\n').length + 64;
     untrackedCount += 1;
@@ -434,14 +592,15 @@ function buildInput({ env, question, planSection, context, token }) {
   if (skippedDiff.length) parts.push(`FILES OMITTED FROM THE DIFF: ${skippedDiff.join('; ')}`);
   let prompt = parts.join('\n');
   if (token) prompt = `${prompt}\nINPUT TOKEN: ${token}\n`; // the token in the input (proof of reading); the tail survives the hard cap
-  if (prompt.length > S.input) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
+  const hardTrimmed = prompt.length > S.input;
+  if (hardTrimmed) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
     const headChars = Math.floor(S.input * 0.6);
     prompt = trimMaterial(prompt, headChars, S.input - headChars - 80).text;
   }
   // shown is recomputed from the FINISHED prompt (after the hard trimming), not from the buffers before trimming: the
   // trimming removes lines, so a shown list from the embedded numbers would be too wide and the verdict validator
   // would treat a quote of a line the advisor did not see as valid.
-  for (const [file, nums] of Object.entries(shownFromPrompt(prompt))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
+  for (const [file, nums] of Object.entries(shownFromPrompt(prompt, shownFiles))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
   const meta = {
     input_hash: createHash('sha256').update(prompt).digest('hex'),
     size: Buffer.byteLength(prompt, 'utf8'),
@@ -450,6 +609,10 @@ function buildInput({ env, question, planSection, context, token }) {
     head,
     decision_chars: decision.length,
     token: token || null,
+    // Changed files the input does not show whole (a diff or an untracked file dropped or cut to the budget), and whether the
+    // hard cap cut the input. A caller that needs every changed file in full refuses when either is set.
+    omitted: [...skippedDiff, ...skippedUntracked, ...partialFiles],
+    hardTrimmed,
   };
   return { prompt, meta };
 }
@@ -477,16 +640,90 @@ function redactPatterns(text) {
   for (const pattern of SECRET_PATTERNS) s = s.replace(new RegExp(pattern.source, pattern.flags), '[REDACTED]');
   return s;
 }
+// Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
+// name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
+// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. A JWT (`eyJ...`), an `SG.` key and a dotted value
+// with a segment of eight characters and two digits (`SG.abc123def456.ghi789jkl012`) are masked whole; a code reference such as
+// `process.env.S3_ACCESS_KEY` or `config.v2.key` has no such segment and stays. `_authToken=` and `npm_` are npm registry tokens.
+const PACKAGE_INLINE_PATTERNS = [
+  [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])(?:(?!\2)[^\r\n])+\2/gi, '$1$2[REDACTED]$2'],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)([\w~+/.-][\w~+/=.-]{11,})/gi, (match, name, value) => {
+    if (!isCredentialValue(value)) return match;
+    const sentenceDots = value.match(/\.+$/);
+    return `${name}[REDACTED]${sentenceDots ? sentenceDots[0] : ''}`;
+  }],
+  [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
+  [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
+];
+// The value after an API key or authorization name is a credential when it has no dot and a digit, when it is a JWT or an SG. key, or when a
+// dot-separated segment has eight characters and two digits. A code reference such as `user.session2.id` has one digit in each segment.
+// The dots that end a sentence after the value (`api_key: abcdefghijk1.`) are not part of it: they are cut before the test and kept after the mask.
+function isCredentialValue(value) {
+  const bare = value.replace(/\.+$/, '');
+  if (/^(?:eyJ|SG\.)/.test(bare)) return true;
+  if (!bare.includes('.')) return /\d/.test(bare);
+  return bare.split('.').some((segment) => segment.length >= 8 && (segment.match(/\d/g) || []).length >= 2);
+}
+
+// The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
+// patterns of the secret scan.
+function maskSecrets(text) {
+  let s = maskCredentialShapes(String(text ?? ''));
+  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+  return redactPatterns(s);
+}
+
+// File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
+// such as `sk-` inside `task-size-...` or `bearer authentication`.
+const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g;
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|c|cc|cpp|cs|go|h|hpp|java|kt|md|php|py|rb|rs|sh|swift|vue|svelte|bash|zsh|ps1|lua|scala)$/i;
+// `key$` names a key such as `signing_key`; `(?:^|[_.-])key(?:[_.-]|$)` names a key with KEY as a word part (PRIVATE_KEY_B64, R2_ACCESS_KEY_ID).
+const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|key$|(?:^|[_.-])key(?:[_.-]|$)/i;
+const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
+const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
+// A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as
+// `/^[0-9a-f]{64}$/;` has other characters and stays.
+const looksLikeCredential = (value) => /^[\w+/=.~-]+$/.test(value) && isCredentialValue(value);
+// A line of a configuration file: the first key on it that names a secret masks the rest of the line, value included. A key is a name that has
+// no word character, dot or dash before it and is followed by `:` or `=` (a quote may sit around the key). A key with an empty value stays.
+function maskConfigLine(line) {
+  const keyPattern = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)/g;
+  for (let m = keyPattern.exec(line); m; m = keyPattern.exec(line)) {
+    if (!CONFIG_SECRET_KEY.test(m[1])) continue;
+    const start = m.index + m[0].length;
+    const rest = line.slice(start);
+    if (rest.trim() === '') return line;
+    return `${line.slice(0, start)}[REDACTED]${rest.slice(rest.trimEnd().length)}`;
+  }
+  return line;
+}
+
+// The masking of a file by its name (file is the path the offload worker reads or writes). A code file (CODE_FILE) keeps the credential shapes, the
+// PEM blocks, an Authorization bearer header and a quoted value after a password, secret or API key name, and masks a NAME=value line only when the
+// value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
+// line whose key names a secret, whatever the value looks like.
+function maskFileSecrets(text, file) {
+  let s = String(text ?? '').replace(PEM_BLOCK_PATTERN, '[REDACTED]');
+  s = maskCredentialShapesExceptBearer(s);
+  s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
+  if (CODE_FILE.test(basename(file))) {
+    s = s.replace(FILE_NAME_VALUE_PATTERN, (match, head, quote, value, tail) => (looksLikeCredential(value) ? `${head}${quote}[REDACTED]${quote}${tail}` : match));
+  } else {
+    s = s.split('\n').map(maskConfigLine).join('\n');
+  }
+  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+  return s;
+}
 
 // The diff set of a task: `git diff <diffBase>` plus untracked files (content with headers). The shared carrier of the
 // stale hash in the advisor script and of the DIFF section in buildInput; returns { ok, text } or { ok: false } with no
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, 'diff', diffBase], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, ...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
-  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (ls && ls.status === 0) {
     for (const name of String(ls.stdout || '').split('\n')) {
       if (!name.trim()) continue;
@@ -516,4 +753,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, maskFileSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };

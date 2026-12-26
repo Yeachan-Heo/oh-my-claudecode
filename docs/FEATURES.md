@@ -10,8 +10,9 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
-8. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
-9. [Effect Journal](#effect-journal)
+8. [PR Fleet](#pr-fleet)
+9. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
+10. [Effect Journal](#effect-journal)
 
 ---
 
@@ -296,6 +297,22 @@ All state is persisted to `.omc/state/autopilot-state.json` and includes:
 
 ---
 
+## Egress Tunnel over SSH
+
+An opt-in way for a remote host to reach HTTPS through this machine when its own route is unreliable. `omc egress-tunnel` runs a proxy that listens on `127.0.0.1` only, and keeps an SSH reverse forward from the remote host to that proxy. Off unless `OMC_EGRESS_TUNNEL=1` is set.
+
+```bash
+OMC_EGRESS_TUNNEL=1 omc egress-tunnel --ssh-host runtime-host --local-port 18080 --remote-port 18080
+```
+
+The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote host, which then sends its HTTPS requests to its own loopback port. The ssh alias is a config alias; an alias that starts with a dash is refused before ssh runs.
+
+The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
+
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. The proxy has no authentication. Any process on the remote host that can reach the forwarded port can send traffic out through this machine, so use the tunnel only with a remote account you trust.
+
+`--cleanup-stale-listener` runs after an exit and ends an `sshd` or `sshd-session` process of the same user that still holds the remote port. It checks the port with `ss` (or `nc`), finds the holder with `lsof` as the remote account, and retries that lookup with `sudo -n` when the account cannot see it. It never ends another user's process. The remote host needs `lsof`; without it the cleanup exits with code 68. When the port is busy and the holder cannot be found, the log reads `busy-pid-unknown` with a hint, not `none`; end that sshd-session by hand (`sudo ss -tlnp` on the remote host shows it).
+
 ## See Also
 
 - [CHANGELOG.md](../CHANGELOG.md) - Version history
@@ -363,6 +380,19 @@ if (report.summary.verdict === 'review-recommended') {
 - Design follows the retired risk-assess classifier's lessons (#3164): mechanically checkable signals only, word- and path-anchored patterns, evidence on every finding, prefer misses over alarm fatigue
 - CLI: `omc lookout scan [--brief <text|@file>] [--json] [--strict]` (see REFERENCE.md)
 
+## Chat Observer (`omc observe`)
+
+Off unless `OMC_OBSERVER=1`. It reads chat messages and writes what they decided into the wiki of the project, one page per chat project named `<source>-<chat-slug>-<8 hex>`.
+
+- Windows: a window is handed over after `OMC_OBSERVER_QUIET_MS` of quiet (default 10 minutes), at `OMC_OBSERVER_MAX_MSGS` lines (default 50) or `OMC_OBSERVER_MAX_AGE_MS` after its first line (default 1 hour). A silence of 4 hours starts a new conversation. At most 20 windows wait for the model: a live window that finds the queue full is refused, and one that waits more than 10 minutes is skipped; both are logged. A history read (the Slack backfill) is never refused or skipped for the queue, and a live window is written before the history reads still waiting; the windows of one chat are written in the order they were queued. For Slack, a live window the queue refused or skipped is written only after the next start, which reads it again from the last stored message.
+- Names: `<omcRoot>/observer/contacts.json` maps addresses to names. A phone number without a name is written as `Phone ending 0001`.
+- Chats: one-to-one chats are skipped unless `--include-direct`; `--chat <id>` (repeatable) keeps only the named chats. A chat without a known name is not written.
+- Model: one `claude -p` child per window (`scripts/provider/lib/claude-child.cjs`). Secrets are masked before the model sees the text.
+- Replay: `omc observe --replay <file.jsonl> --dry-run` prints the windows with no model call and no wiki write.
+- iMessage (Photon): `omc observe setup imessage` checks the SDK `@photon-ai/advanced-imessage` (installed under `~/.omc/observer/imessage/`) and the credentials, then saves `~/.omc/observer/imessage/config.json` (mode 0600). Secrets come from `PHOTON_PROJECT_SECRET` or `PHOTON_IMESSAGE_TOKEN`, never from the command line; `PHOTON_PROJECT_ID` and `PHOTON_IMESSAGE_ADDRESS` may also be passed as `--project-id` and `--address`. `omc observe --source imessage` listens to the saved line.
+- Slack: `omc observe slack add --name <source> --channel <id>... --dry-run` checks the bot token (`OMC_OBSERVER_SLACK_TOKEN`, `xoxb-`, read scopes only) and the channels, then prints the notice to post in each channel. Saving needs `--members-notified`; the file keeps the SHA-256 of the notice, not its text. `--backfill-days` (0 to 365, default 30) sets how far back messages and threads are read: a thread that started before that day is not read, even when it gets replies later. Private channels, direct messages and external channels are refused. `omc observe --source slack --slack-source <name>` reads the threads; the token is checked again before it starts, and each channel is checked again on every poll: one that becomes private, shared with another organisation or archived, or that the app is not in (also after the app was removed from it), is stopped until the source is restarted. The history read ends once every channel was read without an error or failed three polls in a row; a poll that delivers new messages does not count as a failure. A channel that comes back after that has its backlog read as history, which the queue limits do not apply to. When every channel is stopped, `omc observe` ends with exit code 0. The read progress is kept in `<omcRoot>/observer/slack-progress.json`; a message counts as read only once the wiki has stored its window, so a restart does not write the same notes twice. A window whose every write try failed is dropped, and its messages are read again after a restart: the notes of later windows may then be written twice, but no message is skipped. The SHA-256 saved by `slack add` covers the notice text, so a source saved before a change of that text must be added again with `--members-notified`.
+- The project of a chat is kept in `<omcRoot>/observer/chats.json` from its first window, so renaming the group does not move its notes.
+
 ## Watch-PR Verdict Policy
 
 Pure PR-readiness classification for the `babysit` skill: one function turns
@@ -422,21 +452,70 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
-## Local Voice Conversation
+## Telegram Voice Messages
 
-Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The reply text is turned into speech text before it is read. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
 
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_LANG` | `en` | Language of the voice note text (`en` or `pl`), and the `language` sent to `OMC_VOICE_STT_URL` when no language is passed. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages and audio files that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. `OMC_VOICE_REWRITE` applies to that reply text too. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 
-The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 
 ### Implementation
 
-- Modules: `src/voice/` (`index.ts` barrel, `tts.ts`).
+- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
+- The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
+- Needs `ffmpeg` and a built `dist/`.
+
+## Meetings
+
+Off by default. A meeting keeps a transcript of spoken lines and running notes, and can be joined from the terminal or from Discord. Everything needs `OMC_MEETINGS=1`.
+
+### Switches
+
+- `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset. The channel runs only inside the reply listener daemon, so it needs replies enabled (`OMC_REPLY_ENABLED=true`, or `enabled` in the notification config file) and tmux or Herdr; without them nothing starts. A daemon that is already running does not read new switches, so restart it after you change them. Speech recognition needs `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` (see [Speech recognition](#speech-recognition)): without one, each utterance is lost. Errors of the channel go to the daemon log (`reply-listener.log`). Each voice connection gets its own meeting id, which `/vc join` and `/vc status` report and the daemon log records; `omc meet transcript list` lists the meetings, and `omc meet transcript status <id>` shows the lines of one.
+- `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
+- `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
+- `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
+
+The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error. `@discordjs/voice` needs Node 22.12 or newer: install it with `npm install @discordjs/voice@0.19.2` in the OMC package directory.
+
+### Speech recognition
+
+The Discord voice channel turns each utterance into text with a recognizer you configure. When both are set, `OMC_VOICE_STT_CMD` is used.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. Run without a shell, without `OMC_*` and credential variables. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_LANG` | `en` | Language sent to the `OMC_VOICE_STT_URL` endpoint. |
+
+### Commands
+
+- `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
+- `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
+- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended. A Discord voice meeting is ended when its connection leaves or is dropped, after the lines queued before that are written. Stopping the daemon ends it at once instead and drops the lines not yet recognised; the log counts them.
+- `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
+- `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
+- `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
+- `omc meet slack-huddle <url>`: joins a Slack huddle in the browser profile of a dedicated account, with the microphone muted.
+- In Discord, `/vc join`, `/vc leave` and `/vc status` act on the voice channel of the server. Only the users in the Discord allow-list of the notification config may run them.
+
+### Where the data is
+
+Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
 ## Jev Task-Size Configuration
 
@@ -624,6 +703,62 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 - A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
 - The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
 ---
+---
+
+## PR Fleet
+
+Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+
+### Configuration
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
+| `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+| `OMC_FLEET_AUTO_RELEASE_DAYS` | `3` | Positive number of days (fractions allowed) a stopped PR waits before `sweepFleetPrs` releases its `omc:takeover`; `omc:needs-human` stays. Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+
+### State
+
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `HOST/OWNER/REPO#pr` (`prKey`, with `github.com` as the default or `GH_HOST`-resolved host). The loader validates the registry and every entry with Zod and requires each registry key to equal `HOST/OWNER/REPO#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
+
+### API
+
+```typescript
+import {
+  FLEET_NEEDS_HUMAN_LABEL, // 'omc:needs-human'
+  FLEET_TAKEOVER_LABEL,    // 'omc:takeover'
+  NEEDS_HUMAN_MARKER,      // '<!-- omc-fleet needs-human -->'
+  FleetError,
+  fleetEnabled,
+  prKey,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  rearmFleetPr,
+} from './features/pr-fleet/index.js';
+
+const ctx: FleetContext = { stateDir, gh, settings: readFleetSettings(env), enabled: fleetEnabled(env), now: Date.now() };
+const entry = recordFleetRound(ctx, { repo: 'owner/repo', pr: 12, round: 1, verdict: 'progress' });
+const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
+```
+
+- `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `generation` (a new id for each arm), `armedAt`, `needsHumanAt` (set before the escalation's `gh` calls), `escalationApplied` (true once the label and comment are done), `labelApplied` (the label reached GitHub, so its later removal is a rearm), `labelBaselineAt` (GitHub's time of the last needs-human label event before the stop's first add, or `null` when there was none; absent on entries written before it existed), `notifiedAt` (the comment that notified the stop; GitHub's time for an imported stop), `rearmPending` and `rearmIntentAt` (a rearm's intent, written before its label edits), `restoreTakeover` (a release's restore intent) and `releasedAt`.
+- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPending` and `rearmIntentAt` before editing labels, restores `omc:takeover` first and then removes `omc:needs-human` (a 404 is tolerated), resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`, `escalationApplied`, `labelApplied`, `notifiedAt`, `restoreTakeover` and `rearmPending`, and sets a new `generation` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
+
+### Escalation rules
+
+- Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` and `<!-- omc-fleet escalation:<generation> -->`. A comment carrying the current generation's escalation marker counts for the stop whatever its date. A retry also accepts a needs-human comment with no current-generation marker only when GitHub dates it at or after that stop's label, within a small clock tolerance, so an earlier stop's comment never notifies a later one.
+- The round and the stop (`needsHumanAt`, with `escalationApplied` false) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `escalationApplied` is set only once the label and comment effects complete.
+- Before a stop's first label add, its `labelBaselineAt` is stored: GitHub's time of the last needs-human label event before that add. A retry keeps the stored value. A stop is dated only by a label event later than its baseline, so a label that an earlier stop left on the timeline never makes a new stop look rearmed. An entry without `labelBaselineAt` (written before the field existed) is never dated from the timeline: its stop is kept and its escalation is retried.
+- A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
+- After a rearm, the new `generation` makes an earlier stop's marker comments stop counting, so the next escalation posts a fresh comment.
+- `listFleetPrs(ctx, repo)` lists the open PRs under `omc:takeover` with their `FleetPrState` (working, conflicting, ci-red, idle or needs-human). `sweepFleetPrs(ctx, repo)` releases at most `AUTO_RELEASE_LIMIT` (3) takeovers per run, of PRs whose stop is older than `OMC_FLEET_AUTO_RELEASE_DAYS`: it removes `omc:takeover`, keeps `omc:needs-human` and posts the `<!-- omc-fleet auto-release -->` comment. A pending rearm of a PR is finished before that PR's release is considered.
+
+---
+
 ## Effect Journal
 
 One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
@@ -655,6 +790,8 @@ effectRecordPath(stateDir, scope, key): string;
 no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
 state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
 returns the stored decision and receipt.
+
+While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome. While the accept runs on a dispatched record it returns `outcome_unknown`; while the record is still in intent it returns `outcome_unknown` with a message to retry. The fence is never taken from a live holder. A fence whose holder is gone (its PID is dead, or another process has taken the PID, judged by the start identity the fence records) is reclaimed after two provider rounds (the timeout plus the kill grace each). A taken PID cannot be told on Windows, where no start identity is recorded, nor on Linux across PID namespaces or with an unreadable namespace: there the live PID keeps the fence. That age is a heuristic, not a guarantee: only the parent ends the provider tree, so a detached provider child can still run after the fence is reclaimed.
 
 A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
 device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.

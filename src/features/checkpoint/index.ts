@@ -8,25 +8,46 @@
  * the worktree + index from that tree.
  *
  * Design constraints:
- * - Git-only by design: OMC already requires git for its core workflows,
- *   and shadow commits are the only snapshot mechanism that is cheap
- *   (no file copying), complete (includes untracked files), and safe
- *   (nothing outside refs/omc/ changes at snapshot time).
+ * - Git-first: OMC already requires git for its core workflows, and shadow
+ *   commits are the only snapshot mechanism that is cheap (no file copying),
+ *   complete (includes untracked files), and safe (nothing outside
+ *   refs/omc/ changes at snapshot time). Outside a repository, automatic
+ *   checkpoints fall back to a shadow git directory under the OMC state root.
  * - Rollback removes files created after the snapshot (git clean -fd,
  *   which keeps ignored paths like node_modules) and requires --force
  *   when the working tree is dirty, because it discards uncommitted work.
+ *   Every rollback first records a `pre-rollback` point, so it can be undone.
+ * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
+ *   by a rollback: OMC writes its own state there while the run is active. A sandbox snapshot keeps it (`includeOmcState`).
  */
 
-import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, existsSync, lstatSync } from "fs";
-import { tmpdir } from "os";
-import { join, sep } from "path";
-import { z } from "zod";
+import { createHash } from "crypto";
+import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { homedir, tmpdir } from "os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
+import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 
 const GIT_TIMEOUT_MS = 60_000;
+/** Timeout of the synchronous checkpoint call now running. */
+let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
+
+function withCheckpointGitTimeout<T>(timeoutMs: number, fn: () => T): T {
+  const previous = activeCheckpointTimeoutMs;
+  activeCheckpointTimeoutMs = timeoutMs;
+  try {
+    return fn();
+  } finally {
+    activeCheckpointTimeoutMs = previous;
+  }
+}
 /** `git ls-files --stage` prints a line per tracked file, past Node's 1 MiB default at about 10,000 files. */
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 const REF_PREFIX = "refs/omc/checkpoints/";
+const AUTO_KEEP_DEFAULT = 50;
+const AUTO_DAYS_DEFAULT = 7;
+/** Pathspec that keeps the OMC state directory out of snapshots (at any depth). */
+const OMC_STATE_EXCLUDE = ":(exclude,glob)**/.omc/**";
 
 /** Author/committer identity for shadow commits (never uses user git config). */
 const SHADOW_IDENTITY = [
@@ -41,38 +62,213 @@ export class CheckpointError extends Error {
   }
 }
 
-interface GitOptions {
-  cwd?: string;
-  env?: NodeJS.ProcessEnv;
-  input?: Buffer;
+/**
+ * What a snapshot does with a nested repository. `skip` leaves it out (automatic checkpoints, rollback and diffs). `record`
+ * stores it as a gitlink, so the caller can check what the snapshot captured and refuse what it cannot restore.
+ */
+export type NestedRepositoryMode = "skip" | "record";
+
+export interface CheckpointOptions {
+  /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
+  readonly shadowFallback?: boolean;
+  /** Soft limit for the whole snapshot, in milliseconds. */
+  readonly timeoutMs?: number;
+  /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
+  readonly exclude?: readonly string[];
+  /**
+   * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
+   * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
+   * namespace, so dropping its last holder never deletes a ref another caller relies on.
+   */
+  readonly refPrefix?: string;
+  /** Bound on each git call; defaults to 60 s. */
+  readonly gitTimeoutMs?: number;
+  /** Whether a nested repository is left out of the snapshot (`skip`, the default) or recorded as a gitlink (`record`). */
+  readonly nested?: NestedRepositoryMode;
+  /**
+   * Keeps the OMC state directory (`.omc/`) in the snapshot: its tracked files with their uncommitted changes, and its untracked
+   * files that the ignore rules do not cover. Automatic checkpoints leave it out. A sandbox fork restores the whole tree, so a
+   * state file missing from it would look deleted, or never have been written.
+   */
+  readonly includeOmcState?: boolean;
 }
 
-/** Run git and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
-function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
-  try {
-    return execFileSync("git", args, {
-      cwd: options.cwd ?? process.cwd(),
-      env: options.env ?? process.env,
-      input: options.input,
-      maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: GIT_TIMEOUT_MS,
-      windowsHide: true,
-    });
-  } catch (error) {
-    const err = error as { stderr?: Buffer; message: string };
-    const detail = (err.stderr?.toString("utf8") ?? err.message ?? "").trim();
-    throw new CheckpointError(`git ${args[0]} failed: ${detail}`, 1);
+/** A nested repository without a commit, which the snapshot cannot record. `path` is its directory, relative to the worktree. */
+export class UnbornNestedRepositoryError extends CheckpointError {
+  constructor(readonly path: string) {
+    super(`nested repository ${path} has no commit checked out`);
+    this.name = "UnbornNestedRepositoryError";
   }
 }
 
-function git(args: readonly string[], options: GitOptions = {}): string {
-  return gitBytes(args, options).toString("utf8").trim();
+/**
+ * The inputs of a checkpoint, validated at runtime as the exported API requires. Written without a schema library: the
+ * hooks load this module from a plugin install that has no node_modules.
+ */
+function checkpointRequest(
+  label: string,
+  exclude: readonly string[] | undefined,
+  refPrefix: string | undefined,
+  gitTimeoutMs: number = GIT_TIMEOUT_MS,
+  nested: NestedRepositoryMode = "skip",
+): { exclude: readonly string[] | undefined; refPrefix: string | undefined; gitTimeoutMs: number; nested: NestedRepositoryMode } {
+  if (typeof label !== "string" || label.trim().length === 0) throw new CheckpointError("checkpoint label must not be empty");
+  if (exclude !== undefined && (!Array.isArray(exclude) || !exclude.every((path) => typeof path === "string"))) {
+    throw new CheckpointError("checkpoint exclude must be a list of paths");
+  }
+  if (refPrefix !== undefined && !/^refs\/[^\s]+$/.test(refPrefix)) {
+    throw new CheckpointError("checkpoint ref prefix must be a ref under refs/");
+  }
+  if (!Number.isInteger(gitTimeoutMs) || gitTimeoutMs <= 0) {
+    throw new CheckpointError("checkpoint git timeout must be a positive whole number of milliseconds");
+  }
+  if (nested !== "skip" && nested !== "record") {
+    throw new CheckpointError('checkpoint nested must be "skip" or "record"');
+  }
+  return { exclude, refPrefix, gitTimeoutMs, nested };
+}
+
+/** A git invocation context: the directory and environment every git call of one operation uses. */
+interface Repo {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  /** True for the shadow repository of a directory outside git. */
+  readonly shadow: boolean;
+  /** Epoch milliseconds after which git calls fail (the soft limit of an automatic checkpoint). */
+  readonly deadline?: number;
+}
+
+interface GitOptions {
+  input?: Buffer;
+  env?: NodeJS.ProcessEnv;
+  /** An exit status that means "none matched" (`git check-ignore` exits 1 when nothing is ignored), read as empty output. */
+  readonly noMatchStatus?: number;
+  /** False keeps git in the caller's process group, so Ctrl+C reaches it. Used by rollback, which must not outlive an interrupt. */
+  readonly detached?: boolean;
+}
+
+/** Timeout of one git call: the per-call bound, cut to what is left of the soft limit of the whole snapshot. */
+function gitTimeout(repo: Repo): number {
+  if (repo.deadline === undefined) return activeCheckpointTimeoutMs;
+  const remaining = repo.deadline - Date.now();
+  if (remaining <= 0) throw new CheckpointError("checkpoint time limit reached");
+  return Math.min(activeCheckpointTimeoutMs, remaining);
+}
+
+/** Run git in a repo context and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
+function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {}): Buffer {
+  const timeoutMs = gitTimeout(repo);
+  const detached = options.detached !== false && process.platform !== "win32";
+  // stderr goes to a file, not a pipe: a clean filter that outlives git would otherwise keep the pipe open and
+  // block the timeout path from ever reaching the process-group kill below.
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
+  try {
+    const spawnOptions: SpawnSyncOptionsWithBufferEncoding & { detached: boolean } = {
+      cwd: repo.cwd,
+      env: pathspecFreeEnv(options.env ?? repo.env),
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      timeout: timeoutMs,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      detached,
+      windowsHide: true,
+    };
+    const result = spawnSync("git", args, spawnOptions);
+    const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+    const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
+    if (timedOut && detached && result.pid) {
+      try {
+        process.kill(-result.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }
+    if (!failure && options.noMatchStatus !== undefined && result.status === options.noMatchStatus) return Buffer.alloc(0);
+    if (failure || result.status !== 0) {
+      const detail = readFileSync(stderrPath, "utf8").trim() || String(failure?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run git in its own session so a watchdog can kill the whole tree on timeout. Used for commands that may spawn
+ * clean/smudge filters, which otherwise survive a timed-out git and keep consuming CPU.
+ */
+function gitBytesGroupKilled(repo: Repo, args: readonly string[], options: GitOptions = {}): Buffer {
+  if (process.platform === "win32" || !existsSync("/usr/bin/setsid")) return gitBytes(repo, args, options);
+  const timeoutMs = gitTimeout(repo);
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
+  try {
+    // The watchdog is a session of its own, so killing its group also ends its `sleep`; a git that finishes first ends the
+    // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
+    const script =
+      'setsid git "$@" & g=$!; ' +
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
+    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+      cwd: repo.cwd,
+      env: { ...pathspecFreeEnv(options.env ?? repo.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      windowsHide: true,
+    });
+    const timedOut = result.status === 137;
+    if (result.error || result.status !== 0) {
+      const detail =
+        readFileSync(stderrPath, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
+  }
+}
+
+function git(repo: Repo, args: readonly string[], options: GitOptions = {}): string {
+  return gitBytes(repo, args, options).toString("utf8").trim();
+}
+
+/** A plain repository context: the enclosing git toplevel, with the process environment. */
+function plainRepo(cwd: string): Repo {
+  return { cwd, env: process.env, shadow: false };
+}
+
+/**
+ * The environment for every git call that takes a path or a pathspec. Each inherited pathspec
+ * variable changes how git reads those names: GIT_LITERAL_PATHSPECS turns the `:(exclude)` magic into plain text,
+ * GIT_ICASE_PATHSPECS matches case variants that no magic overrides, and GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS
+ * make `check-ignore` refuse the path. All four are dropped; the names are passed as they are.
+ */
+function pathspecFreeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scoped = { ...env };
+  delete scoped.GIT_LITERAL_PATHSPECS;
+  delete scoped.GIT_GLOB_PATHSPECS;
+  delete scoped.GIT_NOGLOB_PATHSPECS;
+  delete scoped.GIT_ICASE_PATHSPECS;
+  return scoped;
 }
 
 /** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
-function isSparseCheckout(toplevel: string): boolean {
+function isSparseCheckout(repo: Repo): boolean {
   try {
-    return git(["config", "--bool", "core.sparseCheckout"], { cwd: toplevel }) === "true";
+    return git(repo, ["config", "--bool", "core.sparseCheckout"]) === "true";
   } catch {
     // Unset: the key is absent, not false.
     return false;
@@ -92,17 +288,19 @@ function ancestorReplaced(toplevel: string, path: Buffer): boolean {
 /**
  * Re-applies the entries a sparse checkout keeps out of the working tree. The temporary index is seeded without the
  * skip-worktree flag, so `git add -A --sparse` reads those absent files as deletions; the snapshot keeps the content
- * the real index holds for them. Paths stay raw bytes: a name need not be UTF-8, and re-encoding it would change it.
+ * the real index holds for them, within `scope`, the pathspec the snapshot stages. Paths stay raw bytes: a name need not be
+ * UTF-8, and re-encoding it would change it.
  */
-function restoreSkippedEntries(toplevel: string, tmpIndexEnv: NodeJS.ProcessEnv): void {
+function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
+  const toplevel = repo.cwd;
   const skipped = new Set(
-    nulRecords(gitBytes(["ls-files", "-z", "-t"], { cwd: toplevel }))
+    nulRecords(gitBytes(repo, ["ls-files", "-z", "-t"]))
       // "S " marks a skip-worktree entry; the path follows the two-byte tag.
       .filter((record) => record[0] === 0x53 && record[1] === 0x20)
       .map((record) => record.subarray(2).toString("hex")),
   );
   if (skipped.size === 0) return;
-  const entries = nulRecords(gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel })).filter((record) => {
+  const entries = nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope])).filter((record) => {
     const tab = record.indexOf(0x09);
     if (tab < 0) return false;
     const path = record.subarray(tab + 1);
@@ -115,8 +313,7 @@ function restoreSkippedEntries(toplevel: string, tmpIndexEnv: NodeJS.ProcessEnv)
     return !ancestorReplaced(toplevel, path);
   });
   if (entries.length === 0) return;
-  gitBytes(["update-index", "-z", "--index-info"], {
-    cwd: toplevel,
+  gitBytes(repo, ["update-index", "-z", "--index-info"], {
     env: tmpIndexEnv,
     input: Buffer.concat(entries.map((record) => Buffer.concat([record, Buffer.from([0])]))),
   });
@@ -136,61 +333,79 @@ function nulRecords(output: Buffer): Buffer[] {
 }
 
 /** Whether the ignore rules already cover `path`, so staging skips it without an exclude pathspec. */
-function isIgnored(toplevel: string, path: string): boolean {
+function isIgnored(repo: Repo, path: string): boolean {
   try {
-    git(["check-ignore", "--quiet", "--", path], { cwd: toplevel });
+    git(repo, ["check-ignore", "--quiet", "--", path]);
     return true;
   } catch {
     return false;
   }
 }
 
-/** Resolve the enclosing repository toplevel, failing closed outside git. */
+/** Resolve the enclosing repository toplevel; throws outside git. */
 function repoToplevel(cwd: string): string {
-  const toplevel = git(["rev-parse", "--show-toplevel"], { cwd });
+  // LC_ALL=C: the not-a-repository check of resolveRepo matches git's English message.
+  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" } }, ["rev-parse", "--show-toplevel"]);
   if (!toplevel) {
     throw new CheckpointError("not inside a git repository");
   }
   return toplevel;
 }
 
-export interface CheckpointOptions {
-  /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
-  readonly exclude?: readonly string[];
-  /**
-   * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
-   * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
-   * namespace, so dropping its last holder never deletes a ref another caller relies on.
-   */
-  readonly refPrefix?: string;
+/**
+ * The shadow repository of a directory outside git: a bare git directory under the OMC state root whose work tree is
+ * the directory itself. Its info/exclude keeps the usual dependency and state directories out of snapshots.
+ */
+function shadowRepo(cwd: string, deadline?: number): Repo {
+  const worktree = resolve(cwd);
+  // A snapshot of the home directory or of the filesystem root would copy secrets and grow without bound.
+  if (worktree === resolve(homedir()) || dirname(worktree) === worktree) {
+    throw new CheckpointError("no shadow checkpoint for the home directory or the filesystem root; start the session in a project");
+  }
+  // One shadow repository per directory: the project identifier can be shared by every directory of a workspace marker.
+  const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${createHash("sha256").update(worktree).digest("hex").slice(0, 32)}.git`);
+  if (!existsSync(join(gitDir, "HEAD"))) {
+    mkdirSync(dirname(gitDir), { recursive: true });
+    git(plainRepo(worktree), ["init", "--bare", "-q", gitDir]);
+    git(plainRepo(worktree), ["--git-dir", gitDir, "config", "core.bare", "false"]);
+    writeFileSync(join(gitDir, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+  }
+  return {
+    cwd: worktree,
+    env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: worktree },
+    shadow: true,
+    deadline,
+  };
 }
 
-/** The inputs of a checkpoint, validated at runtime as the exported API requires. */
-const checkpointRequestSchema = z.object({
-  label: z.string().refine((value) => value.trim().length > 0, "checkpoint label must not be empty"),
-  exclude: z.array(z.string()).optional(),
-  refPrefix: z.string().regex(/^refs\/[^\s]+$/, "checkpoint ref prefix must be a ref under refs/").optional(),
-});
+/** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
+function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
+  try {
+    return { ...plainRepo(repoToplevel(cwd)), deadline };
+  } catch (error) {
+    // Only a directory outside git gets the shadow repository; any other git failure stays an error.
+    const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
+    if (!shadowFallback || !outsideGit) throw error;
+    return shadowRepo(cwd, deadline);
+  }
+}
 
 /**
- * Snapshot the whole working tree (including untracked non-ignored files)
- * as a shadow commit and store it under refs/omc/checkpoints/.
- *
- * Returns the 12-char checkpoint id (abbreviated commit sha).
+ * Build a tree object from the live worktree with a temporary index, so the user's real index and HEAD are never touched.
  */
-export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  const request = checkpointRequestSchema.safeParse({ label, exclude: options.exclude, refPrefix: options.refPrefix });
-  if (!request.success) {
-    throw new CheckpointError(request.error.issues[0]?.message ?? "invalid checkpoint request");
-  }
-  const { exclude, refPrefix: requestedPrefix } = request.data;
-  const refPrefix = requestedPrefix ?? REF_PREFIX;
-  const toplevel = repoToplevel(cwd);
-  // Build a tree from the live worktree using a temporary index so the
-  // user's real index and HEAD are never touched.
+function snapshotTree(
+  repo: Repo,
+  exclude: readonly string[] = [],
+  nested: NestedRepositoryMode = "skip",
+  includeOmcState = false,
+): string {
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
   try {
-    const tmpIndexEnv = { ...process.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
+    if (nested === "record") {
+      const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
+      if (unborn !== undefined) throw new UnbornNestedRepositoryError(unborn);
+    }
+    const tmpIndexEnv = { ...repo.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
     // Seed the temporary index with the real index's entries (path, mode and
     // blob, without stat data or flags) so `git add -A` sees tracked files as
     // tracked. From an empty index it skips tracked files that match an
@@ -198,57 +413,346 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // executables and symlinks as plain files when core.fileMode or
     // core.symlinks is false. Without stat data or assume-unchanged bits,
     // every tracked file is still read from the worktree.
-    const trackedEntries = gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel });
-    gitBytes(["update-index", "-z", "--index-info"], {
-      cwd: toplevel,
-      env: tmpIndexEnv,
-      input: trackedEntries,
-    });
+    // The OMC state directory is left out of the seed and of the staging unless the caller keeps it; both share this scope.
+    const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
+    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope]);
+    gitBytes(repo, ["update-index", "-z", "--index-info"], { env: tmpIndexEnv, input: trackedEntries });
     // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
     // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so
     // an excluded path is never visited at all: a sandbox worktree with no commit checked out would otherwise fail the
     // add. The files the checkout leaves out are then put back from the real index: without their skip-worktree flag,
     // staging would have recorded them as deletions.
-    const sparse = isSparseCheckout(toplevel);
+    const sparse = isSparseCheckout(repo);
     // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only
     // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
-    const exclusions = (exclude ?? [])
-      .filter((path) => !isIgnored(toplevel, path))
-      .map((path) => `:(exclude)${path}`);
-    git(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
-      cwd: toplevel,
+    // A nested repository is left out with the caller's excludes unless the caller records it: `git add` would record each
+    // as a gitlink, and a nested repository without a commit fails the whole snapshot. Only the sandbox records one, so it
+    // can refuse what a fork cannot restore.
+    const excluded = [...exclude, ...(nested === "skip" ? nestedRepositories(repo) : [])];
+    const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
+    gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], {
       env: tmpIndexEnv,
     });
-    if (sparse) restoreSkippedEntries(toplevel, tmpIndexEnv);
+    if (sparse) restoreSkippedEntries(repo, tmpIndexEnv, scope);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
-    if (exclude && exclude.length > 0) {
-      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude], { cwd: toplevel, env: tmpIndexEnv });
-      if (excluded.length > 0) {
-        gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });
+    if (excluded.length > 0) {
+      const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded.map((path) => `:(literal)${path}`)], { env: tmpIndexEnv });
+      if (listed.length > 0) {
+        gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: listed });
       }
     }
-    const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
-
-    // Parent onto HEAD when the repository has commits; orphan trees are
-    // valid snapshots for freshly-initialized repositories.
-    let hasHead = true;
-    try {
-      git(["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: toplevel });
-    } catch {
-      hasHead = false;
-    }
-    const parentArgs = hasHead ? ["-p", "HEAD"] : [];
-    const commit = git(
-      [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${label}`],
-      { cwd: toplevel },
-    );
-    git(["update-ref", `${refPrefix}${commit}`, commit], { cwd: toplevel });
-    return commit.slice(0, 12);
+    return git(repo, ["write-tree"], { env: tmpIndexEnv });
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Nested repositories: untracked directories that git itself takes for a repository root, at any depth below an untracked
+ * directory. The snapshot leaves them out and the rollback never removes them: `git clean -fd` keeps nested repositories,
+ * which need `-ff`. Ignored directories are not walked: the snapshot never holds anything in them.
+ */
+function nestedRepositories(repo: Repo): string[] {
+  const nested: string[] = [];
+  // git lists an untracked directory as one entry and does not look inside it, so the walk starts from those entries.
+  let level = nulRecords(gitBytes(repo, ["ls-files", "--others", "--directory", "--exclude-standard", "-z"]))
+    .map((record) => record.toString("utf8"))
+    .filter((path) => path.endsWith("/"))
+    .map((path) => path.slice(0, -1));
+  while (level.length > 0) {
+    const children: string[] = [];
+    for (const dir of level) {
+      // A `.git` entry is only a candidate: git decides whether it makes a repository root.
+      if (isNestedRepository(repo, dir)) {
+        nested.push(dir);
+        continue;
+      }
+      for (const name of subdirectories(join(repo.cwd, dir))) children.push(`${dir}/${name}`);
+    }
+    const ignored = ignoredAmong(repo, children);
+    level = children.filter((child) => !ignored.has(child));
+  }
+  return nested;
+}
+
+/**
+ * The first nested repository that the snapshot would record and that has no commit: `git add` cannot write a gitlink for it,
+ * and fails the whole snapshot with a message that names no fix. The state directory is searched only when the snapshot keeps
+ * it, and the caller's excludes are left out of the search, as the snapshot leaves them out.
+ */
+function unbornNestedRepository(repo: Repo, exclude: readonly string[], includeOmcState: boolean): string | undefined {
+  return nestedRepositories(repo).find(
+    (dir) =>
+      (includeOmcState || !dir.split("/").includes(".omc")) &&
+      !exclude.some((path) => dir === path || dir.startsWith(`${path}/`)) &&
+      !repositoryHasCommit(repo, dir),
+  );
+}
+
+/** Whether the repository at `dir` (relative to the worktree) has a commit checked out. */
+function repositoryHasCommit(repo: Repo, dir: string): boolean {
+  // The variables of the snapshot's own repository must not steer discovery from the nested directory.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    git({ cwd: join(repo.cwd, dir), env, shadow: false, deadline: repo.deadline }, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+    return true;
+  } catch (error) {
+    if (repo.deadline !== undefined && Date.now() >= repo.deadline) throw error;
+    return false;
+  }
+}
+
+/**
+ * The nested repository a full rollback would write into or replace, with the checkpoint path that reaches it, or undefined.
+ * The restore writes every checkpoint file, so a repository on or above such a path is in the way whatever the ignore rules
+ * say: the pre-rollback point does not hold its contents. A gitlink names a repository by its directory and writes nothing
+ * into it, so it is not a checkpoint path. A directory standing where a checkpoint file goes is searched, since the restore
+ * replaces it. A symbolic link is never searched through, nor is a path that leads through one: git does not write
+ * through a link either. Only the directories above a gitlink are reached, one of which may hold the repository it sits in.
+ */
+function nestedRepositoryInTheWay(repo: Repo, full: string): { dir: string; path: string } | undefined {
+  // Each directory that a checkpoint file reaches, with the first such file.
+  const reached = new Map<string, string>();
+  const files: string[] = [];
+  for (const record of nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", full]))) {
+    const tab = record.indexOf(0x09);
+    if (tab < 0) continue;
+    const gitlink = record.subarray(0, tab).toString("utf8").startsWith("160000 ");
+    const file = record.subarray(tab + 1).toString("utf8");
+    const parts = file.split("/");
+    // A gitlink is no checkpoint file, but the directories above it are reached: one may hold the repository it sits in.
+    if (!gitlink) files.push(file);
+    const last = gitlink ? parts.length - 1 : parts.length;
+    for (let depth = 1; depth <= last; depth += 1) {
+      const dir = parts.slice(0, depth).join("/");
+      if (!reached.has(dir)) reached.set(dir, file);
+    }
+  }
+  for (const [dir, path] of reached) {
+    if (isNestedRepository(repo, dir)) return { dir, path };
+  }
+  for (const file of files) {
+    if (!isRealDirectory(repo.cwd, file)) continue;
+    const dir = repositoryBelow(repo, file);
+    if (dir !== undefined) return { dir, path: file };
+  }
+  return undefined;
+}
+
+/**
+ * Whether `dir` (relative to the worktree) is a directory reached through real directories only: no component on the
+ * way is a symbolic link, so the path does not lead into another tree. A path that cannot be read is not a directory here.
+ */
+function isRealDirectory(worktree: string, dir: string): boolean {
+  let path = worktree;
+  for (const part of dir.split("/")) {
+    path = join(path, part);
+    try {
+      if (!lstatSync(path).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The first repository at or below `dir` (relative to the worktree), or undefined. The ignore rules do not apply here, as the
+ * restore does not apply them. A `.git` directory is not searched into: it belongs to the repository that holds it.
+ */
+function repositoryBelow(repo: Repo, dir: string): string | undefined {
+  if (isNestedRepository(repo, dir)) return dir;
+  for (const name of subdirectories(join(repo.cwd, dir))) {
+    if (name === ".git") continue;
+    const found = repositoryBelow(repo, `${dir}/${name}`);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** Whether `dir` (relative to the worktree) holds a `.git` that git takes for a repository root. */
+function isNestedRepository(repo: Repo, dir: string): boolean {
+  return (
+    existsSync(join(repo.cwd, dir, ".git")) &&
+    isRealDirectory(repo.cwd, dir) &&
+    isRepositoryRoot(repo.cwd, dir, repo.deadline)
+  );
+}
+
+/** The names of the subdirectories of `dir`. A directory that cannot be read, or vanished, holds nothing the snapshot takes. */
+function subdirectories(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** The paths (relative to the worktree) that the ignore rules cover, out of `paths`: one git call for the whole list. */
+function ignoredAmong(repo: Repo, paths: readonly string[]): Set<string> {
+  if (paths.length === 0) return new Set<string>();
+  const listed = gitBytes(repo, ["check-ignore", "-z", "--stdin"], {
+    input: Buffer.from(paths.map((path) => `${path}\0`).join("")),
+    noMatchStatus: 1,
+  });
+  return new Set(nulRecords(listed).map((record) => record.toString("utf8")));
+}
+
+/**
+ * Whether git takes `dir` (relative to the worktree) for a repository root, which means its own toplevel is that directory.
+ * A `.git` entry git does not accept (an empty directory, a file pointing nowhere) leaves the directory plain files.
+ */
+function isRepositoryRoot(worktree: string, dir: string, deadline?: number): boolean {
+  const target = join(worktree, dir);
+  // The variables of the snapshot's own repository must not steer discovery from the candidate directory.
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    const toplevel = git({ cwd: target, env, shadow: false, deadline }, ["rev-parse", "--show-toplevel"]);
+    return realpathSync(toplevel) === realpathSync(target);
+  } catch (error) {
+    if (deadline !== undefined && Date.now() >= deadline) throw error;
+    // git refuses a repository another user owns ("dubious ownership"). It is still a repository, and `git add` would
+    // record it as a gitlink.
+    return error instanceof CheckpointError && /dubious ownership/.test(error.message);
+  }
+}
+
+interface RefEntry {
+  readonly ref: string;
+  readonly sha: string;
+  readonly createdAt: string;
+  readonly label: string;
+}
+
+/** Checkpoint refs, oldest first. */
+function listRefs(repo: Repo): RefEntry[] {
+  const raw = git(repo, [
+    "for-each-ref",
+    "--format=%(refname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)",
+    "--sort=creatordate",
+    REF_PREFIX,
+  ]);
+  if (!raw) return [];
+  return raw.split("\n").map((line) => {
+    const [ref, sha, createdAt, subject = ""] = line.split("\t");
+    return { ref, sha, createdAt, label: subject.replace(/^omc checkpoint: /, "") };
+  });
+}
+
+/** The newest checkpoint commit of the repository, or undefined when none exists. */
+function latestCheckpointSha(repo: Repo): string | undefined {
+  const [sha] = git(repo, ["for-each-ref", "--format=%(objectname)", "--sort=-creatordate", REF_PREFIX]).split("\n");
+  return sha || undefined;
+}
+
+/** Write a shadow commit of the worktree under its checkpoint ref. Returns the full sha. */
+function snapshotCommit(
+  repo: Repo,
+  label: string,
+  options: {
+    exclude?: readonly string[];
+    refPrefix?: string;
+    tree?: string;
+    nested?: NestedRepositoryMode;
+    includeOmcState?: boolean;
+  } = {},
+): string {
+  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState } = options;
+  const subject = label.replace(/\s+/g, " ").trim();
+  const tree = options.tree ?? snapshotTree(repo, exclude, nested, includeOmcState);
+
+  // Parent onto HEAD when the repository has commits; orphan trees are
+  // valid snapshots for freshly-initialized repositories and shadow repositories.
+  let hasHead = true;
+  try {
+    git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  } catch {
+    hasHead = false;
+  }
+  const parentArgs = hasHead ? ["-p", "HEAD"] : [];
+  const commit = git(repo, [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${subject}`]);
+  git(repo, ["update-ref", `${refPrefix}${commit}`, commit]);
+  return commit;
+}
+
+/**
+ * Snapshot the whole working tree (including untracked non-ignored files)
+ * as a shadow commit and store it under refs/omc/checkpoints/.
+ *
+ * Returns the 12-char checkpoint id (abbreviated commit sha). Nested repositories are skipped unless `options.nested` is `record`.
+ */
+export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
+  const { exclude, refPrefix, gitTimeoutMs, nested } = checkpointRequest(
+    label,
+    options.exclude,
+    options.refPrefix,
+    options.gitTimeoutMs,
+    options.nested,
+  );
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  return withCheckpointGitTimeout(gitTimeoutMs, () => {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+    return snapshotCommit(repo, label, {
+      exclude,
+      refPrefix,
+      nested,
+      includeOmcState: options.includeOmcState === true,
+    }).slice(0, 12);
+  });
+}
+
+/** Ref namespace of turn aliases: `refs/omc/turns/<session>/<turn>` names the checkpoint that holds the turn's first write. */
+const TURN_PREFIX = "refs/omc/turns/";
+const TURN_REF = /^refs\/omc\/turns\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+
+function refExists(repo: Repo, ref: string): boolean {
+  try {
+    git(repo, ["rev-parse", "--verify", "--quiet", ref]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
+ * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
+ * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ */
+export function recordTurnPoint(
+  cwd: string,
+  session: string,
+  turn: number,
+  label: string,
+  options: { shadowFallback?: boolean; timeoutMs?: number } = {},
+): string {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session) || !Number.isInteger(turn) || turn < 1) {
+    throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
+  }
+  const { exclude } = checkpointRequest(label, undefined, undefined);
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  const tree = snapshotTree(repo, exclude);
+  const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
+  const newest = sessionPoints[sessionPoints.length - 1];
+  const point = newest && git(repo, ["rev-parse", `${newest.sha}^{tree}`]) === tree
+    ? newest.sha
+    : snapshotCommit(repo, label, { exclude, tree });
+  const alias = `${TURN_PREFIX}${session}/${turn}`;
+  if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
+  return point.slice(0, 12);
 }
 
 export interface CheckpointEntry {
@@ -257,61 +761,88 @@ export interface CheckpointEntry {
   readonly createdAt: string;
 }
 
-/** List checkpoints (oldest first) for the enclosing repository. */
-export function listCheckpoints(cwd: string): CheckpointEntry[] {
-  repoToplevel(cwd);
-  const raw = git(
-    [
-      "for-each-ref",
-      `--format=%(refname:short)%09%(creatordate:iso-strict)%09%(subject)`,
-      "--sort=creatordate",
-      REF_PREFIX,
-    ],
-    { cwd },
-  );
-  if (!raw) return [];
-  return raw.split("\n").map((line) => {
-    const [ref, createdAt, subject = ""] = line.split("\t");
-    return {
-      id: ref.replace(/^omc\/checkpoints\//, "").slice(0, 12),
-      createdAt,
-      label: subject.replace(/^omc checkpoint: /, ""),
-    };
-  });
+/** List checkpoints (oldest first) for the enclosing repository, or the shadow repository of the directory. */
+export function listCheckpoints(cwd: string, options: { shadowFallback?: boolean } = {}): CheckpointEntry[] {
+  return listRefs(resolveRepo(cwd, options.shadowFallback === true)).map((entry) => ({
+    id: entry.sha.slice(0, 12),
+    createdAt: entry.createdAt,
+    label: entry.label,
+  }));
+}
+
+/** Label of an automatic checkpoint: `auto t<turn> <session>/<agent>: <prompt>`. */
+const AUTO_TURN_LABEL = /^auto t(\d+) ([A-Za-z0-9_-]{1,128})\//;
+
+/**
+ * Id of the first automatic checkpoint of a turn. Turn numbers count within one session, so the turn is looked up in one
+ * session: the given one, or the only session that has that turn. When several sessions have it, the call refuses and
+ * lists them.
+ */
+export function checkpointIdForTurn(
+  cwd: string,
+  turn: number,
+  options: { shadowFallback?: boolean; session?: string } = {},
+): string {
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
+  const found: { session: string; date: number; entry: CheckpointEntry }[] = [];
+  for (const line of turnRefs.split("\n")) {
+    const [ref, sha, unix, createdAt, subject = ""] = line.split("\t");
+    const match = TURN_REF.exec(ref ?? "");
+    if (!match || Number(match[2]) !== turn) continue;
+    found.push({
+      session: match[1],
+      date: Number(unix),
+      entry: { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") },
+    });
+  }
+  // Oldest turn first, so the sessions are listed in the order their turns started; equal dates fall back to the session name.
+  found.sort((a, b) => a.date - b.date || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));
+  const firstOfSession = new Map(found.map((item): [string, CheckpointEntry] => [item.session, item.entry]));
+  if (options.session !== undefined) {
+    const entry = firstOfSession.get(options.session);
+    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session}`);
+    return entry.id;
+  }
+  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn}`);
+  if (firstOfSession.size > 1) {
+    const list = [...firstOfSession].map(([session, entry]) => `  ${session}  ${entry.id}  ${entry.createdAt}`).join("\n");
+    throw new CheckpointError(
+      `turn ${turn} exists in ${firstOfSession.size} sessions; choose one with --session <id>:\n${list}`,
+    );
+  }
+  return [...firstOfSession.values()][0].id;
+}
+
+/** Whether the repo context has changes that a rollback would discard. */
+function isDirty(repo: Repo): boolean {
+  if (repo.shadow) {
+    // A shadow repository has no HEAD: its baseline is the newest checkpoint.
+    const latest = latestCheckpointSha(repo);
+    if (!latest) return true;
+    return git(repo, ["rev-parse", `${latest}^{tree}`]) !== snapshotTree(repo);
+  }
+  return git(repo, ["status", "--porcelain", "--", ".", OMC_STATE_EXCLUDE]).length > 0;
 }
 
 /**
  * True when the working tree differs from HEAD (tracked modifications or
  * untracked non-ignored files). Used to gate rollback behind --force.
  */
-export function isWorktreeDirty(cwd: string): boolean {
-  const toplevel = repoToplevel(cwd);
-  const status = git(["status", "--porcelain"], { cwd: toplevel });
-  return status.length > 0;
+export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean } = {}): boolean {
+  return isDirty(resolveRepo(cwd, options.shadowFallback === true));
 }
 
-/**
- * Restore the worktree and index from a checkpoint.
- *
- * Files created after the snapshot are removed (git clean -fd keeps
- * ignored paths such as node_modules). Refuses when the worktree is dirty
- * unless force is set, because rollback discards uncommitted work.
- */
-export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = false): void {
-  const toplevel = repoToplevel(cwd);
-
+/** Resolve a checkpoint id (a sha prefix) to the full commit sha of a checkpoint. */
+function resolveCheckpoint(repo: Repo, checkpointId: string): string {
   if (!/^[0-9a-f]{4,40}$/.test(checkpointId)) {
     throw new CheckpointError(`invalid checkpoint id "${checkpointId}"`);
   }
-
   // Resolve against the checkpoints namespace by sha prefix. Ref names do
   // not support prefix lookup (unlike object shas), so match candidates via
   // for-each-ref; ambiguity is an error rather than a guess.
-  const candidates = git(
-    ["for-each-ref", "--format=%(objectname)", REF_PREFIX],
-    { cwd: toplevel },
-  )
-    .split("\n")
+  const candidates = listRefs(repo)
+    .map((entry) => entry.sha)
     .filter((sha) => sha.startsWith(checkpointId));
   if (candidates.length === 0) {
     throw new CheckpointError(`unknown checkpoint "${checkpointId}" (see: omc checkpoint list)`);
@@ -323,18 +854,340 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
 
   // The resolved sha must be a commit (a shadow checkpoint), never a blob or
   // tree an attacker planted at a colliding ref path. Fail closed otherwise.
-  const objectType = git(["cat-file", "-t", full], { cwd: toplevel });
+  const objectType = git(repo, ["cat-file", "-t", full]);
   if (objectType !== "commit") {
     throw new CheckpointError(`checkpoint "${checkpointId}" is not a valid snapshot`);
   }
+  return full;
+}
 
-  if (!force && isWorktreeDirty(toplevel)) {
+export interface CheckpointChange {
+  /** git status letter: A (added in the worktree), M (modified), D (deleted). */
+  readonly status: string;
+  readonly path: string;
+}
+
+/** Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. */
+export function diffCheckpoint(cwd: string, checkpointId: string, options: { shadowFallback?: boolean } = {}): CheckpointChange[] {
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const full = resolveCheckpoint(repo, checkpointId);
+  const tree = snapshotTree(repo);
+  // Compare the checkpoint's commit with the tree of the current worktree; -z keeps unusual names byte for byte.
+  const fields = gitBytes(repo, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", full, tree])
+    .toString("utf8")
+    .split("\0")
+    .filter((field) => field.length > 0);
+  const changes: CheckpointChange[] = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    changes.push({ status: fields[index], path: fields[index + 1] });
+  }
+  return changes;
+}
+
+/** A path the user typed for a path rollback, and the repository-relative spec it names. */
+interface PathTarget {
+  readonly path: string;
+  readonly spec: string;
+}
+
+/** What a path rollback does, worked out before anything is written. */
+interface PathPlan {
+  /** Repository-relative paths the checkpoint holds: restored from it. */
+  readonly restore: readonly string[];
+  /**
+   * Files the worktree snapshot holds and the checkpoint lacks, and snapshot files standing where a restored path must go:
+   * each removed on its own, before the restore.
+   */
+  readonly remove: readonly string[];
+}
+
+/**
+ * The repository-relative spec of each path the user typed, as seen from `cwd`. A spec is read literally by git (`:(literal)`),
+ * never as a pattern, and a path that names the whole repository or lies in .omc/ or .git/ is refused.
+ */
+function pathTargets(repo: Repo, cwd: string, paths: readonly string[]): PathTarget[] {
+  return paths.map((path) => {
+    const spec = relative(repo.cwd, resolve(cwd, path)).split(sep).join("/");
+    if (spec === "") {
+      throw new CheckpointError(`path "${path}" is the whole repository; roll back without --path to restore all of it`);
+    }
+    if (spec === ".." || spec.startsWith("../") || isAbsolute(spec)) {
+      throw new CheckpointError(`path "${path}" is outside the repository and cannot be restored`);
+    }
+    const parts = spec.split("/");
+    if (parts.includes(".omc") || parts.includes(".git")) {
+      throw new CheckpointError(`path "${path}" is in .omc/ or .git/ and cannot be restored`);
+    }
+    return { path, spec };
+  });
+}
+
+/** Whether `file` is `spec` or lies under it. */
+function within(spec: string, file: string): boolean {
+  return file === spec || file.startsWith(`${spec}/`);
+}
+
+/**
+ * Decodes one path git printed as raw bytes. A name that is not valid UTF-8 does not survive decoding, so its lookup on disk
+ * would miss the real file: it is recorded in `undecodable` and the rollback refuses it.
+ */
+function decodePath(raw: Buffer, undecodable: Set<string>): string {
+  const file = raw.toString("utf8");
+  if (!Buffer.from(file, "utf8").equals(raw)) undecodable.add(file);
+  return file;
+}
+
+/**
+ * Plan a path rollback. A path must be in the checkpoint or in the worktree snapshot; one in neither (an ignored file, a
+ * nested repository, a path that does not exist) is refused. The snapshot holds only what the rollback may touch, so the
+ * only files removed are those it holds and the checkpoint lacks. Every refusal is raised here, before any change.
+ */
+function planPathRestore(repo: Repo, full: string, preTree: string, targets: readonly PathTarget[]): PathPlan {
+  // Each listing is read once; the checks are lookups in these, never a git call per file.
+  const checkpoint = new Map<string, { mode: string; sha: string }>();
+  // Names that are not valid UTF-8 do not survive decoding: their lookup on disk would miss the real file.
+  const undecodable = new Set<string>();
+  // latin1 maps every byte to one character, so the UTF-8 round trip below shows whether decoding lost any.
+  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("latin1").split("\0")) {
+    if (record === "") continue;
+    const tab = record.indexOf("\t");
+    const [mode, , sha] = record.slice(0, tab).split(" ");
+    const file = decodePath(Buffer.from(record.slice(tab + 1), "latin1"), undecodable);
+    checkpoint.set(file, { mode, sha });
+  }
+  const snapshot = new Set(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]).toString("utf8").split("\0").filter(Boolean));
+  // diff-tree names are decoded as the checkpoint listing above: an undecodable one is refused before anything changes.
+  const remove = new Set<string>();
+  for (const record of gitBytes(repo, [
+    "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
+    ...targets.map((target) => `:(literal)${target.spec}`),
+  ]).toString("latin1").split("\0")) {
+    if (record !== "") remove.add(decodePath(Buffer.from(record, "latin1"), undecodable));
+  }
+  const restore: string[] = [];
+  for (const target of targets) {
+    if ([...undecodable].some((file) => within(target.spec, file))) {
+      throw new CheckpointError(`path "${target.path}" holds a name that is not valid UTF-8 in the checkpoint or the worktree; nothing was changed`);
+    }
+    const files = [...checkpoint].filter(([file]) => within(target.spec, file));
+    if (files.length === 0 && ![...remove].some((file) => within(target.spec, file))) {
+      throw new CheckpointError(
+        `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
+      );
+    }
+    if (files.length > 0) restore.push(target.spec);
+    for (const [file, entry] of files) checkRestoredFile(repo.cwd, file, entry, snapshot, remove);
+  }
+  for (const file of remove) {
+    if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
+      throw new CheckpointError(`"${file}" is in .omc/ or .git/ and cannot be removed; nothing was changed`);
+    }
+    if (ancestorReplaced(repo.cwd, Buffer.from(file))) {
+      throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; nothing was changed`);
+    }
+    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CheckpointError(`"${file}" is a directory in the worktree, not a file; nothing was changed`);
+    }
+  }
+  return { restore, remove: [...remove] };
+}
+
+/**
+ * Checks one checkpoint file against the worktree before a restore writes it, and records the snapshot files above it that
+ * must go first. Only the path and its ancestors are looked at, with `lstat`, never through a link.
+ */
+function checkRestoredFile(
+  worktree: string,
+  file: string,
+  entry: { readonly mode: string; readonly sha: string },
+  snapshot: ReadonlySet<string>,
+  remove: Set<string>,
+): void {
+  const parts = file.split("/");
+  for (let depth = 1; depth < parts.length; depth += 1) {
+    const ancestor = parts.slice(0, depth).join("/");
+    const stats = lstatSync(join(worktree, ancestor), { throwIfNoEntry: false });
+    if (!stats) return;
+    if (stats.isDirectory()) continue;
+    // A file or link stands where the checkpoint has a directory. The snapshot holds it, so it goes first; nothing below it
+    // on disk is reached.
+    if (!snapshot.has(ancestor)) {
+      throw new CheckpointError(`"${file}" lies under "${ancestor}", which is neither a directory nor in the snapshot; nothing was changed`);
+    }
+    remove.add(ancestor);
+    return;
+  }
+  const abs = join(worktree, file);
+  const stats = lstatSync(abs, { throwIfNoEntry: false });
+  if (!stats) return;
+  if (stats.isDirectory()) {
+    // A submodule is a gitlink: the snapshot holds its commit, not its files, so its directory is not searched.
+    if (entry.mode === "160000") return;
+    if (!holdsOnlySnapshotFiles(worktree, file, snapshot)) {
+      throw new CheckpointError(`"${file}" is a directory holding files the snapshot does not hold; nothing was changed`);
+    }
+    return;
+  }
+  if (snapshot.has(file) || identicalToCheckpoint(abs, stats, entry)) return;
+  throw new CheckpointError(`"${file}" differs from the checkpoint and is not in the snapshot (ignored, nested or .omc); nothing was changed`);
+}
+
+/** Whether every file and link under the directory `dir` is in the snapshot. A directory that holds nothing has nothing to lose. */
+function holdsOnlySnapshotFiles(worktree: string, dir: string, snapshot: ReadonlySet<string>): boolean {
+  return readdirSync(join(worktree, dir), { withFileTypes: true }).every((entry) => {
+    const path = `${dir}/${entry.name}`;
+    return entry.isDirectory() ? holdsOnlySnapshotFiles(worktree, path, snapshot) : snapshot.has(path);
+  });
+}
+
+/** Whether the worktree file holds the bytes of the checkpoint's blob, so restoring it changes nothing. */
+function identicalToCheckpoint(
+  abs: string,
+  stats: { isFile(): boolean },
+  entry: { readonly mode: string; readonly sha: string },
+): boolean {
+  if (!stats.isFile() || (entry.mode !== "100644" && entry.mode !== "100755")) return false;
+  const body = readFileSync(abs);
+  // The id git gives these bytes. A checkpoint of another hash, or one written through a clean filter, compares unequal
+  // and the file is refused.
+  return createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex") === entry.sha;
+}
+
+/**
+ * Carry out a planned path rollback: remove the files the checkpoint lacks, then restore the checkpoint's versions. The
+ * removals come first, while the disk is still the state the plan checked: a restore that replaces a directory or link in
+ * the way would otherwise send the removals through the new entry. The `.omc` exclude keeps every OMC state file out of
+ * the restore, at any depth below the restored paths.
+ */
+function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
+  if (plan.remove.length > 0) {
+    gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
+      input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
+      detached: false,
+    });
+    for (const file of plan.remove) {
+      const abs = join(repo.cwd, file);
+      // unlink never follows a link: a symlink is removed itself and its target stays.
+      if (lstatSync(abs, { throwIfNoEntry: false })) unlinkSync(abs);
+    }
+  }
+  if (plan.restore.length > 0) {
+    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE], {
+      detached: false,
+    });
+  }
+}
+
+export interface RollbackOptions {
+  /** Restore only these paths from the checkpoint; the rest of the worktree stays as it is. */
+  readonly paths?: readonly string[];
+  readonly shadowFallback?: boolean;
+}
+
+/**
+ * Restore the worktree and index from a checkpoint.
+ *
+ * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
+ * A full rollback removes files created after the snapshot (git clean -fd keeps ignored paths such as node_modules)
+ * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
+ * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
+ * only the listed paths.
+ */
+export function rollbackToCheckpoint(
+  cwd: string,
+  checkpointId: string,
+  force = false,
+  options: RollbackOptions = {},
+): void {
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const full = resolveCheckpoint(repo, checkpointId);
+  const paths = options.paths ?? [];
+
+  if (paths.length === 0 && !force && isDirty(repo)) {
     throw new CheckpointError(
       "working tree has uncommitted changes; rollback would discard them. Re-run with --force to proceed.",
       2,
     );
   }
 
-  git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel });
-  git(["clean", "-fd"], { cwd: toplevel });
+  if (paths.length > 0) {
+    // Every refusal of a path rollback is decided on the snapshot tree first: a refused rollback writes no point and changes nothing.
+    const targets = pathTargets(repo, cwd, paths);
+    const preTree = snapshotTree(repo);
+    const plan = planPathRestore(repo, full, preTree, targets);
+    snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
+    applyPathRestore(repo, full, plan);
+    return;
+  }
+
+  const blocked = nestedRepositoryInTheWay(repo, full);
+  if (blocked !== undefined) {
+    throw new CheckpointError(
+      `nested repository ${blocked.dir} is in the way of checkpoint path ${blocked.path}; a full rollback would overwrite it, and the pre-rollback point does not hold it. Nothing was changed.`,
+    );
+  }
+  snapshotCommit(repo, `pre-rollback ${checkpointId}`);
+  // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
+  // keeps every .omc path, tracked or not, out of the restore.
+  // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
+  // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
+  // from Ctrl+C again, so that cost is accepted.
+  // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
+  git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE], { detached: false });
+  git(repo, ["clean", "-fd", "-e", ".omc"], { detached: false });
+}
+
+/**
+ * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. A shadow
+ * repository holds nothing but checkpoints, so its garbage is ours to collect. Objects younger than an hour are kept:
+ * another process may have written them and not yet pointed a ref at them (the window between `git add` and `update-ref`).
+ * A user's repository is left to its own gc: its objects are not ours to prune.
+ */
+function dropDanglingAliases(repo: Repo): void {
+  const live = new Set(listRefs(repo).map((entry) => entry.sha));
+  for (const line of git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)", TURN_PREFIX]).split("\n")) {
+    const [ref, sha] = line.split("\t");
+    if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
+  }
+  if (repo.shadow) git(repo, ["gc", "--prune=1.hour.ago", "--quiet"]);
+}
+
+export interface PruneOptions {
+  /** Only checkpoints whose label starts with this prefix are pruned, e.g. "auto ". */
+  readonly prefix: string;
+  /** Keep this many of the newest matching checkpoints. */
+  readonly keep: number;
+  /** Remove matching checkpoints created at or before this many milliseconds ago. */
+  readonly maxAgeMs: number;
+  readonly shadowFallback?: boolean;
+}
+
+/** Remove checkpoints that match the prefix and are beyond the newest `keep`, or older than `maxAgeMs`. Returns the count. */
+export function pruneCheckpoints(cwd: string, options: PruneOptions): number {
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const matching = listRefs(repo).filter((entry) => entry.label.startsWith(options.prefix));
+  const cutoff = Date.now() - options.maxAgeMs;
+  const beyondKeep = Math.max(0, matching.length - Math.max(0, options.keep));
+  let removed = 0;
+  matching.forEach((entry, index) => {
+    // The newest point is kept by age too: a turn that changed nothing must not leave the run without a point to return to.
+    if (index >= beyondKeep && (index === matching.length - 1 || Date.parse(entry.createdAt) > cutoff)) return;
+    git(repo, ["update-ref", "-d", entry.ref]);
+    removed += 1;
+  });
+  if (removed > 0) dropDanglingAliases(repo);
+  return removed;
+}
+
+/**
+ * Automatic checkpoint limits from the environment: the newest auto checkpoints kept (OMC_AUTO_CHECKPOINT_KEEP, default 50)
+ * and the age in days after which they are removed (OMC_AUTO_CHECKPOINT_DAYS, default 7).
+ */
+export function autoCheckpointLimits(env: NodeJS.ProcessEnv = process.env): { keep: number; maxAgeMs: number } {
+  const keep = Number.parseInt(env.OMC_AUTO_CHECKPOINT_KEEP ?? "", 10);
+  const days = Number.parseFloat(env.OMC_AUTO_CHECKPOINT_DAYS ?? "");
+  return {
+    keep: Number.isFinite(keep) && keep >= 0 ? keep : AUTO_KEEP_DEFAULT,
+    maxAgeMs: (Number.isFinite(days) && days >= 0 ? days : AUTO_DAYS_DEFAULT) * 24 * 60 * 60 * 1000,
+  };
 }

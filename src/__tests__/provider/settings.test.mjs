@@ -1,16 +1,18 @@
-/* global process */
+/* global console, performance, process */
 // Settings writer, key-helper command, shims, copy cleanup, worker arguments and the
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
-import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { fakeKeyFile, makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const { executorEnv } = require('../../../scripts/provider/lib/env.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 
 const DAY_MS = 86400_000;
 
@@ -166,13 +168,91 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(out.env.ANTHROPIC_BASE_URL).toBe(profile.baseUrl);
     expect(out.apiKeyHelper).toContain('--profile');
     expect(out.permissions.allow).toEqual(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-    expect(out.hooks.PreToolUse.at(-1).matcher).toBe('Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
+    expect(out.hooks.PreToolUse.at(-1).matcher).toBe('Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
     expect(out.hooks.PreToolUse.at(-1).hooks[0].timeout).toBe(10);
     const withKey = settings.addProvider({ apiKeyHelper: 'old' }, { profile, env, file: 'x', target, guardPath: 'g', key: 'fixture-token' });
     expect(withKey.env.ANTHROPIC_AUTH_TOKEN).toBe('fixture-token');
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('addProvider sets OMC_PROVIDER_AGENT_ROLES only when the account pool is on and some account lists roles', () => {
+    const dir = join(tmp.dir, 'agent-roles-flag');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims') };
+    const account = (id, extra = {}) => ({ id, label: `${id} label`, type: 'api-key', key: { file: fakeKeyFile(join(dir, id)) }, ...extra });
+    const flagOf = (name, overrides) => {
+      const { env: profileEnv } = writeProfile(join(dir, name), { apiKey: undefined, ...overrides });
+      const { profile } = loadProfile(profileEnv);
+      return settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard') }).env.OMC_PROVIDER_AGENT_ROLES;
+    };
+    expect(flagOf('pool-roles', { accounts: [account('a1', { roles: ['executor'] })], accountPool: { enabled: true } })).toBe('1');
+    expect(flagOf('pool-no-roles', { accounts: [account('a1')], accountPool: { enabled: true } })).toBeUndefined();
+    expect(flagOf('no-pool-roles', { accounts: [account('a1', { roles: ['executor'] })] })).toBeUndefined();
+  });
+
+  it('addProvider pins the canonical task root of the session from the effective file-root override', () => {
+    const dir = join(tmp.dir, 'add-provider-pin');
+    const real = join(dir, 'real-wt');
+    const alias = join(dir, 'alias-wt');
+    const override = join(dir, 'real-override');
+    const overrideAlias = join(dir, 'alias-override');
+    mkdirSync(real, { recursive: true });
+    mkdirSync(override, { recursive: true });
+    symlinkSync(real, alias);
+    symlinkSync(override, overrideAlias);
+    writeFileSync(join(real, 'other.txt'), 'x');
+    writeFileSync(join(override, 'inside.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: alias };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT: overrideAlias } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT).toBe(overrideAlias);
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(override));
+    const effective = { ...env, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(real, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader parent root does not allow a file outside the settings override').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(override, 'inside.txt') } }, effective), 'a file inside the pinned override passes').toBe(null);
+  });
+  it('addProvider derives the pin from the filtered child environment, not an inherited provider override', () => {
+    const dir = join(tmp.dir, 'add-provider-filtered');
+    const repo = join(dir, 'repo');
+    const task = join(repo, 'task');
+    mkdirSync(task, { recursive: true });
+    writeFileSync(join(repo, 'other.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_PROVIDER_FILE_ROOT: repo, OMC_TEAM_WORKTREE_PATH: task };
+    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(task));
+    const childEnv = executorEnv(env, { profile, session: false });
+    expect(childEnv.OMC_PROVIDER_FILE_ROOT, 'the inherited provider override is filtered from the child').toBeUndefined();
+    const effective = { ...childEnv, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(repo, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader inherited root does not allow an outside file').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
+  it('addProvider omits the pin when the task directory cannot be resolved and the guard still denies an outside path', () => {
+    const dir = join(tmp.dir, 'add-provider-unresolved');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const outside = join(dir, 'outside.txt');
+    writeFileSync(outside, 'x');
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const missingRoot = join(dir, 'missing-wt');
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: missingRoot };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT_REAL: '/stale/pin' } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect('OMC_PROVIDER_FILE_ROOT_REAL' in out.env, 'a stale pin is removed when the root cannot be resolved').toBe(false);
+    const effective = { ...env, ...out.env };
+    const r = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: outside } }, effective);
+    expect(r?.hookSpecificOutput?.permissionDecision, 'the guard keeps the configured root as the boundary').toBe('deny');
+    expect(r?.hookSpecificOutput?.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
   it('an account copy written again from another install of the package keeps one guard hook', () => {
     const dir = join(tmp.dir, 'guard-once');
     mkdirSync(dir, { recursive: true });
@@ -231,21 +311,6 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.removeAccountsSession(session).env).toEqual({ KEEP: '1' });
     expect(settings.removeAccountsSession(same).env).toEqual({});
   });
-
-  it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
-    const cases = [
-      ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
-      ['all:active,compaction', 'all:active,compaction:off'],
-      ['all:active', 'all:active,compaction:off'],
-      ['compaction:active', 'compaction:off'],
-      ['off', 'off'],
-      ['', ''],
-    ];
-    for (const [input, expected] of cases) {
-      expect(settings.jevWithoutCompaction(input), input).toBe(expected);
-    }
-  });
-
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {
     const first = settings.workerArgs(['-p', '--dangerously-skip-permissions', '--append-system-prompt', 'OLD', '--', 'PROMPT']);
     expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES, '--', 'PROMPT']);
@@ -269,6 +334,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const parsed = JSON.parse(settings.guardEnv(profile));
     expect(parsed.blockedCommands).toContain('provider-worker');
     expect(parsed.blockedCommands).toContain('provider-slot-hold');
+    expect(parsed.blockedCommands).toContain('provider-local-service');
     expect(parsed.allowedCommands).toEqual(['provider-advisor']);
   });
 
@@ -376,5 +442,240 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     ]);
     const alone = join(tmp.dir, 'managed-none', 'managed-settings.json');
     expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: alone })).toEqual([alone]);
+  });
+});
+
+describe('organization policy sources', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('org-policy-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('orgPolicyPaths: on macOS the device plist, then the plist of the user, come last; a user name that cannot form the path gives null; other platforms list no plist', () => {
+    const config = join(tmp.dir, 'plists', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'plists', 'managed-settings.json') };
+    const device = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'j.kowalski').slice(-2)).toEqual([device, '/Library/Managed Preferences/j.kowalski/com.anthropic.claudecode.plist']);
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'alice').slice(-2)).toEqual([device, '/Library/Managed Preferences/alice/com.anthropic.claudecode.plist']);
+    for (const name of ['', '.', '..', '../x', 'a/b', 'a\\b', 'a\0b', undefined]) {
+      expect(settings.orgPolicyPaths(config, env, 'darwin', name), String(name)).toBeNull();
+    }
+    for (const platform of ['linux', 'win32']) {
+      expect(settings.orgPolicyPaths(config, env, platform, 'alice').some((p) => p.includes('com.anthropic.claudecode.plist')), platform).toBe(false);
+    }
+  });
+  it('orgPolicyPaths: the documented system file stays a source beside OMC_PROVIDER_MANAGED_SETTINGS_FILE, and the override adds one', () => {
+    const override = join(tmp.dir, 'fixture', 'managed.json');
+    const paths = settings.orgPolicyPaths(join(tmp.dir, 'none'), { OMC_PROVIDER_MANAGED_SETTINGS_FILE: override }, 'linux');
+    expect(paths).toEqual(expect.arrayContaining(['/etc/claude-code/managed-settings.json', override]));
+  });
+
+  // The kernel release of a Linux host that is not WSL, injected into the checks that must not see a WSL host.
+  const LINUX_KERNEL = 'Linux version 6.12.0 (test kernel)';
+  // A reg.exe stand-in for the Windows checks. `tree` maps a key, as the code names it, to its `subkeys` and its `values` (name to data, as text). A key that
+  // is not in the tree lists nothing when it is one of the two parents of the policy (HKLM\\SOFTWARE\\Policies, HKCU\\SOFTWARE), and is not found (exit 1)
+  // otherwise. `failing` maps a key to the spawnSync-like result its query gets instead. Each call is recorded in `calls` with the file, the arguments and the options.
+  const HKLM_PARENT = 'HKLM\\SOFTWARE\\Policies';
+  const HKCU_ROOT = 'HKCU\\SOFTWARE';
+  const HKCU_PARENT = 'HKCU\\SOFTWARE\\Policies';
+  const HKLM_POLICY = 'HKLM\\SOFTWARE\\Policies\\ClaudeCode';
+  const HKCU_POLICY = 'HKCU\\SOFTWARE\\Policies\\ClaudeCode';
+  const fakeReg = (tree = {}, calls = [], failing = {}) => {
+    const nodes = new Map(Object.entries({ [HKLM_PARENT]: {}, [HKCU_ROOT]: {}, ...tree }).map(([key, node]) => [key.toLowerCase(), node]));
+    const failures = new Map(Object.entries(failing).map(([key, result]) => [key.toLowerCase(), result]));
+    return (file, args, options) => {
+      calls.push({ file, args, options });
+      const key = args[1].toLowerCase();
+      if (failures.has(key)) return failures.get(key);
+      const node = nodes.get(key);
+      if (!node) return { status: 1, stdout: '', signal: null };
+      const full = args[1].replace(/^HKLM/i, 'HKEY_LOCAL_MACHINE').replace(/^HKCU/i, 'HKEY_CURRENT_USER');
+      const values = Object.entries(node.values ?? {}).map(([name, data]) => `    ${name}    REG_SZ    ${data}`);
+      const subkeys = (node.subkeys ?? []).map((name) => `${full}\\${name}`);
+      // reg.exe prints the key's own line only when the key holds values: a key without values lists a blank line and its subkeys (as measured on windows-2022).
+      const head = values.length ? [full, ...values, ''] : [];
+      return { status: 0, stdout: ['', ...head, ...subkeys, ''].join('\r\n'), signal: null };
+    };
+  };
+
+  it('orgPolicyPresent: a source that exists makes the answer true, whatever it holds; each source counts on its own; an empty drop-in directory and other entries of the state directory do not', () => {
+    const root = join(tmp.dir, 'each');
+    const config = join(root, 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+    for (const file of [
+      join(root, 'managed-settings.json'),
+      join(root, 'managed-settings.d', '10-team.json'),
+      join(config, 'remote-settings.json'),
+      join(config, 'state', 'hybrid-settings-staging.json'),
+    ]) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '{}');
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(true);
+      rmSync(file);
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(false);
+    }
+    mkdirSync(join(config, 'state'), { recursive: true });
+    writeFileSync(join(config, 'state', 'hybrid-settings.txt'), '{}');
+    writeFileSync(join(config, 'state', 'other.json'), '{}');
+    writeFileSync(join(root, 'managed-settings.d', 'notes.txt'), 'x');
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a check that cannot be made counts as a source; a Windows host with no policy in its registry or files does not', () => {
+    const root = join(tmp.dir, 'unchecked');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'managed-settings.d'), 'not a directory');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'linux', LINUX_KERNEL)).toBe(true);
+    const clean = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'clean', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent('bad\0config', clean, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(join(root, 'config'), { ...clean, ProgramFiles: join(tmp.dir, 'clean', 'pf') }, 'win32', LINUX_KERNEL, fakeReg())).toBe(false);
+  });
+
+  it('orgPolicyPresent: a WSL host counts as present whatever it holds; WSL is WSLENV set or Microsoft in the kernel release', () => {
+    const config = join(tmp.dir, 'wsl', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'wsl', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, WSLENV: 'WT_SESSION' }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', 'Linux version 5.15.167.4-microsoft-standard-WSL2')).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a non-empty CLAUDE_CODE_MANAGED_SETTINGS_PATH names a policy folder, which counts; a blank one does not', () => {
+    const config = join(tmp.dir, 'folder', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'folder', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: join(tmp.dir, 'elsewhere') }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '  ' }, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent on Windows: the Settings value under HKLM or HKCU counts; a key or value that is not listed is absent', () => {
+    const root = join(tmp.dir, 'win-keys');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['ClaudeCode'] }, [HKCU_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
+  });
+
+  it('orgPolicyPresent on Windows: names are compared without case; ClaudeCodeX and Settings2 do not match; an empty ClaudeCode key holds no policy', () => {
+    const root = join(tmp.dir, 'win-names');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['CLAUDECODE'] }, [HKLM_POLICY]: { values: { SETTINGS: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCodeX'] }, 'HKLM\\SOFTWARE\\Policies\\ClaudeCodeX': { values: { Settings: '{}' } } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings2: '{}' } } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: {} }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['ClaudeCodeX'] } }))).toBe(false);
+  });
+
+  it('orgPolicyPresent on Windows: WSLENV set by Windows Terminal does not make a Windows host a WSL host, so an empty registry and no files is no policy', () => {
+    const root = join(tmp.dir, 'win-wt');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), { ...env, WSLENV: 'WT_SESSION:WT_PROFILE_ID:' }, 'win32', LINUX_KERNEL, fakeReg())).toBe(false);
+  });
+
+  it('orgPolicyPresent on Windows reads at most five times, each with the time limit, so a check takes at most five seconds', () => {
+    const root = join(tmp.dir, 'win-budget');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const calls = [];
+    const tree = {
+      [HKLM_PARENT]: { subkeys: ['ClaudeCode'] },
+      [HKLM_POLICY]: {},
+      [HKCU_ROOT]: { subkeys: ['Policies'] },
+      [HKCU_PARENT]: { subkeys: ['ClaudeCode'] },
+      [HKCU_POLICY]: {},
+    };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'win32', LINUX_KERNEL, fakeReg(tree, calls))).toBe(false);
+    expect(calls.length).toBe(5);
+    expect(calls.reduce((sum, c) => sum + c.options.timeout, 0)).toBeLessThanOrEqual(5000);
+  });
+
+  it('the managed settings file of Windows is under ProgramW6432 (the 64-bit Program Files) first, then ProgramFiles', () => {
+    const config = join(tmp.dir, 'pf-config');
+    expect(settings.orgPolicyPaths(config, { ProgramW6432: join('D:', 'pf64'), ProgramFiles: join('D:', 'pf86') }, 'win32')).toContain(join('D:', 'pf64', 'ClaudeCode', 'managed-settings.json'));
+    expect(settings.orgPolicyPaths(config, { ProgramFiles: join('D:', 'pf86') }, 'win32')).toContain(join('D:', 'pf86', 'ClaudeCode', 'managed-settings.json'));
+  });
+
+  it('orgPolicyPresent on Windows asks the system reg.exe by its full path, without a shell, with a time limit and no window; the HKLM parent first, then HKCU', () => {
+    const root = join(tmp.dir, 'win-call');
+    const env = { SystemRoot: 'D:\\Windows', ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const calls = [];
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'win32', LINUX_KERNEL, fakeReg({}, calls))).toBe(false);
+    expect(calls.map((c) => c.file)).toEqual(['D:\\Windows\\System32\\reg.exe', 'D:\\Windows\\System32\\reg.exe']);
+    expect(calls.map((c) => c.args)).toEqual([['query', HKLM_PARENT], ['query', HKCU_ROOT]]);
+    for (const { options } of calls) {
+      expect(options.windowsHide).toBe(true);
+      expect(options.shell).toBeFalsy();
+      expect(options.timeout).toBeGreaterThan(0);
+      expect(options.timeout).toBeLessThanOrEqual(1000);
+      expect(options.stdio[1]).toBe('pipe');
+    }
+  });
+
+  it('orgPolicyPresent on Windows: a read that does not succeed is unknown, and unknown counts as present', () => {
+    const root = join(tmp.dir, 'win-unknown');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    const unknown = {
+      'spawn error': { error: Object.assign(new Error('spawnSync reg.exe ENOENT'), { code: 'ENOENT' }), status: null, signal: null },
+      'time limit': { error: Object.assign(new Error('spawnSync reg.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }), status: null, signal: 'SIGTERM' },
+      signal: { status: null, signal: 'SIGKILL' },
+      'exit code 5': { status: 5, signal: null },
+      'exit code 2': { status: 2, signal: null },
+      'exit code 1 (a missing key or value, a denied read and DisableRegistryTools all give it)': { status: 1, stdout: '', signal: null },
+      'a listing that does not name the key': { status: 0, stdout: 'ERROR: unexpected output\r\n', signal: null },
+      'a listing of another key': { status: 0, stdout: '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies2\\Google\r\n', signal: null },
+    };
+    for (const [name, result] of Object.entries(unknown)) {
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}, [], { [HKLM_PARENT]: result })), `HKLM parent: ${name}`).toBe(true);
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}, [], { [HKCU_ROOT]: result })), `HKCU root: ${name}`).toBe(true);
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] } }, [], { [HKLM_POLICY]: result })), `HKLM value: ${name}`).toBe(true);
+    }
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, () => { throw new Error('boom'); })).toBe(true);
+  });
+
+  it('orgPolicyPresent on Windows: a key without values lists no header line (as measured on windows-2022), so its subkeys match by their full names', () => {
+    const root = join(tmp.dir, 'win-no-header');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    // `reg query HKLM\SOFTWARE\Policies` and `reg query HKCU\SOFTWARE\Policies` as measured: exit code 0, a blank line, then the subkeys with their full paths.
+    const measured = { [HKLM_PARENT]: { subkeys: ['Google', 'Microsoft'] }, [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['Microsoft', 'Power'] } };
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg(measured))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['Policies'] } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['Policies', 'ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { subkeys: ['Settings'] } }))).toBe(false);
+  });
+
+  it('orgPolicyPresent asks the registry only on Windows', () => {
+    const root = join(tmp.dir, 'no-reg');
+    const calls = [];
+    expect(settings.orgPolicyPresent(join(root, 'config'), { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') }, 'linux', LINUX_KERNEL, fakeReg({}, calls))).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it('orgPolicyPresent on Windows: a managed settings file or a drop-in under Program Files counts when the registry holds nothing', () => {
+    const root = join(tmp.dir, 'win-files');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(false);
+    mkdirSync(join(root, 'pf', 'ClaudeCode', 'managed-settings.d'), { recursive: true });
+    writeFileSync(join(root, 'pf', 'ClaudeCode', 'managed-settings.d', '10-team.json'), '{}');
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('the real reg.exe: an existing value reads present, a name that a listed key does not hold reads absent, a subkey of a key without values reads present, and the time of each query is printed', () => {
+    const missing = `OmcNoSuchKey-${process.pid}-${Date.now()}`;
+    const t0 = performance.now();
+    const present = settings.registryValueState('HKLM\\SOFTWARE\\Microsoft\\Cryptography', 'MachineGuid');
+    const t1 = performance.now();
+    const absent = settings.registrySubkeyState('HKCU\\SOFTWARE', missing);
+    const t2 = performance.now();
+    console.info(`reg.exe query, existing value: ${(t1 - t0).toFixed(1)} ms; query of a missing key: ${(t2 - t1).toFixed(1)} ms`);
+    expect(present).toBe('present');
+    expect(absent).toBe('absent');
+    expect(settings.registrySubkeyState('HKLM\\SOFTWARE\\Policies', 'Microsoft')).toBe('present');
   });
 });

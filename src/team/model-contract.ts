@@ -1,14 +1,32 @@
 import { spawnSync } from 'child_process';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { realpathSync, statSync } from 'fs';
+import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
+import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  containerNameFor,
+  containerRuntimeOfBinary,
+  containerRuntimeOfDescriptor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+  type ContainerRuntime,
+} from './container-launch.js';
+import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
+import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
-export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
 export interface CliAgentContract {
   agentType: CliAgentType;
@@ -28,6 +46,11 @@ export interface WorkerLaunchConfig {
   model?: string;
   reasoningEffort?: string;
   cwd: string;
+  /**
+   * The leader's project directory. A container launch needs it: it names the container and locates
+   * the team state root that the container mounts. Outside a container launch it is unused.
+   */
+  leaderCwd?: string;
   extraFlags?: string[];
   /**
    * Optional pre-validated absolute CLI binary path.
@@ -66,8 +89,30 @@ function windowsPathExtensions(): Set<string> {
 const UNTRUSTED_PATH_PATTERNS: RegExp[] = [
   /^\/tmp(\/|$)/,
   /^\/var\/tmp(\/|$)/,
+  /^\/private\/tmp(\/|$)/,
+  /^\/private\/var\/tmp(\/|$)/,
   /^\/dev\/shm(\/|$)/,
 ];
+
+/** True when the binary, or the file it links to, sits in an untrusted directory. */
+function isUntrustedBinaryLocation(binaryPath: string): boolean {
+  let realPath = binaryPath;
+  try {
+    realPath = realpathSync(binaryPath);
+  } catch {
+    // Not on disk (fixture or Windows path): judge the given path alone.
+  }
+  return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
+}
+
+/**
+ * Opt-in (OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1): refuse a persisted launch descriptor, and a resolved worker
+ * binary passed to buildWorkerArgv, whose binary sits in an untrusted location. Off by default, so such a
+ * descriptor resumes with the binary it names.
+ */
+function isWorkerDescriptorTrustCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK === '1';
+}
 
 function getTrustedPrefixes(): string[] {
   const trusted = [
@@ -109,8 +154,8 @@ function isTrustedPrefix(resolvedPath: string): boolean {
   });
 }
 
-function assertBinaryName(binary: string): void {
-  if (!/^[A-Za-z0-9._-]+$/.test(binary)) {
+function assertBinaryName(binary: string, namePattern: RegExp): void {
+  if (!namePattern.test(binary)) {
     throw new Error(`Invalid CLI binary name: ${binary}`);
   }
 }
@@ -120,9 +165,19 @@ export function shouldLoadShellRc(): boolean {
   return false;
 }
 
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+  /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+  namePattern?: RegExp;
+  /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+  warnNonStandard?: boolean;
+}
+
+const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
+
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export function resolveCliBinaryPath(binary: string): string {
-  assertBinaryName(binary);
+export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions = {}): string {
+  assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
   const cached = resolvedPathCache.get(binary);
   if (cached) return cached;
 
@@ -155,11 +210,11 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to relative path`);
   }
 
-  if (UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(resolvedPath))) {
+  if (isUntrustedBinaryLocation(resolvedPath)) {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
-  if (!isTrustedPrefix(resolvedPath)) {
+  if ((options.warnNonStandard ?? true) && !isTrustedPrefix(resolvedPath)) {
     console.warn(`[omc:cli-security] CLI binary '${binary}' resolved to non-standard path: ${resolvedPath}`);
   }
 
@@ -203,7 +258,7 @@ export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): b
   return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
 }
 
-const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
+const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
     binary: 'claude',
@@ -246,24 +301,8 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       }
       return [...args, ...extraFlags];
     },
-    parseOutput(rawOutput: string): string {
-      // Codex outputs JSONL — extract the last assistant message
-      const lines = rawOutput.trim().split('\n').filter(Boolean);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (parsed.type === 'message' && parsed.role === 'assistant') {
-            return parsed.content ?? rawOutput;
-          }
-          if (parsed.type === 'result' || parsed.output) {
-            return parsed.output ?? parsed.result ?? rawOutput;
-          }
-        } catch {
-          // not JSON, skip
-        }
-      }
-      return rawOutput.trim();
-    },
+    // Codex outputs JSONL — extract the last assistant message
+    parseOutput: parseCodexJsonlOutput,
   },
   gemini: {
     agentType: 'gemini',
@@ -349,8 +388,13 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
   },
 };
 
+/** Contract of a built-in provider or of a registered custom provider; undefined for any other name. */
+function contractFor(agentType: CliAgentType): CliAgentContract | undefined {
+  return isBuiltinAgentType(agentType) ? CONTRACTS[agentType] : getCustomProviderContract(agentType);
+}
+
 export function getContract(agentType: CliAgentType): CliAgentContract {
-  const contract = CONTRACTS[agentType];
+  const contract = contractFor(agentType);
   if (!contract) {
     throw new Error(`Unknown agent type: ${agentType}. Supported: ${Object.keys(CONTRACTS).join(', ')}`);
   }
@@ -365,7 +409,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
 
 /** Return the provider's executable name without applying runtime policy gates. */
 export function getCliBinaryName(agentType: CliAgentType): string {
-  return CONTRACTS[agentType].binary;
+  const contract = contractFor(agentType);
+  if (!contract) {
+    throw new Error(`Unknown agent type: ${agentType}`);
+  }
+  return contract.binary;
 }
 
 function validateBinaryRef(binary: string): void {
@@ -378,6 +426,7 @@ function resolveBinaryPath(binary: string): string {
   validateBinaryRef(binary);
   if (isAbsolute(binary)) return binary;
 
+  let resolvedPath: string | undefined;
   try {
     const resolver = process.platform === 'win32' ? 'where' : 'which';
     // On Windows, use $PATH: prefix to exclude cwd from search (security: #4728)
@@ -390,12 +439,21 @@ function resolveBinaryPath(binary: string): string {
       .map((line) => line.trim())
       .filter(Boolean) ?? [];
 
-    const firstPath = lines[0];
+    // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
+    const firstPath = process.platform === 'win32'
+      ? lines.find(line => windowsPathExtensions().has(win32Path.extname(line).toLowerCase())) ?? lines[0]
+      : lines[0];
     const isResolvedAbsolute = !!firstPath && (isAbsolute(firstPath) || win32Path.isAbsolute(firstPath));
-    return isResolvedAbsolute ? firstPath : binary;
+    resolvedPath = isResolvedAbsolute ? firstPath : undefined;
   } catch {
     return binary;
   }
+
+  if (!resolvedPath) return binary;
+  if (isUntrustedBinaryLocation(resolvedPath)) {
+    throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
+  }
+  return resolvedPath;
 }
 
 export function isCliAvailable(agentType: CliAgentType): boolean {
@@ -443,14 +501,30 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
+  // A custom provider's binary is trusted only through the same PATH check as the
+  // launch preflight: a binary that resolves into the untrusted-location list is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
+        if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
+          throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
+        }
         return config.resolvedBinaryPath;
       })()
-    : resolveBinaryPath(contract.binary);
+    : isBuiltinAgentType(agentType)
+      ? resolveBinaryPath(contract.binary)
+      : resolveCliBinaryPath(contract.binary);
   const args = buildLaunchArgs(agentType, config);
   return [binary, ...args];
+}
+
+/**
+ * The host file a worker pane runs and attests: the container runtime when workers run in containers (the pane executes
+ * it and the provider runs inside the image), otherwise the provider binary.
+ */
+export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv = process.env): string {
+  const backend = resolveExecutionBackend(env);
+  return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
 }
 
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
@@ -465,8 +539,25 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
-  getContract(descriptor.provider as CliAgentType);
-  const args = descriptor.provider === 'cursor'
+  const provider = descriptor.provider as CliAgentType;
+  getContract(provider);
+  // A custom provider's launch is bound to the entry it was built from: resuming after the
+  // entry changed would launch a different command than the one the team recorded.
+  let providerConfigSha256: string | undefined;
+  if (!isBuiltinAgentType(provider)) {
+    if (descriptor.provider_config_sha256 !== customProviderFingerprint(provider)) {
+      throw new Error(
+        `provider_config_changed: team.customProviders.${provider} changed since this worker launched`,
+      );
+    }
+    providerConfigSha256 = descriptor.provider_config_sha256;
+  }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
+  }
+  // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
+  // provider runs, so they are kept in place there.
+  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
     ? [
         '--force',
         '--trust',
@@ -475,19 +566,184 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     : [...descriptor.args];
   return {
     schema_version: 1,
-    provider: descriptor.provider as CliAgentType,
+    provider,
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
     ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
 
+/** Host binary of a container runtime; a container launch pins this path. */
+export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string {
+  try {
+    return resolveCliBinaryPath(runtime);
+  } catch (error) {
+    throw new Error(
+      `team_container_unavailable: ${runtime} is not available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** The image must already be present: a missing image fails the launch instead of pulling one. */
+function assertContainerImageAvailable(runtimePath: string, image: string): void {
+  const result = spawnSync(runtimePath, ['image', 'inspect', image], {
+    stdio: 'ignore',
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`team_container_unavailable: image ${image} is not available locally`);
+  }
+}
+
+function resolveGitCommonDir(cwd: string): string | undefined {
+  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  if (result.status !== 0) return undefined;
+  const commonDir = result.stdout.trim();
+  return commonDir ? resolve(cwd, commonDir) : undefined;
+}
+
+/** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
+function resolveGitToplevel(cwd: string): string {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const toplevel = result.status === 0 ? result.stdout.trim() : '';
+  return toplevel ? resolve(cwd, toplevel) : cwd;
+}
+
+/**
+ * Workspace markers of `dirs` that lie outside `workspace`. getOmcRoot resolves the team state directory by walking up
+ * to the nearest marker; a marker above the mounted top level is invisible in the container, so the walk would pick
+ * another directory there. Mounting the same marker read-only at its own path keeps the resolution identical.
+ */
+function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): string[] {
+  const markers = new Set<string>();
+  for (const dir of dirs) {
+    const anchor = findWorkspaceRoot(dir);
+    if (!anchor) continue;
+    const marker = resolve(anchor, WORKSPACE_MARKER);
+    if (!marker.startsWith(`${workspace}${sep}`)) markers.add(marker);
+  }
+  return [...markers];
+}
+
+/**
+ * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
+ * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
+ * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
+ * hostLaunchBinary) before they call this, so the provider must also be installed on the host.
+ */
+function buildContainerWorkerLaunchDescriptor(
+  runtime: ContainerRuntime,
+  agentType: CliAgentType,
+  config: WorkerLaunchConfig,
+  appendedArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  validateTeamName(config.teamName);
+  const contract = getContract(agentType);
+  if (!/^[A-Za-z0-9._-]+$/.test(contract.binary)) {
+    throw new Error(`Invalid CLI binary name: ${contract.binary}`);
+  }
+  const containerConfig = readContainerTeamConfig(env);
+  const leaderCwd = config.leaderCwd;
+  if (!leaderCwd) {
+    throw new Error('team_container_unavailable: container workers need the leader directory');
+  }
+  const name = containerNameFor(config.teamName, config.workerName, leaderCwd);
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
+  }
+  const binary = resolveContainerRuntimeBinary(runtime);
+  assertContainerImageAvailable(binary, containerConfig.image);
+  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
+  const args = buildContainerRunArgv({
+    name,
+    runtime,
+    image: containerConfig.image,
+    workspace,
+    workdir: config.cwd,
+    stateRoot: teamStateRoot(leaderCwd, config.teamName),
+    markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
+    ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
+    envNames: containerConfig.envNames,
+    mounts: containerConfig.mounts,
+    maskGit: containerConfig.maskGit,
+    ...(containerConfig.network ? { network: containerConfig.network } : {}),
+    uid,
+    gid,
+    tty: !isPromptModeAgent(agentType),
+    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+  });
+  const descriptor = validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: config.model ?? null,
+    binary,
+    args,
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
+  });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
+}
+
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
+ */
+export function removeWorkerContainer(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+): void {
+  const name = containerNameFor(teamName, workerName, leaderCwd);
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.status === 0) return;
+  if (!result.error && /no such container|no container with name or id/i.test(result.stderr)) return;
+  throw new Error(`team_container_remove_failed: ${name}`);
+}
+
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
 export function buildValidatedWorkerLaunchDescriptor(
   agentType: CliAgentType,
   config: WorkerLaunchConfig,
   appendedArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
 ): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
+  }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -495,6 +751,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     model: config.model ?? null,
     binary,
     args: [...args, ...appendedArgs],
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
 
@@ -537,6 +794,25 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CODE_EFFORT_LEVEL',
 ] as const;
 
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
+// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
+// not an account key.
+const ACCOUNT_SESSION_ENV_ALLOWLIST = [
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_ACCOUNTS_STATE_DIR',
+  'OMC_ACCOUNTS_PROFILE',
+  'OMC_ACCOUNTS_GUARD',
+] as const;
+
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
@@ -553,6 +829,10 @@ export function getWorkerEnv(
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
   }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
+  }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];
@@ -567,6 +847,22 @@ export function getWorkerEnv(
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
       }
+    }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
+      }
+    }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
+    // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
   }
 
@@ -611,7 +907,7 @@ export function resolveClaudeWorkerModel(
   }
 
   // Only needed for non-standard providers
-  if (!isBedrock() && !isVertexAI()) {
+  if (!isBedrock(env) && !isVertexAI(env)) {
     return undefined;
   }
 
@@ -651,7 +947,9 @@ export function resolveDefaultWorkerModel(
   defaults?: ExternalModelsDefaults,
 ): string | undefined {
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
-  const providerConfigKeys: Record<Exclude<CliAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // A custom provider has no configured default model; its model comes from the role routing.
+  if (!isBuiltinAgentType(agentType)) return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',

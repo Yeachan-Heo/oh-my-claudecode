@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { buildReplyInjectionSteps, sanitizeReplyInput } from "../reply-listener.js";
+import {
+  buildReplyInjectionSteps,
+  configuredPlatforms,
+  resumeDaemonState,
+  sanitizeReplyInput,
+  type ReplyListenerDaemonConfig,
+  type ReplyListenerState,
+} from "../reply-listener.js";
+import { startupVerdict } from "../startup-failures.js";
 
 describe("reply-listener", () => {
   describe("sanitizeReplyInput", () => {
@@ -493,9 +501,16 @@ describe("reply-listener", () => {
 
       // Confirmation/feedback code is inside "if (success)" blocks
       // The else blocks only increment error counters
-      const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
+      // A match stops at the next "if (success)" and at "} else", so the injectReply log branch (no counter, then else) is not joined to the ingress counter, while nested braces inside a block are allowed
+      const successPattern = /if \(success\) \{(?:(?!if \(success\)|\} else)[\s\S])*?messagesInjected/g;
+      const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
-      expect(successBlocks!.length).toBe(4); // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage
+      expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
+      // Eight matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
+      // sends no confirmation), one for Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one
+      // for a Telegram voice message (handleTelegramVoice), one for Slack inline, one for processSlackSocketMessage, and
+      // one for a routed chat message, which gets no confirmation message (see deliverRoutedMessages).
+      expect(successBlocks!.length).toBe(8);
     });
   });
 
@@ -575,8 +590,8 @@ describe("reply-listener", () => {
       );
 
       expect(configSource).toContain("discordMention");
-      // Should read mention from discordBotConfig
-      expect(configSource).toContain("discordBotConfig?.mention");
+      // Should read mention from discordBotConfig (only when that platform is enabled)
+      expect(configSource).toContain("discordBotConfig.mention");
     });
 
     it("Telegram feedback does not include Discord mention", () => {
@@ -590,7 +605,7 @@ describe("reply-listener", () => {
       // Telegram sendMessage body should not reference discordMention
       // Find the Telegram reply body - it uses a simple text string
       const telegramReplyMatch = source.match(
-        /text:\s*['"]Injected into Claude Code session\.['"]/g,
+        /text:\s*replyConfirmationText\(text\)/g,
       );
       expect(telegramReplyMatch).not.toBeNull();
       // Should have exactly 1 match (Telegram only; Discord now uses template)
@@ -698,6 +713,71 @@ describe("reply-listener", () => {
       const backoffMs = pollIntervalMs * 2;
 
       expect(backoffMs).toBe(6000);
+    });
+  });
+
+  describe("Startup failures", () => {
+    const base: ReplyListenerDaemonConfig = {
+      enabled: true,
+      pollIntervalMs: 3000,
+      maxMessageLength: 500,
+      rateLimitPerMinute: 10,
+      includePrefix: true,
+      authorizedDiscordUserIds: [],
+      authorizedSlackUserIds: [],
+      telegramBotToken: "123:token",
+      telegramChatId: "-1",
+      routes: [],
+    };
+
+    it("clears failures saved by the previous run before this start records its own", () => {
+      // The state file survives restarts, so a platform that failed in an earlier run must not count against this one
+      const saved: ReplyListenerState = {
+        isRunning: false,
+        pid: null,
+        startedAt: null,
+        lastPollAt: null,
+        telegramLastUpdateId: 7,
+        discordLastMessageId: null,
+        messagesInjected: 3,
+        errors: 0,
+        startupFailures: [
+          { platform: "telegram", reason: "HTTP 401" },
+          { platform: "discord", reason: "HTTP 401" },
+        ],
+      };
+
+      const state = resumeDaemonState(saved);
+
+      expect(state).toMatchObject({ isRunning: true, pid: process.pid, telegramLastUpdateId: 7, messagesInjected: 3 });
+      expect(state.startupFailures).toEqual([]);
+      expect(startupVerdict(["telegram", "discord"], state.startupFailures ?? [])).toBe("ok");
+    });
+
+    it("starts from empty counters when no state was saved", () => {
+      expect(resumeDaemonState(null)).toMatchObject({
+        isRunning: true,
+        pid: process.pid,
+        messagesInjected: 0,
+        errors: 0,
+        startupFailures: [],
+      });
+    });
+
+    it("counts Feishu as a configured platform, so a Discord failure alone is partial", () => {
+      const platforms = configuredPlatforms({
+        ...base,
+        authorizedDiscordUserIds: ["1"],
+        discordBotToken: "bot",
+        discordChannelId: "channel",
+        feishuAppId: "app",
+        feishuAppSecret: "secret",
+        feishuChatId: "chat",
+        authorizedFeishuOpenIds: ["ou_1"],
+      });
+
+      expect(platforms).toEqual(["telegram", "discord", "feishu"]);
+      expect(startupVerdict(platforms, [{ platform: "discord", reason: "HTTP 401" }])).toBe("partial");
     });
   });
 });

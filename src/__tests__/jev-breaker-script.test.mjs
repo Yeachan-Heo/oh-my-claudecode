@@ -547,10 +547,6 @@ describe('jev-breaker library', () => {
     writeFileSync(lock, JSON.stringify({ token: 'dead', ts: Date.now() - 2000 }));
     expect(recordFailure(settings, classifyFailure({ status: 429 }))).toMatchObject({ reason: 'http-429' });
     expect(existsSync(lock)).toBe(false);
-    // The compaction module cannot remove files and marks its lock released: removed as well.
-    writeFileSync(lock, JSON.stringify({ token: 'module', ts: Date.now(), released: true }));
-    expect(recordFailure(settings, classifyFailure({ status: 402 }))).toMatchObject({ reason: 'http-402' });
-    expect(existsSync(lock)).toBe(false);
     expect(readdirSync(settings.dir).filter((name) => name.includes('.lock'))).toEqual([]);
   });
 
@@ -884,6 +880,30 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(failure).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 2, limit: 2 } });
     expect(failure.error).not.toHaveProperty('retry_s');
     expect(logRows(foreign)[1]).toMatchObject({ mode: 'degraded', error: { status: 429 }, rpm: { count: 2, limit: 100 } });
+  });
+
+  it('a failed request logs the count of its own admission, not the count when it fails', async () => {
+    const { own } = await inOneMinute(async (dir) => {
+      const own = jevEnv({ OMC_JEV_MAX_RPM: '5', OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), OMC_JEV_LOG_DIR: join(dir, 'log') });
+      let release;
+      const held = new Promise((resolve) => {
+        release = resolve;
+      });
+      let started = 0;
+      const first = resolveRequest(request('model-routing'), own, async () => {
+        started += 1;
+        return held;
+      });
+      while (started < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      // A second request is admitted while the first one is still in flight: the minute's count moves from 1 to 2.
+      await resolveRequest(request('model-routing'), own, countingFetch(() => okResponse()).fetchFn);
+      release(errorResponse(429));
+      await first;
+      return { own };
+    });
+    const [success, failure] = logRows(own);
+    expect(success).toMatchObject({ mode: 'shadow' });
+    expect(failure).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 1, limit: 5 } });
   });
 
   it('OMC_JEV_MAX_RPM holds back low-priority points first and logs them as cap', async () => {
