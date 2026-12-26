@@ -1960,16 +1960,9 @@ const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
 
 async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS) {
   // Include Node startup and module loading in the runner's child budget.
-  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + budgetMs) {
-    return null;
-  }
-  // A synchronous state read can block even worker-thread shutdown. Keep it
-  // outside this process, with no inherited hook pipes and no wait for reap.
-  const child = fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    windowsHide: true,
-    execArgv: [],
-  });
+  if (!stepHasBudget(budgetMs)) return null;
+  const child = forkAdvisoryChild();
+  if (!child) return null;
   let timer;
   // The batch child keeps its notice until deliver() reports the line as printed or dropped (see batchDeliver).
   let held = false;
@@ -1986,19 +1979,96 @@ async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS
     return { line: value, deliver: (printed) => batchDeliver(child, budgetMs, printed) };
   } finally {
     clearTimeout(timer);
-    // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
-    // interrupting an atomic save or a collect write. The batch child is bounded by its own hard exit (session-advisory.mjs).
-    if (step === 'batch') {
-      // A held batch child is not disconnected here: deliver() acknowledges it, or drops it, after the output.
-      if (!held && child.connected) child.disconnect();
-    } else if (step === 'rescan' || step === 'wiki') {
-      if (child.connected) child.disconnect();
+    // The batch collect may hold a file lock. Stop waiting without interrupting a collect write. The batch child is bounded by its own
+    // hard exit (session-advisory.mjs).
+    if (step === 'batch' && held) {
+      // deliver() acknowledges the held batch child, or drops it, after the output.
+      releaseAdvisoryChild(child);
+    } else if (step === 'batch') {
+      disconnectAdvisoryChild(child);
     } else {
-      child.kill('SIGKILL');
+      killAdvisoryChild(child);
     }
-    child.channel?.unref();
-    child.unref();
   }
+}
+
+// Whether a step may start: the session-start deadline must leave the output reserve plus the step's budget.
+function stepHasBudget(budgetMs) {
+  return SESSION_START_INNER_MS - performance.now() >= SESSION_START_OUTPUT_RESERVE_MS + budgetMs;
+}
+
+// One advisory child per use, with no inherited hook pipes. Null when the fork fails; its steps then resolve to null.
+function forkAdvisoryChild() {
+  try {
+    // A synchronous state read can block even worker-thread shutdown. Keep it
+    // outside this process, with no inherited hook pipes and no wait for reap.
+    const child = fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      windowsHide: true,
+      execArgv: [],
+    });
+    // A fork or send failure after the steps have detached their listeners must not surface as an unhandled 'error' in the hook.
+    child.on('error', () => {});
+    return child;
+  } catch {
+    return null;
+  }
+}
+
+// Release helpers. A child that has no step left is killed, or disconnected so that it exits once its own work ends.
+function releaseAdvisoryChild(child) {
+  if (!child) return;
+  child.channel?.unref();
+  child.unref();
+}
+
+function disconnectAdvisoryChild(child) {
+  if (child?.connected) child.disconnect();
+  releaseAdvisoryChild(child);
+}
+
+function killAdvisoryChild(child) {
+  if (!child) return;
+  child.kill('SIGKILL');
+  releaseAdvisoryChild(child);
+}
+
+function isAdvisoryChildAlive(child) {
+  return child.connected && child.exitCode === null && child.signalCode === null;
+}
+
+// Sends one step to an advisory child that serves several steps; resolves when the reply with the same id arrives. The result is
+// { value } for a reply (value is null when the step failed inside the child), and null when the step is refused for its budget,
+// runs past it, its send throws, or the child exits or fails first.
+let advisoryStepId = 0;
+function sendAdvisoryStep(child, step, options, budgetMs) {
+  if (!child || !stepHasBudget(budgetMs)) return Promise.resolve(null);
+  const id = ++advisoryStepId;
+  return new Promise((resolve) => {
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      child.off('message', onMessage);
+      child.off('exit', lost);
+      child.off('error', lost);
+      child.off('disconnect', lost);
+      resolve(outcome);
+    };
+    const lost = () => finish(null);
+    const onMessage = (message) => {
+      if (message?.id === id) finish({ value: message.result ?? null });
+    };
+    const timer = setTimeout(lost, budgetMs);
+    child.on('message', onMessage);
+    child.on('exit', lost);
+    child.on('error', lost);
+    child.on('disconnect', lost);
+    try {
+      child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs }, () => {});
+    } catch {
+      // A send that throws (no channel, or the child refused the message) is a step with no result, as a lost child is.
+      finish(null);
+    }
+  });
 }
 
 // Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
@@ -2008,6 +2078,44 @@ async function absorbedAdvisoryMessages(location, sessionId) {
     runAbsorbedStep('reconcile', location),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+}
+
+// The rescan and the wiki index share one write child. The child is kept for wiki only when the rescan answers within its budget.
+// A rescan that runs past it is disconnected, so the child releases the lock it holds, and wiki gets a child of its own. Null when
+// the rescan is refused or its send throws: the step then gives no result, as settledStep does, and wiki gets a child of its own.
+async function absorbedRescan(directory, sessionId) {
+  if (!stepHasBudget(ABSORBED_STEP_BUDGET_MS)) return null;
+  const child = forkAdvisoryChild();
+  if (await sendAdvisoryStep(child, 'rescan', { directory, sessionId }, ABSORBED_STEP_BUDGET_MS)) return child;
+  disconnectAdvisoryChild(child);
+  return null;
+}
+
+// The wiki index: on the rescan's child while that child is alive. When that child ends or disconnects before it answers and the wiki
+// budget has not passed, the wiki goes once to a child of its own with the time left. Null when the step is refused.
+async function absorbedWikiIndex(data, rescanChild) {
+  const deadline = Date.now() + ABSORBED_STEP_BUDGET_MS;
+  if (!rescanChild || !isAdvisoryChildAlive(rescanChild)) {
+    disconnectAdvisoryChild(rescanChild);
+    return wikiOnOwnChild(data, ABSORBED_STEP_BUDGET_MS);
+  }
+  const reply = await sendAdvisoryStep(rescanChild, 'wiki', { data }, ABSORBED_STEP_BUDGET_MS);
+  disconnectAdvisoryChild(rescanChild);
+  if (reply) return reply.value ?? null;
+  if (deadline - Date.now() <= 0) return null;
+  return wikiOnOwnChild(data, deadline - Date.now());
+}
+
+// The wiki on a child of its own. A budget that is spent or refused gives null without a fork.
+async function wikiOnOwnChild(data, budgetMs) {
+  if (budgetMs <= 0 || !stepHasBudget(budgetMs)) return null;
+  const child = forkAdvisoryChild();
+  try {
+    const reply = await sendAdvisoryStep(child, 'wiki', { data }, budgetMs);
+    return reply?.value ?? null;
+  } finally {
+    disconnectAdvisoryChild(child);
+  }
 }
 
 // The batch collect of this project, only with the batch switch on (OMC_BATCH=1, OMC_BATCH_AUTOCOLLECT not 0). Its one line is for the user.
@@ -2051,7 +2159,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
-  await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
+  const rescanChild = await absorbedRescan(directory, sessionId);
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
@@ -2072,7 +2180,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, autoMemory, tree, repoMap, observations] = await Promise.all([
-    settledStep(runAbsorbedStep('wiki', { data })),
+    settledStep(absorbedWikiIndex(data, rescanChild)),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
