@@ -245,6 +245,11 @@ if Team fails, Ralph remains protected. Both operations use the selected id.
 **Other modes**
 
 - Standalone Ralph: `state_clear(mode="ralph", session_id="<session_id>")`.
+  When a refusal names another project directory, call
+  `state_clear(mode="ralph", session_id="<session_id>", workingDirectory="<that directory>")`
+  once, before any clear of the start directory. The call clears this session's
+  Ralph copies there and then the start directory's copy; it is refused unless
+  the start directory holds this session's own Ralph state for its project.
 - Retired Ultrawork: `state_clear(mode="ultrawork", session_id="<session_id>")`
   only for the stale scoped record; never reactivate or route it.
 - Retired UltraQA: `state_clear(mode="ultraqa", session_id="<session_id>")`
