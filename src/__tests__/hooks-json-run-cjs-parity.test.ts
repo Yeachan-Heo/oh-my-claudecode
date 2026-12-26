@@ -231,6 +231,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
+  // With OMC_JEV_STOP_FAILURE unset run.cjs ends the record before its script starts, and direct execution writes nothing.
+  { id: 'sfr-stopfailure', script: 'stop-failure-record.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-sfr', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
