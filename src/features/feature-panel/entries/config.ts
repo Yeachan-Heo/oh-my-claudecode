@@ -330,19 +330,19 @@ const file: GroupFile = {
       id: 'security-python-sandbox',
       group: 'safety',
       title: 'Sandbox the Python REPL',
-      summary: 'Run Python code in a sandbox. While it is on, research_exec is off.',
+      summary: 'Refuse research_exec while on. The Python REPL restrictions do not depend on this key.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.pythonSandbox', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'research_exec is off while the Python sandbox is on.',
+          text: 'research_exec refuses to run while this is on; python_repl is not affected.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Python REPL code runs without the sandbox.',
+          text: 'research_exec runs again. The Python REPL restrictions apply in both states.',
         },
       ],
       surface: 'session',

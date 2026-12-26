@@ -37,7 +37,10 @@ const group: GroupFile = {
         env: 'OMC_PRESERVE_DIRTY',
         on: '1',
         off: '0',
-        modes: [{ value: 'require', label: 'Refuse the command when its snapshot is incomplete' }],
+        modes: [
+          { value: '1', label: 'copy dirty work before destructive git commands' },
+          { value: 'require', label: 'Refuse the command when its snapshot is incomplete' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -73,7 +76,6 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          mode: 'enforce',
           text: 'In enforce mode, calls that match those five rules are refused. In observe mode they are only logged.',
         },
         {
@@ -118,14 +120,14 @@ const group: GroupFile = {
       id: 'security',
       group: 'safety',
       title: 'Strict security mode',
-      summary: 'Strict mode sets every security limit. Two of them do nothing: pythonSandbox and disableProjectSkills.',
+      summary: 'Strict mode sets the security limits. disableProjectSkills and disableAutoUpdate do nothing in plugin mode.',
       switch: { kind: 'env', env: 'OMC_SECURITY', on: 'strict', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses media, music, vision, X read, realtime voice, remote memory and ACP aliases other than claude. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses remote MCP servers in omc mcp add and in calls to remote servers. disableAutoUpdate stops silent auto-update only. pythonSandbox sets OMC_PYTHON_SANDBOX, which nothing reads, and disableProjectSkills has no caller: both do nothing.',
+          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses media, music, vision, X read, realtime voice, remote memory and ACP aliases other than claude. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses remote MCP servers in omc mcp add and in calls to remote servers. disableAutoUpdate gates silent auto-update only, which plugin mode never starts. pythonSandbox makes research_exec refuse to run; python_repl is not affected. disableProjectSkills has no caller, so it does nothing.',
         },
         {
           kind: 'removes-protection',
@@ -565,8 +567,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          mode: 'hard',
-          text: 'Without a launch bound or with a dollar ceiling every launch is refused; a subagent at its bound stops.',
+          text: 'With OMC_SPEND_MODE=hard, a launch with no launch bound or with a dollar ceiling is refused, and a subagent at its bound stops.',
         },
         {
           kind: 'writes-files',
@@ -595,18 +596,6 @@ const group: GroupFile = {
       surface: 'session',
       needs: [],
       docs: 'docs/HOOKS.md',
-    },
-    {
-      id: 'slash-seed-after-filters',
-      group: 'planning',
-      title: 'Seed workflow slots after size filters',
-      summary: 'Start autopilot or ralph state for a slash command only after the size filter and ralplan gate keep it.',
-      switch: { kind: 'env', env: 'OMC_SLASH_SEED_AFTER_FILTERS', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'skip-hooks',
@@ -905,6 +894,10 @@ const group: GroupFile = {
     {
       name: 'OMC_SESSION_ROLE',
       reason: 'Written into a team worker session by its launcher settings (scripts/lib/jev-delegation.mjs); not a setting the user chooses.',
+    },
+    {
+      name: 'OMC_SLASH_SEED_AFTER_FILTERS',
+      reason: 'Read only by src/hooks/bridge.ts, which no installed hook imports; the keyword-detector hook that runs does not read it.',
     },
   ],
 };

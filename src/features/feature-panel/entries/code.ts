@@ -91,7 +91,10 @@ const file: GroupFile = {
         env: 'OMC_FRESH_TEST',
         on: '1',
         off: '0',
-        modes: [{ value: 'shadow', label: 'log only, no reminder' }],
+        modes: [
+          { value: '1', label: 'one reminder per stale completion' },
+          { value: 'shadow', label: 'log only, no reminder' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -371,6 +374,7 @@ const file: GroupFile = {
         on: '1',
         off: '0',
         modes: [
+          { value: '1', label: 'refuse source writes after the tdd skill runs' },
           { value: 'strict', label: 'strict: a red test run is needed' },
           { value: 'always', label: 'always on, without the tdd skill' },
           { value: 'always-strict', label: 'always on, with a red test run' },
@@ -441,7 +445,10 @@ const file: GroupFile = {
         env: 'OMC_TEMP_CLEANUP',
         on: 'track',
         off: 'off',
-        modes: [{ value: 'clean', label: 'track and delete' }],
+        modes: [
+          { value: 'track', label: 'track files, delete nothing' },
+          { value: 'clean', label: 'track and delete' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [
