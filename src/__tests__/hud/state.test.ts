@@ -127,6 +127,28 @@ describe("readHudConfig", () => {
       expect(config.elements.callCountsFormat).toBe("emoji");
     });
 
+    it("reads modelBrackets from settings.json", () => {
+      mockExistsSync.mockImplementation((path) => {
+        const s = String(path);
+        return /[\/]Users[\/]testuser[\/]\.claude[\/]settings\.json$/.test(
+          s,
+        );
+      });
+      mockReadFileSync.mockReturnValue(
+        JSON.stringify({
+          omcHud: {
+            elements: {
+              modelBrackets: false,
+            },
+          },
+        }),
+      );
+
+      const config = readHudConfig();
+
+      expect(config.elements.modelBrackets).toBe(false);
+    });
+
     it("falls back to legacy hud-config.json when settings.json has no omcHud", () => {
       mockExistsSync.mockImplementation((path) => {
         const s = String(path);
