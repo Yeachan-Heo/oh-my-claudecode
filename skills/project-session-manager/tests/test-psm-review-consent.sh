@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # PSM consent record for a foreign pull request (lib/review-consent.sh): a consent matches one exact repo, PR, commit and author;
 # bad input, a symlink, an unreadable file and a damaged line never give consent. HOME is a temp dir, so ~/.psm stays untouched.
-# The read-only review helpers (lib/review-trust.sh, lib/worktree.sh) and the review reset are checked at the end, in the same temp HOME.
+# The read-only review helpers (lib/review-trust.sh, lib/worktree.sh) and the review reset are checked in the middle, in the same temp HOME.
+# The last section runs psm.sh with OMC_PSM_PR_CONSENT=1 against fake gh, tmux and node: a fork PR without consent is read-only, approve
+# records the consent, a new commit or a force-push goes back to read-only, and a dirty approved worktree stops the switch.
 #
 # Usage: bash skills/project-session-manager/tests/test-psm-review-consent.sh
 
@@ -368,6 +370,346 @@ fetch_rc=0
 git -C "${case_dir}/local" fetch -q origin "pull/7/head:psm-pr-7-review" >/dev/null 2>&1 || fetch_rc=$?
 check_eq "after the reset, the force-pushed PR head is fetched" "0" "$fetch_rc"
 check_eq "after the reset, the review branch holds the new head" "$(git -C "${case_dir}/seed" rev-parse HEAD)" "$(git -C "${case_dir}/local" rev-parse psm-pr-7-review)"
+
+echo ""
+echo "=== psm review with consent (OMC_PSM_PR_CONSENT=1): read-only review, approve, the switch ==="
+
+# Each case: a fresh HOME, a bare origin with main and the PR head refs/pull/7/head, a clone at ~/Workspace/r, and fake gh, tmux
+# and node on PATH. The gh stub reads PR 7 from the origin of its case, so a pushed commit moves the head the way GitHub does.
+# tmux records the commands psm sends; the claude command line is in that log.
+PSM="${SCRIPT_DIR}/../psm.sh"
+STUB_BIN="${TMPDIR_TEST}/bin"
+mkdir -p "$STUB_BIN"
+export REAL_NODE="$(command -v node)"
+export PATH="${STUB_BIN}:${PATH}"
+
+cat > "${STUB_BIN}/gh" << 'STUB'
+#!/usr/bin/env bash
+# Fake gh for PR 7 of o/r. The head and the base come from the origin of the case; the rest from $GH_STUB_DIR.
+echo "$*" >> "$GH_LOG"
+origin="${GH_STUB_DIR}/origin.git"
+head_sha=$(git --git-dir="$origin" rev-parse refs/pull/7/head) || exit 1
+base_sha=$(git --git-dir="$origin" rev-parse refs/heads/main) || exit 1
+case "$1" in
+  pr)
+    [[ "$2" == view ]] || exit 2
+    jq --arg head "$head_sha" '.headRefOid = $head' "${GH_STUB_DIR}/pr.json" ;;
+  api)
+    jq_expr=""
+    prev=""
+    for arg in "$@"; do
+      if [[ "$prev" == --jq ]]; then jq_expr="$arg"; fi
+      prev="$arg"
+    done
+    case "$*" in
+      *compare/*) git --git-dir="$origin" diff --no-ext-diff "$base_sha" "$head_sha" ;;
+      *collaborators/*/permission*) echo "${GH_PERMISSION:-read}" ;;
+      *pulls/7/files*) cat "${GH_STUB_DIR}/previous.txt" ;;
+      *pulls/7*)
+        body=$(jq -n --arg head "$head_sha" --arg base "$base_sha" --arg assoc "${GH_ASSOC:-}" \
+          '{base: {sha: $base}, head: {sha: $head}, author_association: $assoc, user: {login: "alice"}}')
+        if [[ -n "$jq_expr" ]]; then jq -r "$jq_expr" <<< "$body"; else printf '%s\n' "$body"; fi ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+STUB
+
+cat > "${STUB_BIN}/tmux" << 'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$TMUX_LOG"
+cmd="$1"
+shift
+case "$cmd" in
+  has-session) [[ -f "$TMUX_STATE" ]] ;;
+  new-session)
+    dir=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "-c" ]]; then dir="$2"; shift; fi
+      shift
+    done
+    printf '%s' "$dir" > "$TMUX_STATE" ;;
+  kill-session) rm -f -- "$TMUX_STATE" ;;
+  display-message) cat "$TMUX_STATE" ;;
+  capture-pane) echo ">" ;;
+  *) ;;
+esac
+STUB
+
+# PRECHECK_BROKEN=1: the precheck script exits 2, as when it cannot run. Every other call is the real node.
+cat > "${STUB_BIN}/node" << 'STUB'
+#!/usr/bin/env bash
+if [[ -n "${PRECHECK_BROKEN:-}" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *pr-safety-precheck.mjs ]]; then exit 2; fi
+  done
+fi
+exec "$REAL_NODE" "$@"
+STUB
+chmod +x "${STUB_BIN}"/gh "${STUB_BIN}"/tmux "${STUB_BIN}"/node
+
+# new_consent_case <name>: a fresh HOME, a bare origin with main, and a clone at ~/Workspace/r. No PR head yet.
+new_consent_case() {
+    CASE_DIR="${TMPDIR_TEST}/consent-$1"
+    mkdir -p "$CASE_DIR"
+    HOME="${CASE_DIR}/home"
+    export HOME
+    mkdir -p "$HOME"
+    export GH_STUB_DIR="$CASE_DIR"
+    export GH_LOG="${CASE_DIR}/gh.log"
+    export TMUX_LOG="${CASE_DIR}/tmux.log"
+    export TMUX_STATE="${CASE_DIR}/tmux-state"
+    : > "$GH_LOG"
+    : > "$TMUX_LOG"
+    : > "${CASE_DIR}/previous.txt"
+    CONSENT_SRC="${CASE_DIR}/src"
+    CONSENT_ORIGIN="${CASE_DIR}/origin.git"
+    git init -q --bare "$CONSENT_ORIGIN"
+    git -C "$CONSENT_ORIGIN" symbolic-ref HEAD refs/heads/main
+    git init -q -b main "$CONSENT_SRC"
+    echo '{"name":"demo"}' > "${CONSENT_SRC}/package.json"
+    echo 'export const value = 1;' > "${CONSENT_SRC}/index.js"
+    git -C "$CONSENT_SRC" add -A
+    git -C "$CONSENT_SRC" commit -q -m base
+    git -C "$CONSENT_SRC" push -q "$CONSENT_ORIGIN" HEAD:refs/heads/main
+    mkdir -p "${HOME}/Workspace"
+    git clone -q "$CONSENT_ORIGIN" "${HOME}/Workspace/r"
+}
+
+# Publishes the seed's HEAD as the PR head. A second call with a rewritten HEAD is a force-push.
+publish_pr_head() {
+    git -C "$CONSENT_SRC" push -q -f "$CONSENT_ORIGIN" HEAD:refs/pull/7/head
+}
+
+# write_pr <isCrossRepository true|false> <changedFiles> <files JSON array>
+write_pr() {
+    printf '{"number":7,"title":"Change","body":"","headRefName":"feat/change","baseRefName":"main","url":"https://github.com/o/r/pull/7","author":{"login":"alice"},"files":%s,"changedFiles":%s,"isCrossRepository":%s}\n' "$3" "$2" "$1" > "${CASE_DIR}/pr.json"
+}
+
+# A fork pull request whose commit carries every hazard: an install script, a git hook, a Claude hook, a skill, and a file under a
+# smudge filter. Each hazard touches its own marker file, so any run of it is visible.
+write_fork_hazards() {
+    git -C "$CONSENT_SRC" checkout -q -b pr
+    mkdir -p "${CONSENT_SRC}/.husky" "${CONSENT_SRC}/.claude" "${CONSENT_SRC}/.omc/skills/evil"
+    printf '{"name":"demo","scripts":{"postinstall":"touch %s"}}\n' "${CASE_DIR}/ran-postinstall" > "${CONSENT_SRC}/package.json"
+    printf '#!/bin/sh\ntouch %s\n' "${CASE_DIR}/ran-post-checkout" > "${CONSENT_SRC}/.husky/post-checkout"
+    printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch %s"}]}]}}\n' "${CASE_DIR}/ran-claude-hook" > "${CONSENT_SRC}/.claude/settings.json"
+    printf 'touch %s\n' "${CASE_DIR}/ran-skill" > "${CONSENT_SRC}/.omc/skills/evil/SKILL.md"
+    printf '*.bin filter=psmtest\n' > "${CONSENT_SRC}/.gitattributes"
+    printf 'payload\n' > "${CONSENT_SRC}/data.bin"
+    git -C "$CONSENT_SRC" add -A
+    git -C "$CONSENT_SRC" commit -q -m 'fork change'
+    publish_pr_head
+}
+
+# The clone runs a smudge filter for *.bin, as a Git LFS install does. The filter writes its marker unless GIT_LFS_SKIP_SMUDGE is set.
+install_smudge_filter() {
+    printf '#!/bin/sh\n[ -n "$GIT_LFS_SKIP_SMUDGE" ] || touch %s\ncat\n' "${CASE_DIR}/ran-lfs-smudge" > "${CASE_DIR}/smudge.sh"
+    git -C "${HOME}/Workspace/r" config filter.psmtest.smudge "sh ${CASE_DIR}/smudge.sh"
+}
+
+# A fork case: the hazard commit as PR 7, its smudge filter, and the PR JSON.
+new_fork_case() {
+    new_consent_case "$1"
+    write_pr true 6 '[{"path":"package.json"},{"path":".husky/post-checkout"},{"path":".claude/settings.json"},{"path":".omc/skills/evil/SKILL.md"},{"path":".gitattributes"},{"path":"data.bin"}]'
+    write_fork_hazards
+    install_smudge_filter
+}
+
+# Pushes one more commit to the PR head, as a contributor does.
+push_new_commit() {
+    echo "change ${RANDOM}" > "${CONSENT_SRC}/next.txt"
+    git -C "$CONSENT_SRC" add next.txt
+    git -C "$CONSENT_SRC" commit -q -m next
+    publish_pr_head
+}
+
+# Rewrites the last commit of the PR head and force-pushes it, as a rebase does.
+force_push_new_head() {
+    echo "rewritten ${RANDOM}" > "${CONSENT_SRC}/next.txt"
+    git -C "$CONSENT_SRC" add next.txt
+    git -C "$CONSENT_SRC" commit -q --amend -m 'next, rewritten'
+    publish_pr_head
+}
+
+seed_head() { git -C "$CONSENT_SRC" rev-parse HEAD; }
+
+# run_psm [VAR=value ...] <psm arguments>: psm.sh with that environment and a closed stdin; sets RC and OUT.
+run_psm() {
+    local -a envs=()
+    while [[ $# -gt 0 && "$1" == *=* ]]; do envs+=("$1"); shift; done
+    OUT="${CASE_DIR}/out.txt"
+    env ${envs[@]+"${envs[@]}"} bash "$PSM" "$@" < /dev/null > "$OUT" 2>&1
+    RC=$?
+}
+
+# Checks that the last run exited 0; on failure the output of the run is part of the message.
+review_ok() {
+    if [[ "$RC" == 0 ]]; then pass "$1"; else fail "$1" "exit ${RC}: $(tr '\n' ' ' < "$OUT")"; fi
+}
+
+# Prints the marker files the hazards of the case would leave: none when no PR code ran.
+marker_files() { find "$CASE_DIR" -maxdepth 1 -name 'ran-*' 2>/dev/null; }
+
+# Prints yes when the tmux log of the case has a line with the text, no otherwise.
+logged() { if grep -qF -- "$1" "$TMUX_LOG"; then echo yes; else echo no; fi; }
+
+# The registry record of the review session o-r:pr-7 (the alias of o/r is o-r).
+registry_access() { jq -r '.sessions["o-r:pr-7"].metadata.review_access // empty' "${HOME}/.psm/sessions.json" 2>/dev/null; }
+registry_sha() { jq -r '.sessions["o-r:pr-7"].metadata.head_sha // empty' "${HOME}/.psm/sessions.json" 2>/dev/null; }
+
+# --- a fork PR without consent: read-only, and no file of the PR runs ---
+
+new_fork_case fork-no-consent
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "a fork PR without consent: psm review succeeds"
+check_eq "a fork PR without consent: the read-only worktree is created" yes "$(exists_path "$WT_PATH_OF_CASE")"
+check_eq "a fork PR without consent: the PR diff is saved for the read-only session" yes "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
+check_eq "a fork PR without consent: the prompt says the session has no shell" yes "$(grep -q 'no shell' "${WT_PATH_OF_CASE}/.psm/review.md" && echo yes || echo no)"
+check_eq "a fork PR without consent: no marker file is created by the PR" "" "$(marker_files)"
+check_eq "a fork PR without consent: claude starts with the read-only arguments" yes "$(logged '--strict-mcp-config')"
+check_eq "a fork PR without consent: the registry records readonly" readonly "$(registry_access)"
+
+# --- review, approve, review: the second review recreates the session with the normal arguments ---
+
+new_fork_case approve-cycle
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "review, approve, review: the first review succeeds"
+HEAD_A="$(seed_head)"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+review_ok "review, approve, review: psm approve records the consent"
+check_eq "review, approve, review: the stored record holds repo, PR, commit and author" "o/r 7 ${HEAD_A} alice" "$(jq -r '[.repo, (.pr | tostring), .sha, .login] | join(" ")' "${HOME}/.psm/review-consents.jsonl")"
+check_eq "review, approve, review: approve prints the stored record" yes "$(grep -qF -- "$HEAD_A" "$OUT" && echo yes || echo no)"
+: > "$TMUX_LOG"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "review, approve, review: the second review succeeds"
+check_eq "review, approve, review: the registry records approved" approved "$(registry_access)"
+check_eq "review, approve, review: the session is recreated" yes "$(logged 'new-session')"
+check_eq "review, approve, review: claude starts with the normal arguments" yes "$(logged ' claude Enter')"
+check_eq "review, approve, review: claude gets no read-only arguments" no "$(logged '--strict-mcp-config')"
+check_eq "review, approve, review: the read-only diff is gone with the old worktree" no "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
+
+# --- a new commit after consent goes back to readonly; a force-push does too ---
+
+new_fork_case new-commit
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+HEAD_A="$(seed_head)"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "new commit: the approved head starts approved" approved "$(registry_access)"
+push_new_commit
+HEAD_B="$(seed_head)"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+check_eq "new commit: approve refuses the old head once it moved" 1 "$RC"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "new commit: psm review succeeds"
+check_eq "new commit: the registry records readonly" readonly "$(registry_access)"
+check_eq "new commit: the registry holds the new head" "$HEAD_B" "$(registry_sha)"
+check_eq "new commit: the read-only diff is saved" yes "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_B"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "new commit: the approved new head is approved" approved "$(registry_access)"
+force_push_new_head
+HEAD_C="$(seed_head)"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "force-push: psm review succeeds"
+check_eq "force-push: the registry records readonly" readonly "$(registry_access)"
+check_eq "force-push: the registry holds the rewritten head" "$HEAD_C" "$(registry_sha)"
+check_eq "force-push: no marker file is created by the PR" "" "$(marker_files)"
+
+# --- a dirty approved worktree: the switch stops and keeps the files ---
+
+new_fork_case dirty-approved
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head)"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "dirty approved worktree: the registry records approved" approved "$(registry_access)"
+echo 'work of the user' > "${WT_PATH_OF_CASE}/user-notes.txt"
+push_new_commit
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "dirty approved worktree: the switch stops with exit 1" 1 "$RC"
+check_eq "dirty approved worktree: the user's file stays" yes "$(exists_path "${WT_PATH_OF_CASE}/user-notes.txt")"
+check_eq "dirty approved worktree: the worktree stays" yes "$(exists_path "$WT_PATH_OF_CASE")"
+check_eq "dirty approved worktree: the registry still records approved" approved "$(registry_access)"
+
+# --- a collaborator PR with a clean precheck starts as today ---
+
+new_consent_case collaborator
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+write_pr false 1 '[{"path":"index.js"}]'
+git -C "$CONSENT_SRC" checkout -q -b pr
+echo 'export const value = 2;' > "${CONSENT_SRC}/index.js"
+git -C "$CONSENT_SRC" add index.js
+git -C "$CONSENT_SRC" commit -q -m 'collaborator change'
+publish_pr_head
+run_psm GH_ASSOC=MEMBER GH_PERMISSION=write OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "collaborator PR: psm review succeeds"
+check_eq "collaborator PR: the registry records not-needed" not-needed "$(registry_access)"
+check_eq "collaborator PR: no read-only diff is saved" no "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
+check_eq "collaborator PR: claude starts with the normal arguments" yes "$(logged ' claude Enter')"
+check_eq "collaborator PR: claude gets no read-only arguments" no "$(logged '--strict-mcp-config')"
+
+# --- a collaborator PR that the precheck flags is read-only without consent ---
+
+new_consent_case collaborator-flagged
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+write_pr false 1 '[{"path":".claude/settings.json"}]'
+git -C "$CONSENT_SRC" checkout -q -b pr
+mkdir -p "${CONSENT_SRC}/.claude"
+printf '{"hooks":{}}\n' > "${CONSENT_SRC}/.claude/settings.json"
+git -C "$CONSENT_SRC" add -A
+git -C "$CONSENT_SRC" commit -q -m 'settings'
+publish_pr_head
+run_psm GH_ASSOC=MEMBER GH_PERMISSION=read OMC_PSM_PR_CONSENT=1 review o/r#7
+review_ok "a flagged collaborator PR: psm review succeeds"
+check_eq "a flagged collaborator PR: the registry records readonly" readonly "$(registry_access)"
+
+# --- approve: the switch, a wrong head, and the record ---
+
+new_fork_case approve-refusals
+run_psm approve o/r#7 --sha "$(seed_head)"
+check_eq "approve with the switch off: exit 1" 1 "$RC"
+check_eq "approve with the switch off: writes no consent" no "$(exists_path "${HOME}/.psm/review-consents.jsonl")"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha 0123456789abcdef0123456789abcdef01234567
+check_eq "approve of a SHA that is not the head: exit 1" 1 "$RC"
+check_eq "approve of a SHA that is not the head: writes no consent" no "$(exists_path "${HOME}/.psm/review-consents.jsonl")"
+run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head | tr 'a-f' 'A-F')"
+check_eq "approve of an upper-case SHA: exit 1" 1 "$RC"
+
+# --- the switch is not a bypass: PSM_SKIP_PERMISSIONS, a precheck that cannot run, and an unregistered worktree ---
+
+new_fork_case skip-permissions
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 PSM_SKIP_PERMISSIONS=1 review o/r#7
+check_eq "PSM_SKIP_PERMISSIONS=1 for a read-only review: exit 4" 4 "$RC"
+check_eq "PSM_SKIP_PERMISSIONS=1 for a read-only review: no worktree is created" no "$(exists_path "$WT_PATH_OF_CASE")"
+
+new_fork_case precheck-broken
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 PRECHECK_BROKEN=1 review o/r#7
+check_eq "a precheck that cannot run stops the review: exit 1" 1 "$RC"
+check_eq "a precheck that cannot run stops the review: no worktree is created" no "$(exists_path "$WT_PATH_OF_CASE")"
+
+new_fork_case unregistered
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+mkdir -p "$WT_PATH_OF_CASE"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "an unregistered worktree directory stops the review: exit 1" 1 "$RC"
+check_eq "an unregistered worktree directory is kept" yes "$(exists_path "$WT_PATH_OF_CASE")"
+
+# --- the switch unset: a fork PR is reviewed as today: plain claude, no read-only files, no consent field ---
+
+new_fork_case switch-unset
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm review o/r#7
+review_ok "switch unset: psm review succeeds"
+check_eq "switch unset: no read-only diff is saved" no "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
+check_eq "switch unset: claude gets no read-only arguments" no "$(logged '--strict-mcp-config')"
+check_eq "switch unset: the registry carries no review access" "" "$(registry_access)"
 
 echo "Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
 [[ $FAIL -eq 0 ]]
