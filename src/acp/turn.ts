@@ -161,7 +161,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
         },
       });
     }
-    if (options.model) await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, 'session/set_model');
+    if (options.model) await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, 'the model selection');
 
     stopReason = await promptWithLimits(connection, sessionId, options.task, cancelled, options.timeoutMs);
     while (queue.length > 0 && !cancelRequested) {
