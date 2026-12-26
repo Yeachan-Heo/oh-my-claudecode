@@ -13,6 +13,7 @@ import {
   releaseLease,
 } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import {
   createChannelServer,
   pollChannelInbox,
@@ -136,6 +137,8 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
+        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
+        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
@@ -222,7 +225,7 @@ export function runChannelSources(options: {
   transport: RunChannelServerOptions['transport'];
   allowedSenders: ReadonlySet<string>;
   processRef?: RunChannelServerOptions['processRef'];
-  /** Runs once on the new server, before it connects: the place to register extra tools. */
+  /** Registers extra tools on the server before it connects. */
   configure?: (server: Server) => void;
 }): Promise<string> {
   const server = createChannelServer(sourceInstructions(options.plan));

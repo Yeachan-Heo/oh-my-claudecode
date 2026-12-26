@@ -48,6 +48,11 @@ export class MessageDeduper {
     if (outcome === "handled") this.remember(key);
   }
 
+  /** Forget `key`, so a copy of the message is first seen again: a message whose injection failed is retried. */
+  forget(key: string): void {
+    this.remembered.delete(key);
+  }
+
   /** Remember `key` from now on; the oldest keys go first once the limit is reached. */
   remember(key: string): void {
     this.remembered.delete(key);
@@ -70,7 +75,7 @@ export function allowFilePath(platform: string): string {
   return getGlobalOmcStatePath("notify", `allow-${platform}.json`);
 }
 
-export function readAllowFile(path: string): string[] {
+function readAllowFile(path: string): string[] {
   if (!existsSync(path)) return [];
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));

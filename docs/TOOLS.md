@@ -2291,6 +2291,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
@@ -2397,6 +2399,38 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Home Assistant
+
+Opt-in group `homeassistant`. It needs `HASS_TOKEN` (and `HASS_URL` when Home Assistant is not at the default address). `OMC_HOMEASSISTANT=1` switches the group on as well.
+
+#### `ha_list_entities`
+
+Lists Home Assistant entities with their states. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
+
+#### `ha_get_state`
+
+Returns one entity state with all its attributes. `entity_id` is required and must look like `light.kitchen`.
+
+#### `ha_list_services`
+
+Lists Home Assistant services by domain, so a model can see which actions a device accepts.
+
+#### `ha_call_service`
+
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio` and `rest_command` are refused, and the result never carries the token.
+
+## Voice calls
+
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `defaultPolicy`; `staleCallReaperSeconds`). Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600.
+
+Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
+
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+
+The result of every action is untrusted data.
+
 ## Rooms
 
 Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
@@ -2453,6 +2487,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `effect` | `effect_commit` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `voice` | `voice_call` |
 | `meetings` | `meetings` |
 | `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |

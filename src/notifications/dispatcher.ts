@@ -42,7 +42,7 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
-import { handoffAllows } from "./platforms/handoff.js";
+import { cachedPresenceSensor, defaultPresenceSensor, handoffAllows } from "./platforms/handoff.js";
 import { channelMediaEnabled } from "./inbound-media.js";
 import { chunkBlock } from "./progress-draft.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
@@ -1314,8 +1314,9 @@ export async function dispatchNotifications(
   // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time), or the
   // event has notifications off.
   const eventOff = config.events?.[event]?.enabled === false;
+  const handoffSensor = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || eventOff || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (!allowed(adapter.id) || eventOff || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, handoffSensor)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

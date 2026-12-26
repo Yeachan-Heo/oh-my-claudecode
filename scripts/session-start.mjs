@@ -43,6 +43,7 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -3208,6 +3209,15 @@ ${framed}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
+    }
+
+    // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
+    const prWatchText = await prWatchInboxText(data);
+    if (prWatchText) {
+      // An untrusted-data envelope is never cut (see buildSessionStartAdditionalContext).
+      if (envelopeText) indivisibleMessages.add(prWatchText);
+      messages = [...messages, prWatchText];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block

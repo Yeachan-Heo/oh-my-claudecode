@@ -295,7 +295,7 @@ describe("Raft routing", () => {
     await post(endpoint.url, "{}", { [RAFT_TOKEN_HEADER]: endpoint.token });
     const message = onWake.mock.calls[0][0] as InboundMessage;
     const match: RouteMatch = { route: { ...raftRoute, activation: "mention" }, key: "raft|wake", paneId: "%7" };
-    const injected = new ChatActivation().consider(match, [message]);
+    const injected = new ChatActivation().consider(match, [message]).injections.map((injection) => injection.text);
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(RAFT_WAKE_NOTICE);
   });

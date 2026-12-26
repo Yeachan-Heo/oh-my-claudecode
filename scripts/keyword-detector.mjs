@@ -45,10 +45,12 @@ import { choiceOf } from './lib/jev-answers.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
+import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 
 // Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
 function keywordSkillOff(name, directory) {
@@ -3385,6 +3387,11 @@ async function main() {
       taskSizeNoteCommits.push(commitWorkContextNote);
     }
 
+    if (process.env.OMC_VOICE === '1') {
+      const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
+      if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);
+    }
+
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
@@ -3730,9 +3737,11 @@ async function main() {
       }
     }
 
-    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    // PR watch events pending for this session go first; they are claimed here, where every output below is built.
+    const prWatchText = await prWatchInboxText(data);
+    // The quota horizon goes next; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
