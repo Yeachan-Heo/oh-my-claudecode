@@ -1,7 +1,7 @@
 import { operationRefs } from './drain-hook-proxy.js';
 import {
   existsSync, linkSync, lstatSync, mkdirSync, opendirSync, readdirSync, readFileSync,
-  renameSync, unlinkSync, writeFileSync,
+  renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 
@@ -39,6 +39,88 @@ export function checkoutFile(root: string, name: string): string | undefined {
 }
 
 export interface PinBudget { pins: number; exhausted: boolean }
+
+function ppidDescendants(root: number): number[] {
+  let ids: string[];
+  try {
+    ids = readdirSync('/proc');
+  } catch {
+    return [root];
+  }
+  const children = new Map<number, number[]>();
+  for (const id of ids) {
+    if (!/^\d+$/.test(id)) continue;
+    try {
+      const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const ppid = Number(fields[1]);
+      if (!Number.isSafeInteger(ppid) || ppid < 0) continue;
+      let list = children.get(ppid);
+      if (!list) children.set(ppid, list = []);
+      list.push(Number(id));
+    } catch { /* Processes may exit while scanning. */ }
+  }
+  const pids: number[] = [];
+  const pending = [root];
+  while (pending.length > 0 && pids.length < 256) {
+    const pid = pending.pop()!;
+    pids.push(pid);
+    for (const child of children.get(pid) ?? []) pending.push(child);
+  }
+  return pids;
+}
+
+// Candidate writers are the reservation-marked process and its descendants.
+export function processTreePids(root: number): number[] {
+  if (process.platform !== 'linux' || !Number.isSafeInteger(root) || root <= 0) return [];
+  const pids: number[] = [];
+  const pending = [root];
+  let enumerated = false;
+  while (pending.length > 0 && pids.length < 256) {
+    const pid = pending.pop()!;
+    pids.push(pid);
+    let tids: string[];
+    try {
+      tids = readdirSync(`/proc/${pid}/task`);
+    } catch { /* The process may have exited. */ continue; }
+    for (const tid of tids) {
+      try {
+        const children = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim();
+        enumerated = true;
+        if (!children) continue;
+        for (const child of children.split(/\s+/)) {
+          const id = Number(child);
+          if (Number.isSafeInteger(id) && id > 0) pending.push(id);
+        }
+      } catch { /* Fall back to a PPID scan when children is unavailable. */ }
+    }
+  }
+  if (!enumerated) return ppidDescendants(root);
+  return pids;
+}
+
+export function openLockIdentities(pids: number[]): Set<string> {
+  const identities = new Set<string>();
+  if (process.platform !== 'linux') return identities;
+  for (const pid of pids) {
+    let fds: string[];
+    try {
+      fds = readdirSync(`/proc/${pid}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      try {
+        const target = statSync(`/proc/${pid}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
+        if (!target?.isFile()) continue;
+        const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'));
+        if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
+        identities.add(`${target.dev}:${target.ino}`);
+      } catch { /* Descriptors can close while scanning. */ }
+    }
+  }
+  return identities;
+}
 
 // Reject unacknowledged transactions early enough for Git to roll back.
 // A partial capture must never acknowledge the batch or be replayed at timeout.
@@ -185,15 +267,24 @@ export function parseBatchRefs(input: string, format = 'text'): Map<string, stri
   return refs;
 }
 
-function intentWriterAlive(intent: string): boolean {
+function intentWriterPids(intent: string): number[] | undefined {
+  let owner: string;
   try {
-    const [pid, start] = readFileSync(intent + '.owner', 'utf8').trim().split(' ');
-    if (!/^\d+$/.test(pid ?? '') || !/^\d+$/.test(start ?? '')) return false;
+    owner = readFileSync(intent + '.owner', 'utf8').trim();
+  } catch {
+    return undefined;
+  }
+  const [pidText, start] = owner.split(' ');
+  if (!/^\d+$/.test(pidText ?? '') || !/^\d+$/.test(start ?? '')) return undefined;
+  const pid = Number(pidText);
+  try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return fields[0] !== 'Z' && fields[19] === start;
+    if (fields[0] === 'Z' || fields[19] !== start) return [];
+    return processTreePids(pid);
   } catch {
-    return false;
+    // A recorded but exited writer still leaves an incomplete batch intent.
+    return [];
   }
 }
 
@@ -213,8 +304,9 @@ function removeIntentMetadata(intent: string): void {
 }
 
 function captureIntentFile(scratch: string, leader: string, intent: string, checkBudget: () => void, budget: PinBudget, removeCompleted: boolean): void {
-  if (!intentWriterAlive(intent)) {
-    // A finished or crashed writer cannot prove ownership of surviving locks.
+  const pids = intentWriterPids(intent);
+  if (!pids) {
+    // Missing ownership metadata cannot be resumed or verified.
     removeIntentMetadata(intent);
     return;
   }
@@ -234,12 +326,12 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
   if (threshold === undefined) {
     threshold = lstatSync(intent + '.prefix', { bigint: true, throwIfNoEntry: false })?.mtimeNs;
   }
-  const capture = (source: string, target: string) => {
+  const capture = (source: string, target: string, descriptorOwned = false) => {
     checkBudget();
     const sourceStat = lstatSync(source, { bigint: true, throwIfNoEntry: false });
     if (!sourceStat?.isFile()) return;
     // Locks that predate this writer belong to another process.
-    if (threshold !== undefined && sourceStat.ctimeNs < threshold) return;
+    if (!descriptorOwned && threshold !== undefined && sourceStat.ctimeNs < threshold) return;
     if (sameFile(source, target)) return;
     const evidence = join(scratch, 'open', relative(common, source));
     mkdirSync(dirname(target), { recursive: true });
@@ -261,35 +353,44 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
   };
   let format = 'text';
   try { format = readFileSync(intent + '.format', 'utf8').trim() || 'text'; } catch { /* Default text protocol. */ }
+  let openLocks: Set<string> | undefined;
+  const ownsOpen = (lock: string): boolean => {
+    if (process.platform !== 'linux') return false;
+    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile()) return false;
+    openLocks ??= openLockIdentities(pids);
+    return openLocks.has(`${stat.dev}:${stat.ino}`);
+  };
   let hasDelete = false;
   for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'), format)) {
     checkBudget();
+    const deletion = newOid === '' || /^0+$/.test(newOid);
     if (operationRefs.includes(name)) {
       const lock = checkoutFile(writer, name + '.lock');
-      if (lock && lockContentsMatch(lock, newOid)) capture(lock, join(scratch, pseudoPrefix + name + '-pin'));
+      if (!lock) continue;
+      const open = ownsOpen(lock);
+      if (!open && (deletion || !lockContentsMatch(lock, newOid))) continue;
+      capture(lock, join(scratch, pseudoPrefix + name + '-pin'), open);
       continue;
     }
     if (!name.startsWith('refs/')) continue;
+    if (deletion) hasDelete = true;
     const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
     const root = privateRef ? writer : common;
     const lock = checkoutFile(root, name + '.lock');
-    if (!lock || !lockContentsMatch(lock, newOid)) continue;
-    if (newOid === '') hasDelete = true;
-    capture(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
+    if (!lock) continue;
+    const open = ownsOpen(lock);
+    if (!open && (deletion || !lockContentsMatch(lock, newOid))) continue;
+    capture(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'), open);
     if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
         (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
-      capture(join(writer, 'HEAD.lock'), join(scratch, pseudoPrefix + 'HEAD-pin'));
+      const headLock = join(writer, 'HEAD.lock');
+      if (ownsOpen(headLock)) capture(headLock, join(scratch, pseudoPrefix + 'HEAD-pin'), true);
     }
   }
   if (hasDelete) {
     const packedLock = join(common, 'packed-refs.lock');
-    let packedMatches = lockContentsMatch(packedLock, '');
-    if (!packedMatches) {
-      try {
-        packedMatches = readFileSync(packedLock, 'utf8') === readFileSync(join(common, 'packed-refs'), 'utf8');
-      } catch { /* No replacement packed store to compare. */ }
-    }
-    if (packedMatches) capture(packedLock, join(scratch, 'packed-refs.lock'));
+    if (ownsOpen(packedLock)) capture(packedLock, join(scratch, 'packed-refs.lock'), true);
   }
   checkBudget();
   if (removeCompleted) removeIntentMetadata(intent);

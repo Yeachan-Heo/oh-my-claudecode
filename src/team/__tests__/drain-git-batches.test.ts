@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 
@@ -450,7 +450,7 @@ describe('Team drain Git batch recovery', () => {
     expect(git(repoRoot, 'rev-parse', names[0])).toBe(sha);
   }, 30000);
 
-  it.skipIf(process.platform !== 'linux')('captures NUL and delete batch intents with verified lock contents', async () => {
+  it.skipIf(process.platform !== 'linux')('captures NUL and delete batch intents only with ownership evidence', async () => {
     const { repoRoot, leaderBranch } = config;
     const leaderRef = `refs/heads/${leaderBranch}`;
     const merger = join(repoRoot, '..', 'intent-format-merger');
@@ -480,19 +480,104 @@ describe('Team drain Git batch recovery', () => {
     };
     writeIntent(1, `update refs/heads/nul-update\0${sha}\0\0create refs/heads/nul-create\0${sha}\0delete refs/heads/nul-delete\0\0`, 'nul');
     writeIntent(2, 'delete refs/heads/text-delete\n', 'text');
+    // A writable descriptor held by the writer proves ownership even for
+    // empty deletion locks and the packed store lock.
+    const ownedDelete = openSync(join(refs, 'nul-delete.lock'), 'r+');
+    const ownedPacked = openSync(packedLock, 'r+');
+    try {
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
+
+      for (const name of ['nul-update', 'nul-create', 'nul-delete']) {
+        const lock = join(refs, name + '.lock');
+        const pin = join(scratch, 'refs/heads', name + '.lock');
+        expect(existsSync(pin), name).toBe(true);
+        expect(statSync(pin).ino).toBe(statSync(lock).ino);
+      }
+      expect(existsSync(join(scratch, 'refs/heads/text-delete.lock'))).toBe(false);
+      expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(true);
+      expect(statSync(join(scratch, 'packed-refs.lock')).ino).toBe(statSync(packedLock).ino);
+      expect(readdirSync(scratch).filter(name => /\.input(?:\.|$)/.test(name))).toEqual([]);
+      expect(budget.pins).toBe(4);
+    } finally {
+      closeSync(ownedDelete);
+      closeSync(ownedPacked);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps a foreign packed-refs.lock during our delete batch', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'foreign-packed-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const scratch = join(dir, 'omc-drain-PROBE');
+    mkdirSync(scratch);
+    const ref = 'refs/heads/gone';
+    git(repoRoot, 'update-ref', ref, 'HEAD');
+    git(repoRoot, 'config', 'core.packedRefsTimeout', '4000');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, `delete ${ref}\n`);
+    writeFileSync(intent + '.prefix', 'main/');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', String(BigInt(Date.now()) * 1000000n));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    // Another process holds the empty packed store lock after our intent starts.
+    const packedLock = join(common, 'packed-refs.lock');
+    writeFileSync(packedLock, '', { flag: 'wx' });
+    const foreignInode = statSync(packedLock, { bigint: true }).ino;
+    const child = spawn(realGit, ['update-ref', '--stdin'], { cwd: repoRoot, stdio: ['pipe', 'ignore', 'ignore'] });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    try {
+      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      writeFileSync(intent + '.owner', `${child.pid} ${start}`);
+      child.stdin.end(`delete ${ref}\n`);
+      const lock = join(common, ref + '.lock');
+      await vi.waitFor(() => expect(existsSync(lock)).toBe(true), { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, false);
+
+      expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(false);
+      expect(existsSync(join(scratch, 'refs/heads/gone.lock'))).toBe(false);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(packedLock)).toBe(true);
+      expect(statSync(packedLock, { bigint: true }).ino).toBe(foreignInode);
+    } finally {
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('keeps an unproven HEAD.lock from a batch intent', () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'foreign-head-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-PROBE');
+    mkdirSync(scratch);
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    writeFileSync(join(common, leaderRef + '.lock'), `${sha}\n`);
+    const headLock = join(dir, 'HEAD.lock');
+    writeFileSync(headLock, 'foreign writer\n');
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, `update ${leaderRef} ${sha}\n`);
+    writeFileSync(intent + '.prefix', '');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', '0');
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    writeFileSync(intent + '.owner', `${process.pid} ${start}`);
 
     const budget = { pins: 0, exhausted: false };
     captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
 
-    for (const [name] of locks) {
-      const lock = join(refs, name + '.lock');
-      const pin = join(scratch, 'refs/heads', name + '.lock');
-      expect(existsSync(pin), name).toBe(true);
-      expect(statSync(pin).ino).toBe(statSync(lock).ino);
-    }
-    expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(true);
-    expect(statSync(join(scratch, 'packed-refs.lock')).ino).toBe(statSync(packedLock).ino);
-    expect(readdirSync(scratch).filter(name => /\.input(?:\.|$)/.test(name))).toEqual([]);
-    expect(budget.pins).toBe(5);
+    expect(existsSync(join(scratch, 'HEAD-pin'))).toBe(false);
+    expect(readFileSync(headLock, 'utf8')).toBe('foreign writer\n');
   });
 });

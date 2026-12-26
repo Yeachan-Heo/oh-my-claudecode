@@ -212,6 +212,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let expired = false;
   let terminationDeadline = Infinity;
   const cleanup = { pins: 0, exhausted: false };
+  const resolvedCache = new Map<string, string | undefined>();
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
@@ -224,27 +225,33 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       const child = active;
       const pid = active.pid;
       if (scratch) {
-        captureOpenLocks(scratch, pid);
-        captureActiveGitLocks(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid);
+        try {
+          captureOpenLocks(scratch, pid);
+          captureActiveGitLocks(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid, resolvedCache);
+        } catch { /* Best-effort capture must never block termination. */ }
       }
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
         // TERM handlers can start new writers during the grace period.
-        if (scratch) {
-          const settleDeadline = Math.max(deadline, Date.now() + 250);
-          captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
-          captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, false);
-          captureOpenLocks(scratch, pid);
-          captureActiveGitLocks(scratch, leaderRef, settleDeadline, cleanup, pid);
-        }
+        try {
+          if (scratch) {
+            const settleDeadline = Math.max(deadline, Date.now() + 250);
+            captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
+            captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, false);
+            captureOpenLocks(scratch, pid);
+            captureActiveGitLocks(scratch, leaderRef, settleDeadline, cleanup, pid, resolvedCache);
+          }
+        } catch { /* Best-effort capture must never block termination. */ }
         try {
           process.kill(-pid, 'SIGKILL');
         } catch {
           // The detached group may already be gone. Never signal a recycled PID.
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }
-        if (scratch) signalTrackedWriters(scratch, 'SIGKILL', pid);
+        if (scratch) {
+          try { signalTrackedWriters(scratch, 'SIGKILL', pid); } catch { /* Best-effort termination. */ }
+        }
       };
       if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
       else force();
@@ -434,9 +441,9 @@ exec git "$@"`;
       const batches = setInterval(() => {
         // TERM handlers and closing hooks can publish late batches during the grace period.
         const settleDeadline = expired ? Math.max(deadline, Date.now() + 250) : deadline;
-        captureBatches(indexDir, leaderRef, settleDeadline, cleanup, expired);
         try {
-          captureActiveGitLocks(indexDir, leaderRef, settleDeadline, cleanup, active?.pid);
+          captureBatches(indexDir, leaderRef, settleDeadline, cleanup, expired);
+          captureActiveGitLocks(indexDir, leaderRef, settleDeadline, cleanup, active?.pid, resolvedCache);
         } catch { /* Best-effort scan for a child that bypassed the proxy hooks. */ }
       }, 10);
       try {

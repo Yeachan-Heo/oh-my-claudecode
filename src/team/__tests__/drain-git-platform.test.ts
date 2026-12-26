@@ -1,12 +1,26 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import {
-  captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, signalTrackedWriters, trackedWriters,
+  captureActiveGitLocks, captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, signalTrackedWriters, trackedWriters,
 } from '../drain-platform.js';
+
+const revisionQueries: Array<{ timeout?: number }> = [];
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawnSync: ((command: string, args?: readonly string[], options?: Record<string, unknown>) => {
+      if (Array.isArray(args) && args.includes('rev-parse')) {
+        revisionQueries.push({ timeout: options?.timeout as number | undefined });
+      }
+      return actual.spawnSync(command, args as string[], options as never);
+    }) as typeof actual.spawnSync,
+  };
+});
 
 describe('Team drain Darwin platform probes', () => {
   let root: string | undefined;
@@ -93,5 +107,122 @@ describe('Team drain Darwin platform probes', () => {
       kill: (pid, signal) => killed.push([pid, signal]),
     });
     expect(killed).toEqual([[103, 'SIGTERM']]);
+  });
+
+  function activeFixture() {
+    root = mkdtempSync(join(tmpdir(), 'omc-drain-active-'));
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x');
+    const sha = git('rev-parse', 'HEAD');
+    const common = join(repo, '.git');
+    const dir = join(root, 'gitdir');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'commondir'), '../repo/.git\n');
+    const scratch = join(dir, 'omc-drain-ACTIVE');
+    mkdirSync(scratch);
+    return {
+      repo, common, scratch, sha,
+      start: (args: string[], hooksPath = '/nonexistent-hooks') => {
+        const child = spawn('git', [
+          '-c', `core.hooksPath=${hooksPath}`, '-c', 'core.filesRefLockTimeout=4000', ...args,
+        ], { cwd: repo, stdio: 'ignore', detached: true });
+        const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+        return { child, closed };
+      },
+    };
+  }
+
+  function stopChild(child: { pid?: number } | undefined) {
+    if (!child?.pid) return;
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
+
+  it.skipIf(process.platform !== 'linux')('keeps a foreign empty loose-ref lock for an active delete writer', async () => {
+    const { repo, common, scratch, start } = activeFixture();
+    execFileSync('git', ['update-ref', 'refs/heads/gone', 'HEAD'], { cwd: repo });
+    const lock = join(common, 'refs/heads/gone.lock');
+    writeFileSync(lock, '');
+    const { child, closed } = start(['update-ref', '-d', 'refs/heads/gone']);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(child.exitCode).toBeNull();
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, child.pid);
+      expect(existsSync(join(scratch, 'refs/heads/gone.lock'))).toBe(false);
+      expect(readFileSync(lock, 'utf8')).toBe('');
+      expect(budget.pins).toBe(0);
+    } finally {
+      stopChild(child);
+      await closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps a foreign lock with the same OID while an active writer waits', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'active-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const foreign = start(['update-ref', 'refs/heads/target', sha], hooks);
+    const lock = join(common, 'refs/heads/target.lock');
+    const ours = start(['update-ref', 'refs/heads/target', sha]);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(hooks, 'reference-transaction.ready'))).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const inode = lstatSync(lock, { bigint: true }).ino;
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, ours.child.pid);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'refs/heads/target.lock'))).toBe(false);
+      expect(lstatSync(lock, { bigint: true }).ino).toBe(inode);
+    } finally {
+      stopChild(foreign.child);
+      stopChild(ours.child);
+      await Promise.all([foreign.closed, ours.closed]);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('resolves an active writer revision once and bounds the lookup', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'revision-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then kill -STOP "$PPID"; sleep 60; fi\n', { mode: 0o755 });
+    const first = start(['update-ref', 'refs/heads/probe', 'HEAD'], hooks);
+    const second = start(['update-ref', 'refs/heads/probe2', 'HEAD'], hooks);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(common, 'refs/heads/probe.lock'))).toBe(true);
+        expect(existsSync(join(common, 'refs/heads/probe2.lock'))).toBe(true);
+        expect(readFileSync(join(common, 'refs/heads/probe.lock'), 'utf8')).toBe(`${sha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      expect(first.child.exitCode).toBeNull();
+      expect(second.child.exitCode).toBeNull();
+      revisionQueries.length = 0;
+      const cache = new Map<string, string | undefined>();
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
+      expect(budget.pins).toBe(1);
+      expect(revisionQueries).toHaveLength(1);
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
+      expect(revisionQueries).toHaveLength(1);
+
+      revisionQueries.length = 0;
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 120, budget, second.child.pid);
+      expect(revisionQueries).toHaveLength(1);
+      expect(revisionQueries[0]?.timeout).toBeDefined();
+      expect(revisionQueries[0]!.timeout!).toBeLessThan(500);
+      expect(revisionQueries[0]!.timeout!).toBeLessThanOrEqual(120);
+    } finally {
+      stopChild(first.child);
+      stopChild(second.child);
+      await Promise.all([first.closed, second.closed]);
+    }
   });
 });

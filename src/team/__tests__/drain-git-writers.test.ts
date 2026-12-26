@@ -668,4 +668,26 @@ describe('Team drain Git helper writers', () => {
     git(repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
     expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   }, 10000);
+
+  it.skipIf(process.platform === 'win32')('preserves -C before status in a preserved hook', () => {
+    const { repoRoot, leaderBranch } = config;
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const scratch = join(common, 'status-hook-scratch');
+    mkdirSync(scratch);
+    const output = join(repoRoot, 'status-hook.out');
+    writeFileSync(join(common, 'hooks', 'pre-commit'), [
+      '#!/bin/sh',
+      `git -C '${repoRoot}' status --porcelain > '${output}' || exit 1`,
+      'exit 0',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const { scope } = installDrainHooks(common, join(common, 'hooks'), scratch, `refs/heads/${leaderBranch}`, join(common, `refs/heads/${leaderBranch}.lock`));
+    writeFileSync(join(repoRoot, 'status-hook.txt'), 'status\n');
+    git(repoRoot, 'add', 'status-hook.txt');
+    execFileSync('git', [
+      '-C', repoRoot, '-c', `include.path=${scope}`,
+      '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '-m', 'status hook',
+    ], { encoding: 'utf8' });
+    expect(readFileSync(output, 'utf8')).toContain('status-hook.txt');
+  });
 });

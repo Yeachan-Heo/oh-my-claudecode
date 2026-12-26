@@ -4,7 +4,7 @@ import {
   realpathSync, statSync, unlinkSync,
 } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
-import { checkoutFile, commonDir, parseBatchRefs, sameFile, type PinBudget } from './drain-batch.js';
+import { checkoutFile, commonDir, openLockIdentities, parseBatchRefs, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
 
@@ -252,23 +252,7 @@ export function captureOpenLocks(scratch: string, group: number, probes: Platfor
 }
 
 function procDescendants(root: number): number[] {
-  const pids: number[] = [];
-  const pending = [root];
-  while (pending.length > 0 && pids.length < 256) {
-    const pid = pending.pop()!;
-    pids.push(pid);
-    try {
-      for (const tid of readdirSync(`/proc/${pid}/task`)) {
-        const children = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim();
-        if (!children) continue;
-        for (const child of children.split(/\s+/)) {
-          const id = Number(child);
-          if (Number.isSafeInteger(id) && id > 0) pending.push(id);
-        }
-      }
-    } catch { /* The process may have exited. */ }
-  }
-  return pids;
+  return processTreePids(root);
 }
 
 interface GitInvocation {
@@ -320,7 +304,9 @@ function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; del
   return { stdin, nul, deleteMode, positional };
 }
 
-function resolveRevision(pid: number, globalArgs: string[], revision: string): string | undefined {
+function resolveRevision(pid: number, globalArgs: string[], revision: string, deadline: number): string | undefined {
+  const timeout = Math.min(500, Math.floor(deadline - Date.now()));
+  if (timeout <= 0) return undefined;
   let executable: string;
   let cwd: string;
   try {
@@ -342,10 +328,20 @@ function resolveRevision(pid: number, globalArgs: string[], revision: string): s
     }
   } catch { /* Use the drain environment. */ }
   const result = nodeSpawnSync(executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
-    cwd, env, encoding: 'utf8', timeout: 500, windowsHide: true,
+    cwd, env, encoding: 'utf8', timeout, windowsHide: true,
   });
   const oid = result.status === 0 ? result.stdout.trim() : '';
   return /^[0-9a-fA-F]{40,64}$/.test(oid) ? oid.toLowerCase() : undefined;
+}
+
+function processStat(pid: number): { state: string; ppid: number; start: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return { state: fields[0], ppid: Number(fields[1]), start: fields[19] };
+  } catch {
+    return undefined;
+  }
 }
 
 function lockMatches(lock: string, expected: string): boolean {
@@ -362,6 +358,7 @@ function lockMatches(lock: string, expected: string): boolean {
 // ownership by its own arguments and the lock's contents.
 export function captureActiveGitLocks(
   scratch: string, leaderRef: string, deadline: number, budget: PinBudget, rootPid?: number,
+  resolvedCache: Map<string, string | undefined> = new Map(),
 ): void {
   if (process.platform !== 'linux') return;
   let common: string;
@@ -370,8 +367,34 @@ export function captureActiveGitLocks(
   } catch {
     return;
   }
-  const pids = rootPid ? procDescendants(rootPid) : trackedWriters(scratch).map(writer => writer.pid);
-  const pin = (name: string, expected: string) => {
+  const pids = rootPid ? procDescendants(rootPid)
+    : trackedWriters(scratch).flatMap(writer => procDescendants(writer.pid));
+  const stats = new Map<number, { state: string; ppid: number; start: string }>();
+  const hasChild = new Set<number>();
+  for (const pid of pids) {
+    const stat = processStat(pid);
+    if (!stat) continue;
+    stats.set(pid, stat);
+    hasChild.add(stat.ppid);
+  }
+  let openLocks: Set<string> | undefined;
+  const ownsOpen = (lock: string): boolean => {
+    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile()) return false;
+    openLocks ??= openLockIdentities(pids);
+    return openLocks.has(`${stat.dev}:${stat.ino}`);
+  };
+  const ownsLock = (pid: number, lock: string, expected: string): boolean => {
+    if (ownsOpen(lock)) return true;
+    if (!lockMatches(lock, expected)) return false;
+    // A writer that reached a hook or was stopped after opening its lock is
+    // no longer waiting for a foreign mutex. Do not infer ownership from
+    // matching contents alone: a foreign writer can hold the same OID.
+    const stat = stats.get(pid);
+    if (!stat) return false;
+    return stat.state === 'T' || stat.state === 't' || hasChild.has(pid);
+  };
+  const pin = (pid: number, name: string, expected: string) => {
     if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
     if (Date.now() >= deadline) return;
     const lock = checkoutFile(common, name + '.lock');
@@ -383,13 +406,13 @@ export function captureActiveGitLocks(
       if (!sameFile(lock, target)) return;
       return;
     }
-    if (!lockMatches(lock, expected)) return;
-    mkdirSync(dirname(target), { recursive: true });
-    if (sameFile(lock, target)) return;
+    if (!ownsLock(pid, lock, expected)) return;
     try {
+      mkdirSync(dirname(target), { recursive: true });
+      if (sameFile(lock, target)) return;
       linkSync(lock, target);
       budget.pins++;
-    } catch { /* Never pin a lock that vanished or changed. */ }
+    } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
   };
   for (const pid of pids) {
     if (Date.now() >= deadline) return;
@@ -410,7 +433,7 @@ export function captureActiveGitLocks(
         const input = readlinkSync(`/proc/${pid}/fd/0`);
         if (input.startsWith('pipe:') || input.startsWith('socket:') || input.includes(' (deleted)')) continue;
         for (const [name, expected] of parseBatchRefs(readFileSync(input, 'utf8'), nul ? 'nul' : 'text')) {
-          pin(name, expected);
+          pin(pid, name, expected);
         }
       } catch { /* stdin may be unreadable. */ }
       continue;
@@ -419,12 +442,24 @@ export function captureActiveGitLocks(
     const value = deleteMode ? '' : positional[1];
     if (!name || value === undefined) continue;
     if (value === '' || /^0+$/.test(value)) {
-      pin(name, '');
+      pin(pid, name, '');
     } else if (/^[0-9a-fA-F]{40,64}$/.test(value)) {
-      pin(name, value.toLowerCase());
+      pin(pid, name, value.toLowerCase());
     } else {
-      const resolved = resolveRevision(pid, invocation.globalArgs, value);
-      if (resolved) pin(name, resolved);
+      if (Date.now() >= deadline) continue;
+      if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) continue;
+      const lock = checkoutFile(common, name + '.lock');
+      if (!lock || !lstatSync(lock, { throwIfNoEntry: false })?.isFile()) continue;
+      const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
+      if (existsSync(target)) continue;
+      const cacheKey = `${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}:${value}`;
+      let resolved = resolvedCache.get(cacheKey);
+      if (!resolvedCache.has(cacheKey)) {
+        if (resolvedCache.size > 1024) resolvedCache.clear();
+        resolved = resolveRevision(pid, invocation.globalArgs, value, deadline);
+        resolvedCache.set(cacheKey, resolved);
+      }
+      if (resolved) pin(pid, name, resolved);
     }
   }
 }
