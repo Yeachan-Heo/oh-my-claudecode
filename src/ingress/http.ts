@@ -118,7 +118,14 @@ async function serve(
     send(response, 405);
     return;
   }
-  const body = await readBody(request, maxBytes);
+  let body: string | 'too-large';
+  try {
+    body = await readBody(request, maxBytes);
+  } catch {
+    // The client dropped the connection while sending the body. The answer is for a socket that may already be closed.
+    send(response, 400, { Connection: 'close' });
+    return;
+  }
   if (body === 'too-large') {
     send(response, 413, { Connection: 'close' });
     return;

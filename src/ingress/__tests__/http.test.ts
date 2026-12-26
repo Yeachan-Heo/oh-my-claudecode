@@ -1,3 +1,4 @@
+import { connect } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startIngress, type IngressServer } from '../http.js';
 
@@ -71,6 +72,30 @@ describe('ingress receiver', () => {
     const broken = await fetch(`http://127.0.0.1:${server.port}/hook/mail`, { method: 'POST', body: '{nope', headers });
     expect(broken.status).toBe(400);
     expect(calls).toEqual([]);
+  });
+
+  it('keeps serving after a client drops the connection in the middle of its body', async () => {
+    server = await start();
+    await new Promise<void>((resolve) => {
+      const socket = connect(server?.port ?? 0, '127.0.0.1', () => {
+        socket.write(
+          `POST /hook/mail HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a":1`,
+        );
+        setTimeout(() => {
+          socket.destroy();
+          resolve();
+        }, 50);
+      });
+      socket.on('error', () => resolve());
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const response = await fetch(`http://127.0.0.1:${server?.port}/hook/mail`, {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ id: 'm2' }] }),
+      headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+    });
+    expect(response.status).toBe(202);
+    expect(calls).toEqual([{ messages: [{ id: 'm2' }] }]);
   });
 
   it('refuses to start with a bearer route and no token', async () => {
