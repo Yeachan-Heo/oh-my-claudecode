@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Autonomous project memory (the switch: omc-setup or OMC_AUTO_MEMORY=1). The commands run scripts/auto-memory.mjs, the same code the session start uses.
+// Autonomous project memory (the switch: the project's consent from omc-setup, or OMC_AUTO_MEMORY=1). The commands run scripts/auto-memory.mjs, the same code the session start uses.
 // This file sits at a different depth in each layout (src/cli/commands, dist/cli/commands, and bridge/cli.cjs of the shipped bin),
 // so the script is found by walking up from the directory of this file.
 const SCRIPT_RELATIVE = join('scripts', 'auto-memory.mjs');
@@ -25,7 +25,7 @@ export function resolveAutoMemoryScript(fromDir: string, exists: (path: string) 
 
 /**
  * Runs one auto-memory command in the current directory and returns its exit code. The script decides whether the switch is on
- * (OMC_AUTO_MEMORY=1 or autoMemory in .omc-config.json) and refuses a rebuild with exit code 2 while it is off.
+ * for the project (its consent, or OMC_AUTO_MEMORY=1) and refuses a rebuild with exit code 2 while it is off.
  */
 export function runAutoMemoryCommand(args: string[]): number {
   const script = resolveAutoMemoryScript(dirname(fileURLToPath(import.meta.url)));

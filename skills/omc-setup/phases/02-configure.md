@@ -235,36 +235,17 @@ Preview first, read-only: run `omc memory gaps` in the project directory. It lis
 
 Use AskUserQuestion, once:
 
-**Question:** "Read earlier sessions of this project in the background and keep a summary and skill drafts? Limits: at most 8 model calls per session start and 1 call for the summary; one run per day and project, started only by a main session's start (not after /clear or compaction, not by subagents or workers). Skill drafts stay inactive until you promote them with `omc memory skills promote <name>`. Without the plugin (a `--no-plugin` install) this does not exist and does not run. Nothing runs without your yes."
+**Question:** "Read earlier sessions of this project in the background and keep a summary and skill drafts? Limits: at most 9 model calls per project per day (8 earlier sessions and 1 summary), and the content of the earlier sessions is sent to the model haiku. A git repository, its worktrees and its subdirectories are one project; one run per day, started only by a main session's start (not after /clear or compaction, not by subagents or workers). Skill drafts stay inactive until you promote them with `omc memory skills promote <name>`. Without the plugin (a `--no-plugin` install) this does not exist and does not run. Nothing runs without your yes."
 
 **Options:**
 1. **No (default)** - Nothing runs.
-2. **Yes** - Enable the background summaries for this install.
+2. **Yes** - Enable the background summaries for this project only (the answer is saved for the project of the current directory).
 
-Store the answer as `AUTO_MEMORY_CHOICE` (`off` or `on`) with the `auto-memory` action of `setup-json.mjs`, using the same pattern as Step 2.7:
+Save the answer for this project with the `consent` command of `scripts/auto-memory.mjs`, run in the project directory. Set `AUTO_MEMORY_CHOICE` to `on` (Yes) or `off` (No):
 
 ```bash
-CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-case "$CONFIG_DIR" in
-  "~") CONFIG_DIR="$HOME" ;;
-  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
-  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
-esac
-CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
-mkdir -p "$(dirname "$CONFIG_FILE")"
-TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-trap 'rm -f "$TEMP_FILE"' EXIT
-if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" auto-memory "$CONFIG_FILE" "$TEMP_FILE" "AUTO_MEMORY_CHOICE" \
-  && [ -s "$TEMP_FILE" ] \
-  && mv "$TEMP_FILE" "$CONFIG_FILE"; then
-  :
-else
-  echo "ERROR: Failed to update $CONFIG_FILE. Existing config was not modified."
-  rm -f "$TEMP_FILE"
-  exit 1
-fi
-trap - EXIT
-echo "Autonomous memory set to: AUTO_MEMORY_CHOICE"
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-memory.mjs" consent "AUTO_MEMORY_CHOICE" --project "$PWD" || { echo "ERROR: Failed to save the autonomous memory answer."; exit 1; }
+echo "Autonomous memory for this project set to: AUTO_MEMORY_CHOICE"
 ```
 
 ## Save Progress

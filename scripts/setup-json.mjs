@@ -5,7 +5,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 hardenWindowsExeSearch();
 
 const [action, input, output, value, version] = process.argv.slice(2);
-const source = (action === 'task' || action === 'complete' || action === 'star' || action === 'auto-memory') && !existsSync(input)
+const source = (action === 'task' || action === 'complete' || action === 'star') && !existsSync(input)
   ? '{}'
   : readFileSync(input, 'utf8').replace(/^\uFEFF/, '');
 // Node 20 lacks JSON.rawJSON. Validate first, then replace numbers with
@@ -37,9 +37,6 @@ if (action === 'teams') {
 } else if (action === 'star') {
   if (value !== 'on' && value !== 'off') throw new Error(`Star request state must be on or off, got: ${value}`);
   settings.starReminder = value === 'on';
-} else if (action === 'auto-memory') {
-  if (value !== 'on' && value !== 'off') throw new Error(`Autonomous memory state must be on or off, got: ${value}`);
-  settings.autoMemory = value === 'on';
 } else if (action === 'complete') {
   // Matches the jq `del(.pendingLegacyMigration)`: completing setup clears pending migration guidance.
   delete settings.pendingLegacyMigration;

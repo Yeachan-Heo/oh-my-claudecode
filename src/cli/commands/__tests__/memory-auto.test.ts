@@ -40,7 +40,7 @@ describe('resolveAutoMemoryScript', () => {
 });
 
 describe('runAutoMemoryCommand', () => {
-  it('refuses a rebuild with exit code 2 while the switch is off (no OMC_AUTO_MEMORY=1, no autoMemory in the config)', () => {
+  it('refuses a rebuild with exit code 2 while the switch is off (no OMC_AUTO_MEMORY=1, no consent for the project)', () => {
     const saved = { switch: process.env.OMC_AUTO_MEMORY, config: process.env.CLAUDE_CONFIG_DIR };
     const configDir = mkdtempSync(join(tmpdir(), 'omc-memory-auto-off-'));
     delete process.env.OMC_AUTO_MEMORY;

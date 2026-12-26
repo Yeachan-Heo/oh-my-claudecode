@@ -31,7 +31,9 @@ import {
   acquireLease,
   autoMemoryDir,
   autoMemoryEnabled,
+  autoMemoryProjectOf,
   cutAtLine,
+  setConsent,
   markStartedToday,
   newLeaseOwner,
   projectMemoryRootOf,
@@ -96,13 +98,11 @@ function visibleText(text, open) {
 
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
 export function condense(entries) {
-  const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
   let open = 0;
-  // With OMC_PRIVATE_TAGS=1 each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
+  // Each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
   // that opens in one entry and closes in a later one, or whose closing tag lies beyond the clip limit, is removed all the same.
   const shown = (value) => {
     const text = String(value ?? '');
-    if (!privateTags) return text;
     const visible = visibleText(text, open);
     open = visible.open;
     return visible.text;
@@ -362,12 +362,14 @@ function recordAnswers(batch, answers, { dir, jobs, now, report }) {
 // Result: { status: 'off' } while the switch is off, { status: 'refused', reason } when the background backend cannot run,
 // { status: 'busy' } while another rebuild holds the lease, { status: 'today' } for a daily run that already began today, otherwise a report.
 export async function runRebuild({ project, env = process.env, now = Date.now(), limit = MAX_SESSIONS_PER_RUN, excludeSession = '', daily = false }) {
-  if (!autoMemoryEnabled(env)) return { status: 'off' };
+  if (!autoMemoryEnabled(env, project)) return { status: 'off' };
   const refusal = backgroundRefusal(env);
   if (refusal) return { status: 'refused', reason: refusal };
+  // The transcripts are those of this directory. The store, the day mark and the lease belong to the project (autoMemoryProjectOf).
   const memoryRoot = projectMemoryRootOf(project);
-  const omcRoot = await resolveOmcStateRoot(memoryRoot);
-  const dir = autoMemoryDir(omcRoot, memoryRoot);
+  const projectRoot = autoMemoryProjectOf(project);
+  const omcRoot = await resolveOmcStateRoot(projectRoot);
+  const dir = autoMemoryDir(omcRoot, projectRoot);
   const owner = newLeaseOwner();
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
   try {
@@ -536,8 +538,8 @@ function summaryIsStale(dir) {
 
 // The store of the project: the memory root and the directory of its autonomous memory.
 async function storeOf(project) {
-  const memoryRoot = projectMemoryRootOf(project);
-  return autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+  const projectRoot = autoMemoryProjectOf(project);
+  return autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
 }
 
 async function view(project) {
@@ -556,7 +558,8 @@ async function clear(project) {
 // The sessions of the phase 1 window that have no extract yet, one id per line. Read only.
 async function gaps(project, excludeSession) {
   const memoryRoot = projectMemoryRootOf(project);
-  const dir = autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+  const projectRoot = autoMemoryProjectOf(project);
+  const dir = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
   const jobs = readJobs(dir);
   for (const session of idleSessions(projectTranscriptDir(memoryRoot), Date.now(), excludeSession)) {
     if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;
@@ -600,6 +603,17 @@ async function skills(words, project, force) {
   }
   process.stderr.write('usage: auto-memory.mjs skills list | skills promote <name> [--force] [--project DIR]\n');
   return 2;
+}
+
+// `consent on|off`: the user's answer in omc-setup for the project of the directory.
+function consent(state, project) {
+  if (state !== 'on' && state !== 'off') {
+    process.stderr.write('usage: auto-memory.mjs consent on|off [--project DIR]\n');
+    return 2;
+  }
+  setConsent(project, state === 'on');
+  process.stdout.write(`auto memory for ${autoMemoryProjectOf(project)}: ${state}\n`);
+  return 0;
 }
 
 function parseArgs(argv) {
@@ -647,13 +661,14 @@ async function main(argv, env) {
   if (options.words[0] === 'clear') return clear(options.project);
   if (options.words[0] === 'skills') return skills(options.words, options.project, options.force);
   if (options.words[0] === 'gaps') return gaps(options.project, options.excludeSession);
+  if (options.words[0] === 'consent') return consent(options.words[1], options.project);
   if (!options.rebuild) {
-    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | gaps | view | clear | skills list | skills promote <name> [--force] [--project DIR]\n');
+    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | gaps | view | clear | consent on|off | skills list | skills promote <name> [--force] [--project DIR]\n');
     return 2;
   }
   const report = await runRebuild({ project: options.project, env, limit: options.limit, excludeSession: options.excludeSession, daily: options.daily });
   if (report.status === 'off') {
-    process.stderr.write('auto memory is off: turn it on in omc-setup or set OMC_AUTO_MEMORY=1\n');
+    process.stderr.write('auto memory is off for this project: say yes in omc-setup, run `consent on`, or set OMC_AUTO_MEMORY=1\n');
     return 2;
   }
   if (report.status === 'refused') {

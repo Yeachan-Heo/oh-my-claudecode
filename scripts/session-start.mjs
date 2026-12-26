@@ -63,7 +63,7 @@ import {
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, autoMemoryEnabled, draftCount, projectMemoryRootOf, readSummary, startedToday } from './lib/auto-memory-store.mjs';
+import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -1636,12 +1636,14 @@ async function runUpdateChecks(options = {}) {
 // a main session's startup or resume only (not after /clear or compaction, not by subagents or workers, see the call), and at most once a
 // day per project: this hook spawns nothing for a day that already began, and the child checks the day again under the project lease.
 function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
-  if (!autoMemoryEnabled(process.env) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  if (!autoMemoryEnabled(process.env, directory) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
     // The day is read here with the state root of this start, so a start on a day that already began spawns nothing; the child checks
     // the day again under the lease. A different root can only make this check spawn a child that then finds the day marked.
-    const memoryRoot = projectMemoryRootOf(directory);
-    if (startedToday(autoMemoryDir(omcRoot, memoryRoot), Date.now())) return;
+    // A linked worktree has a state root of its own, so this check finds no mark there: the child then finds the day marked under the
+    // project lease and exits without a run.
+    const projectRoot = autoMemoryProjectOf(directory);
+    if (startedToday(autoMemoryDir(omcRoot, projectRoot), Date.now())) return;
   } catch {
     return;
   }
@@ -2155,10 +2157,10 @@ function settledStep(step) {
 // depend on the envelope switch; the project memory frame covers only the project memory block). Its closing tag is escaped, so the
 // summary cannot end the block early. The block also counts the skill drafts that wait for approval: they are not shown and not active.
 async function autoMemoryMessage(directory) {
-  if (!autoMemoryEnabled(process.env)) return null;
+  if (!autoMemoryEnabled(process.env, directory)) return null;
   try {
-    const memoryRoot = projectMemoryRootOf(directory);
-    const dir = autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+    const projectRoot = autoMemoryProjectOf(directory);
+    const dir = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
     const summary = readSummary(dir);
     const drafts = draftCount(dir);
     if (!summary && drafts === 0) return null;
