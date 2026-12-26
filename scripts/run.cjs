@@ -1059,11 +1059,20 @@ function codeSimplifierPreCheck(targetPath, env = process.env) {
   return readGlobalOmcConfigSync(env)?.codeSimplifier?.enabled === true ? null : 0;
 }
 
-// budget-guard.mjs exits at once only for OMC_BUDGET_ENFORCE=off (its own first check, before it reads stdin). With OMC_STOP_PRIMARY=1
-// the hook answers continue first (yieldToDispatcher), so that case still runs the hook. Returns 0 to exit, or null to run it.
+// budget-guard.mjs keeps the usage ledger and enforces OMC_RUN_BUDGET_TOKENS. Returns 0 to exit without starting it, or null to run it:
+// - OMC_STOP_PRIMARY=1: it runs; it answers continue first (yieldToDispatcher) and the dispatcher starts it again as a child.
+// - OMC_BUDGET_ENFORCE=off: it exits at once (its own first check, before it reads stdin).
+// - persistent-mode or stop-continuation in OMC_SKIP_HOOKS: persistent-mode does not run, so budget-guard keeps the ledger.
+// - a finite positive OMC_RUN_BUDGET_TOKENS: it enforces the limit.
+// Otherwise it exits here, and persistent-mode.mjs keeps the ledger instead (see the scan there).
 function budgetGuardPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'budget-guard.mjs') return null;
-  return env.OMC_BUDGET_ENFORCE === 'off' && env.OMC_STOP_PRIMARY !== '1' ? 0 : null;
+  if (env.OMC_STOP_PRIMARY === '1') return null;
+  if (env.OMC_BUDGET_ENFORCE === 'off') return 0;
+  const skipHooks = String(env.OMC_SKIP_HOOKS ?? '').split(',').map((hook) => hook.trim());
+  if (skipHooks.includes('persistent-mode') || skipHooks.includes('stop-continuation')) return null;
+  const budget = Number(env.OMC_RUN_BUDGET_TOKENS);
+  return Number.isFinite(budget) && budget > 0 ? null : 0;
 }
 
 function disableOmcPreCheck(targetPath, env = process.env) {

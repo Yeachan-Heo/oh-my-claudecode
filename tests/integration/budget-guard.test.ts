@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 const root = process.cwd();
 const script = join(root, 'scripts', 'budget-guard.mjs');
+const persistentModeScript = join(root, 'scripts', 'persistent-mode.mjs');
 const fixtures: string[] = [];
 
 afterAll(() => {
@@ -53,9 +54,9 @@ interface RunResult {
   stderr: string;
 }
 
-function runHook(payload: Record<string, unknown>, env: Record<string, string>): Promise<RunResult> {
+function runHook(payload: Record<string, unknown>, env: Record<string, string>, hookScript = script): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [script], {
+    const child = spawn('node', [hookScript], {
       cwd: root,
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -218,6 +219,19 @@ describe('budget-guard hook', () => {
     expect(result.code).toBe(0);
     expect(shadowLog(fx)).toEqual([]);
   });
+
+  it('keeps the usage ledger without a token limit through persistent-mode, with the rows budget-guard writes', async () => {
+    // With no positive token limit run.cjs does not start budget-guard, so persistent-mode keeps the ledger.
+    const usage = [{ input_tokens: 700, output_tokens: 350 }];
+    const guarded = makeFixture({ active: false, usage });
+    const persisted = makeFixture({ active: false, usage });
+    const session = { session_id: 'budget-test' };
+    expect((await runHook(payload(guarded, session), {})).code).toBe(0);
+    expect((await runHook(payload(persisted, session), {}, persistentModeScript)).code).toBe(0);
+    const ledger = (fx: Fixture) => readFileSync(join(fx.dir, '.omc', 'state', 'usage', 'budget-test.jsonl'), 'utf8');
+    expect(ledger(persisted)).not.toBe('');
+    expect(ledger(persisted)).toBe(ledger(guarded));
+  }, 30_000);
 
   it('does nothing when OMC_BUDGET_ENFORCE=off', async () => {
     const fx = makeFixture({ active: true, usage: [{ input_tokens: 5000, output_tokens: 0 }] });

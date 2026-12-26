@@ -44,6 +44,7 @@ import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEnd
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 import { nudgeThreshold, SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
+import { scanSessionUsage, sessionKey } from "./lib/usage-ledger.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -205,6 +206,15 @@ function shouldSkipPersistentModeHook() {
     skipHooks.includes("persistent-mode") ||
     skipHooks.includes("stop-continuation")
   );
+}
+
+// budget-guard.mjs keeps the usage ledger only when run.cjs starts it (budgetGuardPreCheck). It does not start for
+// OMC_BUDGET_ENFORCE=off, and under OMC_STOP_PRIMARY=1 it yields to the dispatcher before it scans. With a positive
+// OMC_RUN_BUDGET_TOKENS it scans itself. In the remaining case this hook keeps the ledger.
+function keepsUsageLedger() {
+  if (process.env.OMC_BUDGET_ENFORCE === "off" || process.env.OMC_STOP_PRIMARY === "1") return false;
+  const budget = Number(process.env.OMC_RUN_BUDGET_TOKENS);
+  return !(Number.isFinite(budget) && budget > 0);
 }
 
 // The Stop state for the Herdr bridge: working when this output blocks the stop, idle otherwise. Sent once: from main's finally on a
@@ -2334,6 +2344,13 @@ async function main() {
     const hasValidSessionId = isValidSessionId(sessionIdRaw);
     const omcRoot = await resolveOmcStateRoot(directory);
     recoveryRoot = omcRoot;
+    if (keepsUsageLedger()) {
+      try {
+        scanSessionUsage({ stateRoot: omcRoot, key: sessionKey(data.session_id, data.transcript_path), transcriptPath: data.transcript_path });
+      } catch {
+        // the usage ledger never breaks the Stop
+      }
+    }
     if (process.env.OMC_WISHLIST === "1" && hasValidSessionId) {
       // The raw id: the asks are owned by the session id the PostToolUse hook saw, which sanitizing could change.
       const wishlist = await import("./lib/wishlist.mjs");
