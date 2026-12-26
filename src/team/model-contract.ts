@@ -8,7 +8,8 @@ import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
-import type { ExternalModelsDefaults } from '../shared/types.js';
+import type { CliHome, ExternalModelsDefaults } from '../shared/types.js';
+import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
@@ -28,11 +29,51 @@ import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
+/** Flags that widen a worker's permissions. A profile launch drops them from the caller's extra flags. */
+const PERMISSION_WIDENING_FLAGS: ReadonlySet<string> = new Set([
+  '--dangerously-skip-permissions',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--allow-dangerously-skip-permissions',
+  '--yolo',
+  '--full-auto',
+]);
+
+/** Options that set the permission mode, sandbox or approval policy. A profile owns them, so its launch drops them with their value. */
+const PERMISSION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval']);
+
+const PERMISSION_VALUE_FLAG_INLINE = /^--(?:permission-mode|sandbox|ask-for-approval)=/;
+
+/** Claude options that take a list of values, so the next positional argument would be read as one more value. */
+const CLAUDE_VARIADIC_OPTIONS: ReadonlySet<string> = new Set([
+  '--allowedTools',
+  '--allowed-tools',
+  '--add-dir',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--mcp-config',
+  '--betas',
+  '--file',
+]);
+
+function withoutWideningFlags(extraFlags: string[]): string[] {
+  const kept: string[] = [];
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i]!;
+    if (PERMISSION_WIDENING_FLAGS.has(flag) || PERMISSION_VALUE_FLAG_INLINE.test(flag)) continue;
+    if (PERMISSION_VALUE_FLAGS.has(flag)) {
+      i++;
+      continue;
+    }
+    kept.push(flag);
+  }
+  return kept;
+}
+
 export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -52,6 +93,12 @@ export interface WorkerLaunchConfig {
    */
   leaderCwd?: string;
   extraFlags?: string[];
+  /** Role of the worker (an agent name) for its permission profile. */
+  role?: string;
+  /** Team state root; a guarded worker may write its state there. */
+  stateRoot?: string;
+  /** CLI account of the worker; a Codex probe reads the policy from its CLI home. */
+  cliHome?: CliHome;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -263,8 +310,9 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     agentType: 'claude',
     binary: 'claude',
     installInstructions: 'Install Claude CLI: https://claude.ai/download',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-skip-permissions'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
       if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
         args.push('--bare');
       }
@@ -279,7 +327,7 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
       if (reasoningEffort) {
         args.push('--effort', reasoningEffort);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -293,13 +341,14 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     // Codex outputs JSONL — extract the last assistant message
     parseOutput: parseCodexJsonlOutput,
@@ -495,7 +544,16 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const permission = resolveWorkerPermission({
+    agentType,
+    role: config.role,
+    workerName: config.workerName,
+    cwd: config.cwd,
+    stateRoot: config.stateRoot,
+    outputFile: config.output_file,
+    cliHome: config.cliHome,
+  });
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
@@ -640,6 +698,17 @@ function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): st
 }
 
 /**
+ * The launch args followed by the appended ones. Claude's variadic options take lists, so a positional prompt after
+ * them would be read as one more rule, directory or path. `--` ends the lists. This guard is defensive: no current
+ * caller appends a prompt for claude, and launches without a variadic option keep their argv.
+ */
+function appendToLaunchArgs(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+  return [...args, ...listEnd, ...appendedArgs];
+}
+
+/**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
  * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
@@ -691,7 +760,7 @@ function buildContainerWorkerLaunchDescriptor(
     uid,
     gid,
     tty: !isPromptModeAgent(agentType),
-    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+    providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
   const descriptor = validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -750,7 +819,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...appendedArgs],
+    args: appendToLaunchArgs(agentType, args, appendedArgs),
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }

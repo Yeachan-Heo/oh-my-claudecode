@@ -1312,27 +1312,37 @@ const UNNAMED_ADDRESS_DENIAL =
 
 // The parts of a tool call that send text outside the machine, or null when it sends none: a GitHub MCP write, or the gh
 // writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
-function boundaryCall(toolName, toolInput, cwd) {
+// `commands` (the bash commands of a sandbox_batch, in order) takes the place of `toolInput.command`; each command is read
+// from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+function boundaryCall(toolName, toolInput, cwd, commands) {
   const powershell = toolName === 'PowerShell';
   const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
   if (isMcpWrite) return { isMcpWrite, sends: [], powershell, heredocs: [] };
   if (toolName !== 'Bash' && !powershell) return null;
-  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const texts = commands ?? [typeof toolInput?.command === 'string' ? toolInput.command : ''];
+  const state = { changed: false, branched: false };
+  const heredocs = [];
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const heredocs = powershell ? [] : heredocsOf(command);
-  const sends = shellSends(command, cwd, powershell, heredocs);
+  const sends = texts.flatMap((command) => {
+    const docs = powershell ? [] : heredocsOf(command);
+    if (!powershell) heredocs.push(...docs);
+    return shellSends(command, cwd, powershell, docs, state);
+  });
   return sends.length === 0 ? null : { isMcpWrite, sends, powershell, heredocs };
 }
 
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
+ * A shell call reads `toolInput.command`; `commands` (the bash commands of a sandbox_batch, in order) takes its place. Each command is
+ * read from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env = process.env }) {
+export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath, env = process.env }) {
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
-  const call = boundaryCall(toolName, toolInput, cwd);
+  const call = boundaryCall(toolName, toolInput, cwd, commands);
   if (call === null) return null;
   const { isMcpWrite, sends, powershell } = call;
   let settings;

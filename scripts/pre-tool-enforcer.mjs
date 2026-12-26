@@ -50,7 +50,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { canonicalTeamRole, DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
@@ -4063,6 +4063,40 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile in every mode. The team read
+// profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
+// write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
+// command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
+// output, null when the call passes, or undefined when this check does not judge the call.
+function evaluateTeamReadWorker(toolName, data, stateDir) {
+  const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
+  if (role === '') return undefined;
+  const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
+  if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;
+  const workerName = String(process.env.OMC_TEAM_WORKER ?? '').split('/').pop();
+  const stateRoot = String(process.env.OMC_TEAM_STATE_ROOT ?? '').trim();
+  const ownWorkerDir = stateRoot && workerName ? join(stateRoot, 'workers', workerName) : undefined;
+  const base = { team_role: role.slice(0, 200), profile };
+  const deny = (reason) => ({
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[ROLE BASH] team worker ${role} runs with a read-only shell: ${reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
+    },
+  });
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { teamApi: true, ownWorkerDir });
+    if (verdict.ok) return null;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'deny', reason: verdict.reason.slice(0, 300) });
+    return deny(verdict.reason);
+  } catch (error) {
+    const reason = String(error?.message ?? error).slice(0, 300);
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason });
+    return deny(`the guard failed (${reason})`);
+  }
+}
+
 // The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
 // context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
 async function bashCommandChecks(command, data, cwd, stateDir) {
@@ -4148,6 +4182,8 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const teamWorker = evaluateTeamReadWorker(toolName, data, stateDir);
+  if (teamWorker) return teamWorker;
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
   const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
@@ -4357,11 +4393,15 @@ function offRecordDenyOutput(data) {
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command, or a sandbox_run or sandbox_batch program of any language, that names
 // it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
 // is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
 // writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
+// The text names the consent log in any letter case, or runs `consent grant`.
+function namesConsentLog(text) {
+  return text.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(text);
+}
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
   try {
@@ -4374,7 +4414,10 @@ function evaluateConsentLogGuard(toolName, data, directory) {
       hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
+      hit = typeof command === 'string' && namesConsentLog(command);
+    } else if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      // Each program of a sandbox call (bash, python or node) is text, read by the same rule.
+      hit = sandboxRuns(toolName, data.tool_input ?? data.toolInput).some((run) => namesConsentLog(run.code));
     }
     if (!hit) return null;
     return {
@@ -4830,20 +4873,34 @@ async function main() {
       const { lockOn, publicBoundaryDenial, publicBoundaryLockDenial, publicBoundarySnapshotPath } = await import('./lib/public-boundary.mjs');
       const configPath = join(getClaudeConfigDir(), '.omc-config.json');
       const toolInput = data.tool_input ?? data.toolInput ?? {};
+      // A sandbox call is judged as the bash programs of its call: each command of a batch is one program, read on its own.
+      const isSandbox = SANDBOX_TOOL_PATTERN.test(toolName);
+      const boundaryCall = isSandbox
+        ? { toolName: 'Bash', toolInput: {}, commands: sandboxRuns(toolName, toolInput).filter((run) => run.language === 'bash').map((run) => run.code) }
+        : { toolName, toolInput };
+      // The runner of a sandbox call works in the Git top-level of the server's directory, which the hook cannot read for certain:
+      // the call is judged in the session directory and in the project root (patchWriterRoot), and a denial in either one denies it.
+      const boundaryDirs = isSandbox ? [...new Set([directory, patchWriterRoot(directory)])] : [directory];
       let boundaryReason = null;
       try {
         if (lockOn(process.env)) {
           const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
-          boundaryReason = publicBoundaryLockDenial({
-            toolName,
-            toolInput,
-            data,
-            cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
-            configPath,
-            snapshotPath: await publicBoundarySnapshotPath(directory, sessionId),
-          });
+          const snapshotPath = await publicBoundarySnapshotPath(directory, sessionId);
+          // The lock reads each bash program of a sandbox call as a Bash command, in the same directories as the boundary.
+          const lockCalls = isSandbox
+            ? boundaryCall.commands.map((command) => ({ toolName: 'Bash', toolInput: { command }, data: { tool_input: { command } } }))
+            : [{ toolName, toolInput, data }];
+          const lockDirs = isSandbox ? boundaryDirs : [typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory];
+          for (const call of lockCalls) {
+            for (const cwd of lockDirs) boundaryReason ||= publicBoundaryLockDenial({ ...call, cwd, configPath, snapshotPath });
+          }
         }
-        boundaryReason ??= publicBoundaryDenial({ toolName, toolInput, cwd: directory, configPath });
+        if (!boundaryReason) {
+          for (const boundaryDir of boundaryDirs) {
+            boundaryReason = publicBoundaryDenial({ ...boundaryCall, cwd: boundaryDir, configPath });
+            if (boundaryReason) break;
+          }
+        }
       } catch (error) {
         if (!lockOn(process.env)) throw error;
         boundaryReason = '[PUBLIC BOUNDARY] the rules lock could not be checked, so the call is refused.';
@@ -4962,6 +5019,23 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
+    }
+
+    // Opt-in delegate guard (OMC_DELEGATE=1): refuses send on level 1 and a hard block on every level. Loaded only when on.
+    if (process.env.OMC_DELEGATE === '1') {
+      const { delegateGuardDenial } = await import('./lib/delegate-guard.mjs');
+      const writeTargets = writeTargetPaths(toolName, data, directory);
+      const delegateReason = delegateGuardDenial(toolName, data, { cwd: directory, stateDir, env: process.env, writeTargets });
+      if (delegateReason) {
+        const reason = denialReasonWithCounter('delegate', delegateReason, data, stateDir);
+        if (reason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+          }, data);
+          return;
+        }
+      }
     }
 
     // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that

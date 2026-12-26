@@ -378,6 +378,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_DELEGATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
       "class": "internal"
     },
@@ -1286,6 +1290,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_POLICY",
+      "class": "public"
+    },
+    {
       "name": "OMC_POLICY_SESSION_CHECK",
       "class": "internal"
     },
@@ -2003,6 +2011,10 @@
     },
     {
       "name": "OMC_TEAM_WORKER_ENV_PASSTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER_PERMISSIONS",
       "class": "public"
     },
     {
