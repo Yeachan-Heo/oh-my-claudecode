@@ -9,6 +9,7 @@ import {
   OmcPaths,
   WORKSPACE_MARKER,
   findWorkspaceRoot,
+  getProjectIdentifier,
   probeGitTopLevel,
   resolveToWorktreeRoot,
   validateSessionId,
@@ -235,6 +236,15 @@ function canInferArtifactOwner(projectRoot: string): boolean {
   }
 }
 
+// Other repositories can write to these with or without multi-repo support, so check both identifiers.
+function centralStateDirectories(projectRoot: string): string[] {
+  const central = process.env.OMC_STATE_DIR;
+  if (!central) return [];
+  const identifiers = ['0', '1'].map(disabled =>
+    getProjectIdentifier(projectRoot, { ...process.env, OMC_DISABLE_MULTIREPO: disabled }));
+  return ['non-git', ...identifiers].map(identifier => join(central, identifier));
+}
+
 function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: string[]): WorkspaceTarget[] {
   const targets: WorkspaceTarget[] = [];
   try {
@@ -260,9 +270,8 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     const isWorkspaceMember = !isWorkspaceAnchor && findWorkspaceRoot(projectRoot) !== null;
     sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
       || isWorkspaceAnchor
-      || !(isWorkspaceMember
-        ? isUnsharedStateDirectory(stateRoot)
-        : isProjectStateRoot(projectRoot, stateRoot));
+      || !isUnsharedStateDirectory(stateRoot, centralStateDirectories(projectRoot))
+      || (!isWorkspaceMember && !isProjectStateRoot(projectRoot, stateRoot));
   } catch {
     // Unreadable roots cannot establish ownership.
   }

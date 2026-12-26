@@ -49,8 +49,11 @@ function fileSessionId(name: string, replay: boolean): string | undefined {
   }
 }
 
-/** True for a real directory that is not the .omc of HOME or of a parent directory under another name. */
-export function isUnsharedStateDirectory(root: string): boolean {
+/**
+ * True for a real directory that is not a shared state directory under another name:
+ * the .omc of HOME or of a parent directory, or one of `sharedDirectories`.
+ */
+export function isUnsharedStateDirectory(root: string, sharedDirectories: string[] = []): boolean {
   try {
     const state = lstatSync(root, { bigint: true, throwIfNoEntry: false });
     if (!state?.isDirectory()) return false;
@@ -58,15 +61,15 @@ export function isUnsharedStateDirectory(root: string): boolean {
     // Non-Git sessions share ~/.omc even when HOME is a Git repository, and other
     // repositories write to the .omc of a parent such as a workspace anchor.
     // Compare directory identities so aliases of the same location also match.
-    const sharedParents = [homedir()];
+    const shared = [...sharedDirectories, join(homedir(), OmcPaths.ROOT)];
     let parent = realpathSync(dirname(root));
     while (dirname(parent) !== parent) {
       parent = dirname(parent);
-      sharedParents.push(parent);
+      shared.push(join(parent, OmcPaths.ROOT));
     }
-    return sharedParents.every((directory) => {
-      const shared = statSync(join(directory, OmcPaths.ROOT), { bigint: true, throwIfNoEntry: false });
-      return !shared || state.dev !== shared.dev || state.ino !== shared.ino;
+    return shared.every((directory) => {
+      const other = statSync(directory, { bigint: true, throwIfNoEntry: false });
+      return !other || state.dev !== other.dev || state.ino !== other.ino;
     });
   } catch {
     return false; // Inaccessible paths cannot establish ownership.

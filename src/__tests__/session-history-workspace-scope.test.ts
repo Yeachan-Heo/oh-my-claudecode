@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionSearchCommand } from '../cli/commands/session-search.js';
 import { searchSessionHistory, type SessionHistorySearchOptions } from '../features/session-history-search/index.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
+import { getProjectIdentifier } from '../lib/worktree-paths.js';
 
 vi.mock('child_process', () => ({ execFileSync: vi.fn() }));
 vi.mock('fs', async (importOriginal) => {
@@ -474,8 +475,29 @@ describe('workspace-only session history', () => {
     fs.writeFileSync(join(main, '.omc-workspace'), '{}');
     vi.stubEnv('OMC_DISABLE_MULTIREPO', disabled);
     canaries.push(writeJson(join(active, '.omc', 'sessions', 'sibling.json'), { session_id: 'sibling', summary: query }));
-    writeJson(join(active, '.omc', 'state', 'agent-replay-sibling.jsonl'), { event: 'agent_start', reason: query });
+    writeJson(join(active, '.omc', 'state', 'agent-replay-replayed.jsonl'), { t: 0, agent: 'a', event: 'agent_start', task: query });
     fs.symlinkSync(join(active, '.omc'), join(main, '.omc'), 'junction');
+    clearReadEvidence();
+
+    expect((await search()).results).toEqual([]);
+    expectNoForeignReads();
+  });
+
+  it.each([
+    ['workspace', '0'], ['workspace', '1'], ['non-git', '0'],
+  ])('does not claim state that the central %s directory links to (multi-repo disabled: %s)', async (kind, disabled) => {
+    fs.writeFileSync(join(main, '.omc-workspace'), '{"id":"shared"}');
+    const central = join(home, 'central');
+    vi.stubEnv('OMC_STATE_DIR', central);
+    const name = kind === 'non-git' ? kind : getProjectIdentifier(active);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', disabled);
+    const summary = writeJson(join(active, '.omc', 'sessions', 'sibling.json'), { session_id: 'sibling', summary: query });
+    writeJson(join(active, '.omc', 'state', 'agent-replay-replayed.jsonl'), { t: 0, agent: 'a', event: 'agent_start', task: query });
+    expect((await search()).results).toHaveLength(2);
+
+    canaries.push(summary);
+    fs.mkdirSync(central);
+    fs.symlinkSync(join(active, '.omc'), join(central, name), 'junction');
     clearReadEvidence();
 
     expect((await search()).results).toEqual([]);
