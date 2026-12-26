@@ -12,8 +12,7 @@ import process from 'node:process';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskHighConfidenceSecrets } from './jev-mask.mjs';
-import { maskSecretLiterals } from './secret-mask.mjs';
-import { maskStoredSecretsWith } from './secret-literals.mjs';
+import { maskSecretLiterals, maskStoredSecretsWith } from './secret-mask.mjs';
 
 export const NEED_REMINDER_MAX_BYTES = 450;
 
@@ -96,7 +95,7 @@ export function parseNeed(text, literals = []) {
  */
 export function needReminder({ agentId, question, options = [] }, literals = []) {
   const mask = (value) => plainText(
-    process.env.OMC_REDACT_TOOL_OUTPUT !== '0'
+    process.env.OMC_REDACT_TOOL_OUTPUT === '1'
       ? maskStoredSecretsWith(String(value), literals, maskHighConfidenceSecrets)
       : maskSecretLiterals(value, literals),
   );

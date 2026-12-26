@@ -6,7 +6,7 @@ import process from 'node:process';
 import { highConfidenceSecretParts, maskHighConfidenceSecrets, maskSecrets } from './jev-mask.mjs';
 import { opRead } from './onepassword.mjs';
 import { recordAudit } from './secret-audit.mjs';
-import { maskSecretLiterals, secretLiteralParts, secretMaskLiterals } from './secret-mask.mjs';
+import { maskSecretLiterals, maskStoredSecretsWith, secretLiteralParts, secretMaskLiterals } from './secret-mask.mjs';
 import { loadEntries, secretsDir } from './secret-store.mjs';
 import { isToolGroupEnabled } from './tool-groups.mjs';
 
@@ -83,15 +83,6 @@ export function withheldCallData(data, notice) {
   for (const field of ['tool_response', 'toolOutput']) if (field in data) replaced[field] = withheldResponse(data[field], notice);
   if ('error' in data) replaced.error = notice;
   return replaced;
-}
-
-// Text masked with the stored secret literals and a credential masker together: both find their matches on the original text
-// and the union is masked. `masker` is maskSecrets or maskHighConfidenceSecrets, which take the extra parts option.
-export function maskStoredSecretsWith(text, literals, masker) {
-  const source = String(text);
-  if (literals.length === 0) return masker(source);
-  const parts = secretLiteralParts(source, literals);
-  return parts.length === 0 ? masker(source) : masker(source, { extraParts: parts });
 }
 
 // Every string and key of a value, masked with the stored secret literals. The masking is per string, before the value is written as JSON,

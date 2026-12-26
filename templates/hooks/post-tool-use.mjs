@@ -347,9 +347,9 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
     // tool_response may be string or object — normalize to string for .includes() check
     const rawResponse = data.tool_response || data.toolOutput || '';
-    // The stored secret values and, unless OMC_REDACT_TOOL_OUTPUT=0, the credential patterns are masked, as the plugin masks a result.
+    // The stored secret values and, with OMC_REDACT_TOOL_OUTPUT=1, the credential patterns are masked, as the plugin masks a result.
     // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
-    const patterns = process.env.OMC_REDACT_TOOL_OUTPUT !== '0';
+    const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
     let secrets;
     let redacted;
     try {
@@ -364,7 +364,7 @@ async function main() {
     const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
     const replacement = redacted.changed ? maskedResponse : undefined;
     const redactNotice = redacted.changed && patterns
-      ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session with OMC_REDACT_TOOL_OUTPUT=0. ${MASKED_WRITE_WARNING}`
+      ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session without OMC_REDACT_TOOL_OUTPUT=1. ${MASKED_WRITE_WARNING}`
       : '';
     const answerNotice = [secrets.notice, redactNotice].filter(Boolean).join('\n') || undefined;
     const directory = data.cwd || data.directory || process.cwd();
