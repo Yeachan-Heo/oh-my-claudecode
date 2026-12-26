@@ -48,6 +48,8 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
   process.env.OMC_STATE_DIR = join(root, 'omc-state');
   delete process.env.OMC_PRICING_FILE;
+  // A missing file by default, so a developer's own profiles file never reaches these tests.
+  process.env.OMC_PROVIDER_PROFILES_FILE = join(root, 'providers.jsonc');
   projectDir = join(root, 'claude', 'projects', encodeProjectPath(repoRoot));
 });
 
@@ -55,6 +57,7 @@ afterEach(() => {
   delete process.env.CLAUDE_CONFIG_DIR;
   delete process.env.OMC_STATE_DIR;
   delete process.env.OMC_PRICING_FILE;
+  delete process.env.OMC_PROVIDER_PROFILES_FILE;
   // Windows can throw ENOTEMPTY on rmdir while handles linger; retry as the other session suites do.
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -348,6 +351,7 @@ interface UsageJson {
 interface CostJson {
   models: Record<string, number | null>;
   subagents: Record<string, { tokens: UsageTotalsJson; usd: number | null }>;
+  providers: Record<string, string>;
   total: number;
   partial: boolean;
 }
@@ -362,6 +366,18 @@ function pricingFileOf(prices: Record<string, unknown>): void {
   const file = join(root, 'prices.json');
   writeFileSync(file, JSON.stringify(prices), 'utf-8');
   process.env.OMC_PRICING_FILE = file;
+}
+
+// Points OMC_PROVIDER_PROFILES_FILE at a profiles file with the given text.
+function profilesFileOf(text: string): void {
+  const file = join(root, 'providers.jsonc');
+  writeFileSync(file, text, 'utf-8');
+  process.env.OMC_PROVIDER_PROFILES_FILE = file;
+}
+
+// Everything the command printed, on either stream.
+function outputOf(logger: Logger): string {
+  return [...logger.log.mock.calls, ...logger.error.mock.calls].map((call) => String(call[0])).join('\n');
 }
 
 describe('omc session usage', () => {
@@ -654,6 +670,98 @@ describe('omc session usage', () => {
     const textLogger = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, textLogger)).toBe(0);
     expect(String(textLogger.log.mock.calls[0][0])).toContain('cost: no data');
+  });
+
+  it('names the provider of a model by the one profile that names its id, a profile with two tiers of one id counting once', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-a"}, "opus": {"id": "model-a"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toMatchObject({ 'model-a': 'acme', 'model-b': 'unknown' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('names a model ambiguous when two profiles name its id', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-a"}}}, "other": {"models": {"opus": {"id": "model-a"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toMatchObject({ 'model-a': 'ambiguous' });
+  });
+
+  it('names a model no profile names Anthropic when its id starts with claude-, and unknown otherwise', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-z"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'two models'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('one')], { model: 'claude-fixture-1', usage: USAGE_A }),
+      assistant(SESSION, '2026-03-09T10:00:02.000Z', 'm2', [text('two')], { model: 'model-a', usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toEqual({ 'claude-fixture-1': 'Anthropic', 'model-a': 'unknown' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('a missing profiles file is no profiles: no warning, and a claude- id is still Anthropic', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one model'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('one')], { model: 'claude-fixture-1', usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toEqual({ 'claude-fixture-1': 'Anthropic' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('an inline key in a valid profiles file reaches neither the output nor an error', async () => {
+    const key = 'sk-test-INLINE-KEY-0001';
+    profilesFileOf(`{"profiles": {"acme": {"accounts": [{"apiKey": "${key}"}], "apiKey": "${key}", "models": {"sonnet": {"id": "model-a"}}}}}`);
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    expect(firstCostOf(json)?.providers).toMatchObject({ 'model-a': 'acme' });
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(outputOf(json)).not.toContain(key);
+    expect(outputOf(text)).not.toContain(key);
+    expect(json.error).not.toHaveBeenCalled();
+  });
+
+  it('a broken profiles file gives unknown and one warning, and its inline key reaches neither output nor error', async () => {
+    const key = 'sk-test-INLINE-KEY-0002';
+    // A missing closing brace: JSON.parse fails, and its message would quote the file.
+    profilesFileOf(`{"profiles": {"acme": {"apiKey": "${key}", "models": {"sonnet": {"id": "model-a"}}}`);
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    expect(firstCostOf(json)?.providers).toEqual({ 'model-a': 'unknown', 'model-b': 'unknown' });
+    expect(json.error).toHaveBeenCalledTimes(1);
+    expect(json.error).toHaveBeenCalledWith(expect.stringContaining('provider profiles file'));
+    expect(outputOf(json)).not.toContain(key);
+
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(text.error).toHaveBeenCalledTimes(1);
+    expect(outputOf(text)).not.toContain(key);
+  });
+
+  it('a profiles path that cannot be read gives unknown for every model and one warning for the whole run', async () => {
+    mkdirSync(join(root, 'providers-dir'));
+    process.env.OMC_PROVIDER_PROFILES_FILE = join(root, 'providers-dir');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [
+      prompt('session-b', '2026-03-09T10:00:00.000Z', 'second'),
+      assistant('session-b', '2026-03-09T10:00:01.000Z', 'b1', [text('ok')], { usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { sessions: Array<{ cost: CostJson }> };
+    expect(parsed.sessions.length).toBeGreaterThan(1);
+    for (const session of parsed.sessions) {
+      for (const provider of Object.values(session.cost.providers)) expect(provider).toBe('unknown');
+    }
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('provider profiles file'));
   });
 });
 

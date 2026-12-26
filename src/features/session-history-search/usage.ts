@@ -15,12 +15,17 @@ export interface SessionUsage {
   subagents: UsageTotals | null;
 }
 
+// Names the provider of a model id (see providerLookupOf in the session usage command).
+export type ProviderOf = (model: string) => string;
+
 // Cost at list prices, added by `--cost`. A model with tokens and no price has `null`, never 0.
 export interface SessionCost {
   // USD of each main model; null when a message of it has tokens and no price.
   models: Record<string, number | null>;
   // Tokens and USD of each subagent model; the same null rule.
   subagents: Record<string, { tokens: UsageTotals; usd: number | null }>;
+  // Provider of each main and subagent model, by model id.
+  providers: Record<string, string>;
   // USD of the priced messages: a lower bound when partial is true.
   total: number;
   // True when a message with tokens has no price.
@@ -109,7 +114,7 @@ function addUsd(sum: number | null, usd: number | null): number | null {
 }
 
 // Cost of a session at list prices, from the same counted rows usageOf sums. null when the session has no usage rows.
-export function costOfSession(records: TranscriptRecord[], costOf: CostOf): SessionCost | null {
+export function costOfSession(records: TranscriptRecord[], costOf: CostOf, providerOf: ProviderOf): SessionCost | null {
   const counted = countedRecords(records);
   if (counted.length === 0) return null;
   const models: Record<string, number | null> = {};
@@ -131,7 +136,9 @@ export function costOfSession(records: TranscriptRecord[], costOf: CostOf): Sess
       subagents[model] = entry;
     }
   }
-  return { models, subagents, total, partial };
+  const providers: Record<string, string> = {};
+  for (const model of [...Object.keys(models), ...Object.keys(subagents)]) providers[model] = providerOf(model);
+  return { models, subagents, providers, total, partial };
 }
 
 function formatTotals(totals: UsageTotals): string {
@@ -147,9 +154,11 @@ function formatCost(cost: SessionCost | null): string[] {
   if (cost === null) return ['  cost: no data'];
   const partial = cost.partial ? ', partial (a model with tokens has no price)' : '';
   const lines = [`  cost (list prices, not a bill): total ${formatUsd(cost.total)}${partial}`];
-  for (const [model, usd] of Object.entries(cost.models)) lines.push(`    ${model}: ${usd === null ? 'no price' : formatUsd(usd)}`);
+  for (const [model, usd] of Object.entries(cost.models)) {
+    lines.push(`    ${model}: ${usd === null ? 'no price' : formatUsd(usd)} [${cost.providers[model]}]`);
+  }
   for (const [model, entry] of Object.entries(cost.subagents)) {
-    lines.push(`    subagent ${model}: ${formatTotals(entry.tokens)}, ${entry.usd === null ? 'no price' : formatUsd(entry.usd)}`);
+    lines.push(`    subagent ${model}: ${formatTotals(entry.tokens)}, ${entry.usd === null ? 'no price' : formatUsd(entry.usd)} [${cost.providers[model]}]`);
   }
   return lines;
 }
