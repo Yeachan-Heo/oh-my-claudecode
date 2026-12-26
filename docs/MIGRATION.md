@@ -33,15 +33,10 @@ These names are deprecated and keep working until the next major release. Export
 
 | Deprecated | Replacement | PR |
 | --- | --- | --- |
-| Skill `guard`, and the `OMC_SESSION_GUARD` setting | `permissions.ask` and `blockWritesOutsideWorkingDirectories` in Claude Code settings | #6221 |
-| Skill `figure-it-out` | save the procedure as a project skill in `.claude/skills/` | #6221 |
-| MCP tool `ssh_exec` (`ssh` tool group) | `Bash` with `ssh`; Claude Code permission rules apply. `omc ssh` still manages the host registry | #6221 |
-| Export `processSetupInit` | no replacement; removed in the next major | #6221 |
-| Export `processCodeSimplifier` | no API replacement; the hook in `scripts/code-simplifier.mjs` is unchanged; use `/simplify` in Claude Code | #6221 |
-| Agent `code-simplifier` | `executor` for routing, or the `ai-slop-cleaner` skill | #6221 |
+| MCP tool `ssh_exec` (`ssh` tool group) | move the host to `~/.ssh/config` with `StrictHostKeyChecking yes`, then use `Bash` with `ssh`; Claude Code permission rules apply. The host registry (`omc ssh`) stays for the ssh file tools and remote tools | #6221 |
+| Export `processSetupInit` | `processSetup({ trigger: 'init', ... })`, which calls the same function | #6221 |
 | Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | #6221 |
-| Skill `minimal-prose-discipline` | built-in `Concise` output style (`/output-style Concise`) | #6221 |
-| Skill `in-your-own-words` | state the goal in your own words in the prompt, or use plan mode | #6221 |
+| Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
 
 ---
 

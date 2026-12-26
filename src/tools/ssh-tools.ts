@@ -63,6 +63,7 @@ const SSH_FAILURE_PATTERN = new RegExp(
 );
 
 const SSH_EXEC_DESCRIPTION = [
+  'Deprecated: removed in the next major. Move the host to ~/.ssh/config and use Bash with ssh instead; see docs/MIGRATION.md.',
   'Runs one command on a host from the ssh host registry. Pass the registry name in host, never an address.',
   'ssh starts without a local shell. The command runs in the remote login shell, so quote it for that shell.',
   'Host keys are checked strictly. An unknown or changed host key is an error with advice, not a prompt.',

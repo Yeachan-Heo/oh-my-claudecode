@@ -50,7 +50,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
 | The same agent mistake keeps recurring | `correct` |
 | Long autonomous work needs an audit trail | `show-me-your-work` |
-| No bundled skill fits the task shape | design one, validate it against anchors, and save it as a project skill in `.claude/skills/` |
+| No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
 | A property tests cannot reach needs formal proof | `create-formal-verification-skill`; drifted spec: `maintain-formal-verification-skill` |
 | A flow or protocol bug shows up as a path through states | `statechart` |
 | The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
@@ -96,7 +96,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Cancel a mode | `cancel` |
 | CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
 | The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
-| A brief is vague | `sharpen`; playback before starting: restate the goal in your own words |
+| A brief is vague | `sharpen`; playback before starting: ask Claude to restate the goal, the problem and the success check |
 | A reply was too dense | `bro` |
 | An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect` |
 | User-facing strings need a clarity review | `string-review` — run `/oh-my-claudecode:string-review` manually |

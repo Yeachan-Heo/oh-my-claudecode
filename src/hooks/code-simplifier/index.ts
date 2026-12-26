@@ -160,8 +160,6 @@ Use: Task(subagent_type="oh-my-claudecode:code-simplifier", prompt="Simplify the
  * 3. Get modified files via git diff HEAD
  * 4. Return early if no relevant files are modified
  * 5. Write trigger marker and inject the simplifier delegation message
- *
- * @deprecated No API replacement; removed in the next major. The hook in scripts/code-simplifier.mjs is unchanged. See docs/MIGRATION.md.
  */
 export function processCodeSimplifier(
   cwd: string,
