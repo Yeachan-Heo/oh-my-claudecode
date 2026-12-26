@@ -160,6 +160,7 @@ export const wikiIngestTool: ToolDefinition<{
   tags: z.ZodArray<z.ZodString>;
   category: z.ZodEnum<typeof WIKI_CATEGORIES>;
   sources: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  removeSources: z.ZodOptional<z.ZodArray<z.ZodString>>;
   confidence: z.ZodOptional<z.ZodEnum<['high', 'medium', 'low']>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
