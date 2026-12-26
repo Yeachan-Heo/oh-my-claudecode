@@ -3260,7 +3260,7 @@ async function main() {
 
     if (process.env.OMC_VOICE === '1') {
       const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
-      if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);
+      if (spokenRequestNote) hookNotes.push(spokenRequestNote);
     }
 
     // RALPLAN gate (issue #997), applied as in the TypeScript bridge: an underspecified

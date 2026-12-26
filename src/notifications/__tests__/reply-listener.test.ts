@@ -508,12 +508,13 @@ describe("reply-listener", () => {
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
-      // Seven matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
-      // sends no confirmation), one for Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one
-      // for a Telegram voice message (handleTelegramVoice), one for Slack inline, and one for processSlackSocketMessage.
-      // A routed chat message is not among them: deliverRoutedMessages branches on `outcome === "delivered"`, not on
-      // `success` (checked in the next test).
-      expect(successBlocks!.length).toBe(7);
+      // Eight matches: one for the reply case of handleAdapterMessage (a failed injection there only counts an error, and
+      // sends no confirmation), one for the routed chat message of deliverRoutedMessages (its `outcome === "delivered"`
+      // branch; the next test checks that branch on its own), one for Discord (pollDiscord), one for Telegram text
+      // (pollTelegram), one for Telegram files (handleTelegramMedia), one for a Telegram voice message (handleTelegramVoice),
+      // one for Slack inline (pollLoop), and one for processSlackSocketMessage. The `outcome === "delivered"` branch in
+      // injectReplyOutcome is not among them: a `} else` comes before its counter.
+      expect(successBlocks!.length).toBe(8);
     });
 
     it("counts a routed message only in the delivered branch of deliverRoutedMessages", () => {
