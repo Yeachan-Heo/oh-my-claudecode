@@ -217,8 +217,8 @@ Rules:
 7.7 **Factcheck gate** (only when the raw config sets `guards.factcheck.enabled` to `true`; otherwise skip this step and write nothing):
 
 - Read the key from the raw files, not merged defaults: project `.claude/omc.jsonc` first, then user `$XDG_CONFIG_HOME/claude-omc/config.jsonc` (default `~/.config/claude-omc/config.jsonc`). A value in the project file wins; any other value counts as unset.
-- Write `.omc/state/factcheck/claims.json` from facts of this run: `schema_version`, `run_id` (session id), `ts`, `cwd` (`pwd`), `mode`, `files_modified`, `files_created`, `files_deleted`, `artifacts_expected`, `gates`, and optional `commands_executed`. `gates` always has all four keys (`selftest_ran`, `goldens_ran`, `sentinel_stop_smoke_ran`, `shadow_leak_check_ran`); set `true` only for a check that ran with fresh output in this run.
-- Run `omc factcheck --claims .omc/state/factcheck/claims.json` (the resolved command from Precondition step 0). Exit 0 is PASS or WARN; exit 1 is FAIL. On FAIL, fix the mismatches it lists, rewrite the file, and rerun. Do not start Step 8 while the verdict is FAIL.
+- Write `.omc/state/factcheck/claims.json` from facts of this run, shaped as in the example below. List only project files you changed; never list OMC state (`.omc/`) or `omc ...` commands, which the guard flags as forbidden. All four gate keys are required: `selftest_ran` (the self-test ran), `goldens_ran` (the golden checks ran), `sentinel_stop_smoke_ran` (the sentinel stop smoke check ran), `shadow_leak_check_ran` (the shadow-leak check ran). A gate is `true` only when its command is listed in `commands_executed` and ran in this run with fresh output; otherwise it stays `false`.
+- Run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root (the resolved command from Precondition step 0). Exit 0 is PASS or WARN; exit 1 is FAIL. On FAIL, correct only facts that are wrong (a path that does not exist, a command not actually run); never rewrite the file just to reach PASS. If a FAIL remains because of facts you cannot change (for example strict mode with a gate that must stay `false`), report the FAIL as a blocker in the Step 8 closeout and end the run as blocked; do not claim the run passed. Never set such a gate to `true`.
 - Under `omc ralph afk` only `omc ralph verify` is granted. If this command is refused or cannot run, report a blocker in the Step 8 closeout; never record it as passed.
 
 Example claims file:
@@ -235,15 +235,15 @@ Example claims file:
   "artifacts_expected": [],
   "gates": {
     "selftest_ran": true,
-    "goldens_ran": true,
-    "sentinel_stop_smoke_ran": true,
-    "shadow_leak_check_ran": true
+    "goldens_ran": false,
+    "sentinel_stop_smoke_ran": false,
+    "shadow_leak_check_ran": false
   },
   "commands_executed": ["npm test"]
 }
 ```
 
-8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`) and Step 7.7 is done or does not apply, run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
+8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`) and Step 7.7 is done, its blocker is reported, or it does not apply, run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
 
    The deslop record was written in Step 7.5; `omc ralph closeout --check` confirms it still matches the criteria revision.
 

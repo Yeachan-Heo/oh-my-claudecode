@@ -60,6 +60,19 @@ describe('ralph skill: Step 7.7 factcheck gate', () => {
     expect(text.replace(step, '')).not.toContain('omc factcheck');
   });
 
+  it('runs from the project root and never lists OMC state in claims', () => {
+    const step = factcheckStep();
+    expect(step).toContain('from the project root');
+    expect(step).toContain('never list OMC state (`.omc/`) or `omc ...` commands');
+  });
+
+  it('an unfixable FAIL is a blocker in Step 8, and such a gate is never set to true', () => {
+    const step = factcheckStep();
+    expect(step).toContain('never rewrite the file just to reach PASS');
+    expect(step).toContain('report the FAIL as a blocker in the Step 8 closeout');
+    expect(step).toContain('Never set such a gate to `true`');
+  });
+
   it('names the afk refusal as a blocker, never as a pass', () => {
     const step = factcheckStep();
     expect(step).toContain('omc ralph afk');
@@ -76,6 +89,30 @@ describe('ralph skill: Step 7.7 factcheck gate', () => {
       'shadow_leak_check_ran',
     ]) {
       expect(step, gate).toContain(gate);
+    }
+  });
+
+  it('example lists no OMC state or omc commands', () => {
+    const claims = exampleClaims();
+    const paths = [
+      ...(claims.files_modified as string[]),
+      ...(claims.files_created as string[]),
+      ...(claims.files_deleted as string[]),
+      ...(claims.artifacts_expected as string[]),
+    ];
+    for (const path of paths) expect(path.includes('.omc'), path).toBe(false);
+    for (const cmd of claims.commands_executed as string[]) {
+      expect(cmd.startsWith('omc '), cmd).toBe(false);
+    }
+  });
+
+  it('example marks true only the gate whose command it lists', () => {
+    const claims = exampleClaims();
+    const gates = claims.gates as Record<string, boolean>;
+    expect(claims.commands_executed).toEqual(['npm test']);
+    expect(gates.selftest_ran).toBe(true);
+    for (const gate of ['goldens_ran', 'sentinel_stop_smoke_ran', 'shadow_leak_check_ran']) {
+      expect(gates[gate], gate).toBe(false);
     }
   });
 
