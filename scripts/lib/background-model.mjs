@@ -9,6 +9,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
+import { externalLlmDisabled } from './external-llm.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -53,7 +54,7 @@ function claudeCallOf(call) {
 /**
  * The pool of the endpoint backend: [primary, fallback]. Throws a ProviderCallError: `fatal` when the registry is missing or
  * broken, `refused` when a profile of the pool sends to a remote address without remoteOk (a summary of a session leaves the
- * machine then, so the call does not start).
+ * machine then, so the call does not start), and `refused` for any remote profile while security.disableExternalLLM is set.
  */
 export function endpointPoolOf(env = process.env, onWarning) {
   let registry;
@@ -65,7 +66,11 @@ export function endpointPoolOf(env = process.env, onWarning) {
   if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
   const pool = poolOf(registry, onWarning);
   for (const profile of pool) {
-    if (!isLocalEndpoint(profile.baseUrl) && !profile.remoteOk) {
+    if (isLocalEndpoint(profile.baseUrl)) continue;
+    if (externalLlmDisabled(process.cwd(), env)) {
+      throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; security.disableExternalLLM is set`);
+    }
+    if (!profile.remoteOk) {
       throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; set remoteOk to allow it`);
     }
   }
