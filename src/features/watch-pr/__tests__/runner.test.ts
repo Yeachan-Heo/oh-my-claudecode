@@ -64,6 +64,29 @@ describe('bounded externally triggered watch runner', () => {
     expect(step).toMatchObject({ kind: 'observation', done: true, status: { verdict: { kind: 'clear' } } });
   });
 
+  it.each([
+    { kind: 'configured-none', evidence: 'inspected workflow configuration' },
+    { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'filter', state: 'skipping' }] },
+  ])('restarts the $kind window after a failed read on the same head', async checks => {
+    const reader = async () => [{ ...green(), checks }];
+    const start = createWatchRun([identity], 'single', NOW, options);
+    const first = await runWatchStep(start, { reader, now: () => NOW });
+    expect(first.state.noChecksSince).toEqual([{ identity, observedAt: new Date(NOW).toISOString() }]);
+    const failed = await runWatchStep(first.state, {
+      reader: async () => { throw new WatchQueryError({ kind: 'checks-unavailable', retryable: true, detail: 'interrupted' }); },
+      now: () => NOW + 10_000,
+    });
+    expect(failed).toMatchObject({ kind: 'retry', state: { noChecksSince: [] } });
+    const recoveredAt = NOW + 70_000;
+    const recovered = await runWatchStep(failed.state, { reader, now: () => recoveredAt });
+    expect(recovered).toMatchObject({
+      kind: 'observation', done: false, status: { verdict: { kind: 'waiting' } },
+      state: { noChecksSince: [{ identity, observedAt: new Date(recoveredAt).toISOString() }] },
+    });
+    const confirmed = await runWatchStep(recovered.state, { reader, now: () => recoveredAt + 60_000 });
+    expect(confirmed).toMatchObject({ kind: 'observation', done: true, status: { verdict: { kind: 'clear' } } });
+  });
+
   it('backs off query failures, caps retries, and preserves failure evidence', async () => {
     let time = NOW;
     let calls = 0;

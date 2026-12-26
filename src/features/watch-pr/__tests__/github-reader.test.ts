@@ -1,14 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   captureGithubObservation,
+  createGhProcessExecutor,
   createGhWatchReader,
   type GhCommandResult,
   type GhExecutor,
 } from '../github-reader.js';
-import { createWatchRun, runWatchStep, WatchQueryError, type WatchIdentity } from '../index.js';
+import { createWatchRun, observeWatchStatus, runWatchStep, WatchQueryError, type WatchIdentity } from '../index.js';
 
 const NOW = Date.parse('2026-12-13T12:00:00.000Z');
 const SHA_A = 'a'.repeat(40);
@@ -25,20 +27,26 @@ const view = (number: number, overrides: Record<string, unknown> = {}) => ({
 });
 const fast = (checks: readonly Record<string, unknown>[], code = 0): GhCommandResult =>
   ({ code, stdout: JSON.stringify(checks), stderr: '' });
-const threadPage = (threads: readonly (readonly [string, boolean])[], endCursor: string | null = null, head = SHA_A) => ({
+const threadPage = (
+  threads: readonly (readonly [string, boolean])[], endCursor: string | null = null, head = SHA_A,
+  hasNextPage = endCursor !== null,
+) => ({
   data: {
     repository: {
       pullRequest: {
         headRefOid: head,
         reviewThreads: {
-          pageInfo: { hasNextPage: endCursor !== null, endCursor },
+          pageInfo: { hasNextPage, endCursor },
           nodes: threads.map(([id, isResolved]) => ({ id, isResolved })),
         },
       },
     },
   },
 });
-const rollupPage = (checks: readonly Record<string, unknown>[], endCursor: string | null = null, head = SHA_A) => ({
+const rollupPage = (
+  checks: readonly Record<string, unknown>[], endCursor: string | null = null, head = SHA_A,
+  hasNextPage = endCursor !== null,
+) => ({
   data: {
     repository: {
       pullRequest: {
@@ -48,7 +56,7 @@ const rollupPage = (checks: readonly Record<string, unknown>[], endCursor: strin
             commit: {
               oid: head,
               statusCheckRollup: {
-                contexts: { pageInfo: { hasNextPage: endCursor !== null, endCursor }, nodes: checks },
+                contexts: { pageInfo: { hasNextPage, endCursor }, nodes: checks },
               },
             },
           }],
@@ -96,6 +104,25 @@ const emptyThreads = () => threadPage([]);
 const passingChecks = (number: number) => fast([{ name: `ci-${number}`, state: 'SUCCESS', bucket: 'pass' }]);
 
 describe('live GitHub watch reader', () => {
+  it('hardens Windows executable lookup before creating a gh process executor', () => {
+    const variable = 'NoDefaultCurrentDirectoryInExePath';
+    const same = (key: string) => key.toUpperCase() === variable.toUpperCase();
+    const saved = Object.entries(process.env).filter(([key]) => same(key));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      for (const key of Object.keys(process.env)) if (same(key)) delete process.env[key];
+      process.env.nodefaultcurrentdirectoryinexepath = '0';
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      createGhProcessExecutor();
+      expect(Object.keys(process.env).filter(same)).toEqual([variable]);
+      expect(process.env[variable]).toBe('1');
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      for (const key of Object.keys(process.env)) if (same(key)) delete process.env[key];
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
+    }
+  });
+
   it('captures one complete ordered observation of the explicit targets', async () => {
     const { executor, calls } = transport({
       view: (number) => view(number, { headRefName: number === 8 ? 'feature-$(touch pwned)' : `feature-${number}` }),
@@ -149,7 +176,7 @@ describe('live GitHub watch reader', () => {
   });
 
   it('accepts a changed head but rejects repository, PR, base, or head-branch drift', async () => {
-    let current: Record<string, unknown> = view(7, { headRefOid: SHA_B });
+    let current: Record<string, unknown> = view(7, { headRefOid: SHA_B, url: "https://github.com/Example/Project/pull/7" });
     const { executor } = transport({
       view: () => current, checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
     });
@@ -197,6 +224,93 @@ describe('live GitHub watch reader', () => {
     });
   });
 
+  it.each([
+    ['NEUTRAL', 'skipping', 'waiting'],
+    ['SKIPPED', 'skipping', 'waiting'],
+    ['CANCELLED', 'cancel', 'blocked'],
+    ['FAILURE', 'fail', 'blocked'],
+  ] as const)('captures GraphQL %s and applies its verdict and confirmation policy', async (conclusion, state, verdict) => {
+    const { executor } = transport({
+      view: () => view(7), checks: passingChecks, threads: emptyThreads,
+      rollup: () => rollupPage([checkRun('ci', 'COMPLETED', conclusion)]),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(observation.snapshots[0]).toMatchObject({
+      checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'ci', state }] },
+    });
+    expect(observeWatchStatus(observation)).toMatchObject({ verdict: { kind: verdict }, mergeAuthorized: false });
+
+    const reader = createGhWatchReader({ executor });
+    const options = { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 10, maxQueryFailures: 3 };
+    const first = await runWatchStep(createWatchRun([target()], 'single', NOW, options), { reader, now: () => NOW });
+    expect(first).toMatchObject({
+      kind: 'observation', done: state !== 'skipping', status: { verdict: { kind: verdict }, mergeAuthorized: false },
+    });
+    if (state !== 'skipping') {
+      expect(first.state.noChecksSince).toEqual([]);
+      return;
+    }
+    expect(first.state.noChecksSince).toEqual([{ identity: target(), observedAt: new Date(NOW).toISOString() }]);
+    const confirming = await runWatchStep(first.state, { reader, now: () => NOW + 30_000 });
+    expect(confirming).toMatchObject({
+      kind: 'observation', done: false, status: { verdict: { kind: 'waiting' }, mergeAuthorized: false },
+    });
+    expect(confirming.state.noChecksSince).toEqual(first.state.noChecksSince);
+    const confirmed = await runWatchStep(confirming.state, { reader, now: () => NOW + 60_000 });
+    expect(confirmed).toMatchObject({
+      kind: 'observation', done: true, status: {
+        verdict: { kind: 'clear' }, mergeAuthorized: false,
+        snapshots: [{ checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'ci', state }] } }],
+      },
+    });
+  });
+
+  it.each([
+    ['SUCCESS', 'pass', 'clear'],
+    ['ERROR', 'fail', 'blocked'],
+    ['FAILURE', 'fail', 'blocked'],
+  ] as const)('acquires terminal legacy StatusContext %s and applies its verdict', async (state, checkState, verdict) => {
+    const { executor } = transport({
+      view: () => view(7), threads: emptyThreads,
+      rollup: () => rollupPage([statusContext('legacy/deploy', state)]),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(observation.snapshots[0]).toMatchObject({
+      checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'legacy/deploy', state: checkState }] },
+    });
+    expect(observeWatchStatus(observation)).toMatchObject({ verdict: { kind: verdict }, mergeAuthorized: false });
+
+    const reader = createGhWatchReader({ executor });
+    const step = await runWatchStep(
+      createWatchRun([target()], 'single', NOW, { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 3, maxQueryFailures: 1 }),
+      { reader, now: () => NOW },
+    );
+    expect(step).toMatchObject({
+      kind: 'observation', done: true,
+      status: { verdict: { kind: verdict }, mergeAuthorized: false },
+    });
+  });
+
+  it('keeps oversized GraphQL errors typed and retryable through capture and runner', async () => {
+    const { executor } = transport({
+      view: () => view(7), threads: emptyThreads,
+      rollup: () => ({ errors: [{ message: 'x'.repeat(5000) }] }),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    const checks = observation.snapshots[0].state === 'open' ? observation.snapshots[0].checks : null;
+    expect(checks).toMatchObject({ kind: 'unavailable', failure: { kind: 'missing-key', retryable: true } });
+    if (checks?.kind !== 'unavailable') throw new Error('expected unavailable checks');
+    expect(checks.failure.detail).toHaveLength(4096);
+
+    const step = await runWatchStep(
+      createWatchRun([target()], 'single', NOW, { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 10, maxQueryFailures: 3 }),
+      { reader: createGhWatchReader({ executor, reviewRequired: false }), now: () => NOW },
+    );
+    expect(step).toMatchObject({ kind: 'retry', failure: { kind: 'missing-key', retryable: true } });
+    if (step.kind !== 'retry') throw new Error('expected retryable query failure');
+    expect(step.failure.detail).toHaveLength(4096);
+  });
+
   it('reads a complete paginated rollup', async () => {
     const { executor } = transport({
       view: () => view(7),
@@ -213,6 +327,21 @@ describe('live GitHub watch reader', () => {
         checks: [{ name: 'build', state: 'pass' }, { name: 'deploy', state: 'pending' }],
       },
     });
+  });
+
+  it.each(['checks', 'threads'] as const)('rejects incomplete %s pagination metadata and blocks the observation', async (surface) => {
+    const observation = await captureGithubObservation({
+      targets: [explicit()], mode: 'single', now: () => NOW,
+      executor: transport({
+        view: () => view(7), checks: passingChecks,
+        rollup: () => rollupPage([checkRun('ci', 'COMPLETED', 'SUCCESS')], null, SHA_A, surface === 'checks'),
+        threads: () => threadPage([], null, SHA_A, surface === 'threads'),
+      }).executor,
+    });
+    expect(observation.snapshots[0]).toMatchObject(surface === 'checks'
+      ? { checks: { kind: 'unavailable', failure: { kind: 'missing-key' } }, threads: { kind: 'available', threads: [] } }
+      : { checks: { kind: 'available', checks: [{ name: 'ci', state: 'pass' }] }, threads: { kind: 'unavailable', failure: { kind: 'missing-key' } } });
+    expect(observeWatchStatus(observation).verdict).toMatchObject({ kind: 'blocked' });
   });
 
   it('reports unavailable checks, never configured-none, when both check paths are empty or a rollup page fails', async () => {
@@ -362,14 +491,15 @@ describe('live GitHub watch reader', () => {
   });
 
   it('checks the commit OID on every rollup page, and a later empty or null page discards earlier pages', async () => {
-    let oid = SHA_A;
     let secondPage: unknown;
-    const rollupWithOid = (checks: readonly Record<string, unknown>[], endCursor: string | null, head: string) => ({
+    const rollupWithOid = (
+      checks: readonly Record<string, unknown>[], endCursor: string | null, head: string, commitOid = head,
+    ) => ({
       data: {
         repository: {
           pullRequest: {
             headRefOid: head,
-            commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: endCursor !== null, endCursor }, nodes: checks } } } }] },
+            commits: { nodes: [{ commit: { oid: commitOid, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: endCursor !== null, endCursor }, nodes: checks } } } }] },
           },
         },
       },
@@ -387,8 +517,7 @@ describe('live GitHub watch reader', () => {
     expect((await capture()).snapshots[0]).toMatchObject({
       checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'build-A' }, { name: 'test-A' }] },
     });
-    oid = SHA_B;
-    secondPage = rollupWithOid([checkRun('test-B', 'COMPLETED', 'SUCCESS')], null, oid);
+    secondPage = rollupWithOid([checkRun('test-B', 'COMPLETED', 'SUCCESS')], null, SHA_A, SHA_B);
     expect((await capture()).snapshots[0]).toMatchObject({ checks: { kind: 'unavailable' } });
     secondPage = { data: { repository: { pullRequest: { headRefOid: SHA_A, commits: { nodes: [] } } } } };
     expect((await capture()).snapshots[0]).toMatchObject({ checks: { kind: 'unavailable' } });
@@ -403,7 +532,7 @@ describe('live GitHub watch reader', () => {
       executor: transport({
         view: () => view(7, { headRefOid: head }),
         checks: () => fast([{ name: 'ci', state: 'SUCCESS', bucket: 'pass' }]),
-        rollup: () => rollupPage([], null, head),
+        rollup: () => rollupPage([checkRun('ci', 'COMPLETED', 'SUCCESS')], null, head),
         threads: () => {
           head = SHA_B;
           return threadPage([], null, head);
@@ -412,8 +541,10 @@ describe('live GitHub watch reader', () => {
     });
     expect(moving.snapshots[0]).toMatchObject({
       identity: { headSha: SHA_A },
-      checks: { kind: 'unavailable', failure: { kind: 'checks-unavailable' } },
+      checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'ci', state: 'pass' }] },
+      threads: { kind: 'unavailable', failure: { kind: 'missing-key' } },
     });
+    expect(observeWatchStatus(moving).verdict).toMatchObject({ kind: 'blocked', tier: 'threads' });
   });
 
   it('never accepts an unknown rollup union member beside passing ones', async () => {
@@ -503,8 +634,6 @@ describe('live GitHub watch reader', () => {
       const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 500 })([wrapper, pidFile]);
       const elapsed = Date.now() - started;
       expect(result).toMatchObject({ code: 124, stop: 'timeout' });
-      // The leader closes on SIGTERM; settlement must still wait out the grace
-      // period for the forced tree kill instead of resolving on that early close.
       expect(elapsed).toBeGreaterThanOrEqual(400);
       descendantPid = Number(readFileSync(pidFile, 'utf8'));
       expect(descendantPid).toBeGreaterThan(0);
@@ -516,6 +645,117 @@ describe('live GitHub watch reader', () => {
       expect(alive).toBe(false);
     } finally {
       if (descendantPid > 0) try { process.kill(descendantPid, 'SIGKILL'); } catch { /* already gone */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels a spawned child process and returns the typed cancellation result', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const started = Date.now();
+    const controller = new AbortController();
+    const execution = createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 10_000, killGraceMs: 100 })([
+      '-e', 'setInterval(() => {}, 1000)',
+    ], controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    await expect(execution).resolves.toMatchObject({ code: 130, stop: 'cancelled' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('force-kills a child that ignores SIGTERM after the configured grace period', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const started = Date.now();
+    const script = process.platform === 'win32'
+      ? 'setInterval(() => {}, 1000)'
+      : "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)";
+    const result = await createGhProcessExecutor({
+      ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 150,
+    })(['-e', script]);
+    expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('keeps SIGKILL escalation armed after a wrapper closes without inherited pipes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    if (process.platform === 'win32') {
+      const result = await createGhProcessExecutor({
+        ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 100,
+      })(['-e', 'setInterval(() => {}, 1000)']);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-group-escalation-'));
+    const pidFile = join(dir, 'helper.pid');
+    let helperPid: number | undefined;
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    };
+    try {
+      const helper = [
+        'process.on("SIGTERM", () => {});',
+        `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join(' ');
+      const wrapper = [
+        'const { spawn } = require("node:child_process");',
+        'const { existsSync } = require("node:fs");',
+        `spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: "ignore" });`,
+        `const ready = setInterval(() => { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(ready); process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000); } }, 5);`,
+      ].join(' ');
+      const result = await createGhProcessExecutor({
+        ghBinary: process.execPath, timeoutMs: 400, killGraceMs: 150,
+      })(['-e', wrapper]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      helperPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(Number.isSafeInteger(helperPid) && helperPid > 0).toBe(true);
+      const deadline = Date.now() + 1000;
+      while (alive(helperPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(alive(helperPid)).toBe(false);
+    } finally {
+      if (helperPid !== undefined && alive(helperPid)) process.kill(helperPid, 'SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('settles timeout and kills descendants that retain inherited output pipes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const started = Date.now();
+    const parent = [
+      'const { spawn } = require("node:child_process");',
+      'spawn(process.execPath, ["-e", "process.on(\\\"SIGTERM\\\", () => {}); setTimeout(() => {}, 4000)"], { stdio: "inherit" });',
+      'process.on("SIGTERM", () => {});',
+      'setInterval(() => {}, 1000);',
+    ].join(' ');
+    const result = await createGhProcessExecutor({
+      ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 150,
+    })(['-e', parent]);
+    expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('rejects a non-regular input without blocking on a writerless FIFO', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-watch-pr-fifo-'));
+    const input = join(dir, 'input');
+    try {
+      if (process.platform === 'win32') mkdirSync(input);
+      else execFileSync('mkfifo', [input]);
+      const cliUrl = new URL('../cli.ts', import.meta.url).href;
+      const argv = ['--status-only', '--input', input];
+      const program = `import { runWatchStatusCli } from ${JSON.stringify(cliUrl)}; process.exitCode = runWatchStatusCli(${JSON.stringify(argv)});`;
+      const started = Date.now();
+      const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], {
+        encoding: 'utf8', timeout: 4000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(Date.now() - started).toBeLessThan(3500);
+      expect(result.status).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ kind: 'ERROR', reason: 'invalid-input', exitCode: 1 });
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -55,12 +55,14 @@ if (argv[0] === "pr" && argv[1] === "view") {
 }
 `);
 }
-function run(dir: string, scenario: Scenario, args: readonly string[], extraEnv: Record<string, string> = {}) {
+function run(
+  dir: string, scenario: Scenario, args: readonly string[], extraEnv: Record<string, string> = {}, entry = cli,
+) {
   writeFileSync(path.join(dir, "scenario.json"), JSON.stringify(scenario));
   const log = path.join(dir, "argv.log");
   writeFileSync(log, "");
   writeGh(dir);
-  const result = spawnSync(process.execPath, ["--import", tsx, cli, ...args], {
+  const result = spawnSync(process.execPath, ["--import", tsx, entry, ...args], {
     // The CLI child runs from the fixture dir so `pr` and `api` resolve as the
     // gh binary's argv[0]; the CLI is loaded by absolute path and tsx by URL.
     cwd: dir, encoding: "utf8", timeout: 20_000, maxBuffer: 4 * 1024 * 1024,
@@ -86,6 +88,40 @@ const rollupPage = (name: string, endCursor: string | null = null, state: "pass"
     nodes: [{ __typename: "CheckRun", name, status: state === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: state === "pending" ? null : "SUCCESS" }],
   } } } }] } } } },
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`capture CLI drains a detached gh ignoring TERM on ${signal}`, { skip: process.platform === "win32" }, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-interrupt-"));
+    try {
+      // Signal only after the child is ready, without a startup timing guess.
+      const entry = signal === "SIGINT" ? "pr" : "api";
+      if (entry === "api") writeFileSync(path.join(dir, "pr"), `console.log(${JSON.stringify(view(7))});`);
+      writeFileSync(path.join(dir, entry), `
+        require("node:fs").writeFileSync("pid", String(process.pid));
+        process.on("SIGTERM", () => {});
+        setTimeout(() => process.exit(2), 15000);
+        process.kill(process.ppid, "${signal}");
+      `);
+      const result = spawnSync(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7"], {
+        cwd: dir, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL",
+        env: { ...process.env, GH_BINARY: process.execPath },
+      });
+      assert.ifError(result.error);
+      const pid = Number(readFileSync(path.join(dir, "pid"), "utf8"));
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, "SIGKILL");
+        assert.fail(`gh still running after ${signal}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(JSON.parse(result.stdout).failure.code, 130);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("capture CLI emits one validated ordered observation for explicit repeated targets", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
@@ -281,6 +317,63 @@ test("capture CLI bounds a slow gh with its timeout and reports a typed failure"
     killFixture();
     // A cleanup failure must not replace the assertion that already failed.
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* the body asserted removal */ }
+  }
+});
+
+test("capture CLI preserves retryable type for oversized GraphQL errors", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  try {
+    const { result } = run(dir, {
+      view: { 7: view(7) }, threads: { 7: [threadPage([])] },
+      rollup: { 7: [JSON.stringify({ errors: [{ message: "x".repeat(5000) }] })] },
+    }, ["--repo", "example/project", "--pr", "7"]);
+    assert.equal(result.status, 0, result.stderr);
+    const { checks } = JSON.parse(result.stdout.trim()).snapshots[0];
+    assert.equal(checks.kind, "unavailable");
+    assert.equal(checks.failure.kind, "missing-key");
+    assert.equal(checks.failure.retryable, true);
+    assert.equal(checks.failure.detail.length, 4096);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("capture CLI runs through a plugin-cache directory symlink", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  try {
+    const aliasDir = path.join(dir, "plugin-cache");
+    symlinkSync(path.join(root, "src/features/watch-pr"), aliasDir, process.platform === "win32" ? "junction" : "dir");
+    const { result } = run(dir, {
+      view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
+    }, ["--repo", "example/project", "--pr", "7"], {}, path.join(aliasDir, "capture-cli.ts"));
+    assert.equal(result.status, 0, result.stderr);
+    const observation = JSON.parse(result.stdout.trim());
+    assert.equal(observation.schemaVersion, 1);
+    assert.equal(observation.snapshots.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("status CLI runs through a plugin-cache directory symlink", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  try {
+    const captured = run(dir, {
+      view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
+    }, ["--repo", "example/project", "--pr", "7"]);
+    assert.equal(captured.result.status, 0, captured.result.stderr);
+    const observation = JSON.parse(captured.result.stdout.trim());
+    const aliasDir = path.join(dir, "plugin-cache");
+    symlinkSync(path.join(root, "src/features/watch-pr"), aliasDir, process.platform === "win32" ? "junction" : "dir");
+    const result = spawnSync(process.execPath, ["--import", tsx, path.join(aliasDir, "cli.ts"), "--status-only"], {
+      cwd: dir, input: JSON.stringify(observation), encoding: "utf8", timeout: 20_000,
+      env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "" },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trim()).verdict.kind, "clear");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { delimiter, join } from 'path';
 import { tmpdir } from 'os';
 import { probeCli } from '../cli-detection.js';
@@ -11,9 +11,32 @@ function canonicalWindowsPath(value: string): string {
   return realpathSync.native(value).toLowerCase();
 }
 
+// Prefer a small system executable so the probe does not depend on copying the
+// full Node binary (newly written large executables can exceed the 3s version
+// timeout while Windows Defender scans them). Fall back to Node via hardlink
+// or copy when curl.exe is unavailable.
+function fixtureExeSource(): string {
+  const systemRoot = process.env.SystemRoot ?? process.env.windir;
+  if (systemRoot) {
+    const curlPath = join(systemRoot, 'System32', 'curl.exe');
+    if (existsSync(curlPath)) return curlPath;
+  }
+  return process.execPath;
+}
+
+function installFixtureExe(destinationPath: string): void {
+  const sourcePath = fixtureExeSource();
+  try {
+    linkSync(sourcePath, destinationPath);
+  } catch {
+    copyFileSync(sourcePath, destinationPath);
+  }
+}
+
 describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
   let fixtureRoot: string | undefined;
   let originalPath: string | undefined;
+  let originalPathext: string | undefined;
   let originalComspec: string | undefined;
   let originalCOMSPEC: string | undefined;
   let sentinelPath: string | undefined;
@@ -22,17 +45,21 @@ describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
 
   beforeEach(() => {
     originalPath = process.env.PATH;
+    originalPathext = process.env.PATHEXT;
     originalComspec = process.env.ComSpec;
     originalCOMSPEC = process.env.COMSPEC;
     originalSentinelEnv = process.env.OMC_CLI_DETECTION_EXPECTED_LAUNCH;
     fixtureRoot = mkdtempSync(join(tmpdir(), 'omc cli detection '));
     sentinelPath = join(fixtureRoot, 'injected-side-effect.txt');
     process.env.PATH = `${fixtureRoot}${delimiter}${originalPath ?? ''}`;
+    process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
   });
 
   afterEach(() => {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
+    if (originalPathext === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = originalPathext;
     if (originalComspec === undefined) delete process.env.ComSpec;
     else process.env.ComSpec = originalComspec;
     if (originalCOMSPEC === undefined) delete process.env.COMSPEC;
@@ -46,7 +73,7 @@ describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
 
   it('resolves a temporary .exe through where.exe and PATHEXT', () => {
     const exePath = join(fixtureRoot!, 'omc-native-exe.exe');
-    copyFileSync(process.execPath, exePath);
+    installFixtureExe(exePath);
 
     const result = probeCli('omc-native-exe');
 

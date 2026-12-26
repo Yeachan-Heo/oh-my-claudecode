@@ -17,6 +17,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -81,6 +82,11 @@ function prefixBytes(text: string, limit: number): string {
   return kept;
 }
 
+function waitForExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => child.once('exit', () => resolve()));
+}
+
 function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
   if (process.platform === 'win32') {
     if (child.pid === undefined) return Promise.resolve();
@@ -112,13 +118,13 @@ function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<voi
     try {
       // POSIX children are spawned detached, so a negative PID reaches descendants.
       process.kill(-child.pid, signal);
-      return Promise.resolve();
+      return waitForExit(child);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return Promise.resolve();
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return waitForExit(child);
     }
   }
   try { child.kill(signal); } catch { /* already exited */ }
-  return Promise.resolve();
+  return waitForExit(child);
 }
 
 /** The real transport: `gh` as a child process, no shell, bounded time and output. */
@@ -128,6 +134,9 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   const timeoutMs = positive(limits.timeoutMs ?? DEFAULT_TIMEOUT_MS, 'timeoutMs', MAX_TIMEOUT_MS);
   const maxOutputBytes = Math.floor(positive(limits.maxOutputBytes ?? MAX_OUTPUT_BYTES, 'maxOutputBytes'));
   const killGraceMs = positive(limits.killGraceMs ?? DEFAULT_KILL_GRACE_MS, 'killGraceMs', MAX_KILL_GRACE_MS);
+  // Library callers can reach the executor without the standalone CLI entry.
+  // Harden before any spawn so a repository-local gh.exe cannot be selected.
+  hardenWindowsExeSearch();
   const external = limits.signal;
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
@@ -217,7 +226,7 @@ export interface GhWatchReaderOptions extends GhProcessLimits {
 const ReaderQueryError = WatchQueryError;
 
 const firstLine = (value: string): string => value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? '';
-const clip = (value: string): string => (value.length > MAX_DETAIL ? `${value.slice(0, MAX_DETAIL)}...` : value);
+const clip = (value: string): string => (value.length > MAX_DETAIL ? `${value.slice(0, MAX_DETAIL - 3)}...` : value);
 const raw = (value: unknown): string => {
   try {
     return clip(JSON.stringify(value) ?? String(value));
@@ -395,6 +404,9 @@ export async function captureGithubObservation(options: CaptureOptions): Promise
     reviewRequired: options.reviewRequired ?? true,
     signal: options.signal,
   });
+  // Individual surface reads may record cancellation as unavailable data.
+  // Never emit an interrupted one-shot capture as a successful observation.
+  if (options.signal?.aborted) throw cancelled();
   return parseWatchObservation({
     schemaVersion: 1,
     sequence: options.sequence ?? 1,
