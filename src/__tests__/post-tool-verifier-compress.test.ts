@@ -217,7 +217,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
       .replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
     const session = 'sess-literal-aws';
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: session, tool_response: bashResult(text) }, '', { stateRoot, literals: [AWS_SECRET, LIT] }),
+      composeToolOutput({ tool_name: 'Bash', session_id: session, tool_input: VITEST, tool_response: bashResult(text) }, '', { stateRoot, literals: [AWS_SECRET, LIT] }),
     );
     const replacement = JSON.stringify(out.updatedToolOutput);
     expect(replacement).toContain('[omc-compressed: ');
@@ -648,7 +648,7 @@ describe('composeToolOutput: a stored secret literal in a compressed result', ()
   // A value outside every secret pattern: only the literal masks it. It sits in the head, the middle and the tail of the log.
   const PLAIN = 'zaq-plain-4411';
   const plainLog = () => {
-    const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
+    const lines = Array.from({ length: 700 }, (_, i) => `✓ src/module-${i}.test.ts (3 tests) ${'x'.repeat(80)}`);
     lines[0] = `token ${PLAIN} at the start`;
     lines[300] = `middle ${PLAIN}`;
     lines[699] = `summary ${PLAIN}`;
@@ -662,7 +662,7 @@ describe('composeToolOutput: a stored secret literal in a compressed result', ()
     process.env.OMC_OUTPUT_INDEX = '1';
     try {
       const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_response: bashResult(plainLog()) }, '', { stateRoot: root, literals: [PLAIN] }),
+        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_input: VITEST, tool_response: bashResult(plainLog()) }, '', { stateRoot: root, literals: [PLAIN] }),
       );
       expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
       expect(out.updatedToolOutput.stdout).not.toContain(PLAIN);
@@ -818,7 +818,7 @@ describe('the hook with an unreadable secret store', () => {
       const session = `sess-broken-store-${mode}`;
       const stdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${VALUE} refused on port 5432`);
       const out = runHook(
-        { tool_name: 'Bash', session_id: session, tool_response: bashResult(stdout) },
+        { tool_name: 'Bash', session_id: session, tool_input: VITEST, tool_response: bashResult(stdout) },
         { OMC_HOME: omcHome, OMC_ENABLE_TOOLS: 'secrets', OMC_COMPRESS_OUTPUT: mode, OMC_OUTPUT_INDEX: '1' },
       );
 

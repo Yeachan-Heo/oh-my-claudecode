@@ -62,10 +62,10 @@ const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
 // The anchor the hook passes in: the HUD's input tokens and the window the user set with OMC_PRESSURE_WINDOW_TOKENS.
 const anchor = (totalInputTokens: number) => ({ totalInputTokens, windowTokens: 200000 });
 
-const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>) =>
+const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>, command?: string) =>
   withEnv({ OMC_PRESSURE_OUTPUT: '1', ...env }, () =>
     composeToolOutput(
-      { tool_name: 'Bash', tool_response: bashResult(stdout), session_id: session },
+      { tool_name: 'Bash', tool_input: { command }, tool_response: bashResult(stdout), session_id: session },
       '',
       { stateRoot, pressure: anchor(total) },
     ),
@@ -218,9 +218,11 @@ describe('pressure stage: static limit, accepted count and compressed results', 
   });
 
   it('cuts a compressed result to the budget and names the masked text before compression as the original', () => {
-    const text = distinctText(40000, 'k');
+    // A vitest run: the filter drops the passing lines and keeps the program output lines.
+    const passed = Array.from({ length: 600 }, (_, i) => `✓ src/module-${i}.test.ts (3 tests) ${'x'.repeat(40)}`);
+    const text = [...passed, distinctText(2000, 'k')].join('\n');
     // 179900 input tokens: (180000 - 179900) / 1.25 x 4 = 320 characters, less than the compressed result.
-    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' });
+    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' }, 'npx vitest run');
     expect(composed.savings.some((row: { kind: string }) => row.kind !== 'pressure')).toBe(true);
     const out = composed.updatedToolOutput.stdout as string;
     expect(out).toContain('full output: ');
