@@ -19,6 +19,7 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
+  readGuardDecision,
   withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
@@ -1478,6 +1479,7 @@ export async function scaleUpOwned(
             workerTaskRoles.length > 0 && uniqueTaskRoles.size === 1
               ? workerTaskRoles[0]!
               : agentType;
+          const readGuard = readGuardDecision(workerAgentType, permissionRole, env);
           const reservedWorker: WorkerInfo = {
             name: workerName,
             index: workerIndex,
@@ -1486,7 +1488,7 @@ export async function scaleUpOwned(
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
-            ...(permissionRole ? { permission_role: permissionRole } : {}),
+            ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "starting",
             working_dir: workerCwd,
             team_state_root: teamStateRoot,
@@ -1527,6 +1529,7 @@ export async function scaleUpOwned(
               workerAgentType,
               withPrFlowEnv(env, config.pr_flow_base_branch),
               permissionRole,
+              readGuard,
             ),
             ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
@@ -1706,7 +1709,7 @@ export async function scaleUpOwned(
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
-            ...(permissionRole ? { permission_role: permissionRole } : {}),
+            ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "active",
             pane_id: paneId,
             launch_attempt_id: startupContext.attempt.attempt_id,

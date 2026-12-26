@@ -119,6 +119,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
+  readGuardDecision,
   withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
@@ -1642,6 +1643,8 @@ interface SpawnV2WorkerOptions {
   role?: CanonicalTeamRole;
   /** The role the task names itself (task.role). It alone reaches the worker env as OMC_TEAM_ROLE, which the PreToolUse guard reads. */
   permissionRole?: CanonicalTeamRole;
+  /** The read-guard decision stored as the worker record's read_guard (readGuardDecision). */
+  readGuard?: boolean;
   verdictAssignmentId?: string;
   /** CLI home of the account the role names; set only for that role's worker. */
   cliHome?: CliHome;
@@ -2406,6 +2409,7 @@ async function spawnV2Worker(
       opts.agentType,
       process.env,
       opts.permissionRole,
+      opts.readGuard,
     ),
     ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
@@ -3651,6 +3655,7 @@ export async function buildRecoveryPaneContext(
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
       worker.permission_role,
+      worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
@@ -8649,6 +8654,7 @@ export async function startTeamV2(
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
         permissionRole?: CanonicalTeamRole;
+        readGuard: boolean;
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
@@ -8805,6 +8811,7 @@ export async function startTeamV2(
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
           ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
+          readGuard: readGuardDecision(assignment.agentType, assignment.permissionRole, process.env),
           ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
@@ -8900,6 +8907,7 @@ export async function startTeamV2(
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
         ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
+        ...(preparedLaunches.get(wName)?.permissionRole ? { read_guard: preparedLaunches.get(wName)!.readGuard } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -9105,6 +9113,7 @@ export async function startTeamV2(
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
           ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),
+          readGuard: prepared.readGuard,
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
