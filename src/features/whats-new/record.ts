@@ -43,9 +43,16 @@ export type EnvChange =
       /** A variable that holds a comma-separated list, e.g. OMC_ENABLE_TOOLS. */
       name: string;
       item: string;
-      /** `on` adds the item. `off` and `reset` both remove it; a list left empty removes the variable. */
+      /**
+       * `on` adds the item. `off` removes it. `reset` restores the item's state without the variable: an item of `unsetItems`
+       * comes back, any other item is removed. When the list then equals `unsetItems`, the variable is removed. A list left
+       * empty is written as an empty text when `unsetItems` is not empty, and removes the variable otherwise.
+       */
       to: 'on' | 'off' | 'reset';
-      /** Items that work without the variable. They make up the list when the variable is written for the first time. */
+      /**
+       * Items that work without the variable, e.g. ['inbox']. They make up the list while the variable is absent, and a write
+       * for the first time keeps them.
+       */
       unsetItems?: readonly string[];
       expected: string;
     };
@@ -123,6 +130,18 @@ function sameItems(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
+/** The items of a list after one item change. `reset` brings back an item of `unsetItems` and removes any other. */
+function itemsAfter(change: Extract<EnvChange, { kind: 'item' }>, list: readonly string[], unsetItems: readonly string[]): string[] {
+  if (change.to === 'on') return withItem(list, change.item);
+  if (change.to === 'reset' && unsetItems.includes(change.item)) return withItem(list, change.item);
+  return list.filter((item) => item !== change.item);
+}
+
+/** The text that holds `items`: undefined (no variable) when they are the default, otherwise the joined items; none is ''. */
+function textOf(items: readonly string[], unsetItems: readonly string[]): string | undefined {
+  return sameItems(items, unsetItems) ? undefined : items.join(',');
+}
+
 function applyUnderLock(settingsPath: string, targetPath: string, changes: readonly EnvChange[]): EnvChangeResult[] {
   const exists = existsSync(targetPath);
   const original = exists ? readEnvObject(targetPath) : {};
@@ -147,15 +166,16 @@ function applyUnderLock(settingsPath: string, targetPath: string, changes: reado
       after.set(name, next);
       return;
     }
-    const list = listOf(previous, change.unsetItems ?? []);
+    const unsetItems = change.unsetItems ?? [];
+    const list = listOf(previous, unsetItems);
     if (list === null) {
       refusal[index] = `${name} is not a text value; it was not changed.`;
       return;
     }
-    const items = change.to === 'on' ? withItem(list, change.item) : list.filter((item) => item !== change.item);
+    const items = itemsAfter(change, list, unsetItems);
     if (sameItems(items, list)) return;
     altered[index] = true;
-    after.set(name, items.length === 0 ? undefined : items.join(','));
+    after.set(name, textOf(items, unsetItems));
   });
 
   // Only the names whose final value differs from the file get a write; a value that ends where it started is not written.

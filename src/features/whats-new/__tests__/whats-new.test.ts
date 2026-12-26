@@ -443,6 +443,54 @@ describe('whats-new consent', () => {
     expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OTHER: 'x' });
   });
 
+  it('switching off the only unset item writes an empty text, which reads as an empty list', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'off', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: '' });
+  });
+
+  it('switching off inbox from inbox,email leaves email', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: 'inbox,email' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'off', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'email' });
+  });
+
+  it('resetting inbox from an empty text removes the variable', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: '' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'reset', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({});
+  });
+
+  it('enabling email on an empty text gives email alone', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: '' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'email', to: 'on', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'email' });
+  });
+
   it('a broken settings.json gives the fixed sentence and never its text', () => {
     const settings = join(config, 'settings.json');
     writeFileSync(settings, '{ "env": { "OMC_TEST_B": "INVENTED-TOKEN-41" ');
