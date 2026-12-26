@@ -1,7 +1,11 @@
 /**
- * Background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS). The PreToolUse hook takes a slot for a background Bash, Task or
- * Agent call and refuses it when the slots are full; the SubagentStop hook frees an agent slot; the Stop hook frees the bash slots the host
- * no longer lists as running. The hooks run through `scripts/run.cjs` with the payload on stdin, in a sandbox HOME and a project `ws`.
+ * Background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS). Each hook runs through `scripts/run.cjs` with its payload on stdin,
+ * in a sandbox HOME and a project `ws`:
+ *  - PreToolUse (pre-tool-enforcer.mjs) reserves a slot for a background call when its decision is not a deny;
+ *  - PostToolUse (post-tool-verifier.mjs) records the running task the host's response names, and drops the reservation otherwise;
+ *  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call;
+ *  - SubagentStop (subagent-tracker.mjs stop) drops the record of its own agent;
+ *  - Stop (persistent-mode.mjs) keeps a running record only while the host lists it as running.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,6 +19,7 @@ const RUN_CJS = join('scripts', 'run.cjs');
 const CHILD_TIMEOUT_MS = 30000;
 const SID = 'background-limit-session';
 const STATE_FILE = 'background-tasks.json';
+const MINUTE = 60 * 1000;
 
 let dir: string;
 let ws: string;
@@ -35,7 +40,9 @@ interface HookRun {
   output: { continue?: boolean; decision?: string; hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | undefined;
 }
 
-function hookArgs(script: string, payload: Record<string, unknown>, env: Record<string, string>, action?: 'start' | 'stop') {
+type Entry = { state: 'reserved'; toolUseId: string; at: number } | { state: 'running'; id: string; kind: 'bash' | 'agent'; toolUseId?: string; at: number };
+
+function hookArgs(script: string, payload: Record<string, unknown>, env: Record<string, string>, action?: 'stop') {
   return {
     cwd: REPO,
     encoding: 'utf8' as const,
@@ -55,13 +62,13 @@ function parseOutput(stdout: string): HookRun['output'] {
 }
 
 /** One hook on stdin, run to its end. */
-function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}, action?: 'start' | 'stop'): HookRun {
+function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}, action?: 'stop'): HookRun {
   const { args, ...options } = hookArgs(script, payload, env, action);
   const run = spawnSync(process.execPath, args, options);
   return { status: run.status, stdout: run.stdout, output: parseOutput(run.stdout) };
 }
 
-/** The same hook run concurrently with another call of the same session: both start before either ends. */
+/** The same hook run concurrently with another: both start before either ends. */
 function runHookAsync(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): Promise<HookRun> {
   const { args, ...options } = hookArgs(script, payload, env);
   return new Promise((resolve, reject) => {
@@ -74,19 +81,33 @@ function runHookAsync(script: string, payload: Record<string, unknown>, env: Rec
   });
 }
 
-function bashCall(id: string, command: string, sid = SID): Record<string, unknown> {
-  return { session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id, tool_input: { command, run_in_background: true } };
-}
+const LIMIT = (n: number) => ({ OMC_MAX_BACKGROUND_TASKS: String(n) });
 
-function agentCall(id: string, sid = SID): Record<string, unknown> {
-  return {
-    session_id: sid,
-    hook_event_name: 'PreToolUse',
-    tool_name: 'Agent',
-    tool_use_id: id,
-    tool_input: { description: `task ${id}`, prompt: 'do the work', subagent_type: 'executor', run_in_background: true },
-  };
-}
+// The hooks' payloads, as Claude Code sends them.
+const pre = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}) => runHook('pre-tool-enforcer.mjs', {
+  session_id: SID, hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
+}, env);
+const preAsync = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string>) => runHookAsync('pre-tool-enforcer.mjs', {
+  session_id: SID, hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
+}, env);
+const post = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, response: unknown, env: Record<string, string> = {}) => runHook('post-tool-verifier.mjs', {
+  session_id: SID, hook_event_name: 'PostToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId, tool_response: response,
+}, env);
+const failed = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}) => runHook('post-tool-use-failure.mjs', {
+  session_id: SID, hook_event_name: 'PostToolUseFailure', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId, error: 'failed', is_interrupt: false,
+}, env);
+const subagentStop = (agentId: string, env: Record<string, string> = {}, backgroundTasks?: unknown[]) => runHook('subagent-tracker.mjs', {
+  session_id: SID, hook_event_name: 'SubagentStop', agent_id: agentId, agent_type: 'executor', last_assistant_message: 'Done.',
+  ...(backgroundTasks === undefined ? {} : { background_tasks: backgroundTasks }),
+}, env, 'stop');
+const stop = (backgroundTasks: unknown[] | undefined, env: Record<string, string> = {}) => runHook('persistent-mode.mjs', {
+  session_id: SID, hook_event_name: 'Stop', ...(backgroundTasks === undefined ? {} : { background_tasks: backgroundTasks }),
+}, env);
+
+const bashInput = (command: string) => ({ command, run_in_background: true });
+const agentInput = (description: string) => ({ description, prompt: 'do the work', subagent_type: 'executor' });
+const launchText = (id: string) => `Command running in background with ID: ${id}. Output is being written to: /tmp/${id}.output.`;
+const agentLaunch = (agentId: string) => ({ status: 'async_launched', agentId, isAsync: true });
 
 function isDenied(run: HookRun): boolean {
   return run.output?.hookSpecificOutput?.permissionDecision === 'deny';
@@ -96,7 +117,6 @@ function denialReason(run: HookRun): string {
   return run.output?.hookSpecificOutput?.permissionDecisionReason ?? '';
 }
 
-/** Every file of this name under a directory: the state files the limit writes. */
 function findFiles(root: string, name: string): string[] {
   const found: string[] = [];
   for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -107,9 +127,31 @@ function findFiles(root: string, name: string): string[] {
   return found;
 }
 
-/** The session state file of this test session, where the limit keeps its slots. */
-function slotFile(sid = SID): string {
-  return join(dir, '.omc', 'state', 'sessions', sid, STATE_FILE);
+/** The state file of this test session: the limit keeps its reservations and records here. */
+function statePath(): string {
+  return join(dir, '.omc', 'state', 'sessions', SID, STATE_FILE);
+}
+
+function entries(): Entry[] {
+  try {
+    return JSON.parse(readFileSync(statePath(), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function writeEntries(list: Entry[]): void {
+  mkdirSync(join(dir, '.omc', 'state', 'sessions', SID), { recursive: true });
+  writeFileSync(statePath(), JSON.stringify(list));
+}
+
+/** The agent pool's reservation files of this test (OMC_JEV_LOG_DIR is the test directory). */
+function poolReservations(): string[] {
+  try {
+    return readdirSync(join(dir, 'pool-agents')).filter((name) => name.endsWith('.json'));
+  } catch {
+    return [];
+  }
 }
 
 function writeProjectConfig(json: string): void {
@@ -118,117 +160,224 @@ function writeProjectConfig(json: string): void {
 }
 
 describe('background limit without the key', () => {
-  it('lets every background call pass and writes no state file', () => {
-    for (const id of ['tu-1', 'tu-2', 'tu-3']) {
-      expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall(id, `echo ${id}`)))).toBe(false);
-    }
+  it('writes no state file and denies nothing across the five hooks', () => {
+    const bash = pre('tu-n1', 'Bash', bashInput('echo n1'));
+    expect(isDenied(bash)).toBe(false);
+    expect(post('tu-n1', 'Bash', bashInput('echo n1'), launchText('bg-n1')).status).toBe(0);
+    expect(pre('tu-n2', 'Agent', agentInput('n2')).output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(failed('tu-n2', 'Agent', agentInput('n2')).status).toBe(0);
+    expect(subagentStop('ag-n2').status).toBe(0);
+    expect(stop([]).status).toBe(0);
     expect(findFiles(dir, STATE_FILE)).toEqual([]);
   });
 
-  it('leaves a Stop without the key with the same answer as before', () => {
-    const stop = runHook('persistent-mode.mjs', { session_id: SID, hook_event_name: 'Stop', background_tasks: [] });
-    expect(stop.output?.decision).toBeUndefined();
-    expect(findFiles(dir, STATE_FILE)).toEqual([]);
+  it('a Bash call with run_in_background false is not counted even with the key', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-f1', 'Bash', { command: 'echo f1' }, env))).toBe(false);
+    expect(isDenied(pre('tu-f2', 'Bash', { command: 'echo f2' }, env))).toBe(false);
+    expect(entries()).toEqual([]);
   });
 });
 
-describe('background limit with OMC_MAX_BACKGROUND_TASKS', () => {
-  it('refuses the third background Bash call with the count and the key', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '2' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-1', 'echo a'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-2', 'echo b'), env))).toBe(false);
-    const third = runHook('pre-tool-enforcer.mjs', bashCall('tu-3', 'echo c'), env);
-    expect(isDenied(third)).toBe(true);
-    expect(denialReason(third)).toContain('2/2');
-    expect(denialReason(third)).toContain('OMC_MAX_BACKGROUND_TASKS');
+describe('H1: a call another gate denies takes no slot', () => {
+  it('a skill named as an agent is refused by the skill-vs-agent guard, and the next background call still passes', () => {
+    const env = LIMIT(1);
+    const refused = pre('tu-ralph', 'Agent', { ...agentInput('ralph'), subagent_type: 'oh-my-claudecode:ralph', run_in_background: true }, env);
+    expect(isDenied(refused)).toBe(true);
+    expect(denialReason(refused)).not.toContain('Background task limit');
+    expect(entries().find((e) => e.state === 'reserved' && e.toolUseId === 'tu-ralph')).toBeUndefined();
+
+    expect(isDenied(pre('tu-exec', 'Agent', { ...agentInput('exec'), run_in_background: true }, env))).toBe(false);
+  });
+});
+
+describe('H2: an Agent call with no run_in_background counts as background', () => {
+  it('a second default-background agent is refused once the first one launched in the background', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-a1', 'Agent', agentInput('a1'), env))).toBe(false);
+    post('tu-a1', 'Agent', agentInput('a1'), agentLaunch('ag-a1'), env);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'running', id: 'ag-a1', kind: 'agent' })]);
+
+    const second = pre('tu-a2', 'Agent', agentInput('a2'), env);
+    expect(isDenied(second)).toBe(true);
+    expect(denialReason(second)).toContain('1/1');
+    expect(denialReason(second)).toContain('OMC_MAX_BACKGROUND_TASKS');
   });
 
-  it('does not count a foreground call', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '1' };
-    const foreground = { ...bashCall('tu-f', 'echo f'), tool_input: { command: 'echo f' } };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', foreground, env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', foreground, env))).toBe(false);
+  it('a foreground agent (run_in_background false) takes no slot and leaves no record', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-fg', 'Agent', { ...agentInput('fg'), run_in_background: false }, env))).toBe(false);
+    post('tu-fg', 'Agent', { ...agentInput('fg'), run_in_background: false }, 'Agent finished: done', env);
+    expect(entries()).toEqual([]);
+  });
+});
+
+describe('H3: a SubagentStop frees only its own record', () => {
+  it('a foreground agent stopping leaves a background agent counted, and its own stop frees the slot', () => {
+    const env = LIMIT(1);
+    pre('tu-a', 'Agent', agentInput('a'), env);
+    post('tu-a', 'Agent', agentInput('a'), agentLaunch('ag-a'), env);
+
+    subagentStop('ag-foreground', env);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'running', id: 'ag-a' })]);
+    expect(isDenied(pre('tu-c1', 'Agent', agentInput('c1'), env))).toBe(true);
+
+    subagentStop('ag-a', env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-c2', 'Agent', agentInput('c2'), env))).toBe(false);
+  });
+});
+
+describe('M1: a call that never gets a launch frees its slot', () => {
+  it('a failed background Agent call drops its reservation at PostToolUseFailure', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-x', 'Agent', { ...agentInput('x'), run_in_background: true }, env))).toBe(false);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'reserved', toolUseId: 'tu-x' })]);
+    failed('tu-x', 'Agent', { ...agentInput('x'), run_in_background: true }, env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-y', 'Agent', { ...agentInput('y'), run_in_background: true }, env))).toBe(false);
   });
 
-  it('lets two parallel background calls not pass the limit together', async () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '1' };
+  it('an agent that stops with an empty host task list leaves no record behind', () => {
+    const env = LIMIT(1);
+    pre('tu-s', 'Agent', agentInput('s'), env);
+    post('tu-s', 'Agent', agentInput('s'), agentLaunch('ag-s'), env);
+    stop([], env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-t', 'Agent', agentInput('t'), env))).toBe(false);
+  });
+});
+
+describe('M2: a Bash task is matched by its id, not by its command text', () => {
+  it('a background command the host lists under a truncated command stays counted', () => {
+    const env = LIMIT(1);
+    const longCommand = `npm run dev ${'x'.repeat(1200)}`;
+    expect(isDenied(pre('tu-long', 'Bash', bashInput(longCommand), env))).toBe(false);
+    post('tu-long', 'Bash', bashInput(longCommand), launchText('bg-long'), env);
+
+    const truncated = `${longCommand.slice(0, 1000)}… [+200 chars]`;
+    stop([{ id: 'bg-long', type: 'shell', status: 'running', command: truncated }], env);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'running', id: 'bg-long', kind: 'bash' })]);
+    expect(isDenied(pre('tu-next', 'Bash', bashInput('echo next'), env))).toBe(true);
+  });
+
+  it('a foreground command whose output merely contains the launch sentence is not counted', () => {
+    const env = LIMIT(1);
+    const output = `log: ${launchText('bg-fake')}\nok`;
+    expect(isDenied(pre('tu-fake', 'Bash', { command: 'echo fake' }, env))).toBe(false);
+    post('tu-fake', 'Bash', { command: 'echo fake' }, output, env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-after', 'Bash', bashInput('echo after'), env))).toBe(false);
+  });
+
+  it('a background Bash whose response names no id is not counted and passes', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-noid', 'Bash', bashInput('echo noid'), env))).toBe(false);
+    post('tu-noid', 'Bash', bashInput('echo noid'), 'started', env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-noid2', 'Bash', bashInput('echo noid2'), env))).toBe(false);
+  });
+});
+
+describe('M3: a running record expires only without a host task list', () => {
+  it('a record the host lists as running after 31 minutes is refreshed and kept', () => {
+    const env = LIMIT(1);
+    writeEntries([{ state: 'running', id: 'bg-dev', kind: 'bash', at: Date.now() - 31 * MINUTE }]);
+    stop([{ id: 'bg-dev', type: 'shell', status: 'running', command: 'npm run dev' }], env);
+    expect(entries()).toEqual([expect.objectContaining({ id: 'bg-dev' })]);
+    expect(entries()[0].at).toBeGreaterThan(Date.now() - MINUTE);
+    expect(isDenied(pre('tu-dev2', 'Bash', bashInput('echo dev2'), env))).toBe(true);
+  });
+
+  it('without a host task list a record past 30 minutes is dropped, and the next call passes', () => {
+    const env = LIMIT(1);
+    writeEntries([{ state: 'running', id: 'bg-old', kind: 'bash', at: Date.now() - 31 * MINUTE }]);
+    expect(isDenied(pre('tu-old', 'Bash', bashInput('echo old'), env))).toBe(false);
+  });
+
+  it('a reservation is dropped after one minute whatever the host says', () => {
+    const env = LIMIT(1);
+    writeEntries([{ state: 'reserved', toolUseId: 'tu-stale', at: Date.now() - 2 * MINUTE }]);
+    expect(isDenied(pre('tu-fresh', 'Bash', bashInput('echo fresh'), env))).toBe(false);
+  });
+});
+
+describe('L3: the refusal tells the truth about how a slot ends', () => {
+  it('names the 30-minute end and not a Stop that never comes', () => {
+    const env = LIMIT(1);
+    pre('tu-l1', 'Bash', bashInput('echo l1'), env);
+    post('tu-l1', 'Bash', bashInput('echo l1'), launchText('bg-l1'), env);
+    stop(undefined, env);
+    const refused = pre('tu-l2', 'Bash', bashInput('echo l2'), env);
+    expect(isDenied(refused)).toBe(true);
+    expect(denialReason(refused)).toContain('after 30 minutes');
+    expect(denialReason(refused)).not.toContain('at the next Stop');
+  });
+});
+
+describe('parallel calls', () => {
+  it('two parallel background calls with a limit of 1: exactly one is refused', async () => {
+    const env = LIMIT(1);
     const runs = await Promise.all([
-      runHookAsync('pre-tool-enforcer.mjs', bashCall('tu-p1', 'echo p1'), env),
-      runHookAsync('pre-tool-enforcer.mjs', bashCall('tu-p2', 'echo p2'), env),
+      preAsync('tu-p1', 'Bash', bashInput('echo p1'), env),
+      preAsync('tu-p2', 'Bash', bashInput('echo p2'), env),
     ]);
     expect(runs.filter(isDenied)).toHaveLength(1);
   });
+});
 
-  it('keeps another session independent', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '1' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-a1', 'echo a1'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-a2', 'echo a2'), env))).toBe(true);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-b1', 'echo b1', 'other-session'), env))).toBe(false);
-  });
-
-  it('passes a call when the state file cannot be read', () => {
-    mkdirSync(join(dir, '.omc', 'state', 'sessions', SID), { recursive: true });
-    writeFileSync(slotFile(), 'not json');
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-c1', 'echo c1'), { OMC_MAX_BACKGROUND_TASKS: '1' }))).toBe(false);
-  });
-
-  it('does not count a slot past its 30-minute expiry', () => {
-    mkdirSync(join(dir, '.omc', 'state', 'sessions', SID), { recursive: true });
-    writeFileSync(slotFile(), JSON.stringify([{ id: 'old', kind: 'bash', sha: 'x', at: 0 }]));
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-e1', 'echo e1'), { OMC_MAX_BACKGROUND_TASKS: '1' }))).toBe(false);
+describe('the sessions are independent', () => {
+  it('a full session does not refuse another one', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-a1', 'Bash', bashInput('echo a1'), env))).toBe(false);
+    expect(isDenied(pre('tu-a2', 'Bash', bashInput('echo a2'), env))).toBe(true);
+    const other = runHook('pre-tool-enforcer.mjs', { session_id: 'other-session', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: bashInput('echo b1'), tool_use_id: 'tu-b1' }, env);
+    expect(isDenied(other)).toBe(false);
   });
 });
 
-describe('background limit from the config file', () => {
-  it('reads permissions.maxBackgroundTasks from the project config', () => {
+describe('the config file sets the limit', () => {
+  it('reads permissions.maxBackgroundTasks from the project config, and the variable wins over it', () => {
     writeProjectConfig('{ "permissions": { "maxBackgroundTasks": 1 } }');
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-f1', 'echo f1')))).toBe(false);
-    const second = runHook('pre-tool-enforcer.mjs', bashCall('tu-f2', 'echo f2'));
-    expect(isDenied(second)).toBe(true);
-    expect(denialReason(second)).toContain('permissions.maxBackgroundTasks');
-  });
-
-  it('lets the variable win over the config file', () => {
-    writeProjectConfig('{ "permissions": { "maxBackgroundTasks": 1 } }');
-    const env = { OMC_MAX_BACKGROUND_TASKS: '2' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-v1', 'echo v1'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-v2', 'echo v2'), env))).toBe(false);
+    expect(isDenied(pre('tu-c1', 'Bash', bashInput('echo c1')))).toBe(false);
+    expect(isDenied(pre('tu-c2', 'Bash', bashInput('echo c2')))).toBe(true);
+    expect(isDenied(pre('tu-c3', 'Bash', bashInput('echo c3'), LIMIT(2)))).toBe(false);
   });
 });
 
-describe('background limit: ends of tasks', () => {
-  it('frees an agent slot when the agent stops, so the next agent passes', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '2' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', agentCall('tu-a1'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', agentCall('tu-a2'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', agentCall('tu-a3'), env))).toBe(true);
+describe('the background limit and the agent pool together', () => {
+  const POOL = (max: number) => ({ OMC_JEV_POOL: '1', OMC_JEV_POOL_MAX_AGENTS: String(max), OMC_JEV_LOG_DIR: dir });
 
-    runHook('subagent-tracker.mjs', { session_id: SID, hook_event_name: 'SubagentStop', agent_id: 'ag-1', agent_type: 'executor', output: 'done' }, env, 'stop');
+  it('a call the background limit refuses takes no pool slot', () => {
+    const env = { ...LIMIT(1), ...POOL(5) };
+    expect(isDenied(pre('tu-pool1', 'Agent', { ...agentInput('p1'), run_in_background: true }, env))).toBe(false);
+    expect(poolReservations()).toHaveLength(1);
 
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', agentCall('tu-a4'), env))).toBe(false);
+    const refused = pre('tu-pool2', 'Agent', { ...agentInput('p2'), run_in_background: true }, env);
+    expect(isDenied(refused)).toBe(true);
+    expect(denialReason(refused)).toContain('1/1');
+    expect(poolReservations()).toHaveLength(1);
   });
 
-  it('frees the bash slots the host no longer lists as running at Stop, and keeps the listed one', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '2' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-s1', 'echo s1'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-s2', 'echo s2'), env))).toBe(false);
+  it('a full pool refuses the call and leaves no background record', () => {
+    const env = { ...LIMIT(5), ...POOL(1) };
+    expect(isDenied(pre('tu-fg', 'Agent', { ...agentInput('fg'), run_in_background: false }, env))).toBe(false);
+    expect(poolReservations()).toHaveLength(1);
 
-    const stop = runHook('persistent-mode.mjs', {
-      session_id: SID,
-      hook_event_name: 'Stop',
-      background_tasks: [{ id: 'host-s2', type: 'shell', status: 'running', command: 'echo s2' }],
-    }, env);
-    expect(stop.output?.decision).toBeUndefined();
-
-    // echo s1 is no longer listed: its slot is free. echo s2 is still listed: it still holds one.
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-s3', 'echo s3'), env))).toBe(false);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-s4', 'echo s4'), env))).toBe(true);
+    const refused = pre('tu-bg', 'Agent', { ...agentInput('bg'), run_in_background: true }, env);
+    expect(isDenied(refused)).toBe(true);
+    expect(denialReason(refused)).toContain('AGENT POOL');
+    expect(entries()).toEqual([]);
+    expect(poolReservations()).toHaveLength(1);
   });
 
-  it('changes nothing at Stop when the payload has no task list', () => {
-    const env = { OMC_MAX_BACKGROUND_TASKS: '1' };
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-n1', 'echo n1'), env))).toBe(false);
-    runHook('persistent-mode.mjs', { session_id: SID, hook_event_name: 'Stop' }, env);
-    expect(isDenied(runHook('pre-tool-enforcer.mjs', bashCall('tu-n2', 'echo n2'), env))).toBe(true);
+  it('a launch the pool refuses after the background slot was taken gives the slot back', () => {
+    // An invalid spend ceiling in hard mode refuses the launch inside settlePoolReservation, after the background slot is reserved.
+    const env = { ...LIMIT(5), OMC_SPEND_CEILING_TOKENS: 'abc', OMC_SPEND_MODE: 'hard', OMC_JEV_LOG_DIR: dir };
+    const refused = pre('tu-spend', 'Agent', { ...agentInput('s'), run_in_background: true }, env);
+    expect(isDenied(refused)).toBe(true);
+    expect(denialReason(refused)).toContain('OMC_SPEND_CEILING_TOKENS');
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-spend2', 'Bash', bashInput('echo spend2'), { ...LIMIT(1), OMC_JEV_LOG_DIR: dir }))).toBe(false);
   });
 });

@@ -328,6 +328,24 @@ function exitAfterAgentPoolTimeout() {
 // The 1Password reads of this hook: its timeout in hooks.json is 3 seconds, shorter than the one of PostToolUse.
 const OP_MASK_READ_BUDGET_MS = 1_500;
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the reservation of a failed
+// background call is dropped, so the call holds no slot. The rule for a background call is the one of isBackgroundCandidate, checked before the
+// import. Fail-open.
+async function releaseBackgroundLimitReservation(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  const toolInput = payload.tool_input || payload.toolInput || {};
+  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
+  if (!candidate || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
+  try {
+    const lib = await import(new URL('./lib/background-limit.mjs', import.meta.url).href);
+    lib.releaseBackgroundReservation({
+      omcRoot: await resolveOmcStateRoot(payload.cwd || payload.directory || process.cwd()),
+      sessionId: payload.session_id,
+      toolUseId: payload.tool_use_id,
+    });
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -355,6 +373,7 @@ async function main() {
     const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput, OP_MASK_READ_BUDGET_MS);
     const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
+    await releaseBackgroundLimitReservation(parsed);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
     clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
