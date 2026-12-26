@@ -189,6 +189,24 @@ describe('findOnPath on Windows', () => {
     expect(findOnPath('gh', { PATH: tools, PATHEXT: '.COM;.EXE' }, 'win32')).toBeNull();
   });
 
+  it('reads PATH and PATHEXT under the key case a copy of the environment keeps, such as Path', () => {
+    const tools = join(sandbox(), 'tools');
+    const exe = touch(join(tools, 'node.EXE'));
+    expect(findOnPath('node', { Path: tools, Pathext: '.COM;.EXE' }, 'win32')).toBe(exe);
+  });
+
+  it('applies a PATHEXT under any key case, so an extension it leaves out is not tried', () => {
+    const tools = join(sandbox(), 'tools');
+    touch(join(tools, 'node.BAT'));
+    expect(findOnPath('node', { Path: tools, Pathext: '.COM;.EXE' }, 'win32')).toBeNull();
+  });
+
+  it('does not read a PATH key of another case on Linux', () => {
+    const tools = join(sandbox(), 'tools');
+    touch(join(tools, 'node'));
+    expect(findOnPath('node', { Path: tools }, 'linux')).toBeNull();
+  });
+
   it('adds no extension on other platforms', () => {
     const tools = join(sandbox(), 'tools');
     touch(join(tools, 'gh.EXE'));

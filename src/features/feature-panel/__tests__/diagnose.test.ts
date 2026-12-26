@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -80,6 +81,8 @@ function depsWith(overrides: Partial<DiagnoseDeps> = {}): DiagnoseDeps {
     cwd: project,
     home: root,
     pluginRoot,
+    platform: process.platform,
+    spawnProgram: spawn,
     ...overrides,
   };
 }
@@ -209,6 +212,56 @@ describe('diagnoseFeatureWith', () => {
         nextStep: 'Install omc-test-absent and put it on PATH.',
       }),
     ]);
+  });
+
+  it('finds a program on a Windows PATH whose key is Path, as a copy of the environment keeps it', async () => {
+    const exe = join(bin, 'omc-test-win.EXE');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const winPath = feature({ id: 'win-path', needs: [{ kind: 'program', anyOf: ['omc-test-win'] }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ platform: 'win32', env: { Path: bin }, registry: registryOf([winPath]) }),
+      'win-path',
+      ctxWith(),
+    );
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'omc-test-win is on PATH.' }));
+    expect(problems(findings)).toEqual([]);
+  });
+
+  it('gives unknown when a .cmd program cannot be started, through cmd.exe, and the report still reaches its end', async () => {
+    const cmd = join(bin, 'omc-test-batch.CMD');
+    writeFileSync(cmd, '@echo off\r\n');
+    chmodSync(cmd, 0o755);
+    const batch = feature({
+      id: 'batch',
+      needs: [
+        { kind: 'program', anyOf: ['omc-test-batch'], minVersion: '1.0.0' },
+        { kind: 'env', anyOf: ['OMC_TEST_KEY'] },
+      ],
+    });
+    const started: { file: string; args: string[] }[] = [];
+    // spawn throws at once, the way Node does for a .cmd file it cannot start without a shell (EINVAL).
+    const refusing = ((file: string, args: string[]) => {
+      started.push({ file, args });
+      throw Object.assign(new Error('spawn EINVAL'), { code: 'EINVAL' });
+    }) as DiagnoseDeps['spawnProgram'];
+    const findings = await diagnoseFeatureWith(
+      depsWith({ platform: 'win32', env: { Path: bin }, spawnProgram: refusing, registry: registryOf([batch]) }),
+      'batch',
+      ctxWith(),
+    );
+    expect(started).toHaveLength(1);
+    expect(started[0].file).toBe(process.env.ComSpec || 'cmd.exe');
+    expect(started[0].args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(findings).toContainEqual(
+      expect.objectContaining({
+        status: 'unknown',
+        message: 'The version of omc-test-batch could not be started.',
+        nextStep: 'Run `omc-test-batch --version` in a terminal.',
+      }),
+    );
+    // The report does not stop at the failed start: a need after the program is still answered.
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'problem', message: 'Set OMC_TEST_KEY.' }));
   });
 
   it('reports a missing Telegram token as a problem with a step, and does not throw', async () => {

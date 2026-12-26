@@ -118,7 +118,7 @@ const file: GroupFile = {
       summary: 'Lists and reads Home Assistant entities and calls their services.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'homeassistant' },
       whenUnset: { state: 'depends', note: 'Also on when OMC_HOMEASSISTANT=1 is set.' },
-      reader: 'HOMEASSISTANT',
+      reader: 'HOMEASSISTANT_TOOLS',
       effects: [
         {
           kind: 'sends-data',

@@ -38,7 +38,8 @@ export type ReaderName =
   | 'AUTO_CHECK'
   | 'AUTO_CHECKPOINT'
   | 'REPLY_ENABLED'
-  | 'HOMEASSISTANT';
+  | 'HOMEASSISTANT'
+  | 'HOMEASSISTANT_TOOLS';
 
 /** A value the panel may print: its name and label come from the registry. */
 export type Mode = { value: string; label: string };

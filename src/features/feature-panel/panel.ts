@@ -242,30 +242,51 @@ function readerAnswer(reader: ReaderName | undefined, name: string, ctx: Ctx): R
 
 const ALSO_ON_START = 'Also on through another variable';
 
-/** The note of a feature that is on through another variable. It names the variables to turn off. */
-const ALSO_ON: Partial<Record<ReaderName, string>> = {
-  HOMEASSISTANT: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.`,
-};
-
 /**
- * Readers whose feature the code turns on from their other sources even when its own switch is 0: the answer counts when the
- * switch is off. The other readers answer only for a variable that no layer sets.
+ * The readers of a feature that the code also turns on from other variables. The feature is on when the reader says on, even
+ * when its own switch is 0 or the variable is not set. Each note names the variables to turn off.
  */
-const SWITCH_ORED: ReaderName[] = ['HOMEASSISTANT'];
+const ALSO_ON = {
+  HOMEASSISTANT: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.`,
+  HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Turn it off too.`,
+} as const;
 
-/** The state of a switch that is on through its reader while its own value is off. Undefined when the reader does not apply. */
-function alsoOnOf(reader: ReaderName | undefined, name: string, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> | undefined {
-  if (reader === undefined || !SWITCH_ORED.includes(reader)) return undefined;
-  const answer = readerAnswer(reader, name, ctx);
-  if (answer === undefined || answer === null || !answer.on) return undefined;
-  return { state: 'on', source: answer.source, note: ALSO_ON[reader] ?? `${ALSO_ON_START}.` };
+type AlsoOnReader = keyof typeof ALSO_ON;
+
+function isAlsoOnReader(reader: ReaderName | undefined): reader is AlsoOnReader {
+  return reader !== undefined && Object.hasOwn(ALSO_ON, reader);
 }
 
-/** The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A `null` answer means `whenUnset`. */
-function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source'> {
+/** The second source of a switch: the reader says on. Undefined when the reader is not in ALSO_ON or does not say on. */
+function secondOn(reader: ReaderName | undefined, name: string, ctx: Ctx): { source: Source; note: string } | undefined {
+  if (!isAlsoOnReader(reader)) return undefined;
+  const answer = readerAnswer(reader, name, ctx);
+  if (answer === undefined || answer === null || !answer.on) return undefined;
+  return { source: answer.source, note: ALSO_ON[reader] };
+}
+
+/**
+ * The state of a switch with its own value, and the second source of its reader. A switch that its own value turns off is on
+ * when the second source says on. A switch that is on keeps its state, and its note names the other variable: turning it off
+ * would leave it on.
+ */
+function withSecondSource(own: Resolved, reader: ReaderName | undefined, name: string, ctx: Ctx): Resolved {
+  if (own.state !== 'on' && own.state !== 'off') return own;
+  const second = secondOn(reader, name, ctx);
+  if (second === undefined) return own;
+  if (own.state === 'on') return { ...own, note: own.note === undefined ? second.note : `${own.note} ${second.note}` };
+  return { ...own, state: 'on', source: second.source, note: second.note };
+}
+
+/**
+ * The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A `null` answer means
+ * `whenUnset`.
+ */
+function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> {
   const answer = readerAnswer(reader, name, ctx);
   if (answer === undefined || answer === null) return { state: whenUnset.state, source: 'default' };
-  return { state: answer.on ? 'on' : 'off', source: answer.source };
+  const note = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
+  return { state: answer.on ? 'on' : 'off', source: answer.source, note };
 }
 
 function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
@@ -273,13 +294,10 @@ function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: Reade
   const found = ctx.layers.lookup(name);
   if (found === undefined) return { ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision };
   const classified = classify(found.value, sw);
-  if (classified.state === 'off') {
-    const alsoOn = alsoOnOf(reader, name, ctx);
-    if (alsoOn !== undefined) return { ...alsoOn, canToggle: true, revision };
-  }
   const userValue = ctx.layers.user(name);
   const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
-  return { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
+  const own: Resolved = { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
+  return withSecondSource(own, reader, name, ctx);
 }
 
 function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
@@ -296,10 +314,8 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
     return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
   }
   if (typeof found.value !== 'string') return { state: 'custom', source: found.source, canToggle: true, revision };
-  if (itemsOf(found.value).includes(sw.item)) return { state: 'on', source: found.source, canToggle: true, revision };
-  const alsoOn = alsoOnOf(reader, sw.env, ctx);
-  if (alsoOn !== undefined) return { ...alsoOn, canToggle: true, revision };
-  return { state: 'off', source: found.source, canToggle: true, revision };
+  const own: Resolved = { state: itemsOf(found.value).includes(sw.item) ? 'on' : 'off', source: found.source, canToggle: true, revision };
+  return withSecondSource(own, reader, sw.env, ctx);
 }
 
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -525,7 +541,7 @@ function blockOf(change: Change, label: string, sw: Switch, view: SwitchView): s
     return view.howTo === undefined ? `${label} cannot be switched from here.` : `${label} is switched by hand: ${view.howTo}`;
   }
   // A feature on through another variable stays on after an off or a reset: the change would only report a state it does not have.
-  if (change.to !== 'on' && view.note?.startsWith(ALSO_ON_START) === true) {
+  if (change.to !== 'on' && view.note?.includes(ALSO_ON_START) === true) {
     return `${label} is still on after this change, so it was not changed. ${view.note}`;
   }
   if (change.to === 'reset' && sw.kind === 'command') return `${label} has no reset; switch it on or off.`;
