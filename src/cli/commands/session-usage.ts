@@ -1,5 +1,6 @@
 import { parseSinceSpec } from '../../features/session-history-search/index.js';
-import { formatUsage, usageOf, type SessionUsage } from '../../features/session-history-search/usage.js';
+import { costOfSession, formatUsage, usageOf, type SessionReport } from '../../features/session-history-search/usage.js';
+import { costOfLoaderOf } from '../../features/usage-ledger/index.js';
 import {
   listSessionTranscripts, loadTranscript, lookupSession, recordsOf, runSessionCommand, timeOf,
   type LoggerLike, type SessionTranscriptRef, type TranscriptRecord, type TranscriptScope,
@@ -10,9 +11,11 @@ export interface SessionUsageOptions extends TranscriptScope {
   since?: string;
   subagents?: boolean;
   json?: boolean;
+  cost?: boolean;
 }
 
 // Prints the token usage of one session (--session) or of every session in the scope, per session and model.
+// With cost, each session also gets its cost at list prices (see costOfSession).
 // Returns the exit code: 0, or 1 for an unknown session, scope or --since value.
 export async function sessionUsageCommand(options: SessionUsageOptions, logger: LoggerLike = console): Promise<number> {
   const sinceEpoch = options.since === undefined ? undefined : parseSinceSpec(options.since);
@@ -30,11 +33,13 @@ export async function sessionUsageCommand(options: SessionUsageOptions, logger: 
       refs = listSessionTranscripts(options);
     }
     const subagents = options.subagents !== false;
-    const sessions: SessionUsage[] = [];
+    const costOf = options.cost ? await costOfLoaderOf() : null;
+    const sessions: SessionReport[] = [];
     for (const ref of refs) {
       const loaded = await loadTranscript(ref, subagents);
       const records = recordsOf(loaded.entries, subagents).filter((record) => inSince(record, sinceEpoch));
-      sessions.push(usageOf(ref.sessionId, records));
+      const usage = usageOf(ref.sessionId, records);
+      sessions.push(costOf ? { ...usage, cost: costOfSession(records, costOf) } : usage);
     }
     logger.log(options.json ? JSON.stringify({ sessions }, null, 2) : formatUsage(sessions));
     return 0;
