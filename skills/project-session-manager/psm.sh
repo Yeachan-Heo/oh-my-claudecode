@@ -27,11 +27,18 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Logging
-log_info() { echo -e "${BLUE}[PSM]${NC} $*"; }
-log_success() { echo -e "${GREEN}[PSM]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[PSM]${NC} $*"; }
-log_error() { echo -e "${RED}[PSM]${NC} $*" >&2; }
+# Logging. The message goes through %s, never echo -e: a backslash in a message (a pull request title, for one) is printed as typed.
+log_info() { printf '%b[PSM]%b %s\n' "$BLUE" "$NC" "$*"; }
+log_success() { printf '%b[PSM]%b %s\n' "$GREEN" "$NC" "$*"; }
+log_warn() { printf '%b[PSM]%b %s\n' "$YELLOW" "$NC" "$*"; }
+log_error() { printf '%b[PSM]%b %s\n' "$RED" "$NC" "$*" >&2; }
+
+# Text that comes from a pull request (title, author, branch, reason codes) is shown as data: control characters are removed, so a
+# title cannot start a line of its own or fake a [PSM] line.
+# Usage: psm_pr_text <text>
+psm_pr_text() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+}
 
 # Validate a worktree-creation result string against the expected protocol schema.
 # Fails closed on any contamination so a malformed result never becomes a wrong/empty cwd.
@@ -185,7 +192,7 @@ psm_pr_precheck() {
 
 # Prints the JSON assessment of psm_pr_precheck as the lines a person reads: the decision, the head SHA and the reason codes.
 psm_render_precheck() {
-    jq -r '"Decision: \(.decision)", "Head SHA: \(.head_sha)", (.reason_codes[]? | "- \(.)")' <<< "$1"
+    jq -r 'def clean: gsub("[[:cntrl:]]"; ""); "Decision: \(.decision | clean)", "Head SHA: \(.head_sha | clean)", (.reason_codes[]? | "- \(clean)")' <<< "$1"
 }
 
 # Consent mode: a review worktree that already exists is kept only when its registered session has the same review access and head
@@ -215,6 +222,7 @@ psm_consent_prepare_worktree() {
     fi
 
     registered_tmux=$(jq -r '.tmux // empty' <<< "$session_json")
+    psm_consent_check_reset_head "$local_repo" "$worktree_path" "$pr_number" "$registered_sha" || return 1
     if ! psm_reset_review_worktree "$local_repo" "$worktree_path" "$pr_number"; then
         log_error "Review of PR #${pr_number} stopped: its worktree was kept, see above. Its files are untouched."
         return 1
@@ -225,6 +233,44 @@ psm_consent_prepare_worktree() {
     fi
     psm_remove_session "$session_id" || return 1
     return 0
+}
+
+# Before a review reset deletes the worktree and its branch: both must still be at the head the review registered. A commit made in
+# them is the user's work, and git branch -D would delete it. Stops (exit 1) with the state and what to do, and deletes nothing, when
+# the worktree or the branch is elsewhere, when a path cannot be read, or when no head SHA is registered.
+# Usage: psm_consent_check_reset_head <local_repo> <worktree_path> <pr_number> <registered_sha>
+psm_consent_check_reset_head() {
+    local local_repo="$1" worktree_path="$2" pr_number="$3" registered_sha="$4"
+    local branch="psm-pr-${pr_number}-review" wt_head="" tip=""
+
+    if [[ -e "$worktree_path" ]]; then
+        if [[ -e "$worktree_path/.git" ]]; then
+            wt_head=$(git -C "$worktree_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || wt_head="unreadable"
+        else
+            wt_head="unreadable"
+        fi
+    fi
+    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+        tip=$(git -C "$local_repo" rev-parse --verify --quiet "refs/heads/${branch}^{commit}" 2>/dev/null) || tip="unreadable"
+    fi
+
+    if [[ -n "$registered_sha" && ( -z "$wt_head" || "$wt_head" == "$registered_sha" ) && ( -z "$tip" || "$tip" == "$registered_sha" ) ]]; then
+        return 0
+    fi
+
+    log_error "Review of PR #${pr_number} stopped; nothing was removed."
+    if [[ -z "$registered_sha" ]]; then
+        log_error "No head SHA is registered for this review, so its commits cannot be told apart from the PR head."
+    else
+        log_error "Registered head: ${registered_sha}"
+    fi
+    log_error "Review worktree ${worktree_path}: HEAD ${wt_head:-absent}"
+    log_error "Branch ${branch} in ${local_repo}: ${tip:-absent}"
+    if [[ -n "$registered_sha" && -n "$tip" && "$tip" != "$registered_sha" ]]; then
+        log_error "Commits on the branch that are not the registered head: git -C \"${local_repo}\" log --oneline ${registered_sha}..${branch}"
+    fi
+    log_error "To keep them: git -C \"${local_repo}\" branch <name> ${tip:-<commit>}. Then remove the worktree and the branch by hand and run psm review again."
+    return 1
 }
 
 # Read-only review: the diff of the PR against its base branch, fetched now, is saved as .psm/pr.diff in the review worktree.
@@ -299,9 +345,9 @@ cmd_review() {
     local pr_body=$(echo "$pr_info" | jq -r '.body // ""')
     local changed_files=$(echo "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null | head -50 || true)
 
-    log_info "PR: #${pr_number} - ${pr_title}"
-    log_info "Author: @${pr_author}"
-    log_info "Branch: ${head_branch} -> ${base_branch}"
+    log_info "PR: #${pr_number} - $(psm_pr_text "$pr_title")"
+    log_info "Author: @$(psm_pr_text "$pr_author")"
+    log_info "Branch: $(psm_pr_text "$head_branch") -> $(psm_pr_text "$base_branch")"
 
     local precheck_rc=0
 
@@ -370,7 +416,7 @@ cmd_review() {
             return 4
         fi
         review_backend=readonly
-        review_note="read-only review: no consent for commit ${precheck_sha}; after checking the PR, run: psm approve ${ref} --sha ${precheck_sha}"
+        review_note="read-only review: no consent for commit ${precheck_sha}. Only you can give it, not the model: after you check the PR, type this in your own terminal: psm approve \"${repo}#${pr_number}\" --sha \"${precheck_sha}\""
     else
         review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
         IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
@@ -558,7 +604,7 @@ cmd_review() {
     echo "  ID:       $session_id"
     echo "  Type:     review"
     if [[ "$consent_on" == 1 ]]; then echo "  Access:   ${review_access}"; fi
-    echo "  PR:       #${pr_number} - ${pr_title}"
+    printf '  PR:       #%s - %s\n' "$pr_number" "$(psm_pr_text "$pr_title")"
     echo "  Worktree: $worktree_path"
     echo "  Tmux:     ${session_name:-none}"
     echo ""
@@ -615,6 +661,12 @@ cmd_approve() {
         return 1
     fi
 
+    # Only the user gives consent: the answer is read from the terminal on stdin, so a pipe or a closed input records nothing.
+    if [[ ! -t 0 ]]; then
+        log_error "psm approve needs an interactive terminal; nothing was recorded. Type this command yourself in your own terminal: psm approve \"${ref}\" --sha \"${sha}\""
+        return 1
+    fi
+
     local parsed type alias repo pr_number local_path base provider provider_ref
     parsed=$(psm_parse_ref "$ref") || parsed="error"
     if [[ "$parsed" == error* ]]; then
@@ -622,8 +674,18 @@ cmd_approve() {
         return 1
     fi
     IFS='|' read -r type alias repo pr_number local_path base provider provider_ref <<< "$parsed"
-    if [[ "$type" != "pr" || -z "$repo" || ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
-        log_error "approve needs a pull request reference: $ref"
+    # A pull request reference: a URL, owner/repo#N, alias#N or #N in a repository. An issue, a Jira reference or a reference
+    # without a repository is not a pull request, so it cannot get consent.
+    if [[ "$provider" != "github" ]]; then
+        log_error "approve needs a GitHub pull request; ${ref} is a ${provider} reference, which has no pull requests. Nothing was recorded."
+        return 1
+    fi
+    if [[ "$type" != "pr" && "$type" != "ref" ]]; then
+        log_error "approve needs a pull request reference; ${ref} is an ${type} reference, which cannot get consent. Nothing was recorded."
+        return 1
+    fi
+    if [[ -z "$repo" || ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "approve needs a pull request reference with a repository (owner/repo#N, alias#N or a URL): ${ref}. Nothing was recorded."
         return 1
     fi
 
@@ -647,13 +709,11 @@ cmd_approve() {
         return 1
     fi
 
-    if [[ -t 0 ]]; then
-        local answer=""
-        read -r -p "Approve the review of ${repo}#${pr_number} at ${sha} by @${login}? [y/N] " answer || answer=""
-        if [[ ! "$answer" =~ ^[Yy]$ ]]; then
-            log_info "Not approved."
-            return 1
-        fi
+    local answer=""
+    read -r -p "Approve the review of ${repo}#${pr_number} at ${sha} by @$(psm_pr_text "$login")? [y/N] " answer || answer=""
+    if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+        log_info "Not approved; nothing was recorded."
+        return 1
     fi
 
     psm_record_consent "$repo" "$pr_number" "$sha" "$login" || return 1

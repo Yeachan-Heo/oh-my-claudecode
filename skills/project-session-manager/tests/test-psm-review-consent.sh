@@ -4,6 +4,7 @@
 # The read-only review helpers (lib/review-trust.sh, lib/worktree.sh) and the review reset are checked in the middle, in the same temp HOME.
 # The last section runs psm.sh with OMC_PSM_PR_CONSENT=1 against fake gh, tmux and node: a fork PR without consent is read-only, approve
 # records the consent, a new commit or a force-push goes back to read-only, and a dirty approved worktree stops the switch.
+# approve answers its [y/N] on a pseudo-terminal driven by python3; without python3 that section is skipped.
 #
 # Usage: bash skills/project-session-manager/tests/test-psm-review-consent.sh
 
@@ -373,6 +374,7 @@ check_eq "after the reset, the review branch holds the new head" "$(git -C "${ca
 
 echo ""
 echo "=== psm review with consent (OMC_PSM_PR_CONSENT=1): read-only review, approve, the switch ==="
+if command -v python3 >/dev/null 2>&1; then
 
 # Each case: a fresh HOME, a bare origin with main and the PR head refs/pull/7/head, a clone at ~/Workspace/r, and fake gh, tmux
 # and node on PATH. The gh stub reads PR 7 from the origin of its case, so a pushed commit moves the head the way GitHub does.
@@ -570,6 +572,7 @@ check_eq "a fork PR without consent: the prompt says the session has no shell" y
 check_eq "a fork PR without consent: no marker file is created by the PR" "" "$(marker_files)"
 check_eq "a fork PR without consent: claude starts with the read-only arguments" yes "$(logged '--strict-mcp-config')"
 check_eq "a fork PR without consent: the registry records readonly" readonly "$(registry_access)"
+check_eq "a fork PR without consent: the note names the user, not the model, and the command with quoted reference and SHA" yes "$(grep -qF 'Only you can give it, not the model' "$OUT" && grep -qF "psm approve \"o/r#7\" --sha \"$(seed_head)\"" "$OUT" && echo yes || echo no)"
 
 # --- review, approve, review: the second review recreates the session with the normal arguments ---
 
@@ -578,7 +581,7 @@ WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 review_ok "review, approve, review: the first review succeeds"
 HEAD_A="$(seed_head)"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
 review_ok "review, approve, review: psm approve records the consent"
 check_eq "review, approve, review: the stored record holds repo, PR, commit and author" "o/r 7 ${HEAD_A} alice" "$(jq -r '[.repo, (.pr | tostring), .sha, .login] | join(" ")' "${HOME}/.psm/review-consents.jsonl")"
 check_eq "review, approve, review: approve prints the stored record" yes "$(grep -qF -- "$HEAD_A" "$OUT" && echo yes || echo no)"
@@ -597,19 +600,19 @@ new_fork_case new-commit
 WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 HEAD_A="$(seed_head)"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 check_eq "new commit: the approved head starts approved" approved "$(registry_access)"
 push_new_commit
 HEAD_B="$(seed_head)"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
 check_eq "new commit: approve refuses the old head once it moved" 1 "$RC"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 review_ok "new commit: psm review succeeds"
 check_eq "new commit: the registry records readonly" readonly "$(registry_access)"
 check_eq "new commit: the registry holds the new head" "$HEAD_B" "$(registry_sha)"
 check_eq "new commit: the read-only diff is saved" yes "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_B"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_B"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 check_eq "new commit: the approved new head is approved" approved "$(registry_access)"
 force_push_new_head
@@ -625,7 +628,7 @@ check_eq "force-push: no marker file is created by the PR" "" "$(marker_files)"
 new_fork_case dirty-approved
 WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head)"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head)"
 run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
 check_eq "dirty approved worktree: the registry records approved" approved "$(registry_access)"
 echo 'work of the user' > "${WT_PATH_OF_CASE}/user-notes.txt"
@@ -673,12 +676,15 @@ check_eq "a flagged collaborator PR: the registry records readonly" readonly "$(
 new_fork_case approve-refusals
 run_psm approve o/r#7 --sha "$(seed_head)"
 check_eq "approve with the switch off: exit 1" 1 "$RC"
+check_eq "approve with the switch off: the reason names the switch" yes "$(grep -qF 'needs OMC_PSM_PR_CONSENT=1; consent is off' "$OUT" && echo yes || echo no)"
 check_eq "approve with the switch off: writes no consent" no "$(exists_path "${HOME}/.psm/review-consents.jsonl")"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha 0123456789abcdef0123456789abcdef01234567
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha 0123456789abcdef0123456789abcdef01234567
 check_eq "approve of a SHA that is not the head: exit 1" 1 "$RC"
+check_eq "approve of a SHA that is not the head: the reason says the head moved" yes "$(grep -qF 'head is now' "$OUT" && grep -qF 'approval refused' "$OUT" && echo yes || echo no)"
 check_eq "approve of a SHA that is not the head: writes no consent" no "$(exists_path "${HOME}/.psm/review-consents.jsonl")"
-run_psm OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head | tr 'a-f' 'A-F')"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$(seed_head | tr 'a-f' 'A-F')"
 check_eq "approve of an upper-case SHA: exit 1" 1 "$RC"
+check_eq "approve of an upper-case SHA: the reason names the SHA format" yes "$(grep -qF '40-character lowercase commit SHA' "$OUT" && echo yes || echo no)"
 
 # --- the switch is not a bypass: PSM_SKIP_PERMISSIONS, a precheck that cannot run, and an unregistered worktree ---
 
@@ -710,6 +716,163 @@ review_ok "switch unset: psm review succeeds"
 check_eq "switch unset: no read-only diff is saved" no "$(exists_path "${WT_PATH_OF_CASE}/.psm/pr.diff")"
 check_eq "switch unset: claude gets no read-only arguments" no "$(logged '--strict-mcp-config')"
 check_eq "switch unset: the registry carries no review access" "" "$(registry_access)"
+
+# --- approve on a terminal: the three forms of a pull request, and the references that cannot get consent ---
+
+# pty-run.py <answer> <command...>: runs the command on a pseudo-terminal, so its stdin is a terminal. When the output asks [y/N],
+# it sends <answer> and a newline, then exits with the command's status and prints its output.
+PTY_RUN="${TMPDIR_TEST}/pty-run.py"
+cat > "$PTY_RUN" << 'PY'
+import os, pty, select, sys
+answer = sys.argv[1].encode() + b"\n"
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+out, sent = b"", False
+while True:
+    ready, _, _ = select.select([fd], [], [], 20)
+    if not ready:
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+    if not sent and b"[y/N]" in out:
+        os.write(fd, answer)
+        sent = True
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+PY
+
+# run_psm_pty <answer> [VAR=value ...] <psm arguments>: psm.sh on a pseudo-terminal that answers its [y/N] with <answer>; sets RC and OUT.
+run_psm_pty() {
+    local answer="$1"
+    shift
+    local -a envs=()
+    while [[ $# -gt 0 && "$1" == *=* ]]; do envs+=("$1"); shift; done
+    OUT="${CASE_DIR}/out.txt"
+    env ${envs[@]+"${envs[@]}"} python3 "$PTY_RUN" "$answer" bash "$PSM" "$@" > "$OUT" 2>&1
+    RC=$?
+}
+
+# Number of consent lines in the temp HOME of the case; 0 when there is no file.
+consent_count() {
+    if [[ -f "${HOME}/.psm/review-consents.jsonl" ]]; then jq -s 'length' "${HOME}/.psm/review-consents.jsonl"; else echo 0; fi
+}
+
+# Projects file with the alias demo (o/r) and the alias tracker (a Jira project, no pull requests). psm_init keeps an existing file.
+write_demo_alias() {
+    mkdir -p "${HOME}/.psm"
+    jq -n --arg local "${HOME}/Workspace/r" '{
+      aliases: {
+        demo: {repo: "o/r", local: $local, default_base: "main"},
+        tracker: {repo: "o/tracker", provider: "jira", jira_project: "TRK", default_base: "main"}
+      },
+      defaults: {worktree_root: "~/.psm/worktrees"}
+    }' > "${HOME}/.psm/projects.json"
+}
+
+echo ""
+echo "=== psm approve: a terminal gives the answer; three forms of a pull request; issue, Jira and no terminal are refused ==="
+
+new_fork_case approve-forms
+write_demo_alias
+HEAD_F="$(seed_head)"
+for ref in "o/r#7" "demo#7" "https://github.com/o/r/pull/7"; do
+    run_psm_pty y OMC_PSM_PR_CONSENT=1 approve "$ref" --sha "$HEAD_F"
+    review_ok "approve $ref on a terminal: psm approve succeeds"
+    check_eq "approve $ref: the stored record is printed" yes "$(grep -qF -- "$HEAD_F" "$OUT" && echo yes || echo no)"
+done
+check_eq "the three forms record three consents" 3 "$(consent_count)"
+check_eq "every consent names the repo, PR, commit and author" "o/r 7 ${HEAD_F} alice" "$(jq -r '[.repo, (.pr | tostring), .sha, .login] | join(" ")' "${HOME}/.psm/review-consents.jsonl" | sort -u)"
+
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve "https://github.com/o/r/issues/7" --sha "$HEAD_F"
+check_eq "an issue gets no consent: exit 1" 1 "$RC"
+check_eq "an issue is refused with its reason" yes "$(grep -qF 'an issue reference, which cannot get consent' "$OUT" && echo yes || echo no)"
+
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve "tracker#7" --sha "$HEAD_F"
+check_eq "a Jira reference gets no consent: exit 1" 1 "$RC"
+check_eq "a Jira reference is refused with its reason" yes "$(grep -qF 'a jira reference, which has no pull requests' "$OUT" && echo yes || echo no)"
+check_eq "refused references write nothing: still three consents" 3 "$(consent_count)"
+
+run_psm OMC_PSM_PR_CONSENT=1 approve "o/r#7" --sha "$HEAD_F"
+check_eq "without a terminal: exit 1" 1 "$RC"
+check_eq "without a terminal: the reason is printed" yes "$(grep -qF 'needs an interactive terminal; nothing was recorded' "$OUT" && echo yes || echo no)"
+check_eq "without a terminal: the user is told to type the command in a terminal" yes "$(grep -qF 'Type this command yourself in your own terminal' "$OUT" && echo yes || echo no)"
+echo y | env OMC_PSM_PR_CONSENT=1 bash "$PSM" approve "o/r#7" --sha "$HEAD_F" > "$OUT" 2>&1
+RC=$?
+check_eq "a piped answer gives no consent: exit 1" 1 "$RC"
+check_eq "a piped answer is refused with the terminal reason" yes "$(grep -qF 'needs an interactive terminal' "$OUT" && echo yes || echo no)"
+check_eq "without a terminal: still three consents" 3 "$(consent_count)"
+
+run_psm_pty n OMC_PSM_PR_CONSENT=1 approve "o/r#7" --sha "$HEAD_F"
+check_eq "an answer of n: exit 1" 1 "$RC"
+check_eq "an answer of n: the reason is printed" yes "$(grep -qF 'Not approved; nothing was recorded.' "$OUT" && echo yes || echo no)"
+check_eq "an answer of n: still three consents" 3 "$(consent_count)"
+
+# --- a title with a newline and a fake [PSM] line stays on one line ---
+
+new_consent_case title
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+git -C "$CONSENT_SRC" checkout -q -b pr
+echo 'export const value = 2;' > "${CONSENT_SRC}/index.js"
+git -C "$CONSENT_SRC" add index.js
+git -C "$CONSENT_SRC" commit -q -m 'collaborator change'
+publish_pr_head
+write_pr false 1 '[{"path":"index.js"}]'
+title="$(printf 'Fix\n[PSM] FAKE-LINE and \\n[PSM] FAKE-TWO')"
+jq --arg t "$title" '.title = $t' "${CASE_DIR}/pr.json" > "${CASE_DIR}/pr.tmp" && mv "${CASE_DIR}/pr.tmp" "${CASE_DIR}/pr.json"
+run_psm GH_ASSOC=MEMBER GH_PERMISSION=write review o/r#7
+review_ok "a title with a newline and a fake [PSM] line: psm review succeeds"
+check_eq "the title starts no line of its own" 0 "$(grep -cE '^(FAKE-LINE|\[PSM\] FAKE)' "$OUT")"
+check_eq "the title is printed on the PR lines, the backslash kept" 2 "$(grep -cF 'Fix[PSM] FAKE-LINE and \n[PSM] FAKE-TWO' "$OUT")"
+
+# --- a commit the user made in the review worktree stops the switch and stays on the branch ---
+
+new_fork_case user-commit
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+HEAD_A="$(seed_head)"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "user commit: the first approved review is in place" approved "$(registry_access)"
+echo 'my notes' > "${WT_PATH_OF_CASE}/my-work.txt"
+git -C "$WT_PATH_OF_CASE" add my-work.txt
+git -C "$WT_PATH_OF_CASE" commit -q -m 'my work'
+USER_HEAD="$(git -C "$WT_PATH_OF_CASE" rev-parse HEAD)"
+push_new_commit
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "user commit: the switch stops with exit 1" 1 "$RC"
+check_eq "user commit: the stop says nothing was removed" yes "$(grep -qF 'stopped; nothing was removed' "$OUT" && echo yes || echo no)"
+check_eq "user commit: the stop names the commit to keep" yes "$(grep -qF "${HEAD_A}..psm-pr-7-review" "$OUT" && echo yes || echo no)"
+check_eq "user commit: the worktree stays" yes "$(exists_path "$WT_PATH_OF_CASE")"
+check_eq "user commit: the file the user wrote stays" yes "$(exists_path "${WT_PATH_OF_CASE}/my-work.txt")"
+check_eq "user commit: the review branch still holds the user's commit" "$USER_HEAD" "$(git -C "${HOME}/Workspace/r" rev-parse psm-pr-7-review)"
+check_eq "user commit: the registry still records the first head" "$HEAD_A" "$(registry_sha)"
+
+# --- no head SHA registered: the switch stops and deletes nothing ---
+
+new_fork_case no-head-sha
+WT_PATH_OF_CASE="${HOME}/.psm/worktrees/o-r/pr-7"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+HEAD_A="$(seed_head)"
+run_psm_pty y OMC_PSM_PR_CONSENT=1 approve o/r#7 --sha "$HEAD_A"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "no head SHA: the first approved review is in place" approved "$(registry_access)"
+jq '.sessions["o-r:pr-7"].metadata |= del(.head_sha)' "${HOME}/.psm/sessions.json" > "${CASE_DIR}/sessions.tmp" && mv "${CASE_DIR}/sessions.tmp" "${HOME}/.psm/sessions.json"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7
+check_eq "no head SHA: the switch stops with exit 1" 1 "$RC"
+check_eq "no head SHA: the stop names the missing SHA" yes "$(grep -qF 'No head SHA is registered' "$OUT" && echo yes || echo no)"
+check_eq "no head SHA: the worktree stays" yes "$(exists_path "$WT_PATH_OF_CASE")"
+check_eq "no head SHA: the review branch stays at the head" "$HEAD_A" "$(git -C "${HOME}/Workspace/r" rev-parse psm-pr-7-review)"
+
+else
+    skip "psm review with consent: python3 is not installed, approve needs a pseudo-terminal; the section did not run"
+fi
 
 echo "Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
 [[ $FAIL -eq 0 ]]
