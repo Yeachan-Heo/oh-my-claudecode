@@ -8,8 +8,9 @@
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { ZodError } from 'zod';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
   canonicalJson,
   GraphDescriptorValidationError,
@@ -17,6 +18,7 @@ import {
   sealGraphDescriptor,
 } from '../graph/descriptor.js';
 import type { SealedGraphDescriptor } from '../graph/types.js';
+import type { AgentSpend } from '../graph/runtime/executors/agent.js';
 import {
   EXIT_CODES,
   FenceError,
@@ -411,12 +413,18 @@ async function runAction(
     },
   });
 
+  const stateRoot = budgetOmcRoot(process.cwd());
+  const startedAt = new Date().toISOString();
+  const limit = graphRunLimit(stateRoot, startedAt);
+  const spend = new GraphRunSpend(limit.enforce === 'hard' ? limit.usd : null, graphRunSpentBefore(stateRoot, sealed.run_id), (spentUsd) =>
+    setGraphRunState(stateRoot, sealed.run_id, true, spentUsd, startedAt),
+  );
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
     executors: [
       new CommandNodeExecutor(resolvedTarget),
-      new AgentNodeExecutor(undefined, resolvedTarget?.workdir),
+      new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
     ],
     prompter,
     askPrompter,
@@ -427,6 +435,8 @@ async function runAction(
     ...(signal === undefined ? {} : { signal }),
   };
 
+  // A run that a signal kills keeps active: true, but its pid is dead by then, so the unattended modes do not count it.
+  setGraphRunState(stateRoot, sealed.run_id, true, spend.spent, startedAt);
   try {
     const result: RunResult = await runGraph(sealed, options);
     process.exitCode = result.exit_code;
@@ -441,7 +451,101 @@ async function runAction(
       return;
     }
     fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
+  } finally {
+    if (spend.exhausted()) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
+    setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
   }
+}
+
+// The same window as RUN_LIMIT_SLACK_MS in scripts/lib/run-budget.mjs.
+const RUN_LIMIT_SLACK_MS = 10 * 60 * 1000;
+
+/**
+ * One state file per run: <state>/state/graph-runs/<run_id>.json. The budget hooks read it as an unattended mode
+ * (GUARDED_MODES in scripts/lib/unattended-mode.mjs) while `active` is set and `pid` is alive. spent_usd carries the
+ * spend over a resume. The field names are shared with scripts/lib/unattended-mode.mjs and src/cli/commands/budget.ts.
+ */
+function setGraphRunState(stateRoot: string, runId: string, active: boolean, spentUsd: number, startedAt: string): void {
+  const dir = join(stateRoot, 'state', 'graph-runs');
+  mkdirSync(dir, { recursive: true });
+  const state = {
+    active,
+    run_id: runId,
+    pid: process.pid,
+    started_at: startedAt,
+    updated_at: new Date().toISOString(),
+    spent_usd: spentUsd,
+  };
+  writeFileSync(join(dir, `${encodeURIComponent(runId)}.json`), `${JSON.stringify(state)}\n`);
+}
+
+function graphRunSpentBefore(stateRoot: string, runId: string): number {
+  try {
+    const path = join(stateRoot, 'state', 'graph-runs', `${encodeURIComponent(runId)}.json`);
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    return typeof state.spent_usd === 'number' && state.spent_usd >= 0 ? state.spent_usd : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** The USD limit of this run and whether it is enforced: OMC_RUN_BUDGET_USD and a run limit file for mode graph, the lower one. */
+function graphRunLimit(stateRoot: string, startedAt: string): { usd: number | null; enforce: string } {
+  const amounts: number[] = [];
+  const envUsd = Number(process.env.OMC_RUN_BUDGET_USD);
+  if (Number.isFinite(envUsd) && envUsd > 0) amounts.push(envUsd);
+  let fileApplies = false;
+  try {
+    const file = JSON.parse(readFileSync(join(stateRoot, 'state', 'run-limit.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const setAt = Date.parse(file?.started_at);
+    fileApplies = file?.mode === 'graph' && Number.isFinite(setAt) && setAt >= Date.parse(startedAt) - RUN_LIMIT_SLACK_MS;
+    if (fileApplies && typeof file.usd === 'number' && file.usd > 0) amounts.push(file.usd);
+  } catch {
+    // no run limit file
+  }
+  return {
+    usd: amounts.length > 0 ? Math.min(...amounts) : null,
+    enforce: process.env.OMC_BUDGET_ENFORCE || (fileApplies ? 'hard' : 'shadow'),
+  };
+}
+
+/** Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced. */
+class GraphRunSpend implements AgentSpend {
+  private spentUsd: number;
+
+  constructor(
+    readonly limitUsd: number | null,
+    spentUsd: number,
+    private readonly persist: (spentUsd: number) => void,
+  ) {
+    this.spentUsd = spentUsd;
+  }
+
+  get spent(): number {
+    return this.spentUsd;
+  }
+
+  exhausted(): boolean {
+    return this.limitUsd !== null && this.spentUsd >= this.limitUsd;
+  }
+
+  add(usd: number): void {
+    this.spentUsd += usd;
+    this.persist(this.spentUsd);
+  }
+}
+
+/** The report the budget hooks point to. Agent nodes that had not started failed without a model call. */
+function writeGraphBudgetReport(stateRoot: string, runId: string, spend: GraphRunSpend): void {
+  const lines = [
+    `# Budget report: graph run ${runId}`,
+    '',
+    `Spent ~${spend.spent.toFixed(4)} USD of ${spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
+    '',
+    'To continue: raise the limit with `omc budget usd <amount>`, then run the same run id again.',
+    '',
+  ];
+  writeFileSync(join(stateRoot, 'state', 'budget-report.md'), lines.join('\n'));
 }
 
 /**

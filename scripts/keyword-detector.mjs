@@ -36,6 +36,7 @@ import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { referenceMentionNotes } from './lib/references.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { clearToolActivity } from './lib/unattended-mode.mjs';
 import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -3041,6 +3042,8 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
     const omcRoot = await resolveOmcStateRoot(directory);
+    // A new prompt starts a new turn: a run that was kept live by tool calls of the last turn is live only by its state now.
+    clearToolActivity(omcRoot, sessionId || undefined);
     // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
     if (process.env.OMC_WISHLIST === '1') {
       try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }

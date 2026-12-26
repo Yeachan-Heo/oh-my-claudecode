@@ -12,6 +12,9 @@ Your previous attempt did not output the completion promise. Continue working on
 <Purpose>
 Ralph is a PRD-driven persistence loop that keeps working on a task until ALL user stories in prd.json have passes: true and are reviewer-verified. It combines session persistence, automatic retry on failure, structured story tracking, and mandatory verification before completion.
 </Purpose>
+<Run_Cost_Limit>
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+</Run_Cost_Limit>
 <Precondition_Feedback_Gate>
 NON-NEGOTIABLE, runs before any story work and at every verification gate:
 

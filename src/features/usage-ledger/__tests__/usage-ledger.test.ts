@@ -63,6 +63,15 @@ describe('usage summary of the ultragoal goals', () => {
     expect(summary.goals.G001.costUsd).toBeCloseTo(4.5, 10);
     expect(summary.goals.G001.costPartial).toBe(false);
   });
+
+  it('prices a known Anthropic model from the bundled table when no pricing file is given', async () => {
+    const root = stateRoot();
+    writeLedger(root, [{ ts: iso(NOW - 3600_000), event: 'goal_started', goalId: 'G001' }]);
+    writeRows(root, 's1', [{ ts: iso(NOW - 60_000), id: 'a', agent: 'main', model: 'claude-sonnet-4-6-20260101', input: 1_000_000, output: 0, cacheCreation: 0, cacheRead: 0 }]);
+    const summary = await usageSummaryOf(root, { nowMs: NOW });
+    expect(summary.goals.G001.costUsd).toBeCloseTo(3, 10);
+    expect(summary.goals.G001.costPartial).toBe(false);
+  });
 });
 
 describe('budget plan through the feature module and the command', () => {

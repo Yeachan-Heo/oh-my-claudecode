@@ -129,6 +129,10 @@ The handoff format, its rules and an example are in `reference.md`, section `Sta
 
 The native Windows check for the psmux multiplexer is in `reference.md`, section `Windows psmux tmux-compatible gate`.
 
+## Run cost limit
+
+Before the first unit of work, ask for a USD cost limit; the rule is in `reference.md`, section `Run cost limit`.
+
 ## Workflow
 
 ### Resume Check (Before Initialization)
