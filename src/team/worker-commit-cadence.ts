@@ -16,6 +16,7 @@ import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
+import { untrustedWorktreeGit } from './git-worktree.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -325,6 +326,7 @@ export interface FallbackPollerHandle {
 export function startFallbackPoller(
   worktreePath: string,
   workerName: string,
+  repoRoot: string,
   opts?: { intervalMs?: number },
 ): FallbackPollerHandle {
   // Validate up-front so a malicious name cannot reach `buildHookCommand` from
@@ -338,6 +340,12 @@ export function startFallbackPoller(
   const runAutoCommit = (): void => {
     if (stopped) return;
     if (isHookPaused(worktreePath)) return;
+    // The worker can rewrite the .git file of its worktree. Git run here would then read that repository's config and hooks, so refuse and log instead.
+    const foreign = untrustedWorktreeGit(repoRoot, worktreePath);
+    if (foreign) {
+      console.warn(`[team] auto-commit refused for ${workerName}: ${worktreePath}/.git names ${foreign}, not ${repoRoot}`);
+      return;
+    }
 
     const cmd = buildHookCommand(workerName);
     exec(cmd, { cwd: worktreePath }, (_err) => {
