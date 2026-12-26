@@ -1,3 +1,4 @@
+/* global process */
 // Audit positions on scripts/lib/preserve-worktree.mjs: D034-N1, D04270, D034-N2, D04267 (subdirectory snapshot) and D04269 (clean -f --no-dry-run).
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

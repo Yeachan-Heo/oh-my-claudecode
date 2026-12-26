@@ -1,4 +1,4 @@
-/* global process */
+/* global process, setTimeout, URL */
 // Reproduces the quota guard defect of scripts/provider/provider-quota-guard.cjs (stopMatching, D118-N3, D04819, D04821):
 // candidates come from pgrep and their command line from /proc only, so on macOS (no /proc) and Windows (no pgrep)
 // the STOP marker is written but no marked process is stopped. Runs on darwin and win32 only; on Linux the /proc path works.

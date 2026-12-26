@@ -1,3 +1,4 @@
+/* global process */
 // Audit positions P01118 and P01119 (PowerShell: a parenthesis in an argument, an assignment, `if` and `try` in front of a
 // send) and P01123 (a body file that the same command overwrites) on scripts/lib/public-boundary.mjs. Each red test has a
 // control next to it: the same send without the construct is refused today, so a red result comes from the construct.

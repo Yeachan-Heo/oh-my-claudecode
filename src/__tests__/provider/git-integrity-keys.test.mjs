@@ -1,4 +1,4 @@
-/* global process */
+/* global URL */
 // Reproduces the git integrity defect of scripts/provider/lib/git-integrity.cjs (gitDigest, D04591, D04592): RELEVANT_CONFIG_KEYS
 // leaves out core.fsmonitor, core.pager and the filter drivers, and a key written on a section line is not read at all.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';

@@ -1,3 +1,4 @@
+/* global URL */
 // PEM blocks in masked text: a block without its END line masks its own lines only, and a masked text keeps its line count.
 import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';

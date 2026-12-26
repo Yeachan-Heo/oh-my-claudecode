@@ -1,3 +1,4 @@
+/* global process */
 // Audit position P02067 on scripts/lib/code-skeleton.mjs: writeReadSkeleton writes the skeleton through a link that a
 // repository plants at `<state>/state/skeleton/<sha12>.<ext>`, so a full Read overwrites a file outside the state root.
 // The first call names the file; the control shows that the second call reaches that same name.

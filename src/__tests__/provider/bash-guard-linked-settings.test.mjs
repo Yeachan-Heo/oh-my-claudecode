@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process */
 // Linked settings file (scripts/provider/provider-bash-guard.cjs): settings.json in a config directory is a symbolic link to a file
 // elsewhere. A write to that real target is denied, through the file tools and through a Bash redirect. POSIX only (symbolic links).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';

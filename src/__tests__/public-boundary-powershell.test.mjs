@@ -1,3 +1,4 @@
+/* global process */
 // PowerShell lines and body files on the public boundary: a parenthesis in an argument, an assignment, `if` and `try` in front of
 // a send, and a body file that the same line writes before the send reads it. Each refusal has a control next to it: the same
 // send without the construct is refused (or allowed) as before.

@@ -101,8 +101,9 @@ describe('every Node entry point hardens the Windows executable search', () => {
   // memory-utility/bridge.ts is require()d by memory-utility-posttool.mjs and memory-recall.mjs, and
   // memory-recall/bridge.ts by memory-recall.mjs.
   const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts', 'src/hooks/memory-utility/bridge.ts', 'src/hooks/memory-recall/bridge.ts']);
-  // Provider scripts that do not call the hardening yet. Any other unhardened entry point fails the scan.
+  // Scripts that do not call the hardening yet. Any other unhardened entry point fails the scan.
   const UNHARDENED: Record<string, string> = {
+    'scripts/postinstall-contained-fs.mjs': 'exits on non-macOS before running anything',
     'scripts/provider/probe-agent-id.cjs': 'no child_process import',
     'scripts/provider/provider-advisor.cjs': 'spawns child processes; hardening is a separate change',
     'scripts/provider/provider-bash-guard.cjs': 'hook; no child_process import',
@@ -186,7 +187,7 @@ describe('every Node entry point hardens the Windows executable search', () => {
     expect(hardens('scripts/memory-utility-posttool.mjs')).toBe(true);
   });
 
-  it('UNHARDENED lists only provider scripts that still lack the call', () => {
+  it('UNHARDENED lists only scripts that still lack the call', () => {
     const found = entryPoints();
     expect(Object.keys(UNHARDENED).filter((rel) => !found.includes(rel) || hardens(rel))).toEqual([]);
   });

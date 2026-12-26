@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process */
 // The state directories of a provider session on Windows: the guard reads them from the environment as written (backslash paths),
 // and it compares them with the slash form of the path a file tool names. Both spellings must match, or a credential file under
 // the state directory is readable. Windows only.

@@ -1,3 +1,4 @@
+/* global process */
 // A repository that plants a link at the skeleton file name must not let the skeleton write reach a file outside the state root.
 // The first call names the file; the control shows that a project without a .omc folder gets its skeleton in the state folder.
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

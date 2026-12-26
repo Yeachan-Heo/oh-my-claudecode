@@ -1,4 +1,4 @@
-/* global process */
+/* global performance, URL */
 // guardResponse on PowerShell calls: write cmdlets, their short aliases and redirections that name a protected path are refused;
 // reads and ordinary writes pass. The guard runs with an empty environment, so the worker scope applies.
 // A Bash call that starts a Windows shell (pwsh, cmd, sudo, bash -c) and writes to .git is refused; the tables below run through a Bash call.

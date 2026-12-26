@@ -198,7 +198,7 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
 
   it.each(['evidenced', 'all-shadow'])('the known profile %s with the key opens the state directory of the log', (profile) => {
     const context = makeContext();
-    writeApplied(context, profileEnv(context, { OMC_JEV_PROFILE: 'all-shadow' }));
+    writeApplied(context, profileEnv(context, { OMC_JEV_PROFILE: profile }));
     expect(stateAppliedFiles(context)).toHaveLength(1);
     expect(fallbackHasLine(context)).toBe(false);
   }, 30_000);

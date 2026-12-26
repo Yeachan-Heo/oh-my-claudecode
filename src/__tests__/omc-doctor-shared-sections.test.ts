@@ -106,7 +106,9 @@ describe('omc-doctor: the script defines each helper once', () => {
 
   test('the helpers the commands share exist once at the top level, and no command redefines one', () => {
     const helpers = ['configDir', 'OMC_IDS', 'marketplaceOf', 'cacheDirOf', 'dropV', 'semver', 'isVersionDir', 'compareVersions', 'readFile', 'entryShapeBad', 'resolveFrom', 'linkChain', 'registryMarketplaces', 'newestChange', 'protectionOf', 'ownerGone', 'refuse', 'cacheRepair'];
-    for (const name of helpers) expect({ name, definitions: scriptText.split('\n').filter((line) => line.startsWith(`const ${name} = `)).length }).toEqual({ name, definitions: 1 });
+    // A definition is `const name = ` at the start of a line, or after `; ` on a line with no indent (the script puts configDir on the configured line).
+    const definitionLine = (name: string, line: string) => line.startsWith(`const ${name} = `) || (!/^\s/.test(line) && line.includes(`; const ${name} = `));
+    for (const name of helpers) expect({ name, definitions: scriptText.split('\n').filter((line) => definitionLine(name, line)).length }).toEqual({ name, definitions: 1 });
     // A helper nested in a command would be a second copy: indented definitions of these names do not exist.
     for (const name of helpers) expect({ name, nested: new RegExp(`^\\s+(const|let|function) ${name}\\b`, 'm').test(scriptText) }).toEqual({ name, nested: false });
   });
