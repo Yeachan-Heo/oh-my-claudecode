@@ -302,6 +302,7 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
   completionMetadataFor,
   teamAdoptRecoveryReservations,
@@ -9037,6 +9038,8 @@ export function resolveTeamStartupPlan(
 export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
+  // First, so a refused start leaves no state, pane, lock, or reservation behind.
+  admitHostLoadForStart();
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();

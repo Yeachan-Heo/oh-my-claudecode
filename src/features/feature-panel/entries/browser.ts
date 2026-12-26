@@ -733,16 +733,20 @@ const file: GroupFile = {
       reason: 'Written through the tool-group list entries in tool-groups.ts, which hold the switch of each group.',
     },
     {
+      name: 'OMC_HOST_LOAD_GATE',
+      reason: 'Read by hostLoadGateMode in src/lib/host-load-gate.ts. warn writes one line to stderr when a team start finds the host saturated; enforce refuses the start with its reason. Unset, the gate is off unless a threshold is set, and then it warns. Checked first in startTeamV2 (src/team/runtime-v2.ts).',
+    },
+    {
       name: 'OMC_HOST_LOAD_GATE_DISABLED',
-      reason: 'checkHostLoadGate in src/lib/host-load-gate.ts reads it, but its refusal reaches no decision: the one caller, src/team/worker-launch-ack.ts, ignores it (fail-open, the log line is commented out). Listed as to be connected.',
+      reason: 'Read by hostLoadGateMode in src/lib/host-load-gate.ts: any non-empty value turns the gate off, whatever OMC_HOST_LOAD_GATE and the thresholds say.',
     },
     {
       name: 'OMC_HOST_LOAD_THRESHOLD',
-      reason: 'Read by checkHostLoadGate in src/lib/host-load-gate.ts; the refusal reaches no decision (see OMC_HOST_LOAD_GATE_DISABLED). Listed as to be connected.',
+      reason: 'Read by hostLoadGateMode and checkHostLoadGate in src/lib/host-load-gate.ts. Setting it alone selects warn; with OMC_HOST_LOAD_GATE=enforce a saturated start is refused.',
     },
     {
       name: 'OMC_FREE_MEMORY_THRESHOLD',
-      reason: 'Read by checkHostLoadGate in src/lib/host-load-gate.ts; the refusal reaches no decision (see OMC_HOST_LOAD_GATE_DISABLED). Listed as to be connected.',
+      reason: 'Read by hostLoadGateMode and checkHostLoadGate in src/lib/host-load-gate.ts. Setting it alone selects warn; with OMC_HOST_LOAD_GATE=enforce a saturated start is refused.',
     },
   ],
 };

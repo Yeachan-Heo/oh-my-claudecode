@@ -6,7 +6,8 @@
  * package installs) when the host is saturated or too many sessions are active.
  *
  * Fails open: never deadlocks, never blocks when metrics are unavailable.
- * Disable-able via OMC_HOST_LOAD_GATE_DISABLED environment variable.
+ * Off unless OMC_HOST_LOAD_GATE=warn|enforce or an explicit threshold is set; see hostLoadGateMode.
+ * OMC_HOST_LOAD_GATE_DISABLED turns it off whatever the other switches say.
  */
 
 import { cpus, freemem, loadavg, totalmem } from 'os';
@@ -312,6 +313,40 @@ export function checkHostLoadGate(config?: HostLoadGateConfig): HostLoadGateResu
     allowed: true,
     metrics,
   };
+}
+
+/** How the gate reacts to a saturated host: not at all, one warning line on stderr, or a refused start. */
+export type HostLoadGateMode = 'off' | 'warn' | 'enforce';
+
+/**
+ * The gate mode the environment selects. The gate is off unless a switch names it: OMC_HOST_LOAD_GATE=warn or enforce, or an
+ * explicit threshold, which warns. OMC_HOST_LOAD_GATE_DISABLED turns it off whatever the other switches say.
+ */
+export function hostLoadGateMode(): HostLoadGateMode {
+  if (process.env['OMC_HOST_LOAD_GATE_DISABLED']) return 'off';
+  const declared = process.env['OMC_HOST_LOAD_GATE']?.trim().toLowerCase();
+  if (declared === 'warn' || declared === 'enforce') return declared;
+  const explicitThreshold = parseFloatEnv('OMC_HOST_LOAD_THRESHOLD') !== null
+    || parseIntEnv('OMC_FREE_MEMORY_THRESHOLD') !== null
+    || parseIntEnv('OMC_MAX_SIBLING_SESSIONS') !== null;
+  return explicitThreshold ? 'warn' : 'off';
+}
+
+/**
+ * Applies the gate to a team start. Call it before any state, lock, pane, or spend reservation is made.
+ * off: returns without measuring the host. warn: writes one line to stderr when the host is saturated.
+ * enforce: throws host_load_gate_refused with the reason.
+ */
+export function admitHostLoadForStart(): void {
+  const mode = hostLoadGateMode();
+  if (mode === 'off') return;
+  const config = parseGateConfig();
+  // The sibling count is gated only when it is named: it also counts the directories of ended sessions.
+  if (parseIntEnv('OMC_MAX_SIBLING_SESSIONS') === null) config.maxSiblingSessions = -1;
+  const result = checkHostLoadGate(config);
+  if (result.allowed) return;
+  if (mode === 'enforce') throw new Error(`host_load_gate_refused:${result.reason}`);
+  console.error(`warning: host load gate: ${result.reason}`);
 }
 
 /**
