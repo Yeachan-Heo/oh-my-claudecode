@@ -87,19 +87,18 @@ Before the first unit of work, ask the user once, in one sentence in their langu
 
 Read these keys before Phase 0 from the `autopilot` object in `~/.config/claude-omc/config.jsonc` and `.claude/omc.jsonc` (raw JSONC; a missing file counts as empty). Merge per key: the project value wins, the user value fills the rest, and a key set in neither keeps its default. Apply only the keys below. A value outside the allowed type or list is ignored: keep the default and name the ignored key in the completion report.
 
-These keys are instructions for you, the model. They are not a hard block, except `maxIterations`, which the state file enforces.
+These keys are instructions for you, the model. They are not a hard block: no plugin hook enforces any of them, including `maxIterations`.
 
-- `maxIterations` (number, default 10): total iteration cap for the run. It is stored as `max_iterations` in the state file; when it is reached, the run stops as failed.
+- `maxIterations` (number; no default, so with the key unset there is no cap): when set, cap on iterations for the run. Count iterations yourself, one per pass through the phase loop, and state the count in each phase report. When the count reaches the cap, stop, keep the progress files for resume, and report that the cap was reached.
 - `planning` (`"ralplan"`, `"direct"` or `false`; default `"direct"`): `direct` runs Phases 0 and 1 as written below. `ralplan` replaces both with `/oh-my-claudecode:ralplan` consensus (Planner, Architect, Critic), which writes the spec and the plan. `false` skips both; execution then has no spec or plan from autopilot.
 - `execution` (`"solo"` or `"team"`; default `"solo"`): `solo` runs Phase 2 as written. `team` runs executor-style work through the CLI team runtime: `omc team 1:<type> "<task>"`, where `<type>` is the first CLI worker type in `team.agentTypes`. Review roles stay with native agents. With no CLI type listed, use Claude Code's native agent team.
 - `team.agentTypes` (array of worker provider names; no default): preferred worker types for `execution: "team"`. Ignored for `solo`.
-- `verification` (`{ "engine": "ralph", "maxIterations": N }` or `false`; default `maxIterations` 100): caps the Ralph loop that persists Phase 2 and runs verification. `false` skips the Ralph verification stage.
+- `verification` (`{ "engine": "ralph", "maxIterations": N }` or `false`; no default cap): the verification loop of the Ralph stage. When `verification.maxIterations` is set, count its passes yourself; at N, stop and report that the cap was reached. With the key unset, set no cap. `false` skips the Ralph verification stage.
 - `qa` (boolean, default `true`) and `skipQa` (boolean, default `false`): `qa: false` or `skipQa: true` skips Phase 3.
 - `maxQaCycles` (number, default 5): cap on Phase 3 cycles.
 - `skipValidation` (boolean, default `false`): skips Phase 4.
 - `maxValidationRounds` (number, default 3): cap on Phase 4 re-validation rounds.
 - `pauseAfterExpansion` and `pauseAfterPlanning` (booleans, default `false`): stop after that phase and ask the user to confirm before continuing. In a headless run, end the run with state saved; it resumes with `/autopilot`.
-- `OMC_AUTOPILOT_NEEDS_FIX_FAILS=1` (environment variable, unset by default): in Phase 4 a `NEEDS_FIX` verdict counts as a rejection and uses a validation round. Unset, `NEEDS_FIX` does not count.
 
 With `--workflow`, the profile's stage list is the schedule; these keys do not add stages to it. Every skipped phase and every ignored key goes into the completion report with its reason.
 
@@ -139,7 +138,7 @@ With `--workflow`, the profile's stage list is the schedule; these keys do not a
    - Security-reviewer: Vulnerability check
    - Code-reviewer: Quality review
    - All must approve; fix and re-validate on rejection
-   - Re-validation rounds are capped by `maxValidationRounds` (default 3). Skipped with `skipValidation: true`; name the skip in the completion report. Whether `NEEDS_FIX` counts follows `OMC_AUTOPILOT_NEEDS_FIX_FAILS`.
+   - Re-validation rounds are capped by `maxValidationRounds` (default 3). Skipped with `skipValidation: true`; name the skip in the completion report. `NEEDS_FIX` is never an approval: it uses a re-validation round, as a rejection does, and the fix is re-validated.
 
 6. **Phase 5 - Closeout and Cleanup**:
    - **Run closeout (before state cleanup)**: Append at most three factual lines to `.omc/notepads/autopilot/problems.md` (blockers additionally in `.omc/notepads/autopilot/issues.md`) — what broke (3-strike QA errors, validation rejections) and what dragged (missing checks, unreachable information, environment friction). Preserve existing entries: append only and never replace the shared file. If there are no observations, append nothing; an empty closeout is valid, so do not write “no lessons.” Observations only — landing them on repo surfaces is `refit`'s job, with the user's approval. When the run ends in a stop-and-report escalation, also draft an incident work item with the failure signature, evidence pointers, and reopen path. Post it to a tracker only with explicit user or mode authorization; otherwise append it to `.omc/notepads/autopilot/issues.md`.
