@@ -10,7 +10,9 @@
  *  (d) in skills/<name>/**\/*.md and agents/*.md: /oh-my-claudecode:<x> and
  *      subagent_type="oh-my-claudecode:<x>" name a shipped skill, command, alias or
  *      agent file (a name is an error only when it exists in neither set);
- *      Skill("oh-my-claudecode:<x>") names a shipped skill.
+ *      Skill("oh-my-claudecode:<x>") names a shipped skill;
+ *  (e) in agents/*.md: a bare "(<x>)" on a "not responsible for" line and a
+ *      hyphenated "escalate to <x>" / "route to <x>" name an agent file.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -241,6 +243,27 @@ describe('documentation targets (PR06)', () => {
           const where = `${relToRoot(file)}:${i + 1}`;
           for (const problem of referenceProblemsOnLine(line, skillNames, knownNames)) {
             problems.push(`${where} ${problem}`);
+          }
+        });
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('(e) agent hand-offs by bare name resolve to a file in agents/', () => {
+    const agentDir = join(REPO_ROOT, 'agents');
+    const agentFiles = readdirSync(agentDir).filter((f) => f.endsWith('.md'));
+    const agentNames = new Set(agentFiles.map((f) => f.replace(/\.md$/, '')));
+    const problems: string[] = [];
+    for (const file of agentFiles) {
+      readFileSync(join(agentDir, file), 'utf8')
+        .split('\n')
+        .forEach((line, i) => {
+          const names = [
+            ...(/not responsible for/i.test(line) ? line.matchAll(/\(([a-z]+(?:-[a-z]+)*)\)/g) : []),
+            ...line.matchAll(/\b(?:escalate|route) to ([a-z]+(?:-[a-z]+)+)/gi),
+          ].map((m) => m[1]);
+          for (const name of names) {
+            if (!agentNames.has(name)) problems.push(`agents/${file}:${i + 1} ${name}`);
           }
         });
     }
