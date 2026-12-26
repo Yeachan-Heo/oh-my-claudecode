@@ -549,8 +549,9 @@ export interface TeamOpsConfig {
   /**
    * Multiplexer backend for team worker panes. Default (and unset) is tmux.
    * 'herdr' runs workers as tabs/agents inside a Herdr workspace instead.
+   * 'herdr-core' runs workers through the headless hc CLI.
    */
-  multiplexer?: 'tmux' | 'herdr';
+  multiplexer?: 'tmux' | 'herdr' | 'herdr-core';
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */

@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isCorePane, isCoreWorkspace } from "./pane-id.js";
+import { coreCommand, corePanes, createCoreWorker } from "./herdr-core.js";
 
 /**
  * Herdr team runtime backend (issue #3241, Phase 2).
@@ -368,7 +370,7 @@ export function herdrWorkspaceIdFromSessionTarget(
     );
   }
   const workspaceId = sessionTarget.slice(prefix.length).split(":")[0];
-  if (!/^w[0-9a-z]+$/i.test(workspaceId)) {
+  if (!isCoreWorkspace(workspaceId) && !/^w[0-9a-z]+$/i.test(workspaceId)) {
     throw new HerdrError(
       "invalid_session_target",
       `not a herdr session target: ${sessionTarget}`,
@@ -429,6 +431,7 @@ export async function herdrCreateWorkerTab(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<{ paneId: string; tabId: string }> {
+  if (isCoreWorkspace(workspaceId)) return createCoreWorker(workspaceId, cwd, label, options);
   const tab = await runHerdrResult<{
     tab?: { tab_id?: string };
     root_pane?: HerdrPaneLikeInfo;
@@ -456,6 +459,12 @@ export async function herdrRunPaneCommand(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    // Replace the bootstrap shell so terminal exit proves worker exit.
+    const launch = `exec bash -c '${command.replace(/'/g, `'"'"'`)}'`;
+    await coreCommand(paneId, "send", ["--", launch], options);
+    return;
+  }
   // `pane run` acknowledges admission silently (no JSON envelope), like the
   // other text-surface commands; stderr still decodes typed errors.
   await runHerdrRaw(["pane", "run", paneId, command], {
@@ -477,6 +486,10 @@ export async function herdrSendPrompt(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    await coreCommand(paneId, "send", ["--", text], options);
+    return;
+  }
   await runHerdr(["agent", "prompt", paneId, text], {
     env: options.env,
     execFn: options.execFn,
@@ -492,6 +505,10 @@ export async function herdrSendKey(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    await coreCommand(paneId, "keys", [key === "escape" ? "esc" : key], options);
+    return;
+  }
   await runHerdr(["agent", "send-keys", paneId, key], {
     env: options.env,
     execFn: options.execFn,
@@ -533,6 +550,7 @@ export async function captureHerdrWorkerPane(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<string> {
+  if (isCorePane(paneId)) return coreCommand(paneId, "read", ["--lines", String(lines)], options);
   return runHerdrRaw(buildPaneReadArgs(paneId, lines), {
     env: options.env,
     execFn: options.execFn,
@@ -556,6 +574,9 @@ export async function isHerdrWorkerAlive(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<boolean> {
+  if (isCorePane(paneId)) {
+    return (await corePanes(herdrWorkspaceIdFromPaneId(paneId), options)).includes(paneId);
+  }
   const result = await runHerdrResult<{ agents?: HerdrAgentLikeInfo[] }>(
     ["agent", "list"],
     { env: options.env, execFn: options.execFn },
@@ -595,6 +616,10 @@ export async function herdrPaneWorkspaceMembership(
   } = {},
 ): Promise<HerdrPaneMembership> {
   try {
+    if (isCoreWorkspace(workspaceId)) {
+      return (await corePanes(workspaceId, options)).includes(paneId) ? "member" : "foreign";
+    }
+    if (isCorePane(paneId)) return "foreign";
     const result = await runHerdrResult<{ panes?: HerdrPaneLikeInfo[] }>(
       buildWorkspacePaneListArgs(workspaceId),
       { env: options.env, execFn: options.execFn },
@@ -618,6 +643,10 @@ export async function teardownHerdrWorker(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    await coreCommand(paneId, "kill", [], options);
+    return;
+  }
   await runHerdr(["pane", "close", paneId], {
     env: options.env,
     execFn: options.execFn,
@@ -632,6 +661,12 @@ export async function destroyHerdrTeam(
     execFn?: HerdrExecOptions["execFn"];
   } = {},
 ): Promise<void> {
+  if (isCoreWorkspace(workspaceId)) {
+    for (const pane of await corePanes(workspaceId, options)) {
+      await teardownHerdrWorker(pane, options);
+    }
+    return;
+  }
   await runHerdr(["workspace", "close", workspaceId], {
     env: options.env,
     execFn: options.execFn,
