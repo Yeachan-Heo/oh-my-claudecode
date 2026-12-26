@@ -133,6 +133,12 @@ test('standalone skill copies resolve the helper without plugin environment meta
   const skillsRoot = fileURLToPath(new URL('..', root));
   cpSync(join(skillsRoot, 'map'), join(installedSkills, 'map'), { recursive: true });
   cpSync(join(skillsRoot, 'plan'), join(installedSkills, 'omc-plan'), { recursive: true });
+  for (const name of ['map', 'omc-plan']) writeFileSync(join(installedSkills, name, '.omc-managed'), 'omc-managed\n');
+  // An unmarked directory is the user's own skill and must never receive the task.
+  for (const name of ['plan', 'execute']) {
+    mkdirSync(join(installedSkills, name));
+    writeFileSync(join(installedSkills, name, 'SKILL.md'), `---\nname: ${name}\n---\n`);
+  }
   const standaloneSelector = join(installedSkills, 'map', 'select.mjs');
   const env = { ...process.env };
   delete env.CLAUDE_SKILL_DIR;
@@ -145,8 +151,48 @@ test('standalone skill copies resolve the helper without plugin environment meta
     env,
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout).dispatch,
-    { skill: 'oh-my-claudecode:omc-plan', args });
+  assert.deepEqual(JSON.parse(result.stdout).dispatch, { skill: 'omc-plan', args });
+  const unmanaged = spawnSync(process.execPath, [standaloneSelector], {
+    input: JSON.stringify({ invocation: '/oh-my-claudecode:map --playbook feature add it', intent: 'work' }),
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(unmanaged.status, 1);
+  assert.match(unmanaged.stderr, /Missing native owner skill/);
+  assert.equal(unmanaged.stdout, '');
+});
+
+test('catalog and recipe disagreements refuse without a dispatch', (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'omc-map-mismatch-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const mapDir = join(workspace, 'skills', 'map');
+  mkdirSync(join(mapDir, 'playbooks'), { recursive: true });
+  mkdirSync(join(workspace, 'skills', 'fixture-owner'));
+  cpSync(selector, join(mapDir, 'select.mjs'));
+  writeFileSync(join(workspace, 'skills', 'fixture-owner', 'SKILL.md'), '---\nname: fixture-owner\n---\n');
+  const run = (resource, banner) => {
+    writeFileSync(join(mapDir, 'playbooks', 'index.json'),
+      JSON.stringify({ recipes: { fixture: { owner: 'fixture-owner', resource } } }));
+    writeFileSync(join(mapDir, 'playbooks', 'fixture.md'), `${banner}\n`);
+    return spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+      input: JSON.stringify({ invocation: '/oh-my-claudecode:map --playbook fixture do it', intent: 'work' }),
+      encoding: 'utf8',
+    });
+  };
+  const resource = 'skills/map/playbooks/fixture.md';
+  const banner = 'Native owner: [fixture-owner](../../fixture-owner/SKILL.md)';
+  const valid = run(resource, banner);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(JSON.parse(valid.stdout).dispatch.skill, 'oh-my-claudecode:fixture-owner');
+  for (const [path, owner] of [
+    ['skills/map/playbooks/other.md', banner],
+    [resource, 'Native owner: [debug](../../debug/SKILL.md)'],
+  ]) {
+    const refused = run(path, owner);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Catalog and recipe disagree/);
+    assert.equal(refused.stdout, '');
+  }
 });
 
 test('manual-only owners select their recipe while returning no dispatch', (t) => {

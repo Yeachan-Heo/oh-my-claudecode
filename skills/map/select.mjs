@@ -1,5 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
+// The standalone installer marks every skill it copies; plugin copies have no marker.
+const STANDALONE_MARKER = '.omc-managed';
 const SLUG = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
 function countRun(text, index, character) {
@@ -97,21 +99,19 @@ function select({ invocation, intent = 'help', owner }) {
       !resource.includes(`Native owner: [${recipe.owner}](../../${recipe.owner}/SKILL.md)`)) {
     throw new Error('Catalog and recipe disagree');
   }
-  let skill;
-  for (const directory of [recipe.owner, `omc-${recipe.owner}`]) {
-    try {
-      skill = readFileSync(new URL(`../${directory}/SKILL.md`, import.meta.url), 'utf8');
-      break;
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  if (!skill) throw new Error('Missing native owner skill');
+  const standalone = existsSync(new URL(STANDALONE_MARKER, import.meta.url));
+  // A standalone directory can be renamed (plan -> omc-plan). Skip unmarked ones: they are the user's own skills.
+  const directory = standalone
+    ? [`omc-${recipe.owner}`, recipe.owner].find(name =>
+      existsSync(new URL(`../${name}/${STANDALONE_MARKER}`, import.meta.url)))
+    : recipe.owner;
+  if (!directory) throw new Error('Missing native owner skill');
+  const skill = readFileSync(new URL(`../${directory}/SKILL.md`, import.meta.url), 'utf8');
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill)?.[1] ?? '';
   const skillName = /^name:\s*([a-z0-9][a-z0-9-]*)\s*$/m.exec(frontmatter)?.[1];
   if (!skillName) throw new Error('Missing registered skill name');
   const manual = /^disable-model-invocation:\s*true\s*$/m.test(frontmatter);
-  const dispatch = intent === 'work' && !manual ? { skill: `oh-my-claudecode:${skillName}`, args } : null;
+  const dispatch = intent === 'work' && !manual ? { skill: standalone ? directory : `oh-my-claudecode:${skillName}`, args } : null;
   return { id, owner: recipe.owner, resource: recipe.resource, dispatch };
 }
 

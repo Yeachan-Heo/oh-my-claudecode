@@ -189,14 +189,23 @@ describe('installer bundled + standalone skill sync', () => {
     delete env.CLAUDE_SKILL_DIR;
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.OMC_PLUGIN_ROOT;
-    const args = '--playbook multi-phase-plan plan the release';
-    const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
-      input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
-      encoding: 'utf8',
-      env,
-    });
-    expect(run.status).toBe(0);
-    expect(JSON.parse(run.stdout).dispatch).toEqual({ skill: 'oh-my-claudecode:omc-plan', args });
+    const { recipes } = JSON.parse(readFileSync(join(mapDir, 'playbooks', 'index.json'), 'utf8')) as {
+      recipes: Record<string, { owner: string }>;
+    };
+    for (const [id, { owner }] of Object.entries(recipes)) {
+      const args = `--playbook ${id} do this task`;
+      const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+        input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+        encoding: 'utf8',
+        env,
+      });
+      expect(run.status, `${id}: ${run.stderr}`).toBe(0);
+      const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
+      expect(dispatch).toEqual({ skill: owner === 'plan' ? 'omc-plan' : owner, args });
+      // The target must be an installed user skill registered under that exact name.
+      const target = readFileSync(join(claudeConfigDir, 'skills', dispatch.skill, 'SKILL.md'), 'utf8');
+      expect(/^name:\s*(\S+)\s*$/m.exec(target)?.[1]).toBe(dispatch.skill);
+    }
   });
 
   it('installs bundled skills when no enabled OMC plugin is configured', async () => {
