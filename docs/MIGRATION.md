@@ -37,6 +37,7 @@ These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool descrip
 | `lsp_replace_symbol` | `Read`, then `Edit` (the diagnostics the tool returns after the write are not repeated) | #6214 |
 | `load_omc_skills_local` | `list_omc_skills` | #6214 |
 | `load_omc_skills_global` | `list_omc_skills` | #6214 |
+| `github_view` | `gh issue view`, `gh pr view --comments` and `gh pr diff` | #6214 |
 
 ## v5.9.0: Deprecated APIs
 

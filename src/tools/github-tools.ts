@@ -268,7 +268,7 @@ export const githubTools = [
   {
     name: 'github_view',
     description:
-      'An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
+      '[DEPRECATED: use gh] An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
     schema: viewInput.shape,
     annotations: { openWorldHint: true },
     handler: githubView,

@@ -1621,6 +1621,8 @@ The file must start with the SQLite header. The engine is `node:sqlite` when the
 
 ## GitHub
 
+Deprecated: use `gh` (`gh issue view`, `gh pr view --comments`, `gh pr diff`). It still runs and is removed in the next major.
+
 Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
 
 ### Tool
