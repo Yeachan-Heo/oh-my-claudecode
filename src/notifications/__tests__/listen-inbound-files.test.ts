@@ -62,6 +62,9 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   providerRunningInPane: vi.fn(() => true),
   capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
+  // Chat routes send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+  sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
+    mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
 const mockTmuxExec = vi.fn((_args: string[], _options?: unknown) => "");
