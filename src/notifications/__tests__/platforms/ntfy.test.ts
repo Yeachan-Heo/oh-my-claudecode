@@ -4,6 +4,7 @@ import {
   NTFY_MAX_MESSAGE_BYTES,
   ntfyAdapter,
   ntfyAuthorization,
+  ntfyInboundWarnings,
   runNtfyInbound,
   sendNtfy,
   splitForNtfy,
