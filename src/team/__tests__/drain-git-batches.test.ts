@@ -252,18 +252,14 @@ describe('Team drain Git batch recovery', () => {
     const sha = git(merger, 'rev-parse', 'HEAD');
     const lock = join(common, 'refs/heads/small.lock');
     writeFileSync(lock, '');
-    const template = join(repoRoot, 'small-batch');
-    writeFileSync(template, `${'0'.repeat(40)} ${sha} refs/heads/small\n`);
-    vi.stubEnv('SMALL_BATCH', template);
-    installGitHook('post-index-change', [
-      'scratch="$OMC_DRAIN_RESERVATION"',
-      '[ -n "$scratch" ] || exit 1',
-      ': > "$scratch/transaction-$$.writer"',
-      'cp "$SMALL_BATCH" "$scratch/transaction-$$.pending" || exit 1',
-    ].join('\n'));
     const runner = createDrainGit(Date.now() + 10000, merger, leaderRef);
     try {
       await runner.git(merger, 'read-tree', 'HEAD');
+      // Published after the command, so its 10 ms poll cannot acknowledge the batch and leave the lock to a live writer.
+      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+      const reservation = join(dir, JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name);
+      writeFileSync(join(reservation, 'transaction-1.writer'), '');
+      writeFileSync(join(reservation, 'transaction-1.pending'), `${'0'.repeat(40)} ${sha} refs/heads/small\n`);
     } finally {
       await runner.dispose();
     }
