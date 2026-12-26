@@ -8,7 +8,6 @@ import {
   appendReplayEvent,
   recordAgentStart,
   recordAgentStop,
-  recordToolEvent,
   recordFileTouch,
   recordIntervention,
   readReplayEvents,
@@ -73,13 +72,12 @@ describe('session-replay', () => {
 
     it('should append multiple events', () => {
       appendReplayEvent(testDir, 'sess2', { agent: 'a1', event: 'agent_start' });
-      appendReplayEvent(testDir, 'sess2', { agent: 'a1', event: 'tool_start', tool: 'Read' });
-      appendReplayEvent(testDir, 'sess2', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
+      appendReplayEvent(testDir, 'sess2', { agent: 'a1', event: 'file_touch', file: 'src/a.ts' });
 
       const events = readReplayEvents(testDir, 'sess2');
-      expect(events).toHaveLength(3);
+      expect(events).toHaveLength(2);
       expect(events[0].event).toBe('agent_start');
-      expect(events[2].duration_ms).toBe(100);
+      expect(events[1].file).toBe('src/a.ts');
     });
   });
 
@@ -105,15 +103,6 @@ describe('session-replay', () => {
       expect(events[0].duration_ms).toBe(5000);
     });
 
-    it('recordToolEvent should record tool events', () => {
-      recordToolEvent(testDir, 'sess5', 'agent-789', 'Edit', 'tool_end', 250, true);
-
-      const events = readReplayEvents(testDir, 'sess5');
-      expect(events[0].tool).toBe('Edit');
-      expect(events[0].duration_ms).toBe(250);
-      expect(events[0].success).toBe(true);
-    });
-
     it('recordFileTouch should record file touch', () => {
       recordFileTouch(testDir, 'sess6', 'agent-abc', 'src/hooks/bridge.ts');
 
@@ -132,24 +121,18 @@ describe('session-replay', () => {
   });
 
   describe('getReplaySummary', () => {
-    it('should generate summary with tool statistics', () => {
+    it('should generate summary with agent and file statistics', () => {
       // Simulate a session with multiple events
       appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
-      appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
-      appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 200 });
-      appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'tool_end', tool: 'Edit', duration_ms: 500 });
       appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'file_touch', file: 'src/test.ts' });
       appendReplayEvent(testDir, 'summary-test', { agent: 'a1', event: 'agent_stop', success: true });
 
       const summary = getReplaySummary(testDir, 'summary-test');
 
-      expect(summary.total_events).toBe(6);
+      expect(summary.total_events).toBe(3);
       expect(summary.agents_spawned).toBe(1);
       expect(summary.agents_completed).toBe(1);
       expect(summary.agents_failed).toBe(0);
-      expect(summary.tool_summary['Read'].count).toBe(2);
-      expect(summary.tool_summary['Read'].avg_ms).toBe(150);
-      expect(summary.tool_summary['Edit'].count).toBe(1);
       expect(summary.files_touched).toContain('src/test.ts');
     });
 
@@ -174,39 +157,11 @@ describe('session-replay', () => {
       expect(summary.dirty_worktrees).toBe(1);
     });
 
-    it('should detect bottlenecks', () => {
-      // Create events with slow tool
-      appendReplayEvent(testDir, 'bottleneck-test', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 5000 });
-      appendReplayEvent(testDir, 'bottleneck-test', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 6000 });
-      appendReplayEvent(testDir, 'bottleneck-test', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
-
-      const summary = getReplaySummary(testDir, 'bottleneck-test');
-
-      expect(summary.bottlenecks.length).toBeGreaterThan(0);
-      expect(summary.bottlenecks[0].tool).toBe('Bash');
-      expect(summary.bottlenecks[0].avg_ms).toBe(5500);
-    });
-
-    it('averages zero-duration tool calls and keeps Object.prototype names apart', () => {
-      appendReplayEvent(testDir, 'proto-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 1000 });
-      appendReplayEvent(testDir, 'proto-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 0 });
+    it('keeps Object.prototype names apart in tool error counts', () => {
       appendReplayEvent(testDir, 'proto-sess', { agent: 'a1', event: 'tool_error', tool: 'toString', error_class: 'constructor' });
-      appendReplayEvent(testDir, 'proto-sess', { agent: 'a1', event: 'tool_end', tool: 'constructor', duration_ms: 50 });
 
       const summary = getReplaySummary(testDir, 'proto-sess');
-      expect(summary.tool_summary['Read'].count).toBe(2);
-      expect(summary.tool_summary['Read'].avg_ms).toBe(500);
-      expect(summary.tool_summary['constructor'].count).toBe(1);
-      expect(summary.tool_summary['constructor'].total_ms).toBe(50);
       expect(summary.tool_errors).toEqual({ total: 1, by_class: { constructor: 1 }, by_tool: { toString: 1 } });
-    });
-
-    it('counts a zero-duration call in bottleneck averages', () => {
-      appendReplayEvent(testDir, 'zero-bottleneck', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 6000 });
-      appendReplayEvent(testDir, 'zero-bottleneck', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 0 });
-
-      const summary = getReplaySummary(testDir, 'zero-bottleneck');
-      expect(summary.bottlenecks).toEqual([{ tool: 'Bash', agent: 'a1', avg_ms: 3000 }]);
     });
 
     it('should return empty summary for non-existent session', () => {
