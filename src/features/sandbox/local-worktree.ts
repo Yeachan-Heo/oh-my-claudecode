@@ -741,6 +741,15 @@ function checkedOutSubmodules(location: string): string[] {
     .filter((path) => existsSync(join(location, path, '.git')));
 }
 
+/** Linked worktrees of the repository other than the main one. One inside the tree is a nested repository a snapshot cannot record. */
+function linkedWorktrees(root: string): string[] {
+  return git(root, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length).replace(/\r$/, ''))
+    .filter((path) => canonicalPath(path) !== canonicalPath(root));
+}
+
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
   const gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   const root = withGitTimeout(gitTimeoutMs, () => repoToplevel(cwd));
@@ -759,6 +768,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       [
         sandboxesRoot,
         dirname(registryPath),
+        ...linkedWorktrees(root),
         // A symlinked .claude is kept in snapshots and forks as on dev: excluding .claude/worktrees would exclude the link.
         ...(lstatSync(join(root, '.claude'), { throwIfNoEntry: false })?.isSymbolicLink()
           ? []

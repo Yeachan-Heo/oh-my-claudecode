@@ -16,8 +16,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Prints a failure: the first line after `Error:`, each further line as it is, so undo commands can be copied as they are. */
 function fail(message: string): void {
-  console.error(chalk.red(`Error: ${terminalText(message)}`));
+  const [first, ...rest] = message.split('\n').map((line) => terminalText(line));
+  console.error(chalk.red(`Error: ${first}`));
+  for (const line of rest) console.error(line);
   process.exitCode = 1;
 }
 

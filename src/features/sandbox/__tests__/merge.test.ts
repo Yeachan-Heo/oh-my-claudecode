@@ -1,10 +1,13 @@
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join, relative } from 'path';
+import { dirname, join, relative, resolve } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { LOCAL_WORKTREE_HANDLE, commonGitDir, createLocalWorktreeProvider } from '../local-worktree.js';
 import { mergeIntoMainTree } from '../merge.js';
+import { SandboxError } from '../spi.js';
 import { codeOf, git, initRepo } from './local-worktree-fixtures.js';
 
 const created: string[] = [];
@@ -40,6 +43,63 @@ function digest(dir: string): string {
 }
 
 const LINES = 'one\ntwo\nthree\nfour\nfive\n';
+
+/** Writes `content` at `path` under `dir`, creating its directories. */
+function put(dir: string, path: string, content: string | Buffer): void {
+  mkdirSync(join(dir, dirname(path)), { recursive: true });
+  writeFileSync(join(dir, path), content);
+}
+
+/** A repository with the .gitignore a real one has, and `files` committed on top of the init commit. */
+function repoWithIgnore(ignore: string, files: Record<string, string | Buffer> = {}): string {
+  const repo = newRepo();
+  writeFileSync(join(repo, '.gitignore'), `.omc/\n${ignore}`);
+  for (const [path, content] of Object.entries(files)) put(repo, path, content);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-q', '-m', 'files']);
+  return repo;
+}
+
+/** Forks a sandbox from the main tree of `repo`, then lets `change` edit it. */
+function sandboxWith(repo: string, change: (location: string) => void) {
+  const provider = createLocalWorktreeProvider(repo);
+  const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+  const sandbox = provider.fork(snapshot.snapshot_id);
+  change(sandbox.location);
+  return sandbox;
+}
+
+/** The message of the error `fn` throws, or an empty string. */
+function messageOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (error) {
+    return (error as Error).message;
+  }
+  return '';
+}
+
+/** Files, directories, links, index and status of `dir`, without `.git` and the top-level `.omc`: equal before and after an undo. */
+function treeState(dir: string): string {
+  const lines: string[] = [];
+  const walk = (current: string, rel: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
+      if (rel === '' && (entry.name === '.git' || entry.name === '.omc')) continue;
+      const path = join(current, entry.name);
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        lines.push(`D ${name}`);
+        walk(path, name);
+      } else {
+        lines.push(`F ${name} ${createHash('sha256').update(readFileSync(path)).digest('hex')}`);
+      }
+    }
+  };
+  walk(dir, '');
+  lines.push(git(dir, ['ls-files', '-s']));
+  lines.push(git(dir, ['status', '--porcelain']));
+  return lines.join('\n');
+}
 
 describe('omc sandbox merge', () => {
   it('merges two sandboxes that changed different lines, once the owner commits the first', () => {
@@ -183,5 +243,224 @@ describe('omc sandbox merge', () => {
     const repo = newRepo();
     expect(codeOf(() => mergeIntoMainTree(repo, 'no-such-branch'))).toBe('merge_source_unknown');
     expect(codeOf(() => mergeIntoMainTree(repo, repo))).toBe('merge_source_unknown');
+  });
+
+  it('merges bytes that are not UTF-8 unchanged (BLOCKER, cp1250)', () => {
+    const repo = repoWithIgnore('');
+    const bytes = Buffer.from([0x7a, 0x61, 0xbf, 0xf3, 0xb3, 0xe6, 0x0a]);
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'zal.txt', bytes));
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'zal.txt'))).toEqual(bytes);
+  });
+
+  it('merges the same paths under diff.noprefix=true (BLOCKER)', () => {
+    const repo = repoWithIgnore('', { 'src/a.txt': 'x\n' });
+    git(repo, ['config', 'diff.noprefix', 'true']);
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'src/a.txt', 'X\n');
+      put(loc, 'deep/n.txt', 'N\n');
+    });
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'src/a.txt'), 'utf8')).toBe('X\n');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('original\n');
+    expect(readFileSync(join(repo, 'deep/n.txt'), 'utf8')).toBe('N\n');
+    expect(existsSync(join(repo, 'n.txt'))).toBe(false);
+  });
+
+  it('does not apply a textconv driver to the change (HIGH)', () => {
+    const repo = repoWithIgnore('', { 'n.dat': 'base\n', '.gitattributes': '*.dat diff=up\n' });
+    git(repo, ['config', 'diff.up.textconv', 'tr a-z A-Z <']);
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'n.dat', 'secret lowercase\n'));
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'n.dat'), 'utf8')).toBe('secret lowercase\n');
+  });
+
+  it('merges past ignored .omc/ and .claude/ in the source, and merges none of their files (HIGH)', () => {
+    const repo = repoWithIgnore('.claude/\n');
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, '.omc/state/s.json', '{}\n');
+      put(loc, '.claude/settings.local.json', '{}\n');
+      put(loc, 'a.txt', 'Y\n');
+    });
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('Y\n');
+    expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    expect(existsSync(join(repo, '.omc', 'state', 's.json'))).toBe(false);
+  });
+
+  it('does not merge a symlinked .omc in the source, and merges the rest (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('');
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const sandbox = sandboxWith(repo, (loc) => {
+      symlinkSync(outside, join(loc, '.omc'));
+      put(loc, 'a.txt', 'Z\n');
+    });
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('Z\n');
+    expect(lstatSync(join(repo, '.omc')).isSymbolicLink()).toBe(false);
+  });
+
+  it('refuses an ignored file the source committed, names it, and writes nothing (HIGH)', () => {
+    const repo = repoWithIgnore('fixtures/\n');
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'fixtures/data.json', '{"k":1}\n');
+      git(loc, ['add', '-f', 'fixtures/data.json']);
+      git(loc, ['commit', '-q', '-m', 'fixtures']);
+      put(loc, 'a.txt', 'F\n');
+    });
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_ignored_change');
+    expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('fixtures/data.json');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('original\n');
+    expect(existsSync(join(repo, 'fixtures'))).toBe(false);
+  });
+
+  it('refuses an ignored file the source only staged with git add -f (HIGH)', () => {
+    const repo = repoWithIgnore('fixtures/\n');
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'fixtures/data.json', '{"k":1}\n');
+      git(loc, ['add', '-f', 'fixtures/data.json']);
+      put(loc, 'a.txt', 'G\n');
+    });
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_ignored_change');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('original\n');
+  });
+
+  it('merges nothing for an ignored untracked file alone, exit 0 (HIGH)', () => {
+    const repo = repoWithIgnore('fixtures/\n');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'fixtures/x.json', '{}\n'));
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('nothing');
+    expect(existsSync(join(repo, 'fixtures'))).toBe(false);
+  });
+
+  it('refuses a binary file changed on both sides before any write (HIGH)', () => {
+    const repo = repoWithIgnore('', { 'i.bin': Buffer.from([0, 1, 2, 3]) });
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'i.bin', Buffer.from([0, 9, 9, 9]));
+      put(loc, 'other.txt', 'O\n');
+    });
+    put(repo, 'i.bin', Buffer.from([0, 7, 7, 7]));
+    git(repo, ['commit', '-q', '-am', 'owner binary']);
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_conflict_binary');
+    expect(readFileSync(join(repo, 'i.bin'))).toEqual(Buffer.from([0, 7, 7, 7]));
+    expect(existsSync(join(repo, 'other.txt'))).toBe(false);
+  });
+
+  it('refuses a merge while the main tree has unmerged paths, and writes nothing (BLOCKER)', () => {
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'other.txt', 'O\n'));
+    git(repo, ['checkout', '-q', '-b', 'alt']);
+    put(repo, 'a.txt', 'alt\n');
+    git(repo, ['commit', '-q', '-am', 'alt']);
+    git(repo, ['checkout', '-q', '-']);
+    put(repo, 'a.txt', 'main\n');
+    git(repo, ['commit', '-q', '-am', 'main']);
+    try {
+      git(repo, ['merge', '-q', 'alt']);
+    } catch {
+      // The conflict is the setup: the merge stops with unmerged entries.
+    }
+    put(repo, 'a.txt', 'RESOLVED\n');
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_in_progress');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('RESOLVED\n');
+    expect(existsSync(join(repo, 'other.txt'))).toBe(false);
+  });
+
+  it('undo commands, run literally, restore the state before the merge byte for byte (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('', { 'owner.txt': 'orig\n', 'b.txt': 'b\n' });
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'b.txt', 'SB-B\n');
+      put(loc, 'a.txt', 'SB-A\n');
+      put(loc, 'new.txt', 'NEW\n');
+      put(loc, 'deep/n.txt', 'DN\n');
+    });
+    put(repo, 'b.txt', 'OWNER-B\n');
+    git(repo, ['commit', '-q', '-am', 'owner b']);
+    put(repo, 'owner.txt', 'unsaved\n');
+    put(repo, 'owner-new.txt', 'mine\n');
+    put(repo, 'staged.txt', 'staged\n');
+    git(repo, ['add', 'staged.txt']);
+    const before = treeState(repo);
+    const result = mergeIntoMainTree(repo, sandbox.branch_isolation_id);
+    expect(result.outcome).toBe('conflict');
+    for (const command of result.undo) execFileSync('sh', ['-c', command]);
+    expect(treeState(repo)).toBe(before);
+  });
+
+  it('an apply that fails names the snapshot and the undo commands, and running them restores the state (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'a.txt', 'Y\n'));
+    // A lock left in the git directory makes `git apply --3way` fail before it writes anything.
+    writeFileSync(join(repo, '.git', 'index.lock'), '');
+    const before = treeState(repo);
+    let error: unknown;
+    try {
+      mergeIntoMainTree(repo, sandbox.branch_isolation_id);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error instanceof SandboxError && error.code).toBe('merge_apply_failed');
+    const lines = (error as Error).message.split('\n');
+    expect(lines.some((line) => line.startsWith('Snapshot of the main tree before the merge: '))).toBe(true);
+    const commands = lines.filter((line) => /^ {2}(git|rm|rmdir) /.test(line)).map((line) => line.trim());
+    expect(commands.some((command) => command.startsWith('rm -f -- ') && command.includes('index.lock'))).toBe(true);
+    for (const command of commands) execFileSync('sh', ['-c', command]);
+    expect(treeState(repo)).toBe(before);
+  });
+
+  it('refuses a second merge while one holds the merge lock (decision 8)', () => {
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'a.txt', 'Y\n'));
+    const lock = acquireFileLockSync(lockPathFor(resolve(repo, commonGitDir(repo), 'omc-merge')));
+    expect(lock !== null).toBe(true);
+    try {
+      expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_in_progress');
+    } finally {
+      if (lock) releaseFileLockSync(lock);
+    }
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+  });
+
+  it('merges past a linked worktree inside the main tree (LOW)', () => {
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'a.txt', 'N\n'));
+    mkdirSync(join(repo, 'wt'));
+    git(repo, ['worktree', 'add', '-q', '--detach', join(repo, 'wt', 'x')]);
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('N\n');
+  });
+
+  it('keeps a symlinked .claude in a fork, as on dev (MEDIUM)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('', { 'shared/k.txt': 'K\n' });
+    symlinkSync('shared', join(repo, '.claude'));
+    const sandbox = sandboxWith(repo, () => undefined);
+    expect(lstatSync(join(sandbox.location, '.claude')).isSymbolicLink()).toBe(true);
+  });
+
+  it('run from a linked worktree, merges into the main tree and never takes the main tree as the source (MEDIUM)', () => {
+    const repo = repoWithIgnore('');
+    const holder = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-wt-')));
+    created.push(holder);
+    const linked = join(holder, 'linked');
+    git(repo, ['worktree', 'add', '-q', '--detach', linked]);
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'a.txt', 'L\n'));
+    put(repo, 'unsaved.txt', 'U\n');
+    expect(codeOf(() => mergeIntoMainTree(linked, repo))).toBe('merge_source_unknown');
+    expect(existsSync(join(linked, 'unsaved.txt'))).toBe(false);
+    expect(mergeIntoMainTree(linked, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('L\n');
+    expect(readFileSync(join(linked, 'a.txt'), 'utf8')).toBe('original\n');
+  });
+
+  it('does not apply apply.whitespace=fix to the merged content (MEDIUM)', () => {
+    const repo = repoWithIgnore('');
+    git(repo, ['config', 'apply.whitespace', 'fix']);
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'ws.txt', 'trail   \n'));
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'ws.txt'), 'utf8')).toBe('trail   \n');
   });
 });
