@@ -225,6 +225,8 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
+Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+
 Manually saves a note at a specific location.
 
 ```
@@ -1170,6 +1172,8 @@ Internal skill management tools used by the runtime to load and list available s
 
 #### `load_omc_skills_local`
 
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
+
 Loads skills from the local project directory (`.omc/skills/`).
 
 ```
@@ -1177,6 +1181,8 @@ load_omc_skills_local()
 ```
 
 #### `load_omc_skills_global`
+
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
 
 Loads skills from the global user directory (`~/.claude/skills/`).
 
@@ -1614,6 +1620,8 @@ sqlite_read(path="data/app.db", query="SELECT name FROM users")
 The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
 
 ## GitHub
+
+Deprecated: use `gh` (`gh issue view`, `gh pr view --comments`, `gh pr diff`). It still runs and is removed in the next major.
 
 Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
 
