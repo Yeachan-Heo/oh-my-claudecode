@@ -106,8 +106,6 @@ class RealtimeBridge {
   private model: WsConnection | undefined;
   private ready = false;
   private closed = false;
-  /** The call policy is none: the agent speaks no line, so the session is neither asked to answer nor heard. */
-  private silent = false;
 
   constructor(
     private readonly deps: RealtimeDeps,
@@ -128,7 +126,7 @@ class RealtimeBridge {
     if (message.event === 'start') {
       this.streamSid = message.start?.streamSid;
       await this.openSession();
-    } else if (message.event === 'media' && this.ready && !this.silent && this.model !== undefined && typeof message.media?.payload === 'string') {
+    } else if (message.event === 'media' && this.ready && this.model !== undefined && typeof message.media?.payload === 'string') {
       const pcm = upsample8To24(ulawToPcm16(Buffer.from(message.media.payload, 'base64')));
       this.model.send(JSON.stringify({ type: 'session.input_audio.append', audio: pcm16ToBytes(pcm).toString('base64') }));
     } else if (message.event === 'stop') {
@@ -138,7 +136,6 @@ class RealtimeBridge {
 
   private async openSession(): Promise<void> {
     const call = this.deps.manager.get(this.callId);
-    this.silent = call.policy === 'none';
     const { settings } = this.deps;
     const connect = settings.connect ?? connectWebSocket;
     const model = await connect(settings.url ?? DEFAULT_URL, { Authorization: `Bearer ${settings.apiKey}` });
@@ -184,7 +181,7 @@ class RealtimeBridge {
         this.respond();
         return;
       case 'session.output_audio.delta': {
-        if (this.silent || typeof event.delta !== 'string' || this.streamSid === undefined) return;
+        if (typeof event.delta !== 'string' || this.streamSid === undefined) return;
         const ulaw = pcm16ToUlaw(downsample24To8(bytesToPcm16(Buffer.from(event.delta, 'base64'))));
         this.twilio.send(
           JSON.stringify({ event: 'media', streamSid: this.streamSid, media: { payload: Buffer.from(ulaw).toString('base64') } }),
@@ -230,9 +227,9 @@ class RealtimeBridge {
     this.respond();
   }
 
-  /** Asks the session for its next turn. Under the none policy no turn is asked for. */
+  /** Asks the session for its next turn. */
   private respond(): void {
-    if (!this.silent) this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
+    this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
   }
 
   private fail(failure: string): void {
