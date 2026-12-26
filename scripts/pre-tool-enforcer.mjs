@@ -38,7 +38,7 @@ import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-re
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
-import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { resolveConfiguredAgentModel, resolveConfiguredModelAlias } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -1030,6 +1030,19 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
     if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
   }
   return null;
+}
+
+// The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
+// of the agent definition's model. `inherit` takes the tier of the session model. On Bedrock and Vertex the alias must
+// resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
+function resolveGroupAliasModel(subagentType, directory) {
+  const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
+  if (!group) return null;
+  const target = resolveConfiguredModelAlias(group, directory);
+  const model = target === 'inherit' ? normalizeToCcAlias(normalizedSessionModelId()) : target;
+  if (!model || !isTierAlias(model)) return null;
+  if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
+  return model;
 }
 
 const PARENT_MESSAGE_MAX_CHARS = 4000;
@@ -5337,6 +5350,10 @@ async function main() {
           if (normalizedModel) {
             updatedToolInput = { ...toolInput, model: normalizedModel };
           }
+        } else if (!configuredModel) {
+          // No agents.<name>.model: the model alias of the agent's model group applies (routing.modelAliases).
+          const aliasModel = resolveGroupAliasModel(toolInput.subagent_type, directory);
+          if (aliasModel) updatedToolInput = { ...toolInput, model: aliasModel };
         }
       }
     }
