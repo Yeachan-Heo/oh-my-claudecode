@@ -9,7 +9,6 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { ocPathTool } from './oc-path-tools.js';
 import { ipLookupTool } from './geoip-tools.js';
-import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { sshTools } from './ssh-tools.js';
 import { editTools } from './edit-tools.js';
 import { debugTools } from './debug/tool.js';
@@ -87,9 +86,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(groupOn(TOOL_CATEGORIES.CHANNELS, env) ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ipLookupTool as unknown as ToolDef], TOOL_CATEGORIES.GEOIP)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
