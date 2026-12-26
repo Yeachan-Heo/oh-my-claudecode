@@ -229,15 +229,16 @@ describe('composeToolOutput: the command filter of a Bash result', () => {
     expect(out.savings).toEqual([]);
   });
 
-  it('keeps the output of cargo test whole, with the switch unset and with OMC_COMPRESS_OUTPUT=1', () => {
+  it('cuts a cargo test run only with OMC_COMPRESS_OUTPUT=1, since cargo is not in the default set', () => {
     const cargoRun = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
-    const data = { tool_name: 'Bash', session_id: 'sess-cargo-test', tool_input: { command: 'cargo test' }, tool_response: bashResult(cargoRun) };
+    const data = { tool_name: 'Bash', session_id: 'sess-cargo-default', tool_input: { command: 'cargo test' }, tool_response: bashResult(cargoRun) };
+    const unset = compressed(data, {});
+    expect(unset.updatedToolOutput).toBeUndefined();
+    expect(unset.savings).toEqual([]);
 
-    for (const env of [{}, { OMC_COMPRESS_OUTPUT: '1' }]) {
-      const out = compressed(data, env);
-      expect(out.updatedToolOutput).toBeUndefined();
-      expect(out.savings).toEqual([]);
-    }
+    const on = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+    expect(on.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(on.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'cargo', shadow: false })]);
   });
 
   it('counts the filter saving in shadow mode without a replacement', () => {
@@ -698,6 +699,25 @@ describe('composeToolOutput: the known filters keep the error lines and the inli
 
     expect(out.savings).toEqual([]);
     expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
+  });
+
+  it('lets a filter drop its own progress line whose crate name contains error, but not a lost program error line', () => {
+    registerCommandFilter({
+      id: 'z31-own-lines',
+      match: /^z31-own-lines$/,
+      apply: (text: string) => text.split('\n').filter((line) => !/^ {3}Compiling /.test(line) && !/^program error/.test(line)).join('\n'),
+      isOwnLine: (line: string) => /^ {3}Compiling /.test(line),
+      fixtures: [],
+    });
+    const progress = Array.from({ length: 300 }, (_, i) => `   Compiling error-crate-${i} v1.0.0 (${'p'.repeat(60)})`);
+    const data = (stdout: string) => ({ tool_name: 'Bash', session_id: 'sess-own-lines', tool_input: { command: 'z31-own-lines' }, tool_response: bashResult(stdout) });
+
+    const blocked = compressed(data([...progress, 'program error: boom', ''].join('\n')), { OMC_COMPRESS_OUTPUT: '1' });
+    expect(blocked.updatedToolOutput).toBeUndefined();
+    expect(blocked.savings).toEqual([]);
+
+    const allowed = compressed(data([...progress, 'result line', ''].join('\n')), { OMC_COMPRESS_OUTPUT: '1' });
+    expect(allowed.savings).toEqual([expect.objectContaining({ kind: 'filter', rule: 'z31-own-lines', shadow: false })]);
   });
 });
 

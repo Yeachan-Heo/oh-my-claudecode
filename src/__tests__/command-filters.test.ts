@@ -21,6 +21,8 @@ const COMMANDS: Array<[string, string]> = [
   ['git diff HEAD~1', 'git-diff'],
   ['git show abc1234', 'git-diff'],
   ['gh pr checks 12', 'gh-pr-checks'],
+  ['cargo test -p core', 'cargo'],
+  ['cargo clippy --all-targets', 'cargo'],
   ['npx vitest run src/a.test.ts', 'js-test'],
   ['npx jest', 'js-test'],
   ['go test ./...', 'go-test'],
@@ -335,6 +337,47 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
   });
 });
 
+describe('cargo test with 400 lines and 2 failures', () => {
+  const cargoTest = () => {
+    const passing = Array.from({ length: 98 }, (_, i) => `test tests::pass_${i} ... ok`);
+    return [
+      '   Compiling core v0.1.0 (/src/core)',
+      '    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.12s',
+      '     Running unittests src/lib.rs',
+      'running 100 tests',
+      ...passing,
+      'tests::a ... FAILED',
+      'tests::b ... FAILED',
+      '',
+      'failures:',
+      '',
+      '---- tests::a stdout ----',
+      "thread 'tests::a' panicked at src/lib.rs:10:5:",
+      'assertion `left == right` failed',
+      '',
+      '---- tests::b stdout ----',
+      "thread 'tests::b' panicked at src/lib.rs:20:5:",
+      'assertion `left == right` failed',
+      '',
+      'failures:',
+      '    tests::a',
+      '    tests::b',
+      '',
+      'test result: FAILED. 98 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s',
+      '',
+    ].join('\n');
+  };
+
+  it('keeps both failure blocks and the result line, and drops every "... ok" line', () => {
+    const out = filterFor('cargo test').apply(cargoTest());
+
+    expect(out).toContain('---- tests::a stdout ----');
+    expect(out).toContain('---- tests::b stdout ----');
+    expect(out).toContain('test result: FAILED. 98 passed; 2 failed');
+    expect(out).not.toContain('... ok');
+  });
+});
+
 describe('git show of two commits keeps each message', () => {
   it('does not treat the second commit message as context of the first diff', () => {
     const text = [
@@ -398,6 +441,158 @@ describe('git status lists ignored files, keeps rebase lines and does not group 
   });
 });
 
+describe('cargo test keeps panic text that starts like a progress line', () => {
+  it('keeps a Running line inside a failure block and cuts the progress lines outside it', () => {
+    const text = [
+      '   Compiling core v0.1.0 (/src/core)',
+      'running 1 test',
+      'test tests::migrate ... FAILED',
+      '',
+      'failures:',
+      '',
+      '---- tests::migrate stdout ----',
+      'Running migration 3 failed',
+      "thread 'tests::migrate' panicked at src/lib.rs:4:5:",
+      '',
+      'failures:',
+      '    tests::migrate',
+      '',
+      'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+      '',
+    ].join('\n');
+    const out = filterFor('cargo test')?.apply(text) ?? '';
+
+    expect(out).toContain('Running migration 3 failed');
+    expect(out).toContain('thread \'tests::migrate\' panicked');
+    expect(out).not.toContain('Compiling core');
+  });
+});
+
+describe('cargo test cuts only the ok lines of a block and the progress lines outside it', () => {
+  const block = [
+    '   Compiling core v0.1.0 (/src/core)',
+    '    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s',
+    '     Running unittests src/lib.rs (target/debug/deps/core-1)',
+    '',
+    'running 5 tests',
+    'test tests::a ... ok',
+    'checking license server ... ok',
+    'migrate users table ... ok',
+    '    Updating balance for account 42: -100',
+    '    Finished payment of 500 EUR',
+    'test tests::b ... ok',
+    'test tests::c ... FAILED',
+    'test tests::d ... ignored',
+    'test src/lib.rs - doc (line 3) ... ok',
+    '',
+    'test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s',
+    '',
+  ].join('\n');
+
+  it('keeps the program lines of a block, the FAILED and ignored lines and the running line', () => {
+    const out = filterFor('cargo test')?.apply(block) ?? '';
+    const lines = out.split('\n');
+
+    for (const line of [
+      'running 5 tests',
+      'checking license server ... ok',
+      'migrate users table ... ok',
+      '    Updating balance for account 42: -100',
+      '    Finished payment of 500 EUR',
+      'test tests::c ... FAILED',
+      'test tests::d ... ignored',
+    ]) {
+      expect(lines).toContain(line);
+    }
+    expect(out).not.toContain('test tests::a ... ok');
+    expect(out).not.toContain('test src/lib.rs - doc (line 3) ... ok');
+    expect(out).not.toContain('Compiling core');
+    expect(out).not.toContain('Finished `test`');
+    expect(out).not.toContain('Running unittests');
+  });
+
+  it('gives no filter to a command with --nocapture or --show-output', () => {
+    expect(filterFor('cargo test -- --nocapture')).toBeNull();
+    expect(filterFor('cargo test -- --show-output')).toBeNull();
+    expect(filterFor('cargo test -- --no-capture')).toBeNull();
+    expect(filterFor('cargo test -p core -- --nocapture --test-threads=1')).toBeNull();
+    expect(filterFor('cargo test')?.id).toBe('cargo');
+  });
+
+  it('passes the text unchanged when a block is not closed or a result line has no block', () => {
+    const broken = ['running 2 tests', 'test tests::a ... ok', '   Compiling b v1.0.0', ''].join('\n');
+    const orphan = ['test tests::a ... ok', 'test result: ok. 1 passed; 0 failed', ''].join('\n');
+
+    expect(filterFor('cargo test')?.apply(broken)).toBe(broken);
+    expect(filterFor('cargo test')?.apply(orphan)).toBe(orphan);
+  });
+
+  it('cuts a progress line only where the verb ends in column 12', () => {
+    const text = [
+      '  Compiling b v0.1.0',
+      '    Compiling c v0.1.0',
+      '   Compiling a v0.1.0',
+      '    Finished dev in 1.00s',
+      'warning: unused variable',
+      '',
+    ].join('\n');
+    const out = filterFor('cargo build')?.apply(text) ?? '';
+
+    expect(out).toContain('  Compiling b v0.1.0');
+    expect(out).toContain('    Compiling c v0.1.0');
+    expect(out).not.toContain('Compiling a');
+    expect(out).not.toContain('Finished dev');
+    expect(out).toContain('warning: unused variable');
+  });
+});
+
+describe('the error-line guard accepts a cargo progress or passed-test line whose name contains error', () => {
+  it('cuts the progress lines of a crate named thiserror and keeps the compiler error', () => {
+    const text = [
+      ...Array.from({ length: 300 }, (_, i) => `   Compiling thiserror-${i} v1.0.${i} (${'p'.repeat(60)})`),
+      'error[E0308]: mismatched types',
+      '  --> src/lib.rs:3:9',
+      '    Finished dev [unoptimized] target(s) in 3.00s',
+      '',
+    ].join('\n');
+    const out = runCommandFilter('cargo build', text);
+
+    expect(out?.id).toBe('cargo');
+    expect(out?.text).toContain('error[E0308]: mismatched types');
+    expect(out?.text).not.toContain('Compiling thiserror-');
+  });
+
+  it('cuts a passed test named read_errors inside a block, and keeps a failed test and its panic', () => {
+    const text = [
+      'running 401 tests',
+      ...Array.from({ length: 400 }, (_, i) => `test input::input_open_returns_initial_read_errors_${i} ... ok`),
+      'test tests::b ... FAILED',
+      'failures:',
+      '',
+      '---- tests::b stdout ----',
+      "thread 'tests::b' panicked at src/lib.rs:4:5:",
+      '',
+      'test result: FAILED. 400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s',
+      '',
+    ].join('\n');
+    const out = runCommandFilter('cargo test', text);
+
+    expect(out?.id).toBe('cargo');
+    expect(out?.text).not.toContain('read_errors_0 ... ok');
+    expect(out?.text).toContain('test tests::b ... FAILED');
+    expect(out?.text).toContain("thread 'tests::b' panicked");
+  });
+
+  it('keeps the four program lines of a cut block, and gives a --no-capture or --nocapture run no cut', () => {
+    const program = ['checking license server ... ok', 'migrate users table ... ok', '    Updating balance for account 42: -100', '    Finished payment of 500 EUR'];
+    const text = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), ...program, 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
+
+    expect(runCommandFilter('cargo test', text)?.text.split('\n')).toEqual(expect.arrayContaining(program));
+    expect(runCommandFilter('cargo test -- --no-capture', text)).toBeNull();
+    expect(runCommandFilter('cargo test -- --nocapture', text)).toBeNull();
+  });
+});
+
 describe('the default set, the refusals and the leading cd', () => {
   it.each([
     'git show HEAD:docs/guide.md',
@@ -421,6 +616,12 @@ describe('the default set, the refusals and the leading cd', () => {
     expect(runCommandFilter('npx vitest run', vitest)?.id).toBe('js-test');
     const go = `${Array.from({ length: 400 }, (_, i) => `--- PASS: TestCase${i} (0.00s) ${'x'.repeat(60)}`).join('\n')}\nFAIL\texample/pkg\t0.1s\n`;
     expect(runCommandFilter('go test ./...', go, { defaultOnly: true })?.id).toBe('go-test');
+  });
+
+  it('leaves a cargo run out of the default set, and cuts it when defaultOnly is not set', () => {
+    const cargo = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
+    expect(runCommandFilter('cargo test', cargo, { defaultOnly: true })).toBeNull();
+    expect(runCommandFilter('cargo test', cargo)?.id).toBe('cargo');
   });
 
   it('keeps the program output that follows a header line', () => {
