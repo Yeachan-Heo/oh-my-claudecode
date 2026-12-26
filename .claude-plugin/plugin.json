@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.29.1",
+  "version": "5.29.2",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -56,6 +56,7 @@
     "./skills/configure-notifications/",
     "./skills/connectors/",
     "./skills/content-anatomy/",
+    "./skills/contribute-fix/",
     "./skills/correct/",
     "./skills/council/",
     "./skills/create-formal-verification-skill/",
@@ -107,6 +108,7 @@
     "./skills/ketchup/",
     "./skills/ketchup-video/",
     "./skills/km/",
+    "./skills/knowledge-agent/",
     "./skills/launch/",
     "./skills/learn-codebase/",
     "./skills/learner/",

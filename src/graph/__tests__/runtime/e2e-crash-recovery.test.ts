@@ -125,6 +125,7 @@ interface CliRunResult {
 
 interface RunningCli {
   readonly pid: number | undefined;
+  readonly stdout: string;
   readonly done: Promise<CliRunResult>;
 }
 
@@ -166,7 +167,11 @@ function spawnGraphRun(runsRoot: string, markerDir: string): RunningCli {
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
-  return { pid: child.pid, done };
+  return {
+    pid: child.pid,
+    get stdout() { return stdout; },
+    done,
+  };
 }
 
 function killProcessTree(pid: number): void {
@@ -254,6 +259,12 @@ describe("e2e crash recovery via spawned CLI (AC-2/AC-3)", () => {
           (record) => record.transition.node_id === "n1",
         ),
       "n1 journal record",
+      15_000,
+    );
+    // n2 starts only after n1's projection publication has finished.
+    await waitFor(
+      () => first.stdout.includes("[node] n2 attempt #1 started"),
+      "n2 activation to start",
       15_000,
     );
     const markersBeforeKill = Object.fromEntries(

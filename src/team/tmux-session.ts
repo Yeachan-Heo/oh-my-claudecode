@@ -2280,12 +2280,21 @@ const CLI_HOME_VARIABLES = new Set<string>(
   Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
 );
 
-export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
+export function buildWorkerStartCommand(
+  config: WorkerPaneConfig,
+  authorityDigest?: string,
+): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
   const providerLaunchWords = getLaunchWords(config);
   const launchWords = config.launchAttempt
-    ? [process.execPath, config.launchAttempt.runtimeCliPath, "--worker-launch"]
+    ? [
+        process.execPath,
+        config.launchAttempt.runtimeCliPath,
+        "--worker-launch",
+        // A container worker can rewrite the descriptor file; this command line it cannot.
+        ...(authorityDigest ? [authorityDigest] : []),
+      ]
     : providerLaunchWords;
   const envVars = config.launchAttempt
     ? {
@@ -3851,7 +3860,7 @@ export async function spawnWorkerInPane(
       });
       startCmd = nativeAttemptTransport
         ? materializedTransport.wrapperRelativePath
-        : buildWorkerStartCommand(config);
+        : buildWorkerStartCommand(config, materializedTransport.authorityDigest);
     } else {
       startCmd = buildWorkerStartCommand(config);
     }

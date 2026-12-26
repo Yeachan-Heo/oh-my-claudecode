@@ -1337,6 +1337,12 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
     throw new Error('worker_launch_descriptor_required');
   }
   const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
+  // The descriptor file sits in the team state root; the digest after --worker-launch comes from the host that wrote it.
+  const flag = process.argv.indexOf('--worker-launch');
+  const expectedDigest = flag < 0 ? undefined : process.argv[flag + 1];
+  if (expectedDigest && (spec as { authority_digest?: unknown }).authority_digest !== expectedDigest) {
+    throw new Error('worker_launch_descriptor_replaced');
+  }
   const result = await runWorkerLaunchBootstrap(spec);
   if (result.outcome === 'binary_attestation_failed') throw new Error(result.error);
   if (result.outcome !== 'ran') throw new Error(`worker_launch_${result.outcome}`);
