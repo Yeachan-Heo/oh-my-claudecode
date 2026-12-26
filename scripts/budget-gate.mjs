@@ -14,7 +14,7 @@
  *   a plan (omc budget) that stops the running goal denies the same way
  * The spend counts the main transcript and the subagent transcripts of the session.
  * USD uses the bundled Anthropic price table (scripts/lib/pricing-anthropic.mjs) or
- * OMC_PRICING_FILE when set. A model without a price shows "brak ceny dla <model>":
+ * OMC_PRICING_FILE when set. A model without a price shows "no price for <model>":
  * its tokens count only through OMC_RUN_BUDGET_TOKENS, and USD is a lower bound. When
  * USD cannot be checked and there is no token budget, the call is denied at 100%.
  * A row without tokens (for example '<synthetic>') costs nothing.
@@ -172,7 +172,7 @@ function sessionSpend(stateRoot, key, transcriptPath, usdBudget, pricingFile) {
 /** Why the USD limit is not exact, with the models that have no price; null when it is exact. */
 function usdNote(spend) {
   if (spend.pricing !== null) return `USD limit not checked: ${spend.pricing}`;
-  if (spend.unpriced.length > 0) return `brak ceny dla ${spend.unpriced.join(', ')}; USD is a lower bound`;
+  if (spend.unpriced.length > 0) return `no price for ${spend.unpriced.join(', ')}; USD is a lower bound`;
   return null;
 }
 

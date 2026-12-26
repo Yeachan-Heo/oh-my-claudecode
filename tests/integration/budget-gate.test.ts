@@ -201,7 +201,7 @@ describe('budget-gate hook: spend of the whole session', () => {
     writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
     await runHook(base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: prices });
     const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
-    expect(log).toContain('brak ceny dla m-unknown; USD is a lower bound');
+    expect(log).toContain('no price for m-unknown; USD is a lower bound');
   });
 
   it('logs the USD note once per session, not on every call', async () => {
@@ -319,7 +319,7 @@ describe('budget-gate hook: run cost limit in USD', () => {
     const result = await runHook(base(fx, bash), USD);
     const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
     expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
-    expect(reason).toContain('brak ceny dla m-unknown');
+    expect(reason).toContain('no price for m-unknown');
   });
 
   it('applies the token limit to a model without a price', async () => {
