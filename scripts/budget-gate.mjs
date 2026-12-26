@@ -18,6 +18,8 @@
  * and USD is a lower bound. When USD cannot be checked and there is no token budget, the call is denied at 100%.
  * A row without tokens (for example '<synthetic>') costs nothing.
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the enforcement shadow log.
+ * OMC_BUDGET_ENFORCE=off turns off only the budget judgment and the tool activity record; OMC_AGENT_MAX_STEPS and
+ * OMC_LOOP_ACTION still apply, as on dev.
  * The settings file env block fills in any of these variables the process does not set.
  *
  * OMC_AGENT_MAX_STEPS=N: a subagent (agent_id present) may make N tool calls;
@@ -112,9 +114,10 @@ function isAllowedAtLimit(payload, stateRoot) {
 
 async function main() {
   const env = budgetEnv();
-  if (env.OMC_BUDGET_ENFORCE === 'off') process.exit(0);
+  const budgetOff = env.OMC_BUDGET_ENFORCE === 'off';
   const maxSteps = positiveNumber(env.OMC_AGENT_MAX_STEPS);
   const loopMode = env.OMC_LOOP_ACTION === 'ask' || env.OMC_LOOP_ACTION === 'deny' ? env.OMC_LOOP_ACTION : null;
+  if (budgetOff && maxSteps === null && loopMode === null) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload;
@@ -136,7 +139,7 @@ async function main() {
   }
   const key = sessionKey(sessionId, payload.transcript_path);
   // A tool call is activity of its session: it keeps a run that is stale in its state live, before the call is judged.
-  noteToolCall(stateRoot, sessionId);
+  if (!budgetOff) noteToolCall(stateRoot, sessionId);
 
   if (maxSteps !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
     const over = overStepLimit(budgetGateStatePath(stateRoot, key), payload.agent_id, maxSteps);
@@ -154,6 +157,7 @@ async function main() {
     process.exit(0);
   };
 
+  if (budgetOff) passCall();
   const limits = await runLimitsOf(env, stateRoot, sessionId);
   const verdict = await assessRun({ stateRoot, sessionId, transcriptPath: payload.transcript_path, limits });
   if (verdict === null) passCall();
