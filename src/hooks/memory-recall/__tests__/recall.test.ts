@@ -9,7 +9,7 @@ import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
-import { findMemoryDoc, globalWikiDir } from '../../wiki/memory-index.js';
+import { findMemoryDoc, globalWikiDir, searchMemoryWiki } from '../../wiki/memory-index.js';
 import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
@@ -117,6 +117,16 @@ describe('injection through runRecall', () => {
   it('injects nothing for a request that does not ask about the past', async () => {
     writePage(root, deployPage());
     const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: 'napisz funkcję sortującą', env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('does not let past wording inside a pasted host block trigger the past-question gate', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'remember deploy cutoff Fridays',
+    }));
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
   });
 
@@ -668,6 +678,55 @@ describe('approval, past questions and secrets', () => {
     }
   });
 
+  it('stops reading and cancels a judge or reranker answer that streams past 1 MiB', async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(0x61);
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= 60) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream, { status: 200 }));
+    const answer = await askJudge(
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      'system', 'user', 5000,
+    );
+    expect(answer).toEqual({ ok: false, reason: 'error' });
+    expect(pulled).toBeLessThan(40);
+    expect(cancelled).toBe(true);
+
+    pulled = 0;
+    cancelled = false;
+    const rerankStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= 60) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    fetchSpy.mockResolvedValueOnce(new Response(rerankStream, { status: 200 }));
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 5000);
+    fetchSpy.mockRestore();
+    expect(scores).toEqual({ ok: false, reason: 'error' });
+    expect(pulled).toBeLessThan(40);
+    expect(cancelled).toBe(true);
+  });
+
   it('cancels a failed judge or reranker response body before returning', async () => {
     let judgeCancelled = false;
     const failingJudge = new Response(new ReadableStream({
@@ -715,6 +774,113 @@ describe('approval, past questions and secrets', () => {
       fetchSpy.mockRestore();
       if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
       else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+});
+
+describe('memory index requests in the prompt hook', () => {
+  const ENV_KEYS = ['OMC_MEMORY_INDEX', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_MEMORY_RECALL'] as const;
+
+  function saveEnv(): Record<string, string | undefined> {
+    return Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+  }
+
+  function restoreEnv(saved: Record<string, string | undefined>): void {
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+
+  it('aborts an in-flight vector fill when the prompt hook budget expires', async () => {
+    const saved = saveEnv();
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    process.env.OMC_MEMORY_RECALL = 'on';
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'Deploy tylko w czwartek po 14:00',
+    }));
+    let active = 0;
+    const signals: Array<AbortSignal | undefined> = [];
+    const rejects: Array<(reason?: unknown) => void> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+      active += 1;
+      rejects.push(reject);
+      const signal = init?.signal ?? undefined;
+      signals.push(signal);
+      const onAbort = () => {
+        active -= 1;
+        reject(new Error('aborted'));
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    }));
+    try {
+      const text = await recallForPrompt({ cwd: root, sessionId: SESSION, prompt: PAST_PROMPT });
+
+      expect(text).toBeNull();
+      expect(signals.length).toBeGreaterThan(0);
+      expect(signals.every(signal => signal?.aborted === true)).toBe(true);
+      expect(active).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      for (const reject of rejects) reject(new Error('cleanup'));
+      restoreEnv(saved);
+    }
+  }, 15_000);
+
+  it('aborts an in-flight query embedding when the indexed search is cancelled', async () => {
+    const saved = saveEnv();
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+      const data = (body.input ?? []).map((_, index) => ({ index, embedding: [1, 0, 0] }));
+      return new Response(JSON.stringify({ data }), { status: 200 });
+    });
+    let active = 0;
+    const rejects: Array<(reason?: unknown) => void> = [];
+    let signals: Array<AbortSignal | undefined> = [];
+    try {
+      await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'] });
+      signals = [];
+      fetchSpy.mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+        active += 1;
+        rejects.push(reject);
+        const signal = init?.signal ?? undefined;
+        signals.push(signal);
+        const onAbort = () => {
+          active -= 1;
+          reject(new Error('aborted'));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      }));
+      const controller = new AbortController();
+      const pending = searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], signal: controller.signal });
+      const state = await Promise.race([
+        vi.waitFor(() => expect(active).toBe(1)).then(() => 'started'),
+        new Promise<string>(resolve => setTimeout(() => resolve('not-started'), 1000)),
+      ]);
+      expect(state).toBe('started');
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        new Promise<null | 'hung'>(resolve => setTimeout(() => resolve('hung'), 500)),
+      ]);
+
+      expect(result).toBeNull();
+      expect(active).toBe(0);
+      expect(signals.length).toBeGreaterThan(0);
+      expect(signals.every(signal => signal?.aborted === true)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      for (const reject of rejects) reject(new Error('cleanup'));
+      restoreEnv(saved);
     }
   });
 });

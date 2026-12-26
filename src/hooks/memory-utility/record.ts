@@ -195,8 +195,8 @@ function rebuildCopy(root: string): void {
 /**
  * One PostToolUse event. The project's test or lint command that fails, then passes after a recall, gives one `set`
  * observation: helpful, from deterministic_effect. A run with no verdict (interrupted, or in the background) is neither.
- * `root` is the memory utility root, where the observations go; `recallRoot` is resolveProjectMemoryRoot(cwd), where the
- * recall state and the project memory are read.
+ * `root` is the memory utility root, where the observations go; `recallRoot` is resolveAnchoredProjectMemoryRoot(cwd),
+ * where the recall state and the project memory are read.
  */
 export async function recordPostTool(root: string, recallRoot: string, event: PostToolEvent): Promise<void> {
   const command = event.toolName === 'Bash' ? commandOf(event.toolInput) : null;

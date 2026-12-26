@@ -1,5 +1,5 @@
 import { existsSync } from 'fs';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import {
   getMemoryPath,
   loadProjectMemory,
@@ -46,7 +46,7 @@ export async function memoryDirectivesListCommand(
   options: MemoryDirectivesOptions,
   logger: LoggerLike = console,
 ): Promise<DirectiveEntry[]> {
-  const root = resolveProjectMemoryRoot(options.workingDirectory ?? process.cwd());
+  const root = resolveAnchoredProjectMemoryRoot(options.workingDirectory ?? process.cwd());
   const memory = await loadDirectoryMemory(root);
   const entries = listDirectives(memory?.userDirectives ?? [], Date.now());
 
@@ -70,7 +70,7 @@ export async function memoryDirectivesRemoveCommand(
   options: MemoryDirectivesOptions,
   logger: LoggerLike = console,
 ): Promise<number> {
-  const root = resolveProjectMemoryRoot(options.workingDirectory ?? process.cwd());
+  const root = resolveAnchoredProjectMemoryRoot(options.workingDirectory ?? process.cwd());
   try {
     await withProjectMemoryLock(root, async () => {
       const memory = await loadDirectoryMemory(root);

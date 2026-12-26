@@ -72,6 +72,15 @@ describe('external memory in runRecall', () => {
     expect(service.requests).toHaveLength(0);
   });
 
+  it('does not search for past wording that appears only in a pasted host block under the default gate', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-pasted', prompt, env, now: Date.now() });
+    expect(result.context).toBeNull();
+    expect(service.requests).toHaveLength(0);
+  });
+
   it('does not search in shadow mode, which injects nothing', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { OMC_MEMORY_RECALL: 'shadow', ...writeProviderFiles(root, service.origin) };

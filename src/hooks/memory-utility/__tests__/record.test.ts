@@ -12,6 +12,7 @@ import { emptyState, writeState as writeRecallState } from '../../memory-recall/
 import { writePage } from '../../wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../wiki/types.js';
 import { recordFeedback, recordOwnerCorrection, recordPostTool, type PostToolEvent } from '../record.js';
+import { recordOwnerCorrectionEvent, recordPostToolEvent } from '../bridge.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { loadProjection, utilityEffects } from '../../../lib/memory-utility/projection.js';
 
@@ -376,5 +377,49 @@ describe('owner feedback', () => {
 
     expect(loadProjection(root)?.subjects).toHaveLength(1);
     expect(utilityEffects(root).get('wiki:deploy')?.attenuated).toBe(true);
+  });
+});
+
+describe('bridge roots for a hook cwd in a subdirectory', () => {
+  function repoWithSubdir(): string {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    const sub = path.join(root, 'src');
+    mkdirSync(sub);
+    return sub;
+  }
+
+  it('reads the watched tests command and recall state at the repository root', async () => {
+    const sub = repoWithSubdir();
+    await saveProjectMemory(root, projectMemory());
+    const saved = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY_UTILITY = '1';
+    try {
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, true) });
+      writeRecallState(root, SESSION, { ...emptyState(), turn: 1, injected: injected('wiki:deploy', 1) });
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, false) });
+
+      expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = saved;
+    }
+  });
+
+  it('reads the injected item ids at the repository root for an owner correction', () => {
+    const sub = repoWithSubdir();
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: injected('wiki:deploy', 2) });
+    const saved = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY_UTILITY = '1';
+    try {
+      recordOwnerCorrectionEvent({ cwd: sub, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+
+      expect(readObservations(root)).toEqual([
+        expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+      ]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = saved;
+    }
   });
 });

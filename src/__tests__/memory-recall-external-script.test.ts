@@ -105,6 +105,20 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     expect(context).toContain('\\u003cb>bold');
   });
 
+  it('does not send a search for past wording inside a pasted host block', async () => {
+    const cwd = tempDir('recall-external-pasted-');
+    const config = tempDir('recall-external-pasted-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-external-pasted', cwd, prompt },
+      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+  });
+
   it('answers in time and adds no external context when the service never responds', async () => {
     const cwd = tempDir('recall-external-hang-');
     const config = tempDir('recall-external-hang-config-');

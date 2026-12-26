@@ -12,7 +12,7 @@ import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
-import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
+import { isNoRecallTurn, isPastQuestion, recallGate, recallMode, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -37,6 +37,8 @@ export interface RecallInput {
    * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
    */
   deadline?: number;
+  /** Cancels requests that outlive the caller's budget, such as embedding calls. */
+  signal?: AbortSignal;
 }
 
 export interface RecallResult {
@@ -132,11 +134,11 @@ function noteJudge(state: RecallState, reason: JudgeFailure | null, now: number)
 }
 
 /** Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. */
-async function freeHits(root: string, query: string, now: number): Promise<FreeHit[]> {
+async function freeHits(root: string, query: string, now: number, signal?: AbortSignal): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'] });
+    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal });
   } catch {
     return [];
   }
@@ -204,7 +206,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
   const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
-  if (!isUserPrompt(prompt) || isNoRecallTurn(prompt, env)) return { mode, context: null };
+  const words = userPromptWords(prompt);
+  if (words === null || isNoRecallTurn(prompt, env)) return { mode, context: null };
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
@@ -218,8 +221,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId);
-  const pastOK = recallGate(env) === 'always' || isPastQuestion(prompt);
-  const query = sanitizeQuery(prompt);
+  const pastOK = recallGate(env) === 'always' || isPastQuestion(words);
+  const query = sanitizeQuery(words);
   const queryWords = wordsOf(query);
   const scored = pastOK
     ? candidates
@@ -247,7 +250,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     : null;
   if (pastOK && !strong) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const freeFound = (await freeHits(input.root, query, now))
+    const freeFound = (await freeHits(input.root, query, now, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);

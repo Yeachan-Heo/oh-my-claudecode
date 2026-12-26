@@ -1986,7 +1986,7 @@ memoryCmd
   .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
   .option('--tail [count]', 'Rows to show, the last 20 by default')
   .action((options: { tail?: string | boolean }) => {
-    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options));
   });
 
 memoryCmd

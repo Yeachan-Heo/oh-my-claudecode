@@ -30,18 +30,26 @@ function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
 export async function recallForPrompt(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveAnchoredProjectMemoryRoot(target.cwd);
-  const result = await within(
-    runRecall({
-      root,
-      utilityRoot: resolveMemoryUtilityRoot(root),
-      sessionId: target.sessionId,
-      prompt: target.prompt,
-      deadline,
-    }),
-    PROMPT_BUDGET_MS,
-    null,
-  );
-  return result?.context ?? null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROMPT_BUDGET_MS);
+  try {
+    const result = await within(
+      runRecall({
+        root,
+        utilityRoot: resolveMemoryUtilityRoot(root),
+        sessionId: target.sessionId,
+        prompt: target.prompt,
+        deadline,
+        signal: controller.signal,
+      }),
+      PROMPT_BUDGET_MS,
+      null,
+    );
+    return result?.context ?? null;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */

@@ -12,7 +12,7 @@ import { createHash } from 'crypto';
 
 import { join } from 'path';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   getWikiDir,
@@ -116,7 +116,7 @@ export function buildWikiSessionEndCaptureIntent(
   data: { cwd?: string; session_id?: string },
 ): WikiSessionEndCaptureIntent | null {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     if (!loadWikiConfig(root).autoCapture || !existsSync(getWikiDir(root))) return null;
 
     const sessionId = data.session_id || `session-${Date.now()}`;
@@ -215,7 +215,7 @@ export function commitWikiSessionEndCaptureIntent(
  */
 export function onSessionStart(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     const wikiDir = getWikiDir(root);
 
     // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
@@ -275,7 +275,7 @@ export function onSessionEnd(_data: { cwd?: string; session_id?: string }): { co
  */
 export function onPreCompact(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     const pages = listPages(root);
 
     if (pages.length === 0) return {};
@@ -301,7 +301,7 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  */
 function feedProjectMemory(root: string): void {
   try {
-    const pmPath = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
+    const pmPath = getWorktreeProjectMemoryPath(resolveAnchoredProjectMemoryRoot(root));
     if (!existsSync(pmPath)) return;
 
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));

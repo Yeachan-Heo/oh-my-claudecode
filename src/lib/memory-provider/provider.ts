@@ -69,7 +69,7 @@ function memoryOf(entry: unknown, record: Dialect['record']): RemoteMemory | nul
 }
 
 /** The body as text, or null when it is larger than MAX_RESPONSE_BYTES. Reading stops as soon as the cap is passed. */
-async function readCapped(response: Response): Promise<string | null> {
+export async function readCapped(response: Response): Promise<string | null> {
   const declared = Number(response.headers.get('content-length') ?? '');
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
     // Close the connection before exchange() clears its abort timer; otherwise a stalled body stays alive.
