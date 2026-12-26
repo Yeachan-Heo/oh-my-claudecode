@@ -24,6 +24,7 @@ import type {
   SlackBotNotificationConfig,
   VerbosityLevel,
 } from "./types.js";
+import { parseChatRef, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   getHookConfig,
   mergeHookConfigIntoNotificationConfig,
@@ -547,6 +548,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
+  "agent-stuck",
   // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
   "script-message",
 ]);
@@ -699,6 +702,41 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
   const migrated = raw ? migrateStopHookCallbacks(raw) : null;
   if (envConfig && (envHasPlatformBlock || !migrated)) return envConfig;
   return migrated;
+}
+
+function addWebhookSecretEnvNames(config: unknown, names: Set<string>): void {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return;
+  const notificationConfig = config as Partial<NotificationConfig>;
+  const add = (webhook: unknown): void => {
+    if (!webhook || typeof webhook !== "object" || Array.isArray(webhook)) return;
+    const secretEnv = (webhook as { secretEnv?: unknown }).secretEnv;
+    if (typeof secretEnv === "string" && secretEnv.trim() !== "") names.add(secretEnv);
+  };
+  add(notificationConfig.webhook);
+  for (const eventConfig of Object.values(notificationConfig.events ?? {})) {
+    if (eventConfig && typeof eventConfig === "object") add((eventConfig as EventNotificationConfig).webhook);
+  }
+}
+
+/**
+ * The environment variables the active notification profile names as webhook signing secrets (the top-level webhook
+ * and its per-event overrides). The session-end worker and runner forward these names only, so sendWebhook() can sign.
+ */
+export function webhookSecretEnvNames(): string[] {
+  const raw = readRawConfig();
+  if (!raw) return [];
+  const names = new Set<string>();
+  const profile = process.env.OMC_NOTIFY_PROFILE;
+  const profiles = raw.notificationProfiles;
+  if (profile && profiles && typeof profiles === "object" && !Array.isArray(profiles)) {
+    const profileConfig = (profiles as Record<string, unknown>)[profile];
+    if (profileConfig) {
+      addWebhookSecretEnvNames(profileConfig, names);
+      return [...names];
+    }
+  }
+  addWebhookSecretEnvNames(raw.notifications, names);
+  return [...names];
 }
 
 /**
@@ -1024,6 +1062,53 @@ function parsePositiveInt(value: unknown): number | undefined {
 }
 
 /**
+ * The reply-capable platforms (discord-bot, telegram, slack-bot) that are enabled. Empty when notifications are
+ * disabled. Supports event-level platform config (not just top-level defaults).
+ */
+export function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[] {
+  const notifConfig = getNotificationConfig();
+  if (!notifConfig?.enabled) return [];
+  const platforms: ("discord-bot" | "telegram" | "slack-bot")[] = [];
+  if (getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(notifConfig, "discord-bot")) {
+    platforms.push("discord-bot");
+  }
+  if (getEnabledReplyPlatformConfig<TelegramNotificationConfig>(notifConfig, "telegram")) {
+    platforms.push("telegram");
+  }
+  if (getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(notifConfig, "slack-bot")) {
+    platforms.push("slack-bot");
+  }
+  return platforms;
+}
+
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export function isFeishuReplyEnabled(): boolean {
+  const notifConfig = getNotificationConfig();
+  return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+}
+
+/**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export function getFollowThroughConfig(): FollowThroughPolicy {
+  const raw = readRawConfig();
+  const followThrough = (raw?.notifications as any)?.followThrough;
+  const rawOwnerId = followThrough?.ownerId;
+  // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+  const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
+  if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
+    throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
+  }
+  const sources: unknown = followThrough?.sources ?? [];
+  if (!Array.isArray(sources)) throw new Error("notifications.followThrough.sources must be an array");
+  return {
+    ownerId: typeof ownerId === "string" ? ownerId.trim() : undefined,
+    sources: sources.map((source) => parseChatRef(String(source))),
+  };
+}
+
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
@@ -1043,31 +1128,18 @@ function parsePositiveInt(value: unknown): number | undefined {
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
  */
 export function getReplyConfig(): import("./types.js").ReplyConfig | null {
+  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
   const notifConfig = getNotificationConfig();
   if (!notifConfig?.enabled) return null;
 
-  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
-  // Supports event-level platform config (not just top-level defaults).
-  const hasDiscordBot = !!getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(
-    notifConfig,
-    "discord-bot",
-  );
-  const hasTelegram = !!getEnabledReplyPlatformConfig<TelegramNotificationConfig>(
-    notifConfig,
-    "telegram",
-  );
-  const hasSlackBot = !!getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(
-    notifConfig,
-    "slack-bot",
-  );
-  const hasFeishu =
-    isPlatformActivated("feishu") &&
-    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+  const platforms = getReplyPlatforms();
+  // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
   // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
   const hasInboundAdapter = platformAdapters().some(
     (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
   );
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
+  const hasChatBot = platforms.length > 0 || isFeishuReplyEnabled();
+  if (!hasChatBot && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
       console.warn(
@@ -1094,7 +1166,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   );
 
   // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-  if (hasDiscordBot && authorizedDiscordUserIds.length === 0) {
+  if (platforms.includes("discord-bot") && authorizedDiscordUserIds.length === 0) {
     console.warn(
       "[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
       "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds"
@@ -1128,11 +1200,18 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   }
 
   // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  // It needs a chat bot (docs/REFERENCE.md): the ntfy adapter alone passes the gate above, so X is not read without one.
   let x: ReturnType<typeof parseXReplyConfig> = undefined;
-  try {
-    x = parseXReplyConfig(replyRaw?.x);
-  } catch (error) {
-    console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+  if (!hasChatBot) {
+    if (replyRaw?.x?.enabled === true) {
+      console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+    }
+  } else {
+    try {
+      x = parseXReplyConfig(replyRaw?.x);
+    } catch (error) {
+      console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   return {

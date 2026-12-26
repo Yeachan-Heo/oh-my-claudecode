@@ -436,6 +436,7 @@ describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_
     discordLastMessageId: "123456789012345678",
     feishuLastCreateTimeMs: 1700000000000,
     feishuLastMessageIds: ["om_1"],
+    feishuHandledMessageIds: ["om_handled"],
     messagesInjected: 3,
     errors: 0,
   };
@@ -476,6 +477,7 @@ describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_
       discordLastMessageId: "123456789012345678",
       feishuLastCreateTimeMs: 1700000000000,
       feishuLastMessageIds: ["om_1"],
+      feishuHandledMessageIds: ["om_handled"],
     });
   });
 

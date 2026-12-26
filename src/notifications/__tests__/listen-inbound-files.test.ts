@@ -144,7 +144,10 @@ let rooms: RoomsModule;
 let worktree: WorktreePathsModule;
 let channelStream: ChannelStreamModule;
 
-type FakeFile = { body: string; type: string };
+type FakeFile = { body: string | Buffer; type: string };
+// A saved file must match a known type by its first bytes, so the served files start with a real signature.
+const PNG_FILE = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("PNG-BYTES")]);
+const PDF_FILE = Buffer.from("%PDF-1.7 PDF-BYTES");
 let fetchHandler: (url: string) => Response;
 /** URLs of the files the listener downloaded: the CDN of Discord and the Slack file host. */
 let fileRequests: string[] = [];
@@ -156,7 +159,8 @@ function json(value: unknown): Response {
 /** One fake HTTP surface: the Discord channel answers with `messages`, the file URLs with their bytes, the rest with ok. */
 function serve(messages: unknown[], files: Record<string, FakeFile> = {}): void {
   fetchHandler = (url) => {
-    if (url === "https://discord.com/api/v10/users/@me") return json({ id: "123456789012345678" });
+    // Chat routes read the bot account first; without its id the routes are skipped.
+    if (url === "https://discord.com/api/v10/users/@me") return json({ id: "BOT1" });
     if (url.startsWith("https://discord.com/api/v10/channels/") && !url.includes("/reactions/")) return json(messages);
     const file = files[url];
     if (file) return new Response(file.body, { status: 200, headers: { "content-type": file.type } });
@@ -285,14 +289,14 @@ describe("a Discord file from the sender reaches the session", () => {
     const url = `${DISCORD_CDN}/A1/shot.png`;
     serve(
       [discordMessage("M1", "ref-1", "zobacz", [{ id: "A1", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
-      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+      { [url]: { body: PNG_FILE, type: "image/png" } },
     );
 
     await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
 
     const path = join(worktree.getOmcRoot(project), "inbox", "M1", "shot.png");
     expect(firstSentText()).toContain(`[attachment: ${path}]`);
-    expect(readFileSync(path, "utf-8")).toBe("PNG-BYTES");
+    expect(readFileSync(path)).toEqual(PNG_FILE);
   });
 
   it("reads mediaMaxMb from the config file: a file over it is not saved and the session is told", async () => {
@@ -312,7 +316,7 @@ describe("a Discord file from the sender reaches the session", () => {
 
     await reply.pollDiscord(config!, daemonState(), new reply.RateLimiter(60));
 
-    expect(firstSentText()).toContain("[attachment: too-large]");
+    expect(firstSentText()).toContain("[attachment: skipped: too large (limit 1048576)]");
     expect(fileRequests).toEqual([]);
     expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M2"))).toBe(false);
   });
@@ -403,8 +407,8 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
       reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10 },
     });
     registerReference("slack-bot", "1700000000.000100");
-    const url = "https://files.slack.com/files-pri/T1-F1/notes.txt";
-    serve([], { [url]: { body: "TXT-BYTES", type: "text/plain" } });
+    const url = "https://files.slack.com/files-pri/T1-F1/notes.pdf";
+    serve([], { [url]: { body: PDF_FILE, type: "application/pdf" } });
     vi.stubGlobal("WebSocket", FakeWebSocket);
     const onSpy = vi.spyOn(process, "on");
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
@@ -428,16 +432,16 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
               ts: "1700000001.000200",
               thread_ts: "1700000000.000100",
               text: "",
-              files: [{ id: "F1", name: "notes.txt", mimetype: "text/plain", size: 7, url_private_download: url }],
+              files: [{ id: "F1", name: "notes.pdf", mimetype: "application/pdf", size: PDF_FILE.length, url_private_download: url }],
             },
           },
         }),
       });
 
       await vi.waitFor(() => expect(mockSendToPane).toHaveBeenCalledTimes(1), { timeout: 10_000 });
-      const path = join(worktree.getOmcRoot(project), "inbox", "1700000001.000200", "notes.txt");
+      const path = join(worktree.getOmcRoot(project), "inbox", "1700000001.000200", "notes.pdf");
       expect(String(mockSendToPane.mock.calls[0][1])).toContain(`[attachment: ${path}]`);
-      expect(readFileSync(path, "utf-8")).toBe("TXT-BYTES");
+      expect(readFileSync(path)).toEqual(PDF_FILE);
     } finally {
       // The loop ends only through its shutdown handler: call it, with exit stubbed, so no listener outlives the test.
       await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
@@ -480,14 +484,14 @@ describe("a reply to a progress draft the channel stream sent reaches the projec
     const url = `${DISCORD_CDN}/A8/shot.png`;
     serve(
       [discordMessage(messageId, draftId, "zobacz", [{ id: "A8", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
-      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+      { [url]: { body: PNG_FILE, type: "image/png" } },
     );
 
     await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
 
     const path = join(worktree.getOmcRoot(project), "inbox", messageId, "shot.png");
     expect(firstSentText()).toContain(`[attachment: ${path}]`);
-    expect(readFileSync(path, "utf-8")).toBe("PNG-BYTES");
+    expect(readFileSync(path)).toEqual(PNG_FILE);
   });
 });
 

@@ -52,15 +52,16 @@ export async function runSessionEndHook() {
       releaseLease(frame.value.session_id);
     } catch { /* keep-awake never breaks the hook */ }
   }
-  // The observer of the project turns the queued tool calls of this session into observations, in the background.
-  await recordSessionEnd(frame.value.cwd, frame.value.session_id);
-  startObserverInBackground({ directory: frame.value.cwd });
+
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {
     if (ownershipMode(process.env) !== 'off') releaseSession(frame.value.session_id, resolveHostPid(process.env));
   } catch { /* release is advisory: the session ends either way */ }
   recordSessionEnded(frame.value); // the session coordinator's log; writes only for a coordinated or registered session
+  // The observer of the project turns the queued tool calls of this session into observations, in the background.
+  await recordSessionEnd(frame.value.cwd, frame.value.session_id);
+  startObserverInBackground({ directory: frame.value.cwd });
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {

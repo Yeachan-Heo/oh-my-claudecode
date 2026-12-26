@@ -171,18 +171,37 @@ describe("pairing limits and adapters", () => {
   });
 
   it("refuses a pending entry without a sender id and writes no allow file", () => {
-    writeFileSync(paths.pendingFile, JSON.stringify({ codes: { ABCDEF: { createdAt: 0 } } }));
+    writeFileSync(paths.pendingFile, JSON.stringify({ codes: { ABCDEF: { createdAt: T0 } } }));
 
-    expect(approvePairing("fake-chat", "ABCDEF", paths, 0).ok).toBe(false);
+    expect(approvePairing("fake-chat", "ABCDEF", paths, T0).ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
   });
 
   it("requests no pairing code for an adapter that disallows pairing", async () => {
     const send = vi.fn(async () => ({ platform: "ntfy" as const, success: true }));
 
-    const result = await requestPairing({ ...ntfyAdapter, send }, "alice", paths);
-
-    expect(result).toBeNull();
+    expect(await requestPairing({ ...ntfyAdapter, send }, "alice", paths, T0)).toBeNull();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps the other top-level keys of the allow file when approving", () => {
+    const { code } = issuePairingCode("fake-chat", "gina", paths, T0)!;
+    writeFileSync(paths.allowFile, JSON.stringify({ senders: ["alice"], note: "keep" }));
+
+    expect(approvePairing("fake-chat", code, paths, T0).ok).toBe(true);
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice", "gina"], note: "keep" });
+  });
+
+  it("cuts a long sender id in the owner's message and stores the id unchanged", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const longId = "y".repeat(100);
+
+    await requestPairing({ id: "fake-chat", send }, longId, paths, T0);
+
+    const message = send.mock.calls[0][0].message;
+    expect(message).toContain(`sender ${"y".repeat(64)}: `);
+    expect(message).not.toContain("y".repeat(65));
+    const { code } = issuePairingCode("fake-chat", longId, paths, T0)!;
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code].senderId).toBe(longId);
   });
 });

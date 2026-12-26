@@ -102,6 +102,7 @@ describe("routeDisposition: a message accepted into a route names its pane, and 
       mentionPatterns: [],
       historyLimit: 50,
       maxInjectChars: 4000,
+      visibleReplies: "auto",
     } as ReplyRoute,
     key: "telegram:123",
     paneId,

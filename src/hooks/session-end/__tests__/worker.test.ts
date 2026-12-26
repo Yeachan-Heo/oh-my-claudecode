@@ -446,6 +446,34 @@ describe('SessionEnd durable worker', () => {
     expect(takeSessionEndDiscoveryPage(directory, 1)).toEqual([]);
   });
 
+  it('forwards the outbox switch and the configured webhook signing secret to the worker', () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-session-end-config-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({
+      notifications: {
+        enabled: true,
+        webhook: { enabled: true, url: 'https://example.invalid/hook', secretEnv: 'OMC_TEST_WEBHOOK_SECRET' },
+        events: {
+          'session-end': { enabled: true, webhook: { enabled: true, url: 'https://example.invalid/hook', secretEnv: 'OMC_TEST_EVENT_SECRET' } },
+        },
+      },
+    }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+    vi.stubEnv('OMC_TEST_WEBHOOK_SECRET', 'top-secret');
+    vi.stubEnv('OMC_TEST_EVENT_SECRET', 'event-secret');
+    vi.stubEnv('UNRELATED_SESSION_END_SECRET', 'not-forwarded');
+
+    const env = workerEnvironment();
+
+    expect(env).toMatchObject({
+      OMC_NOTIFY_OUTBOX: '1',
+      OMC_TEST_WEBHOOK_SECRET: 'top-secret',
+      OMC_TEST_EVENT_SECRET: 'event-secret',
+    });
+    expect(env).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
+  });
+
   it('forwards the chat adapter switches and their settings to the worker, not other variables', () => {
     vi.stubEnv('OMC_NTFY', '1');
     vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
@@ -772,6 +800,11 @@ describe('SessionEnd durable worker', () => {
     it('passes the secrets helper switch so a detached worker sees it', () => {
       vi.stubEnv('OMC_SECRETS_HELPER', '1');
       expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
+    });
+
+    it('passes the 1Password secrets switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_OP', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_OP', '1');
     });
 
     it('drops unrelated env vars that are not in the allow-list', () => {

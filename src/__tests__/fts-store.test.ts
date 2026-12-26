@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -298,7 +298,6 @@ describe('fts-store: damaged index and concurrent writers', () => {
     }, 500));
     expect(await exit).toBe(0);
   }, 60_000);
-
   it('a fresh index opened while another process holds its write lock waits for that lock', async () => {
     const stateRoot = makeStateRoot();
     mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
@@ -325,6 +324,53 @@ describe('fts-store: damaged index and concurrent writers', () => {
     const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
     db.close();
+  }, 60_000);
+});
+
+describe('fts-store: retention through SessionStart', () => {
+  it('the SessionStart hook purges the expired sources of an index and keeps those of an index without retention', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'omc-fts-session-start-'));
+    const project = join(directory, 'project');
+    const home = join(directory, 'home');
+    const stateRoot = join(project, '.omc');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
+    mkdirSync(join(directory, 'plugin'), { recursive: true });
+    try {
+      const output = openStoreFile('output', { stateRoot, retentionDays: 7 })!;
+      const mem = openStoreFile('mem', { stateRoot, retentionDays: null })!;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() - 8 * DAY_MS);
+      add(output, { sourceKey: 'o', kind: 'tool:Bash', text: 'retained word' });
+      add(mem, { sourceKey: 'm', kind: 'doc:note', text: 'retained word' });
+      vi.useRealTimers();
+      closeStore(output);
+      closeStore(mem);
+
+      execFileSync(process.execPath, [join(__dirname, '..', '..', 'scripts', 'session-start.mjs')], {
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'fts-retention-session', cwd: project }),
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          CLAUDE_CONFIG_DIR: join(home, '.claude'),
+          CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'),
+        },
+      });
+
+      const purged = openStoreFile('output', { stateRoot })!;
+      const kept = openStoreFile('mem', { stateRoot })!;
+      try {
+        expect(search(purged, 'retained')).toEqual([]);
+        expect(search(kept, 'retained')).toHaveLength(1);
+      } finally {
+        closeStore(purged);
+        closeStore(kept);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   }, 60_000);
 });
 

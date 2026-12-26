@@ -31,7 +31,7 @@ export function isContainerImageReference(image: string): boolean {
  * directories), so the startup trigger, the inbox and `omc team api` resolve the same paths inside it.
  */
 // The launch attempt id is the startup proof: claim and status must carry it from inside the container too.
-const WORKER_ENV_NAMES = [
+export const WORKER_ENV_NAMES = [
   'OMC_WORKER_LAUNCH_ATTEMPT_ID',
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
@@ -151,7 +151,7 @@ export interface ContainerRunOptions {
   /**
    * Set for a team worker only: the team state root, mounted read-write at the same path, so the trigger, the inbox
    * and `omc team api` reach it. The run then also keeps stdin open and hands the worker identity variables to the
-   * container. Left out for other runs, such as graph nodes.
+   * container. Left out for other runs, such as graph nodes and verify-pr rounds.
    */
   stateRoot?: string;
   /**
@@ -173,6 +173,8 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
   tty: boolean;
   /** Replaces the image entrypoint with `--entrypoint`; providerArgv then holds its arguments. */
@@ -233,6 +235,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
   for (const name of new Set([...(teamWorker ? WORKER_ENV_NAMES : []), ...options.envNames])) argv.push('-e', name);
+  for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
   if (options.network) argv.push('--network', options.network);
   if (options.entrypoint !== undefined) argv.push('--entrypoint', options.entrypoint);
   argv.push(options.image, ...options.providerArgv);

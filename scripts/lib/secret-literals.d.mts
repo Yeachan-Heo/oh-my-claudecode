@@ -1,5 +1,7 @@
 export const SECRET_STORE_UNREADABLE_NOTICE: string;
 
-export function loadSecretLiterals(): { literals: string[]; notice: string };
+export function loadSecretLiterals(toolInput?: unknown, budgetMs?: number): { literals: string[]; notice: string; withheld: string };
+export function withheldResponse(response: unknown, notice: string): unknown;
+export function withheldCallData<T>(data: T, notice: string): T;
 export function maskStoredSecretsIn<T>(value: T, literals: readonly string[]): T;
 export function maskedCallData<T>(data: T, literals: readonly string[]): T;

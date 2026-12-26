@@ -7,12 +7,12 @@
  * `git push` (the added lines of each commit that the remote does not have yet, and their messages, for a remote that
  * publicRemotes names), and a GitHub MCP write (every string of its input). The shell forms read are the plain command,
  * one with leading environment assignments, wrappers (env, sudo, command, time), reserved words, `timeout`, `xargs`, a
- * `cd` before the command, a path to gh or git, and the PowerShell tool. The text of a shell's `-c` option is read as a
+ * `cd`, `pushd` or `popd` before the command (in PowerShell also Set-Location, Push-Location and Pop-Location), a path to gh or git, and the PowerShell tool. The text of a shell's `-c` option is read as a
  * command line of its own. Under `xargs` a gh write or a git push is refused, since its input is not known. A push reads
  * the source of each refspec it names (HEAD when it names none; `--all`, `--mirror`, `--branches` and `--tags` read the
  * branches, all refs and the tags; a deletion sends none). A bare push takes its remote from the push configuration. Not
  * read: a command inside a command substitution and the script file of a shell. A text that cannot be read (a shell expansion, a file that does not exist, a
- * file over 256 KiB) refuses the write.
+ * file over 256 KiB, a body file that the same Bash command writes) refuses the write.
  * The denial reason names the category and the line, never the matched text. With
  * OMC_PUBLIC_BOUNDARY_LOCK=1 the rules are fixed for the session (publicBoundaryLockDenial).
  */
@@ -29,7 +29,7 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
-import { absoluteWriteTargets, tddProjectRoot } from './tdd-guard.mjs';
+import { absoluteClaimTargets, absoluteWriteTargets, REMOVAL_TARGET, tddProjectRoot } from './tdd-guard.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
 
 // The largest body or gist file that is read. A longer file is unreadable, so the write it belongs to is refused.
@@ -138,6 +138,8 @@ const PUSH_LONG_VALUE = new Set(['--push-option', '--repo', '--receive-pack', '-
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
+// The OMC server's github_publish writes to GitHub as the githubIdentity profile, in every action but inspect_pr, which only reads; the name holds no `github` before its last `__`.
+const OMC_GITHUB_PUBLISH = /^mcp__(?:plugin_oh-my-claudecode_)?t__github_publish$/;
 
 function listOf(section, key, label = 'publicBoundary') {
   const value = section[key];
@@ -687,6 +689,22 @@ function operandsAfterOptions(args, valueLetters) {
   return args.slice(at);
 }
 
+// The directory commands of a shell: `cd`, `pushd`, `popd`, and in PowerShell the location cmdlets and their aliases.
+function directoryCommand(name, powershell) {
+  if (!powershell) return name === 'cd' || name === 'pushd' || name === 'popd' ? name : null;
+  const lower = name.toLowerCase();
+  if (['cd', 'chdir', 'sl', 'set-location'].includes(lower)) return 'cd';
+  if (lower === 'pushd' || lower === 'push-location') return 'pushd';
+  return lower === 'popd' || lower === 'pop-location' ? 'popd' : null;
+}
+
+// The directory after a `pushd`. A bare Bash `pushd`, `+N`, `-N` and `-n` work on the directory stack and are not followed.
+function pushdTarget(argv, dir, powershell) {
+  if (powershell) return argv.length === 1 ? dir : cdTarget(argv, dir);
+  const operand = argv[1];
+  return operand === undefined || /^[+-]/.test(operand) ? null : directoryOf(dir, operand);
+}
+
 // The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
 const GH_GLOBAL_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
@@ -761,19 +779,21 @@ function textEntry(where, text) {
   return text.includes(UNKNOWN_WORD) ? { where, unreadable: true } : { where, text };
 }
 
-// The entry of a file argument: `-` is the standard input; a file that cannot be read is unreadable.
-function fileEntry(where, path, cwd, powershell) {
+// The entry of a file argument: `-` is the standard input; a file that cannot be read is unreadable, and so is one that the
+// command line writes (`written`): what it holds now is not the text that is sent.
+function fileEntry(where, path, cwd, powershell, written) {
   if (path === '-') return { where, stdin: true };
   // PowerShell takes a backslash as a separator in a path; the POSIX reading of it is a different file.
   const name = powershell ? path.replace(/\\/g, '/') : path;
   if (name.includes(UNKNOWN_WORD)) return { where, unreadable: true };
-  const text = readBoundedFile(resolve(cwd, expandHome(name)));
+  const file = resolve(cwd, expandHome(name));
+  const text = written.has(realOrResolved(file)) ? null : readBoundedFile(file);
   return text === null ? { where, unreadable: true } : { where, text };
 }
 
 // Text a `gh` write sends: the text of its value flags, the body files, and the gist files. The standard input (`-`) is
 // an entry of its own: the caller reads it from the here-documents of the command.
-function ghWriteTexts(argv, cwd, powershell) {
+function ghWriteTexts(argv, cwd, powershell, written) {
   const { group, action, rest } = ghWords(argv);
   const kinds = ghValueFlags(group, action);
   const switches = ghCommandSwitchFlags(group, action);
@@ -786,12 +806,12 @@ function ghWriteTexts(argv, cwd, powershell) {
       i += found.used;
       if (found.value === undefined) continue;
       if (found.kind === 'text') texts.push(textEntry('gh argument', found.value));
-      else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell));
+      else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell, written));
     } else if (flagNameUnknown(rest[i], switches)) {
       // A flag whose name a shell expansion may change: the argument after it may be its value, which is not known.
       texts.push({ where: 'gh argument', unreadable: true });
     } else if (group === 'gist' && (rest[i] === '-' || !rest[i].startsWith('-'))) {
-      if (gistIdSeen) texts.push(fileEntry('gist file', rest[i], cwd, powershell));
+      if (gistIdSeen) texts.push(fileEntry('gist file', rest[i], cwd, powershell, written));
       else gistIdSeen = true;
     }
   }
@@ -835,9 +855,9 @@ function stdinHeredocs(commands, index, heredocs, command) {
 
 // The entries to scan for a gh write: its texts, and for its standard input each here-document of the command. With no
 // here-document, or one that cannot be read, the standard input is unreadable.
-function ghEntries(argv, cwd, heredocs, powershell) {
+function ghEntries(argv, cwd, heredocs, powershell, written) {
   const entries = [];
-  for (const entry of ghWriteTexts(argv, cwd, powershell)) {
+  for (const entry of ghWriteTexts(argv, cwd, powershell, written)) {
     if (entry.stdin) {
       if (heredocs.length === 0 || heredocs.includes(null)) entries.push({ unreadable: true });
       else for (const body of heredocs) entries.push({ where: 'gh standard input', lines: numbered(body) });
@@ -1220,6 +1240,14 @@ function replaceUnsafe(text, replace, dir, depth) {
 function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
   const sends = [];
   let dir = cwd;
+  const directories = [];
+  // The files the line writes, read from the whole text: a here-document body may stand after the command that reads the file.
+  state.written ??= new Set();
+  if (!powershell) {
+    for (const target of absoluteClaimTargets({ tool_input: { command } }, cwd)) {
+      if (!REMOVAL_TARGET.test(target.what)) state.written.add(realOrResolved(target.path));
+    }
+  }
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
     const { words } = commands[index];
@@ -1254,12 +1282,22 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
       sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
-    if (name === 'cd') {
+    const change = directoryCommand(name, powershell);
+    if (change === 'cd') {
       dir = cdTarget(argv, dir);
       continue;
     }
+    if (change === 'pushd') {
+      directories.push(dir);
+      dir = pushdTarget(argv, dir, powershell);
+      continue;
+    }
+    if (change === 'popd') {
+      dir = directories.length === 0 || /^(?:[+-]\d|-n$)/.test(argv[1] ?? '') ? null : directories.pop();
+      continue;
+    }
     if (sendsText(argv, commandDir)) {
-      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command), written: state.written });
     }
     if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, commandDir, assigned);
@@ -1312,27 +1350,30 @@ const UNNAMED_ADDRESS_DENIAL =
 
 // The parts of a tool call that send text outside the machine, or null when it sends none: a GitHub MCP write, or the gh
 // writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
-function boundaryCall(toolName, toolInput, cwd) {
+function boundaryCall(toolName, toolInput, cwd, commands) {
   const powershell = toolName === 'PowerShell';
-  const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
-  if (isMcpWrite) return { isMcpWrite, sends: [], powershell, heredocs: [] };
+  const isMcpWrite = (OMC_GITHUB_PUBLISH.test(toolName) && toolInput?.action !== 'inspect_pr') || (MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]));
+  if (isMcpWrite) return { isMcpWrite, sends: [], powershell };
   if (toolName !== 'Bash' && !powershell) return null;
-  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const texts = commands ?? [typeof toolInput?.command === 'string' ? toolInput.command : ''];
+  const state = { changed: false, branched: false };
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const heredocs = powershell ? [] : heredocsOf(command);
-  const sends = shellSends(command, cwd, powershell, heredocs);
-  return sends.length === 0 ? null : { isMcpWrite, sends, powershell, heredocs };
+  const sends = texts.flatMap((command) => shellSends(command, cwd, powershell, powershell ? [] : heredocsOf(command), state));
+  return sends.length === 0 ? null : { isMcpWrite, sends, powershell };
 }
 
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
+ * A shell call reads `toolInput.command`; `commands` (the bash commands of a sandbox_batch, in order) takes its place. Each command is
+ * read from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env = process.env }) {
+export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath, env = process.env }) {
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
-  const call = boundaryCall(toolName, toolInput, cwd);
+  const call = boundaryCall(toolName, toolInput, cwd, commands);
   if (call === null) return null;
   const { isMcpWrite, sends, powershell } = call;
   let settings;
@@ -1349,8 +1390,8 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env
   }
   for (const send of sends) {
     if (send.unreadable || send.dir === null) return UNREADABLE_DENIAL;
-    const { argv, dir, afterChange, afterBranch, stdin, assigned } = send;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
+    const { argv, dir, afterChange, afterBranch, stdin, assigned, written } = send;
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell, written) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;

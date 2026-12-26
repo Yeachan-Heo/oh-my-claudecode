@@ -9,7 +9,7 @@ import { activeDirectives, directiveId } from './directive-lifecycle.js';
 /**
  * Patterns that indicate user directives
  */
-const DIRECTIVE_PATTERNS = [
+export const DIRECTIVE_PATTERNS = [
   // Explicit directives
   /only (?:look at|focus on|work on|use) (.+)/i,
   /always (?:use|check|include|remember) (.+)/i,
