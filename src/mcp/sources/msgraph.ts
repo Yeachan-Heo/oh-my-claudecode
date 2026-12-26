@@ -10,9 +10,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials } from '../../integrations/msgraph/client.js';
 import {
+  enqueueTranscriptNotification,
   handleTranscriptNotification,
   parseTranscriptResource,
+  resumeTranscriptJobs,
   TRANSCRIPT_RETRY_DELAYS_MS,
+  type TranscriptDeps,
 } from '../../integrations/msgraph/transcript.js';
 import { type ChannelSourceContext, type ChannelSourceFactory, registerChannelSource } from '../channel-sources.js';
 
@@ -178,16 +181,17 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     const config = readReceiverConfig(env);
     const graph = createGraphClient({ credentials: readGraphCredentials(env) });
     const retryDelaysMs = env.OMC_MSGRAPH_TRANSCRIPT_RETRY === '1' ? TRANSCRIPT_RETRY_DELAYS_MS : [];
+    const transcriptDeps: TranscriptDeps = {
+      omcRoot: ctx.omcRoot,
+      graph,
+      env,
+      retryDelaysMs,
+      signal: ctx.signal,
+      emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
+    };
     const runTranscript = async (notification: GraphNotification): Promise<void> => {
       if (parseTranscriptResource(notification.resource)) {
-        const outcome = await handleTranscriptNotification(notification, {
-          omcRoot: ctx.omcRoot,
-          graph,
-          env,
-          retryDelaysMs,
-          signal: ctx.signal,
-          emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
-        });
+        const outcome = await handleTranscriptNotification(notification, transcriptDeps);
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
@@ -197,7 +201,9 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
       config,
       onNotification: async (notification) => {
         if (parseTranscriptResource(notification.resource)) {
-          // A transcript job can wait minutes between retries, so it runs on its own and does not hold Graph's answer.
+          // The pending job is written before Graph gets 202, so a restart can resume it. A job can wait minutes between
+          // retries, so it runs on its own and does not hold Graph's answer.
+          enqueueTranscriptNotification(notification, ctx.omcRoot);
           runTranscript(notification).catch((error: unknown) => {
             console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
           });
@@ -214,6 +220,10 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     });
     if (ctx.signal.aborted) await receiver.close();
     else ctx.signal.addEventListener('abort', () => void receiver.close(), { once: true });
+    // Transcript jobs left pending by an earlier process are resumed now that the source is listening again.
+    void resumeTranscriptJobs(transcriptDeps).catch((error: unknown) => {
+      console.error(`[omc-channel] msgraph transcript resume failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   };
 }
 

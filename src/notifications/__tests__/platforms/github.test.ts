@@ -109,6 +109,23 @@ describe("GitHub channel: inbound", () => {
     expect(calls[0].at(-1)).toContain("Fix it");
     expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
   });
+
+  it("reads every notification page before advancing the poll cursor", async () => {
+    const threads = Array.from({ length: 51 }, (_, index) => githubThread(`page-${index}`, "assign", 12));
+    fx.setFixture("notifications", threads);
+    fx.setFixture("repos/acme/app/issues/12", {
+      title: "Fixture",
+      body: "",
+      user: { login: "mallory", type: "User" },
+    });
+
+    const first = await pollGithubOnce(options);
+
+    expect(first).toHaveLength(51);
+    expect(new Set(first.map((decision) => decision.key)).size).toBe(51);
+    expect(fx.ghCalls().some((call) => call.includes("notifications?") && call.includes("page=2"))).toBe(true);
+    expect(await pollGithubOnce(options)).toEqual([]);
+  });
 });
 
 describe("GitHub channel: replies and failures", () => {

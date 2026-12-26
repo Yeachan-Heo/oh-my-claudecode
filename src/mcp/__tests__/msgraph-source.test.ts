@@ -3,7 +3,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { request as httpRequest } from 'node:http';
 import { connect, createServer, type AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -164,6 +164,46 @@ describe('msgraph source, end to end on fakes', () => {
     expect(JSON.stringify(ack)).toContain('acknowledged');
     expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8').trim()).toBe('');
     expect(existsSync(join(dir, 'msgraph', 'MEET-1'))).toBe(true);
+  });
+
+  it('resumes a pending transcript job when the source starts after a restart', async () => {
+    mkdirSync(join(dir, 'msgraph'), { recursive: true });
+    writeFileSync(
+      join(dir, 'msgraph', 'jobs.json'),
+      JSON.stringify({
+        'old-1': { state: 'pending', meetingId: 'MEET-1', resource: RESOURCE, updatedAt: new Date().toISOString() },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('https://login.microsoftonline.com/')) {
+          return new Response(JSON.stringify({ access_token: 'token-1', expires_in: 3599 }), { status: 200 });
+        }
+        if (url.includes('/transcripts/TR-1/content')) return new Response(VTT, { status: 200 });
+        return new Response('', { status: 404 });
+      }),
+    );
+
+    const plan = planChannelSources(['msgraph'], { omcRoot: dir, owner });
+    expect(plan.started.map((source) => source.name)).toEqual(['msgraph']);
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const received: Notification[] = [];
+    client.fallbackNotificationHandler = async (notification) => {
+      received.push(notification);
+    };
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
+
+    await waitFor(() => received.length === 1);
+
+    const params = received[0].params as { content: string; meta: Record<string, string> };
+    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'msgraph:old-1' });
+    expect(params.content).toContain('hello team');
+    expect(readFileSync(join(dir, 'msgraph', 'jobs.json'), 'utf8')).toContain('"delivered"');
   });
 
   it('does not start the source without a client state, and the session gets no event', async () => {

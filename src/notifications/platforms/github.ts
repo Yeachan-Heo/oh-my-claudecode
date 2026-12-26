@@ -18,6 +18,7 @@ const ADAPTER = "github";
 const GH_TIMEOUT_MS = 60_000;
 const SEEN_LIMIT = 5000;
 const ATTEMPTS = 3;
+const NOTIFICATION_PAGE_SIZE = 50;
 /** A reply segment, in UTF-8 bytes. 48 KiB is at most 49 152 characters, under GitHub's 65 536-character comment cap. */
 export const REPLY_SEGMENT_BYTES = 48 * 1024;
 /** Posted once for an explicit request that failed on every attempt. */
@@ -147,6 +148,17 @@ function gh(options: GithubChannelOptions, args: string[], input?: string): stri
 
 function ghJson<T>(options: GithubChannelOptions, path: string): T {
   return JSON.parse(gh(options, ["api", path])) as T;
+}
+
+/** Every page of a list endpoint, read until a short page. `path` may already carry a query string. */
+function ghPages<T>(options: GithubChannelOptions, path: string, perPage = NOTIFICATION_PAGE_SIZE): T[] {
+  const separator = path.includes("?") ? "&" : "?";
+  const items: T[] = [];
+  for (let page = 1; ; page++) {
+    const batch = ghJson<T[]>(options, `${path}${separator}per_page=${perPage}&page=${page}`);
+    items.push(...batch);
+    if (batch.length < perPage) return items;
+  }
 }
 
 function readPollState(path: string): PollState {
@@ -287,7 +299,7 @@ export async function pollGithubOnce(options: GithubChannelOptions): Promise<Cha
     atomicWriteJsonSync(statePath, next);
   };
 
-  const threads = ghJson<Thread[]>(options, `notifications?since=${encodeURIComponent(since)}&per_page=50`);
+  const threads = ghPages<Thread>(options, `notifications?since=${encodeURIComponent(since)}`, NOTIFICATION_PAGE_SIZE);
   const decisions: ChannelDecision[] = [];
   for (const thread of threads) {
     if (thread.reason !== "mention" && !LANE_REASONS.has(thread.reason)) continue;

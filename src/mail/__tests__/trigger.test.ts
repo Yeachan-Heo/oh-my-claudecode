@@ -76,7 +76,7 @@ describe('mail trigger', () => {
   let savedConfigDir: string | undefined;
   let trigger: MailTrigger;
   let notified: string[];
-  let emitted: Array<{ content: string; eventId?: string }>;
+  let emitted: Array<{ content: string; eventId?: string; sender?: string }>;
   let logged: string[];
 
   const writeMessage = (id: number, headers: string[], body: string) =>
@@ -110,7 +110,7 @@ describe('mail trigger', () => {
         deliver: false,
       },
       emit: async (event) => {
-        emitted.push({ content: event.content, eventId: event.eventId });
+        emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
         return true;
       },
       notify: async (text) => {
@@ -194,6 +194,31 @@ describe('mail trigger', () => {
     expect(runsOf(root)).toHaveLength(0);
   });
 
+  it('keeps an admitted inject mail when the channel gate rejects it, and retries with the admitted sender', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    let accept = false;
+    trigger.emit = async (event) => {
+      emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      return accept;
+    };
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Hi.');
+
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].sender).toBe('szef@firma.pl');
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid).toBe(1);
+
+    accept = true;
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].sender).toBe('szef@firma.pl');
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid).toBe(2);
+  });
+
   it('reads the trigger config file and refuses an unknown trust level', () => {
     expect(readTriggerConfig(trigger.stateDir, undefined)).toBeUndefined();
     mkdirSync(trigger.stateDir, { recursive: true });
@@ -239,6 +264,43 @@ describe('mail trigger', () => {
       expect(again.status).toBe(200);
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(runsOf(root)).toHaveLength(1);
+    });
+
+    it('keeps a pushed mail pending after a refused delivery so a relay retry is accepted', async () => {
+      vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      let accept = false;
+      trigger.emit = async (event) => {
+        emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+        return accept;
+      };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      server = await startIngress({ port: 0, token: TOKEN, routes: [mailWebhookRoute(trigger)] });
+      const url = `http://127.0.0.1:${server.port}/hook/mail`;
+      const raw = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh()], 'Zrób kopię z gmaila.');
+      const payload = { messages: [{ id: 'g-pending', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw }] };
+      const headers = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+      const stateFile = join(trigger.stateDir, 'push', `${ACCOUNT}.json`);
+      const pushState = () => {
+        try {
+          return JSON.parse(readFileSync(stateFile, 'utf8')) as { seen?: string[]; pending?: Array<{ key: string }> };
+        } catch {
+          return {};
+        }
+      };
+
+      expect((await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers })).status).toBe(202);
+      await waitFor(() => emitted.length === 1);
+      expect(emitted[0].sender).toBe('szef@firma.pl');
+      expect(pushState().seen ?? []).not.toContain(`mail:${ACCOUNT}:push:g-pending`);
+
+      accept = true;
+      expect((await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers })).status).toBe(202);
+      await waitFor(() => emitted.length === 2);
+      await waitFor(() => (pushState().seen ?? []).includes(`mail:${ACCOUNT}:push:g-pending`));
+      expect((await fetch(url, { method: 'POST', body: JSON.stringify(payload), headers })).status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(emitted).toHaveLength(2);
     });
 
     it('does not run claude for a message without raw, because it can only be unverified', async () => {
