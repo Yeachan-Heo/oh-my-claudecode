@@ -26,6 +26,7 @@ export function compressToolOutput(input: {
 export function originalPath(stateRoot: string, session: string, text: string): string;
 
 export function storeOriginal(stateRoot: string, session: string, text: string): { path: string; sha12: string };
+export function compressSessionDir(stateRoot: string, session: string): string;
 
 export function compressedMarker(input: {
   originalBytes: number;

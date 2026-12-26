@@ -408,6 +408,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      # The release job builds before it runs the suite; running this against the fresh bundles here catches a bundle that
+      # only works beside the committed build output (#4954).
+      - name: Run self-contained bridge bundle test
+        run: npx vitest run src/__tests__/bridge-self-contained.test.ts
+
       - name: Smoke hook bridge in the freshly built CLI bundle
         run: |
           set -e
@@ -749,7 +754,11 @@ jobs:
           # the release-notes copy lives outside the checkout.
           git restore --worktree dist bridge hooks/hooks.json
           git clean -fdX dist
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          DIRTY=$(git status --porcelain=v1 --untracked-files=all)
+          if [ -n "$DIRTY" ]; then
+            printf 'The checkout is not clean:\n%s\n' "$DIRTY" >&2
+            exit 1
+          fi
 
       - name: Rebuild release artifacts after clean-tree assertion
         run: |

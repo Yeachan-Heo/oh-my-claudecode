@@ -387,6 +387,12 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
     throw new Error('Invalid omcRoot: must be a non-empty path');
   }
   const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
+  return inlineSessionStatePaths(omcRoot, stateName, sessionId, options);
+}
+
+// The canonical layout of resolveSessionStatePaths (state/sessions/<session>/<fileName>), shared by the async hook
+// adapter and the synchronous write-path helper below.
+function inlineSessionStatePaths(omcRoot, stateName, sessionId, options) {
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
   if ((options.fileName !== undefined || options.omcRoot !== undefined)
@@ -412,6 +418,24 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+/**
+ * Synchronous session-scoped write path for a hook that cannot await (the pressure ledger), with an explicit state root:
+ * the canonical layout state/sessions/<session>/<fileName> of resolveSessionStatePaths, with the same session-id validation.
+ *
+ * @param {string} stateRoot - The resolved .omc state root
+ * @param {string} stateName - State name (e.g., "pressure-output")
+ * @param {string} sessionId - Session identifier
+ * @param {{fileName?: string, hashInvalidSessionId?: boolean}} [options] - Optional exact JSON filename or session ID hashing.
+ * @returns {string} Absolute write path of the session-scoped state file
+ */
+export function resolveSessionStateWritePathSync(stateRoot, stateName, sessionId, options = {}) {
+  if (typeof stateRoot !== 'string' || stateRoot.trim() === '') {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const omcRoot = resolve(stateRoot);
+  return inlineSessionStatePaths(omcRoot, stateName, sessionId, { ...options, omcRoot }).writePath;
 }
 
 /**

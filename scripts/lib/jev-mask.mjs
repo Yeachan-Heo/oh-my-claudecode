@@ -18,13 +18,13 @@
  *
  * No imports and no Node APIs.
  */
-export function maskSecrets(text, { keepGitHashes = false } = {}) {
+export function maskSecrets(text, { keepGitHashes = false, extraParts = null } = {}) {
   // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
   // leave. Every other rule then reads that same text and only reports what it would mask, so none can erase the field name, the
   // separator, the quote or the marker that another one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with
   // keys that start with each kind of token). What each rule masks is joined with the rest, and a part masked twice is masked once.
   // Then the long-string rule reads the result, and the whole is read once more, which only adds masking.
-  return maskRules(maskSplitValues(maskPrivateKeys(text)), [
+  const rules = [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
     [urlPasswordParts],
@@ -55,11 +55,15 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
     [KEYWORD_ASSIGNMENT, undefined, (m) => m[2] || m[3] ? '*** ***' : '***'],
     [NAMED_VALUE],
-  ], [
+  ];
+  const lastRules = [
     // The long mixed letter-digit strings, read on what the rules above made: `sk-***` is not one.
     [/(^|[^A-Za-z0-9+_-])(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])([A-Za-z0-9+_-]{32,}={0,2})/g, (m) =>
       keepGitHashes && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(m[2]) ? Infinity : m[1].length],
-  ]);
+  ];
+  const source = String(text ?? '');
+  if (extraParts && extraParts.length > 0) return maskSecretsUnion(source, extraParts, rules, lastRules);
+  return maskRules(maskSplitValues(maskPrivateKeys(source)), rules, lastRules);
 }
 
 /**
@@ -299,17 +303,36 @@ const PAIR_VALUE_WORDS = ['value', 'val'];
 const NON_WORD = /[^\p{L}\p{N}\p{M}_]/u;
 // A key of ASCII letters, digits and underscores only has no escape and no separator: its head is the key itself (a shortcut, same result).
 const ASCII_WORD = /^[A-Za-z0-9_]*$/;
+// Whether one code point is a character `NON_WORD` keeps out of a word: a letter, digit, mark or underscore is a word character.
+function isNonWord(cp) {
+  return cp < 128
+    ? !((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95)
+    : NON_WORD.test(String.fromCodePoint(cp));
+}
+// Where the code point that ends at `end` starts: two code units for a surrogate pair, one otherwise.
+const codePointStartBefore = (text, end) =>
+  end >= 2 && text.charCodeAt(end - 1) >= 0xdc00 && text.charCodeAt(end - 1) <= 0xdfff && text.charCodeAt(end - 2) >= 0xd800 && text.charCodeAt(end - 2) <= 0xdbff
+    ? end - 2 : end - 1;
 // A decoded key cut after its last word, in lower case: what follows it (separators, spaces, a line break or tab such as `password\n`)
-// does not count, as in the word rules. One pass from the end of the key.
+// does not count, as in the word rules. One pass from the end of the key; the string is not split into code points, so a long key costs no array.
 function cutHead(text) {
-  const chars = [...text.toLowerCase()];
-  let end = chars.length;
+  const lower = text.toLowerCase();
+  let end = lower.length;
   for (;;) {
-    while (end > 0 && NON_WORD.test(chars[end - 1])) end--;
-    if (end < 2 || chars[end - 2] !== '\\' || !'nrtbf'.includes(chars[end - 1])) break;
-    end--;
+    while (end > 0) {
+      const start = codePointStartBefore(lower, end);
+      if (!isNonWord(lower.codePointAt(start))) break;
+      end = start;
+    }
+    if (end === 0) break;
+    const lastStart = codePointStartBefore(lower, end);
+    if (lastStart === 0) break;
+    const prevStart = codePointStartBefore(lower, lastStart);
+    const last = lower.codePointAt(lastStart);
+    if (lower.codePointAt(prevStart) !== 92 || !(last === 98 || last === 102 || last === 110 || last === 114 || last === 116)) break;
+    end = lastStart;
   }
-  return chars.slice(0, end).join('');
+  return lower.slice(0, end);
 }
 // The heads of a quoted key, in two readings. Every comparison of two keys, of a key and a prefix and of a key and a word reads these
 // forms, so two spellings of the same key (`ns/name`, `ns\/name`, the slash as a `\uXXXX` escape) meet: the first reading is the one
@@ -317,7 +340,10 @@ function cutHead(text) {
 // how it reads where JSON takes a backslash and a letter for an escape (`ns\name` is `ns`, a line break and `ame` to JSON). A pair is
 // masked when either reading says so, so the second can only add masking.
 function keyHeads(key, depth) {
-  if (ASCII_WORD.test(key)) return [key.toLowerCase(), key.toLowerCase()];
+  if (ASCII_WORD.test(key)) {
+    const lower = key.toLowerCase();
+    return [lower, lower];
+  }
   const json = cutHead(decodeKey(key, depth));
   return [json, key.includes('\\') ? cutHead(decodeUnicode(key)) : json];
 }
@@ -348,8 +374,26 @@ const decodeUnicode = (text) => text.replace(/(?<!\\)\\+u([0-9a-f]{4})/gi, (_, h
 // (the depth of the quote that delimits it), so `\\name` is a backslash and `name`, not a line break and `ame`. Then a `\uXXXX` after any
 // run of backslashes is decoded, in either case of its hex digits (as it always was, whatever the depth; the two halves of a surrogate
 // pair decode to the character). A key without a backslash is its own reading.
-const JSON_ESCAPES = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-const unescapeJson = (text) => text.replace(/\\(["\\/bfnrt])/g, (_, ch) => JSON_ESCAPES[ch] ?? ch);
+const JSON_ESCAPES = { 98: '\b', 102: '\f', 110: '\n', 114: '\r', 116: '\t' };
+// One scan of the text: a backslash before `"`, `\`, `/`, `b`, `f`, `n`, `r` or `t` is decoded, as JSON reads it.
+function unescapeJson(text) {
+  let i = text.indexOf('\\');
+  if (i < 0) return text;
+  let out = '';
+  let at = 0;
+  while (i >= 0 && i + 1 < text.length) {
+    const code = text.charCodeAt(i + 1);
+    const replacement = JSON_ESCAPES[code] ?? (code === 34 || code === 92 || code === 47 ? text[i + 1] : undefined);
+    if (replacement === undefined) {
+      i = text.indexOf('\\', i + 1);
+      continue;
+    }
+    out += text.slice(at, i) + replacement;
+    at = i + 2;
+    i = text.indexOf('\\', at);
+  }
+  return at === 0 ? text : out + text.slice(at);
+}
 function decodeKey(key, depth = 0) {
   let text = key;
   for (let level = 0; level <= depth && text.includes('\\'); level++) text = unescapeJson(text);
@@ -357,10 +401,21 @@ function decodeKey(key, depth = 0) {
 }
 const SECRET_PAIR_NAME = new RegExp(String.raw`${ENGLISH_KEYWORDS}|${localNames(false)}|^securestring$`, 'i');
 const secretPairName = (name) => SECRET_PAIR_NAME.test(decodeUnicode(name));
+// The last word of a key head: the part after its last run of non-word characters, read from the end without splitting the key.
+function lastWord(head) {
+  if (ASCII_WORD.test(head)) return head;
+  let start = head.length;
+  while (start > 0) {
+    const from = codePointStartBefore(head, start);
+    if (isNonWord(head.codePointAt(from))) break;
+    start = from;
+  }
+  return head.slice(start);
+}
 // A quoted key read whole: decoded, it is classified by the word it ends in (the part the word rules read before a separator), so
 // punctuation, spaces and escapes in front of that word do not change the result. A key that is one plain word is classified too: the
 // word rules read it only where nothing but a quote stands between it and its separator (not in a serialized string).
-const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(ASCII_WORD.test(head) ? head : head.split(/[^\p{L}\p{N}\p{M}_]+/u).pop());
+const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(lastWord(head));
 
 // The text of a quoted value without its quotes and without the backslashes of an escaped closing quote.
 function unquoted(value, quote) {
@@ -507,6 +562,247 @@ function pairParts(source) {
 }
 export { maskSplitValues, SPLIT_BREAK };
 
+// Tracked masking for the union of the credential rules and extra parts (the stored secret literals of the deck). The extra
+// parts are matched on the original text, as the credential rules are; the parts each hides are mapped back to their original
+// characters and the union is masked once. A part a rule already hid is never uncovered, and an extra part is never broken by
+// a credential replacement in front of it.
+function trackedMaskApply(state, edits) {
+  if (edits.length === 0) return state;
+  const text = state.text;
+  const origins = state.origins;
+  let out = '';
+  const nextOrigins = [];
+  let at = 0;
+  for (const [from, to, replacement] of edits) {
+    if (from > at) {
+      out += text.slice(at, from);
+      for (let i = at; i < from; i++) nextOrigins.push(origins[i]);
+    }
+    out += replacement;
+    for (let i = 0; i < replacement.length; i++) nextOrigins.push(-1);
+    at = to;
+  }
+  if (at < text.length) {
+    out += text.slice(at);
+    for (let i = at; i < text.length; i++) nextOrigins.push(origins[i]);
+  }
+  return { text: out, origins: nextOrigins };
+}
+
+// The span maskPrivateKeys hides in each private key block: the same rule as maskPrivateKeys, with the body between the two
+// groups replaced by *** (an empty body inserts *** at the same point).
+function trackedPrivateKeyEdits(text) {
+  const edits = [];
+  const keyBlock = /(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g;
+  for (const match of text.matchAll(keyBlock)) {
+    const end = match.index + match[0].length - (match[2]?.length ?? 0);
+    edits.push([match.index + match[1].length, end, '***']);
+  }
+  return edits;
+}
+
+// The edits maskSplitValues makes, in the coordinates of its input. Every line is masked at most once, so the edits of the
+// original lines stay in order; the masked line text is kept for the name test of a later line as maskSplitValues does.
+function trackedSplitEdits(state) {
+  const text = state.text;
+  if (!/[=:]/.test(text)) return [];
+  const lines = text.split(SPLIT_BREAK);
+  const starts = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length;
+  }
+  const edits = [];
+  for (let i = 0; i + 2 < lines.length; i += 2) {
+    if (!SPLIT_NAME.test(lines[i])) continue;
+    let at = i + 2;
+    while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2;
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const line = lines[at];
+    const rest = line.slice(keyHead.length);
+    const runs = [...rest.matchAll(SPLIT_VALUE_RUN)];
+    const words = runs.filter((run) => SPLIT_VALUE_WORD.test(run[0]));
+    if (words.length) {
+      const kept = new Set([words[0], words[words.length - 1]]);
+      const base = starts[at] + keyHead.length;
+      for (const run of runs) {
+        if (!kept.has(run) && !(run[0].length >= 4 && /[0-9]/.test(run[0]) && /[A-Za-z]/.test(run[0]))) continue;
+        edits.push([base + run.index, base + run.index + run[0].length, '***']);
+      }
+    }
+    const masked = keyHead + splitValueLineMasked(rest);
+    if (masked !== line) lines[at] = masked;
+  }
+  return edits;
+}
+
+// maskParts with the masked spans tracked back to the original text.
+function trackedMaskParts(state, rules, scan) {
+  const source = state.text;
+  const parts = [];
+  for (const [pattern, keep = (m) => m[1].length, replacement = '***'] of rules) {
+    if (typeof pattern === 'function') {
+      for (const part of pattern(source)) parts.push(part);
+      continue;
+    }
+    for (const match of source.matchAll(pattern)) {
+      const from = match.index + (typeof keep === 'function' ? keep(match) : keep);
+      const to = match.index + match[0].length;
+      if (from < to) parts.push([from, to, typeof replacement === 'function' ? replacement(match) : replacement]);
+    }
+  }
+  const all = parts.concat(scan(source));
+  if (all.length === 0) return state;
+  all.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const edits = [];
+  for (let i = 0; i < all.length;) {
+    const [from, , replacement] = all[i];
+    let to = all[i][1];
+    for (i++; i < all.length && all[i][0] <= to; i++) to = Math.max(to, all[i][1]);
+    edits.push([from, to, replacement]);
+  }
+  return trackedMaskApply(state, edits);
+}
+
+// maskSecrets with the origins of its output characters: a kept character maps to its index in the original text, a mask
+// marker to -1.
+function trackedMaskSecrets(text, rules, lastRules) {
+  let state = { text, origins: Array.from({ length: text.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(text));
+  state = trackedMaskApply(state, trackedSplitEdits(state));
+  const scan = (source) => pairParts(source).concat(keyParts(source));
+  const pass = (current) => trackedMaskParts(trackedMaskParts(current, rules, scan), lastRules, () => []);
+  const once = pass(state);
+  return once.text === state.text ? once : pass(once);
+}
+
+// The original text and its masked output as pieces in output order. A kept piece maps one to one to its original span; a
+// masked piece is a mask marker and owns the original span between the kept pieces around it.
+function trackedPieces(text, state) {
+  const pieces = [];
+  let at = 0;
+  let origin = 0;
+  while (at < state.text.length) {
+    const mapped = state.origins[at];
+    if (mapped >= 0) {
+      const startAt = at;
+      const startOrigin = mapped;
+      while (at < state.text.length && state.origins[at] === startOrigin + (at - startAt)) at++;
+      const length = at - startAt;
+      pieces.push({ text: state.text.slice(startAt, at), origStart: startOrigin, origEnd: startOrigin + length, masked: false });
+      origin = startOrigin + length;
+    } else {
+      const startAt = at;
+      while (at < state.text.length && state.origins[at] < 0) at++;
+      const nextOrigin = at < state.text.length ? state.origins[at] : text.length;
+      pieces.push({ text: state.text.slice(startAt, at), origStart: origin, origEnd: nextOrigin, masked: true });
+      origin = nextOrigin;
+    }
+  }
+  let outPos = 0;
+  for (const piece of pieces) {
+    piece.outStart = outPos;
+    outPos += piece.text.length;
+    piece.outEnd = outPos;
+  }
+  return pieces;
+}
+
+// The text masked with the credential rules and the extra parts together: the extra parts are found on the original text, the
+// credential spans are tracked back to it, and the union of both sets of spans is replaced once. A span all of whose
+// characters a credential rule already hides keeps that rule's marker. Any other span takes the replacement of its extra part,
+// or '***' where a credential rule widened it beyond that part. Adjacent extra spans are merged.
+function mergeTrackedExtraParts(text, state, extraParts) {
+  const extras = extraParts
+    .map((part) => (Array.isArray(part)
+      ? { from: part[0], to: part[1], replacement: part[2] ?? '***' }
+      : { from: part.from, to: part.to, replacement: part.replacement ?? '***' }))
+    .filter((part) => Number.isInteger(part.from) && Number.isInteger(part.to) && part.from >= 0 && part.from < part.to && part.to <= text.length)
+    .sort((a, b) => a.from - b.from || b.to - a.to);
+  if (extras.length === 0) return state.text;
+  const mergedExtras = [];
+  for (const extra of extras) {
+    const last = mergedExtras[mergedExtras.length - 1];
+    if (last && extra.from <= last.to) last.to = Math.max(last.to, extra.to);
+    else mergedExtras.push({ ...extra });
+  }
+  const pieces = trackedPieces(text, state);
+  const credPieces = pieces.filter((piece) => piece.masked && piece.origEnd > piece.origStart);
+  // Both lists are ordered and their pieces do not overlap, so the expansion is one forward pass over the credential pieces.
+  const expanded = [];
+  let credAt = 0;
+  for (const extra of mergedExtras) {
+    while (credAt < credPieces.length && credPieces[credAt].origEnd <= extra.from) credAt++;
+    const range = { ...extra };
+    let pieceAt = credAt;
+    while (pieceAt < credPieces.length && credPieces[pieceAt].origStart < range.to) {
+      const piece = credPieces[pieceAt++];
+      if (piece.origEnd <= range.from) continue;
+      range.from = Math.min(range.from, piece.origStart);
+      range.to = Math.max(range.to, piece.origEnd);
+    }
+    credAt = pieceAt;
+    range.widened = range.from < extra.from || range.to > extra.to;
+    expanded.push(range);
+  }
+  expanded.sort((a, b) => a.from - b.from || a.to - b.to);
+  const intervals = [];
+  for (const range of expanded) {
+    const last = intervals[intervals.length - 1];
+    if (last && range.from <= last.to) {
+      last.to = Math.max(last.to, range.to);
+      last.widened = true;
+    } else intervals.push(range);
+  }
+  // The pieces and the intervals are both ordered and disjoint, so each interval's output span is found with a forward pass.
+  const replacements = [];
+  let pieceAt = 0;
+  for (const interval of intervals) {
+    while (pieceAt < pieces.length && pieces[pieceAt].origEnd <= interval.from) pieceAt++;
+    let outStart = Infinity;
+    let outEnd = -1;
+    let hasPreserved = false;
+    for (let j = pieceAt; j < pieces.length; j++) {
+      const piece = pieces[j];
+      if (piece.origStart >= interval.to) break;
+      if (piece.origEnd === piece.origStart) {
+        if (interval.from < piece.origStart && piece.origStart < interval.to) {
+          outStart = Math.min(outStart, piece.outStart);
+          outEnd = Math.max(outEnd, piece.outEnd);
+        }
+        continue;
+      }
+      if (piece.origEnd <= interval.from) continue;
+      if (piece.masked) {
+        outStart = Math.min(outStart, piece.outStart);
+        outEnd = Math.max(outEnd, piece.outEnd);
+      } else {
+        hasPreserved = true;
+        const from = Math.max(interval.from, piece.origStart);
+        const to = Math.min(interval.to, piece.origEnd);
+        outStart = Math.min(outStart, piece.outStart + (from - piece.origStart));
+        outEnd = Math.max(outEnd, piece.outStart + (to - piece.origStart));
+      }
+    }
+    if (outEnd < 0 || !hasPreserved) continue;
+    replacements.push({ from: outStart, to: outEnd, token: interval.widened ? '***' : interval.replacement });
+  }
+  let result = '';
+  let at = 0;
+  for (const replacement of replacements) {
+    result += state.text.slice(at, replacement.from) + replacement.token;
+    at = replacement.to;
+  }
+  return result + state.text.slice(at);
+}
+
+function maskSecretsUnion(text, extraParts, rules, lastRules) {
+  return mergeTrackedExtraParts(text, trackedMaskSecrets(text, rules, lastRules), extraParts);
+}
+
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
 // at the end). A bare drive ("C:", "/c", "/mnt/c") has the same three spellings and names the whole drive. Shared by the path
@@ -576,6 +872,26 @@ const HIGH_CONFIDENCE_RULES = [
  * bearer tokens, password flags in commands, token prefixes, AWS access key ids, JWTs and environment assignments of a
  * credential name. Returns the text with each such value replaced; ordinary text comes back unchanged.
  */
-export function maskHighConfidenceSecrets(text) {
-  return maskParts(maskPrivateKeys(String(text ?? '')), HIGH_CONFIDENCE_RULES, () => []);
+export function maskHighConfidenceSecrets(text, { extraParts = null } = {}) {
+  const source = String(text ?? '');
+  if (!extraParts || extraParts.length === 0) return maskParts(maskPrivateKeys(source), HIGH_CONFIDENCE_RULES, () => []);
+  let state = { text: source, origins: Array.from({ length: source.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
+  state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
+  return mergeTrackedExtraParts(source, state, extraParts);
+}
+
+/**
+ * The spans in `text` that maskHighConfidenceSecrets hides, in the coordinates of the original text: [from, to, '***'].
+ * Used where those spans are combined with the stored literals per string before serialization (the structured result).
+ */
+export function highConfidenceSecretParts(text) {
+  const source = String(text ?? '');
+  let state = { text: source, origins: Array.from({ length: source.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
+  state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
+  if (state.text === source) return [];
+  return trackedPieces(source, state)
+    .filter((piece) => piece.masked && piece.origEnd > piece.origStart)
+    .map((piece) => [piece.origStart, piece.origEnd, '***']);
 }

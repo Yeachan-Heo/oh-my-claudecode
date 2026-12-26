@@ -10,6 +10,10 @@ export interface RedactResult {
 }
 
 /** Masks the text leaves of a tool result; `unscanned` counts the characters withheld when the time runs out. */
-export function redactToolResponse(toolName: string, toolResponse: unknown, options?: { budgetMs?: number }): RedactResult;
+export function redactToolResponse(
+  toolName: string,
+  toolResponse: unknown,
+  options?: { budgetMs?: number; literals?: readonly string[]; patterns?: boolean },
+): RedactResult;
 
 export function appendRedactRows(file: string, rows: object[]): void;
