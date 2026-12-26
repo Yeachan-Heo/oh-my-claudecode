@@ -25,6 +25,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
+  { name: 'browser', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'code-wiki', maxBytes: 8000 },
   { name: 'compress-file', maxBytes: 6000 },
