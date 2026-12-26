@@ -6,12 +6,13 @@
 // env and the file both give a USD amount, the lower one applies. The file applies to every session when it
 // has no session_id, otherwise only to that session.
 //
-// The spend counts from the start of the run: the later of the mode state's started_at and the moment the
-// limit was set. It covers the session's transcript and its subagent transcripts, nothing else.
+// The spend counts from the start of the run: the later of the run's started_at and the moment the limit was set.
+// The run is the live run the run limit file belongs to, or else the session's earliest live run. It covers the
+// session's transcript and its subagent transcripts, nothing else.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
-import { activeUnattendedRun } from './unattended-mode.mjs';
+import { unattendedRuns } from './unattended-mode.mjs';
 import { decideBudgetPlan, readBudgetPlan } from './budget-plan.mjs';
 import { costOf, pricesFor, readUsageRows, scanSessionUsage, sessionKey, sumRows } from './usage-ledger.mjs';
 
@@ -82,19 +83,29 @@ export function runLimitFileApplies(file, run, sessionId) {
   return Number.isFinite(setAt) && setAt >= Date.parse(run.startedAt) - RUN_LIMIT_SLACK_MS;
 }
 
-/** The limits in force for one call of this session. */
+/** The run the limits count from: the live run the run limit file belongs to, else the earliest live run (null: none). */
+function runOfLimits(file, runs, sessionId) {
+  const fileRun = runs.find((run) => runLimitFileApplies(file, run, sessionId));
+  return fileRun !== undefined ? { run: fileRun, fromFile: true } : { run: runs[0] ?? null, fromFile: false };
+}
+
+/**
+ * The limits in force for one call of this session, with the run they count from (run is null when no run is live).
+ * The run limit file applies to the live run of its mode, whichever other modes run beside it.
+ */
 export async function runLimitsOf(env, stateRoot, sessionId) {
   const file = readRunLimit(stateRoot);
-  const applies = runLimitFileApplies(file, await activeUnattendedRun(stateRoot, sessionId), sessionId);
-  const fileUsd = applies ? positiveNumber(file.usd) : null;
+  const { run, fromFile } = runOfLimits(file, unattendedRuns(stateRoot, sessionId), sessionId);
+  const fileUsd = fromFile ? positiveNumber(file.usd) : null;
   const usd = [positiveNumber(env.OMC_RUN_BUDGET_USD), fileUsd].filter((value) => value !== null);
   return {
+    run,
     // A run limit file applies hard enforcement unless OMC_BUDGET_ENFORCE says otherwise.
-    enforce: env.OMC_BUDGET_ENFORCE || (applies ? 'hard' : 'shadow'),
+    enforce: env.OMC_BUDGET_ENFORCE || (fromFile ? 'hard' : 'shadow'),
     tokenBudget: positiveNumber(env.OMC_RUN_BUDGET_TOKENS),
     usdBudget: usd.length > 0 ? Math.min(...usd) : null,
     pricingFile: env.OMC_PRICING_FILE || undefined,
-    limitSetAt: applies && typeof file.started_at === 'string' ? file.started_at : null,
+    limitSetAt: fromFile && typeof file.started_at === 'string' ? file.started_at : null,
   };
 }
 
@@ -178,11 +189,11 @@ export function claimOnce(path, flag) {
 }
 
 /**
- * The verdict of the run of this session, or null when no unattended run applies or no limit is set.
+ * The verdict of the run in `limits` (from runLimitsOf), or null when no run is live or no limit is set.
  * exhausted: the spend reached 100% of a limit, or the budget plan stops the running goal.
  */
 export async function assessRun({ stateRoot, sessionId, transcriptPath, limits }) {
-  const run = await activeUnattendedRun(stateRoot, sessionId);
+  const run = limits.run;
   if (run === null) return null;
   const hasBudget = limits.tokenBudget !== null || limits.usdBudget !== null;
   const plan = limits.enforce === 'hard' && readBudgetPlan(stateRoot) !== null ? decideBudgetPlan({ stateRoot }) : null;

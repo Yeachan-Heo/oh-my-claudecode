@@ -41,6 +41,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
 import { sessionKey } from './lib/usage-ledger.mjs';
+import { noteToolCall } from './lib/unattended-mode.mjs';
 import { assessRun, budgetEnv, budgetGateStatePath, claimOnce, positiveNumber, reached, runLimitsOf } from './lib/run-budget.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
@@ -134,6 +135,8 @@ async function main() {
     process.exit(0);
   }
   const key = sessionKey(sessionId, payload.transcript_path);
+  // A tool call is activity of its session: it keeps a run that is stale in its state live, before the call is judged.
+  noteToolCall(stateRoot, sessionId);
 
   if (maxSteps !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
     const over = overStepLimit(budgetGateStatePath(stateRoot, key), payload.agent_id, maxSteps);

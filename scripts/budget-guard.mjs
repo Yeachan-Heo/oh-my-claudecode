@@ -29,7 +29,6 @@
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
-import { activeUnattendedRun } from './lib/unattended-mode.mjs';
 import { claimStopReminder, countFrom, runLimitsOf, runSpend } from './lib/run-budget.mjs';
 import { scanSessionUsage, sessionKey } from './lib/usage-ledger.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
@@ -94,10 +93,10 @@ async function main() {
   if (!Number.isFinite(budget) || budget <= 0) process.exit(0);
 
   // The spend counts from the start of this run, the same as the budget gate: earlier chat and runs do not count.
-  const run = await activeUnattendedRun(stateRoot, sessionId);
+  const limits = await runLimitsOf(process.env, stateRoot, sessionId);
+  const run = limits.run;
   if (run === null) process.exit(0);
   const mode = run.mode;
-  const limits = await runLimitsOf(process.env, stateRoot, sessionId);
   const sinceMs = countFrom(run.startedAt, limits.limitSetAt);
   try {
     spend = sessionSpend(stateRoot, key, payload?.transcript_path, sinceMs);

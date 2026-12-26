@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { setRunCostLimit } from '../../src/cli/commands/budget.js';
 import { runLimitFileApplies, runLimitsOf } from '../../scripts/lib/run-budget.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
-import { activeUnattendedRun } from '../../scripts/lib/unattended-mode.mjs';
+import { activeUnattendedRun, noteToolCall, unattendedRuns } from '../../scripts/lib/unattended-mode.mjs';
 
 const root = process.cwd();
 const fixtures: string[] = [];
@@ -48,6 +48,55 @@ function writeGraphRun(stateRoot: string, runId: string, pid: number, active = t
     updated_at: now(),
     spent_usd: 0,
   });
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+const agoIso = (ms: number): string => new Date(Date.now() - ms).toISOString();
+
+// A session's mode state, as the session writes it (scoped under state/sessions/<id>).
+function writeSession(stateRoot: string, sessionId: string, mode: string, stamp: string): void {
+  writeJson(join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`), {
+    active: true,
+    session_id: sessionId,
+    started_at: stamp,
+    updated_at: stamp,
+    last_checked_at: stamp,
+  });
+}
+
+function writeMode(stateRoot: string, mode: string, startedAt: string): void {
+  writeJson(join(stateRoot, 'state', `${mode}-state.json`), { active: true, started_at: startedAt, updated_at: now() });
+}
+
+function transcriptWith(dir: string, tokens: number): string {
+  const transcript = join(dir, 'transcript.jsonl');
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({ type: 'assistant', timestamp: now(), message: { id: `m-${tokens}`, model: 'm-x', usage: { input_tokens: tokens, output_tokens: 0 } } })}\n`,
+  );
+  return transcript;
+}
+
+// One PreToolUse call through the real budget gate hook, token limit 1000. Returns the permission decision, or null when it passes.
+function gateCall(dir: string, sessionId: string, transcript: string): string | null {
+  const payload = JSON.stringify({
+    cwd: dir,
+    session_id: sessionId,
+    transcript_path: transcript,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command: 'ls' },
+  });
+  const env = {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: claudeConfig,
+    OMC_BUDGET_ENFORCE: 'hard',
+    OMC_RUN_BUDGET_TOKENS: '1000',
+    OMC_RUN_BUDGET_USD: '',
+  };
+  const out = spawnSync(process.execPath, [join(root, 'scripts', 'budget-gate.mjs')], { input: payload, env, encoding: 'utf8' });
+  const text = out.stdout.trim();
+  return text === '' ? null : (JSON.parse(text).hookSpecificOutput?.permissionDecision ?? null);
 }
 
 function sleeper(): { pid: number; exited: Promise<void>; kill: () => void } {
@@ -180,26 +229,26 @@ describe('omc budget usd: the amount is per run', () => {
   it('writes the limit for the active run and removes it at 0', async () => {
     const { stateRoot } = await project();
     writeRalph(stateRoot, '2026-12-01T00:00:00.000Z');
-    const record = setRunCostLimit('5', stateRoot);
+    const record = setRunCostLimit('5', stateRoot, null);
     expect(record.usd).toBe(5);
     expect(record.mode).toBe('ralph');
     const path = join(stateRoot, 'state', 'run-limit.json');
     expect(JSON.parse(readFileSync(path, 'utf8')).usd).toBe(5);
-    setRunCostLimit('0', stateRoot);
+    setRunCostLimit('0', stateRoot, null);
     expect(existsSync(path)).toBe(false);
   });
 
   it('accepts only a decimal amount', async () => {
     const { stateRoot } = await project();
     writeRalph(stateRoot, '2026-12-01T00:00:00.000Z');
-    expect(() => setRunCostLimit('0x10', stateRoot)).toThrow();
-    expect(() => setRunCostLimit('', stateRoot)).toThrow();
-    expect(() => setRunCostLimit('-5', stateRoot)).toThrow();
+    expect(() => setRunCostLimit('0x10', stateRoot, null)).toThrow();
+    expect(() => setRunCostLimit('', stateRoot, null)).toThrow();
+    expect(() => setRunCostLimit('-5', stateRoot, null)).toThrow();
   });
 
   it('refuses when no unattended run is active', async () => {
     const { stateRoot } = await project();
-    expect(() => setRunCostLimit('5', stateRoot)).toThrow('no active unattended run');
+    expect(() => setRunCostLimit('5', stateRoot, null)).toThrow('no active unattended run');
   });
 
   it('says so when the environment sets a different amount or a different enforcement', async () => {
@@ -209,7 +258,7 @@ describe('omc budget usd: the amount is per run', () => {
     process.env.OMC_RUN_BUDGET_USD = '2';
     process.env.OMC_BUDGET_ENFORCE = 'off';
     try {
-      const record = setRunCostLimit('5', stateRoot) as { notes: string[] };
+      const record = setRunCostLimit('5', stateRoot, null) as { notes: string[] };
       expect(record.notes).toHaveLength(2);
     } finally {
       for (const [name, value] of [['OMC_RUN_BUDGET_USD', saved.usd], ['OMC_BUDGET_ENFORCE', saved.enforce]] as const) {
@@ -217,5 +266,78 @@ describe('omc budget usd: the amount is per run', () => {
         else process.env[name] = value;
       }
     }
+  });
+});
+
+describe('a tool call keeps its session run live, the run of another session never blocks', () => {
+  it('denies a tool call of a run whose state is 3 h stale, at 150% of the limit', async () => {
+    const { dir, stateRoot } = await project();
+    writeSession(stateRoot, 'sess-busy', 'ralph', agoIso(3 * HOUR_MS));
+    expect(gateCall(dir, 'sess-busy', transcriptWith(dir, 1500))).toBe('deny');
+  });
+
+  it('a run of its own session that made no tool call and is 3 h stale is not live', async () => {
+    const { stateRoot } = await project();
+    writeSession(stateRoot, 'sess-idle', 'ralph', agoIso(3 * HOUR_MS));
+    expect(unattendedRuns(stateRoot, 'sess-idle')).toEqual([]);
+  });
+
+  it('a run of another session abandoned 7 days ago does not block this session', async () => {
+    const { dir, stateRoot } = await project();
+    writeSession(stateRoot, 'sess-old', 'ralph', agoIso(7 * 24 * HOUR_MS));
+    expect(gateCall(dir, 'sess-new', transcriptWith(dir, 1500))).toBeNull();
+  });
+});
+
+describe('the run limit file follows its own mode beside other live modes', () => {
+  for (const mode of ['autopilot', 'team']) {
+    it(`applies to a ${mode} run while a ralph state is live beside it`, async () => {
+      const { stateRoot } = await project();
+      writeMode(stateRoot, 'ralph', '2026-12-01T00:00:00.000Z');
+      writeMode(stateRoot, mode, '2026-12-01T00:00:00.000Z');
+      writeJson(join(stateRoot, 'state', 'run-limit.json'), { usd: 0.2, mode, session_id: null, started_at: now() });
+      const limits = await runLimitsOf({}, stateRoot, 'sess-1');
+      expect(limits.usdBudget).toBe(0.2);
+      expect(limits.run?.mode).toBe(mode);
+    });
+  }
+});
+
+describe('omc budget usd: the run it pins is a live one', () => {
+  it('ignores a run abandoned 7 days ago and pins the live one', async () => {
+    const { stateRoot } = await project();
+    writeSession(stateRoot, 'sess-old', 'ralph', agoIso(7 * 24 * HOUR_MS));
+    writeSession(stateRoot, 'sess-new', 'autopilot', now());
+    expect(setRunCostLimit('5', stateRoot, null)).toMatchObject({ mode: 'autopilot', session_id: 'sess-new' });
+  });
+
+  it('with the session id known, pins that session even when another one is live', async () => {
+    const { stateRoot } = await project();
+    writeSession(stateRoot, 'sess-a', 'ralph', now());
+    writeSession(stateRoot, 'sess-b', 'ralph', now());
+    expect(setRunCostLimit('5', stateRoot, 'sess-b')).toMatchObject({ mode: 'ralph', session_id: 'sess-b' });
+  });
+
+  it('with two live runs and no session id, errors and lists both', async () => {
+    const { stateRoot } = await project();
+    writeSession(stateRoot, 'sess-a', 'ralph', now());
+    writeSession(stateRoot, 'sess-b', 'team', now());
+    let message = '';
+    try {
+      setRunCostLimit('5', stateRoot, null);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('2 live unattended runs');
+    expect(message).toContain('sess-a');
+    expect(message).toContain('sess-b');
+  });
+
+  it('a run of the session 3 h stale pins once a tool call of that session is recorded', async () => {
+    const { stateRoot } = await project();
+    writeSession(stateRoot, 'sess-busy', 'ralph', agoIso(3 * HOUR_MS));
+    expect(() => setRunCostLimit('5', stateRoot, 'sess-busy')).toThrow('no active unattended run in session sess-busy');
+    noteToolCall(stateRoot, 'sess-busy');
+    expect(setRunCostLimit('5', stateRoot, 'sess-busy')).toMatchObject({ mode: 'ralph', session_id: 'sess-busy' });
   });
 });
