@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // Reproduces the Windows PATH defect of scripts/provider/lib/settings.cjs (resolveClaudeBinary): PATH is split on ":" only
 // (Windows separates with ";" and a drive letter contains ":"), and the claude file is searched without .exe and .cmd.
 // Windows only.
