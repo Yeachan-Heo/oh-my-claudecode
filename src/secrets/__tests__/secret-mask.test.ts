@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { maskSecretLiterals, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { maskStoredSecretsJson } from '../../../scripts/lib/secret-literals.mjs';
 import { YIELD_RECORD_SCHEMA, yieldRecordFile } from '../../../scripts/lib/agent-yield.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -226,6 +227,22 @@ describe('PostToolUse with secrets stored', () => {
     expect(context).toContain('Structured result of agent agent-yield-cut');
     expect(context).not.toContain('sk-mas');
     expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a stored value that is a bare number in the structured result when redaction is on, and keeps the header and the next field', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PIN_KEY', kind: 'env', value: '83920174', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-pin', 'agent-yield-pin', { pin: 83920174, note: 'kept' });
+    const out = postHook({ agentId: 'agent-yield-pin' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-pin' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-pin');
+    expect(context).toContain('kept');
+    expect(context).not.toContain('83920174');
+  });
+
+  it('masks a stored value with a quote in the middle of it whole in a JSON string', () => {
+    const out = maskStoredSecretsJson({ a: 'x pa"ss-value y' }, ['pa"ss-value']);
+    expect(out).not.toContain('ss-value');
+    expect(out).not.toContain('pa');
   });
 
   it('masks a stored value in the text of a task, and keeps the status of the task', () => {
