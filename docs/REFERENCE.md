@@ -1682,13 +1682,13 @@ omc board run --max-usd <n> [--yes]
 **`omc board run`** works through the pending tasks whose dependencies are completed, one at a time, in id order:
 
 - It asks first, with the budget and the task list. Without a terminal it needs `--yes`, else it is refused. One run per board: a second run is refused while the first holds the lock.
-- Each task is claimed under the name `dispatcher` and runs in one headless `claude` session that gets the ralph skill (copied to `.claude/skills/ralph` when missing). The session starts with `--permission-mode acceptEdits`, so edits in the project are accepted without a prompt. It reads only the project and local settings (`--setting-sources project,local`), so the project's own permission rules apply; user-level settings load only with `OMC_AFK_INCLUDE_USER_SETTINGS=1`. Its Bash calls are limited to read-only git and `omc ralph verify`; `gh` is not granted.
+- Each task is claimed under the name `dispatcher` and runs in one headless `claude` session that gets the ralph skill (copied to `.claude/skills/ralph` when missing). The session starts with `--permission-mode acceptEdits`, so edits in the project are accepted without a prompt. It reads only the project and local settings (`--setting-sources project,local`), so the project's own permission rules apply; user-level settings load only with `OMC_AFK_INCLUDE_USER_SETTINGS=1`. Its Bash calls are pre-approved only for read-only git and `omc ralph verify`. That is not a limit on Bash: the project's and local permission rules still apply, so an allow rule such as `Bash(gh:*)` there lets the session run `gh`. `acceptEdits` is Claude Code's mode that accepts file edits without a prompt; the run sets no rule that narrows it.
 - `--max-usd` is the budget of the whole run. Each session is capped at what is left; the run then subtracts the cost the session reports, or the whole cap when it reports none. The run ends when the budget is spent.
 - A session is bounded by `OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS` (default 7200). Each task is attempted once per run: a failed attempt returns it to pending for the next run, and the third one blocks it.
 - The claim is renewed every 5 minutes. If a renewal fails, the session is killed and the task is left unfinished.
 - After a session, the dispatcher itself runs the task's verify command in the project folder, with your rights and without a sandbox. That command runs code the session may have changed. A task without a verify command is finished as "submitted, not verified".
 - `SIGHUP`, `SIGINT` and `SIGTERM` kill the session, release the task and exit with 128 plus the signal number. Closing the terminal stops a run also when it was started with `nohup`: the run installs its own `SIGHUP` listener.
-- Risk: a run edits the project and runs its verify commands with your rights. Keep the budget small and read the diff afterwards.
+- Risk: a run edits the project, runs whatever Bash commands the project's and local rules allow, and runs its verify commands with your rights. Keep the budget small and read the diff afterwards.
 
 ### Non-interactive automation and CI/CD
 
@@ -3007,14 +3007,14 @@ Off unless `OMC_PSM_PR_CONSENT=1` is set for `psm.sh` (the `project-session-mana
 
 1. `OMC_PSM_PR_CONSENT=1 bash <skill directory>/psm.sh review "<repo>#<number>"` runs the precheck, fetches the pull request and creates the review worktree. Without consent the review is read-only: Claude gets only `Read`, `Grep` and `Glob`, no shell, no MCP server and no OMC hooks, and the diff is in `.psm/pr.diff`. No code from the pull request runs.
 2. `psm.sh` prints the head SHA, the precheck reason codes and the approve command, in this form: `OMC_PSM_PR_CONSENT=1 bash <full path to psm.sh> approve "<repo>#<number>" --sha "<40-character SHA>"`.
-3. After checking the pull request, the user types that command in their own terminal. `approve` needs an interactive terminal: piped or closed input records nothing, so a model's shell cannot give consent. It refuses when the pull request head is no longer that SHA, shows the author login and asks `[y/N]`.
+3. After checking the pull request, the user types that command in their own terminal. `approve` needs a terminal on stdin, so a pipe or a closed input records nothing. This does not stop a model that has a shell: it can open its own terminal (for example with `tmux`) or append the record to the file itself. `approve` refuses when the pull request head is no longer that SHA, shows the author login and asks `[y/N]`.
 4. A yes appends one line to `~/.psm/review-consents.jsonl`: repository, pull request, SHA, author login and time. A later `review` of that exact commit by that author runs with the consent; the execution boundary is then set by `OMC_PSM_REVIEW_SANDBOX` as usual. A new commit needs a new consent.
 
 The review worktree and its branch are reset to the registered head only when they hold nothing else. If either holds a commit that is not that head, the review stops and removes nothing; `psm.sh` prints the git commands that keep those commits.
 
 With the switch on: the review steps 4, 7 and 8 of `SKILL.md` refuse to run (exit 4), so the review goes through `psm.sh review`. `OMC_PSM_REVIEW_ACK` does not apply. `PSM_SKIP_PERMISSIONS=1` is refused for a review without consent.
 
-The consent record is not a security boundary. It only records what someone typed at a terminal, and it is a file in your home directory that any process running as you can edit. The protection is the read-only tool set and the approval step at a terminal.
+The consent record is not a security boundary. It records a `y` answered at a prompt of `psm approve`, which a model with a shell can also produce (step 3), and it is a file in your home directory that any process running as you can edit. The protection is the read-only tool set of a review without consent.
 
 ### Merge gate (`merge-gate`)
 
