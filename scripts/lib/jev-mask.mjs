@@ -694,11 +694,7 @@ const HIGH_CONFIDENCE_RULES = [
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
-  // Leading spaces and an `export` word stand before the name and are kept with it.
-  [/^([ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))[A-Z0-9_]*=)[^\r\n]*/gm],
-  // The same assignment after `export`, only when the credential word ends the name (API_KEY, GH_TOKEN, DB_PASSWORD); MAX_TOKENS,
-  // TOKEN_FILE, SSH_KEY_PATH, KEYBOARD_LAYOUT and MONKEY stay as they are.
-  [/^(export[ \t]+(?=(?:[A-Z0-9_]*_)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)[A-Z0-9_]*=)[^\r\n]*/gm],
+  [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
   // A Slack incoming webhook (services), workflow or trigger URL: the path is the secret.
   [/(https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9\/_-]+/g],
 ];

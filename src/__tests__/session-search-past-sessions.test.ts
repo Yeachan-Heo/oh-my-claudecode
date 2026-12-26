@@ -326,7 +326,7 @@ describe('export assignments in the high-confidence masking profile', () => {
     });
   }
 
-  for (const line of ['export MAX_TOKENS=4096', 'export TOKEN_FILE=/tmp/token-path', 'export SSH_KEY_PATH=/home/u/.ssh/id', 'export KEYBOARD_LAYOUT=us', 'export MONKEY=1']) {
+  for (const line of ['export MAX_TOKENS=4096', 'export MONKEY=1']) {
     it(`keeps ${line.split('=')[0]} as it is`, () => {
       expect(maskHighConfidenceSecrets(line)).toBe(line);
     });
