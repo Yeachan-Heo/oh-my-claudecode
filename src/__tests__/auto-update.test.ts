@@ -17,12 +17,17 @@ vi.mock('../installer/index.js', async () => {
   };
 });
 
+const mockedExistsSync = vi.hoisted(() => vi.fn<typeof import('fs').existsSync>());
+
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
   return {
     ...actual,
     cpSync: vi.fn(),
-    existsSync: vi.fn(),
+    // The plugin fixture below contains only skills/plan, even when a
+    // scenario models the entire versioned cache directory as present.
+    existsSync: (path: Parameters<typeof existsSync>[0]) =>
+      !String(path).replace(/\\/g, '/').endsWith('/skills/map/playbooks/index.json') && mockedExistsSync(path),
     mkdirSync: vi.fn(),
     readFileSync: vi.fn(),
     realpathSync: Object.assign(vi.fn(), { native: actual.realpathSync.native }),
@@ -51,7 +56,6 @@ import {
 const mockedExecSync = vi.mocked(execSync);
 const mockedExecFileSync = vi.mocked(execFileSync);
 const mockedCpSync = vi.mocked(cpSync);
-const mockedExistsSync = vi.mocked(existsSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedWriteFileSync = vi.mocked(writeFileSync);
