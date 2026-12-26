@@ -222,7 +222,6 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
-import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { codexDiscoveryWarnings, MODELS_USAGE, modelsCommand } from './commands/models.js';
 import { asideCommand } from './aside.js';
@@ -4391,8 +4390,6 @@ program.addCommand(msgraphCommand());
 program.addCommand(buildDelegateCommand());
 program.addCommand(headroomCommand());
 program.addCommand(relayCommand());
-
-registerVoiceCommand(program);
 
 /**
  * Returns the fully-configured commander program.

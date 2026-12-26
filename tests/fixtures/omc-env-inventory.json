@@ -2870,10 +2870,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_VOICE",
-      "class": "public"
-    },
-    {
       "name": "OMC_VOICE_CALL",
       "class": "public"
     },
@@ -2882,16 +2878,8 @@
       "class": "public"
     },
     {
-      "name": "OMC_VOICE_LIST_CMD",
-      "class": "public"
-    },
-    {
       "name": "OMC_VOICE_REALTIME_API_KEY",
       "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_REC_CMD",
-      "class": "public"
     },
     {
       "name": "OMC_VOICE_REWRITE",
@@ -2918,15 +2906,7 @@
       "class": "public"
     },
     {
-      "name": "OMC_VOICE_TTS_CMD",
-      "class": "public"
-    },
-    {
       "name": "OMC_VOICE_TTS_WAV_CMD",
-      "class": "public"
-    },
-    {
-      "name": "OMC_VOICE_WAKE_CMD",
       "class": "public"
     },
     {

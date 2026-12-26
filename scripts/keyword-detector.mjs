@@ -44,7 +44,6 @@ import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
-import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
@@ -3256,11 +3255,6 @@ async function main() {
     if (workContextNoteText) {
       hookNotes.push(workContextNoteText);
       hookNoteCommits.push(commitWorkContextNote);
-    }
-
-    if (process.env.OMC_VOICE === '1') {
-      const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
-      if (spokenRequestNote) hookNotes.push(spokenRequestNote);
     }
 
     // RALPLAN gate (issue #997), applied as in the TypeScript bridge: an underspecified
