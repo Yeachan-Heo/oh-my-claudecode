@@ -94,6 +94,13 @@ test('map rejects malformed and incompatible requests before handoff', () => {
   invoke('--playbook feature', { ...work, owner: 'debug' }, /Incompatible/);
 });
 
+test('map helper refuses malformed playbook IDs', () => {
+  for (const id of ['../feature', 'FEATURE', 'feature_one', '-feature', '"../feature"', "'bug fix'", '"feature "']) {
+    invoke(`--playbook ${id} do it`, { intent: 'work' }, /Invalid playbook ID/);
+    invoke(`--playbook=${id} do it`, { intent: 'work' }, /Invalid playbook ID/);
+  }
+});
+
 test('map rejects control characters in invocation arguments', () => {
   const work = { intent: 'work' };
   for (const control of ['\u0001', '\u000b', '\u007f']) {
@@ -259,6 +266,27 @@ test('owner-banner catalog disagreement refuses without a dispatch', (t) => {
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /Catalog and recipe disagree/);
   assert.equal(refused.stdout, '');
+});
+
+test('owner frontmatter forms accepted by skill discovery stay callable', (t) => {
+  const frontmatters = [
+    'name: "fixture-owner"', "name: 'fixture-owner'", 'name: fixture-owner # callable name',
+    'name: "fixture-owner" # callable name', '  name: fixture-owner\n  description: Indented.',
+  ].map(fields => `---\n${fields}\n---\n`);
+  for (const ownerSkill of [...frontmatters, '\uFEFF---\r\nname: fixture-owner\r\n---\r\n']) {
+    const { run, resource, banner } = createCatalogFixture(t, { ownerSkill });
+    const result = run(resource, banner);
+    assert.equal(result.status, 0, `${ownerSkill}${result.stderr}`);
+    assert.equal(JSON.parse(result.stdout).dispatch.skill, 'oh-my-claudecode:fixture-owner');
+  }
+  for (const manual of ['"true"', "'true'", 'true # manual only']) {
+    const { run, resource, banner } = createCatalogFixture(t, {
+      ownerSkill: `---\nname: fixture-owner\ndisable-model-invocation: ${manual}\n---\n`,
+    });
+    const result = run(resource, banner);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).dispatch, null, manual);
+  }
 });
 
 test('owners without a registered skill name refuse without a dispatch', (t) => {

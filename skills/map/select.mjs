@@ -82,6 +82,19 @@ function playbookId(args) {
   return id;
 }
 
+// Accept the same scalar forms as skill discovery: a BOM, uniform indentation, quotes and trailing comments.
+function readFrontmatter(source) {
+  const block = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)?.[1] ?? '';
+  const lines = block.split(/\r?\n/);
+  const indent = /^[ \t]*/.exec(lines.find(line => /^[ \t]*[^\s#]/.test(line)) ?? '')[0];
+  return key => {
+    const prefix = `${indent}${key}:`;
+    const value = lines.find(line => line.startsWith(prefix))?.slice(prefix.length);
+    const scalar = /^\s+(?:"([^"]*)"|'([^']*)'|([^\s"'#]\S*))\s*(?:\s#.*)?$/.exec(value ?? '');
+    return (scalar?.[1] ?? scalar?.[2] ?? scalar?.[3])?.trim();
+  };
+}
+
 function select({ invocation, intent = 'help', owner }) {
   const command = '/oh-my-claudecode:map';
   if (typeof invocation !== 'string' || !/^\/oh-my-claudecode:map(?:\s|$)/.test(invocation)) {
@@ -107,10 +120,10 @@ function select({ invocation, intent = 'help', owner }) {
     : recipe.owner;
   if (!directory) throw new Error('Missing native owner skill');
   const skill = readFileSync(new URL(`../${directory}/SKILL.md`, import.meta.url), 'utf8');
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill)?.[1] ?? '';
-  const skillName = /^name:\s*([a-z0-9][a-z0-9-]*)\s*$/m.exec(frontmatter)?.[1];
-  if (!skillName) throw new Error('Missing registered skill name');
-  const manual = /^disable-model-invocation:\s*true\s*$/m.test(frontmatter);
+  const frontmatter = readFrontmatter(skill);
+  const skillName = frontmatter('name');
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(skillName ?? '')) throw new Error('Missing registered skill name');
+  const manual = frontmatter('disable-model-invocation')?.toLowerCase() === 'true';
   const dispatch = intent === 'work' && !manual ? { skill: standalone ? skillName : `oh-my-claudecode:${skillName}`, args } : null;
   return { id, owner: recipe.owner, resource: recipe.resource, dispatch };
 }
