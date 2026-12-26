@@ -73,7 +73,9 @@ describe('Team drain Git batch recovery', () => {
       'scratch="$OMC_DRAIN_RESERVATION"',
       '[ -n "$scratch" ] || exit 1',
       ': > "$scratch/transaction-$$.writer"',
-      'cp "$HANDOFF_BATCH" "$scratch/transaction-$$.pending" || exit 1',
+      // Publish the complete file at once, as the real hook does: the 10 ms poll could read a partial copy.
+      'cp "$HANDOFF_BATCH" "$scratch/handoff-batch" || exit 1',
+      'ln "$scratch/handoff-batch" "$scratch/transaction-$$.pending" || exit 1',
       'sleep 60',
     ].join('\n'));
     const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
