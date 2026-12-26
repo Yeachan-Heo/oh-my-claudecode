@@ -4,7 +4,7 @@ import {
   realpathSync, statSync, unlinkSync,
 } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
-import { checkoutFile, commonDir, sameFile } from './drain-batch.js';
+import { checkoutFile, commonDir, parseBatchRefs, sameFile, type PinBudget } from './drain-batch.js';
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
 
@@ -248,6 +248,184 @@ export function captureOpenLocks(scratch: string, group: number, probes: Platfor
     }
   } catch {
     // Never prevent cancellation or remove an unverifiable lock.
+  }
+}
+
+function procDescendants(root: number): number[] {
+  const pids: number[] = [];
+  const pending = [root];
+  while (pending.length > 0 && pids.length < 256) {
+    const pid = pending.pop()!;
+    pids.push(pid);
+    try {
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const children = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim();
+        if (!children) continue;
+        for (const child of children.split(/\s+/)) {
+          const id = Number(child);
+          if (Number.isSafeInteger(id) && id > 0) pending.push(id);
+        }
+      }
+    } catch { /* The process may have exited. */ }
+  }
+  return pids;
+}
+
+interface GitInvocation {
+  command: string;
+  args: string[];
+  globalArgs: string[];
+  configs: string[];
+}
+
+function parseGitInvocation(argv: string[]): GitInvocation | undefined {
+  const globalArgs: string[] = [];
+  const configs: string[] = [];
+  for (let index = 1; index < argv.length;) {
+    const arg = argv[index];
+    if (arg === '-c' || arg === '-C' || arg === '--git-dir' || arg === '--work-tree' ||
+        arg === '--namespace' || arg === '--config-env' || arg === '--super-prefix' || arg === '--exec-path') {
+      const value = argv[index + 1];
+      if (value === undefined) return undefined;
+      globalArgs.push(arg, value);
+      if (arg === '-c') configs.push(value);
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      globalArgs.push(arg);
+      index++;
+      continue;
+    }
+    return { command: arg, args: argv.slice(index + 1), globalArgs, configs };
+  }
+  return undefined;
+}
+
+function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; deleteMode: boolean; positional: string[] } {
+  let stdin = false;
+  let nul = false;
+  let deleteMode = false;
+  const positional: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '-d') deleteMode = true;
+    else if (arg === '-m') index++;
+    else if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
+    else if (arg === '--stdin') stdin = true;
+    else if (arg === '-z') nul = true;
+    else if (arg.startsWith('-')) continue;
+    else positional.push(arg);
+  }
+  return { stdin, nul, deleteMode, positional };
+}
+
+function resolveRevision(pid: number, globalArgs: string[], revision: string): string | undefined {
+  let executable: string;
+  let cwd: string;
+  try {
+    executable = readlinkSync(`/proc/${pid}/exe`);
+    cwd = readlinkSync(`/proc/${pid}/cwd`);
+  } catch {
+    return undefined;
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  try {
+    for (const entry of readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) {
+      const separator = entry.indexOf('=');
+      if (separator <= 0) continue;
+      const key = entry.slice(0, separator);
+      if (key === 'GIT_DIR' || key === 'GIT_COMMON_DIR' || key === 'GIT_WORK_TREE' ||
+          key === 'GIT_OBJECT_DIRECTORY' || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES') {
+        env[key] = entry.slice(separator + 1);
+      }
+    }
+  } catch { /* Use the drain environment. */ }
+  const result = nodeSpawnSync(executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
+    cwd, env, encoding: 'utf8', timeout: 500, windowsHide: true,
+  });
+  const oid = result.status === 0 ? result.stdout.trim() : '';
+  return /^[0-9a-fA-F]{40,64}$/.test(oid) ? oid.toLowerCase() : undefined;
+}
+
+function lockMatches(lock: string, expected: string): boolean {
+  try {
+    const raw = readFileSync(lock, 'utf8');
+    return raw === expected || raw === expected + '\n';
+  } catch {
+    return false;
+  }
+}
+
+// A child can override core.hooksPath with -c and bypass the proxy hook.
+// Pin its active ref locks once the reservation-marked Git command proves
+// ownership by its own arguments and the lock's contents.
+export function captureActiveGitLocks(
+  scratch: string, leaderRef: string, deadline: number, budget: PinBudget, rootPid?: number,
+): void {
+  if (process.platform !== 'linux') return;
+  let common: string;
+  try {
+    common = commonDir(dirname(scratch));
+  } catch {
+    return;
+  }
+  const pids = rootPid ? procDescendants(rootPid) : trackedWriters(scratch).map(writer => writer.pid);
+  const pin = (name: string, expected: string) => {
+    if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
+    if (Date.now() >= deadline) return;
+    const lock = checkoutFile(common, name + '.lock');
+    if (!lock) return;
+    const lockStat = lstatSync(lock, { throwIfNoEntry: false });
+    if (!lockStat?.isFile()) return;
+    const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
+    if (existsSync(target)) {
+      if (!sameFile(lock, target)) return;
+      return;
+    }
+    if (!lockMatches(lock, expected)) return;
+    mkdirSync(dirname(target), { recursive: true });
+    if (sameFile(lock, target)) return;
+    try {
+      linkSync(lock, target);
+      budget.pins++;
+    } catch { /* Never pin a lock that vanished or changed. */ }
+  };
+  for (const pid of pids) {
+    if (Date.now() >= deadline) return;
+    let argv: string[];
+    try {
+      argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    } catch {
+      continue;
+    }
+    if (argv.at(-1) === '') argv.pop();
+    if (argv.length === 0 || !/^git(?:\.exe)?$/.test(basename(argv[0]))) continue;
+    const invocation = parseGitInvocation(argv);
+    if (!invocation || invocation.command !== 'update-ref') continue;
+    if (!invocation.configs.some(value => /^core\.hookspath=/i.test(value))) continue;
+    const { stdin, nul, deleteMode, positional } = parseUpdateRefArgs(invocation.args);
+    if (stdin) {
+      try {
+        const input = readlinkSync(`/proc/${pid}/fd/0`);
+        if (input.startsWith('pipe:') || input.startsWith('socket:') || input.includes(' (deleted)')) continue;
+        for (const [name, expected] of parseBatchRefs(readFileSync(input, 'utf8'), nul ? 'nul' : 'text')) {
+          pin(name, expected);
+        }
+      } catch { /* stdin may be unreadable. */ }
+      continue;
+    }
+    const name = positional[0];
+    const value = deleteMode ? '' : positional[1];
+    if (!name || value === undefined) continue;
+    if (value === '' || /^0+$/.test(value)) {
+      pin(name, '');
+    } else if (/^[0-9a-fA-F]{40,64}$/.test(value)) {
+      pin(name, value.toLowerCase());
+    } else {
+      const resolved = resolveRevision(pid, invocation.globalArgs, value);
+      if (resolved) pin(name, resolved);
+    }
   }
 }
 

@@ -84,4 +84,43 @@ describe('Team drain Git filter configuration', () => {
     git(merger, 'update-ref', ref, 'HEAD');
     expect(git(merger, 'rev-parse', ref)).toBe(git(merger, 'rev-parse', 'HEAD'));
   }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('pins prepared filter locks after an absolute local hook-path override', async () => {
+    const alternate = join(config.repoRoot, 'alternate-hooks');
+    mkdirSync(alternate);
+    vi.stubEnv('FILTER_HOOKS', alternate);
+    const absolute = git(config.repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+    const { merger, sha, leaderRef } = await prepareFilter(
+      `"${absolute}" -c core.hooksPath="$FILTER_HOOKS" update-ref refs/heads/filter-audit HEAD && cat`);
+    const validator = join(alternate, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] && grep -q " refs/heads/filter-audit$" || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/filter-audit';
+    const lock = join(common, ref + '.lock');
+    const runner = createDrainGit(Date.now() + 3000, merger, leaderRef);
+    try {
+      const reset = expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);
+      await vi.waitFor(() => expect(existsSync(validator + '.ready')).toBe(true), { timeout: 2000 });
+      const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
+      const pin = join(dir, scratch, ref + '.lock');
+      expect(statSync(pin).ino).toBe(statSync(lock).ino);
+      expect(statSync(pin).dev).toBe(statSync(lock).dev);
+      await reset;
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(lock)).toBe(false);
+    expect(readdirSync(dir).filter(name => name.startsWith('omc-drain-'))).toEqual([]);
+    expect(git(merger, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+    git(merger, 'update-ref', ref, 'HEAD');
+    expect(git(merger, 'rev-parse', ref)).toBe(git(merger, 'rev-parse', 'HEAD'));
+  }, 10000);
 });

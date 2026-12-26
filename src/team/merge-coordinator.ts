@@ -257,6 +257,15 @@ export async function mergeWorkerBranchDuringDrain(
   await git(repoRoot, 'checkout', baseBranch);
   const head = await git(repoRoot, 'rev-parse', 'HEAD');
   if (head !== target.leaderSha || !(await target.canMerge())) return undefined;
+  // Checkout hooks can reset or rewrite the worker branch it is merging.
+  let currentWorker: string;
+  try {
+    currentWorker = await git(repoRoot, 'rev-parse', `refs/heads/${workerBranch}`);
+  } catch (err) {
+    if (err instanceof DrainTimeout) throw err;
+    return undefined;
+  }
+  if (currentWorker !== target.workerSha) return undefined;
 
   try {
     await git(repoRoot, ...args);
@@ -340,6 +349,11 @@ export function mergeWorkerBranch(
           cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
         }).trim();
         if (head !== target.leaderSha || !target.canMerge()) return undefined;
+        // Checkout hooks can reset or rewrite the worker branch it is merging.
+        const workerTip = execFileSync('git', ['rev-parse', `refs/heads/${workerBranch}`], {
+          cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
+        }).trim();
+        if (workerTip !== target.workerSha) return undefined;
       } catch {
         return undefined;
       }

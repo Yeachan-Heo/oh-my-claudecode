@@ -612,4 +612,60 @@ describe('Team drain Git helper writers', () => {
     expect((await drain(handle)).unmerged).toEqual([]);
     expect(git(config.repoRoot, 'for-each-ref', '--format=%(objectname)', 'refs/hook').trim()).toBe(sha);
   });
+
+  it.skipIf(process.platform !== 'linux')('preserves capture for absolute children of external helpers', async () => {
+    config.drainTimeoutMs = 2000;
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const executable = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const helper = join(repoRoot, 'git-bookkeeping');
+    writeFileSync(helper, `#!/bin/sh\nexec "${executable}" update-ref refs/heads/bookkeeping HEAD\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${repoRoot}:${process.env.PATH}`);
+    installGitHook('pre-merge-commit', 'git bookkeeping || exit 1');
+    const validator = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+      '',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(validator + '.ready')).toBe(true);
+    expect(existsSync(join(repoRoot, '.git/refs/heads/bookkeeping.lock'))).toBe(false);
+    git(repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('pins prepared locks for an absolute hook-path override in a preserved hook', async () => {
+    config.drainTimeoutMs = 2000;
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const alternate = join(repoRoot, 'alternate-hooks');
+    mkdirSync(alternate);
+    vi.stubEnv('ALT_HOOKS', alternate);
+    const executable = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    installGitHook('pre-merge-commit', `exec "${executable}" -c core.hooksPath="$ALT_HOOKS" update-ref refs/heads/bookkeeping HEAD`);
+    const validator = join(alternate, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(validator + '.ready')).toBe(true);
+    expect(existsSync(join(repoRoot, '.git/refs/heads/bookkeeping.lock'))).toBe(false);
+    git(repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
 });

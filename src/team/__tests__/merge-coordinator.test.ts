@@ -257,6 +257,25 @@ describe('merge-coordinator', () => {
       expect(result.success).toBe(false);
       expect(existsSync(mergeHead)).toBe(true);
     });
+    it('returns undefined when checkout hooks move the pinned worker branch', () => {
+      const main = getMainBranch();
+      const initial = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      execFileSync('git', ['checkout', '-q', '-b', 'pinned-worker'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'worker.txt'), 'worker\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'worker commit'], { cwd: repoDir, stdio: 'pipe' });
+      const workerSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      const hook = join(repoDir, '.git', 'hooks', 'post-checkout');
+      writeFileSync(hook, `#!/bin/sh\n[ "$3" = 1 ] || exit 0\ngit update-ref refs/heads/pinned-worker ${initial}\n`, { mode: 0o755 });
+      const result = mergeWorkerBranch('pinned-worker', main, repoDir, {
+        leaderSha: initial,
+        workerSha,
+        canMerge: () => true,
+      });
+      expect(result).toBeUndefined();
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim()).toBe(initial);
+      expect(existsSync(join(repoDir, 'worker.txt'))).toBe(false);
+    });
   });
 
   describe('mergeAllWorkerBranches', () => {

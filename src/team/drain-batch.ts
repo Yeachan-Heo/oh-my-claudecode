@@ -136,16 +136,51 @@ export function captureBatches(scratch: string, leader: string, deadline: number
   }
 }
 
-// Parse the new value Git will write into each lock file. Only refs whose
-// exact lock contents are known can provide ownership evidence.
-function parseBatchRefs(input: string): Map<string, string> {
+// Parse the value Git will write into each lock file. Only refs whose exact
+// lock contents are known can provide ownership evidence.
+export function parseBatchRefs(input: string, format = 'text'): Map<string, string> {
   const refs = new Map<string, string>();
+  const record = (command: string, name: string, value?: string) => {
+    if (!name) return;
+    if (command === 'delete') {
+      refs.set(name, '');
+      return;
+    }
+    if (command !== 'update' && command !== 'create') return;
+    if (!value || !/^[0-9a-fA-F]{40,64}$/.test(value)) return;
+    refs.set(name, /^0+$/.test(value) ? '' : value.toLowerCase());
+  };
+  if (format === 'nul') {
+    const tokens = input.split('\0');
+    if (tokens.at(-1) === '') tokens.pop();
+    const startsCommand = (token: string) =>
+      /^(?:update|create|delete|verify|option|start|prepare|commit|abort)(?: |$)/.test(token);
+    for (let index = 0; index < tokens.length;) {
+      const head = tokens[index++];
+      if (/^(?:start|prepare|commit|abort)$/.test(head) || head.startsWith('option ')) continue;
+      const separator = head.indexOf(' ');
+      const command = separator === -1 ? head : head.slice(0, separator);
+      const name = separator === -1 ? '' : head.slice(separator + 1);
+      if (command === 'update') {
+        const value = tokens[index++];
+        if (index < tokens.length && !startsCommand(tokens[index])) index++; // oldvalue
+        record('update', name, value);
+      } else if (command === 'create') {
+        record('create', name, tokens[index++]);
+      } else if (command === 'delete' || command === 'verify') {
+        if (index < tokens.length && !startsCommand(tokens[index])) index++; // oldvalue
+        record(command, name);
+      } else {
+        break; // Unknown command; do not guess where the next record starts.
+      }
+    }
+    return refs;
+  }
   for (const raw of input.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const [command, name, value] = line.split(/\s+/);
-    if (!name || !/^[0-9a-fA-F]{40,64}$/.test(value ?? '')) continue;
-    if (command === 'update' || command === 'create') refs.set(name, value);
+    record(command, name, value);
   }
   return refs;
 }
@@ -172,7 +207,7 @@ function lockContentsMatch(lock: string, newOid: string): boolean {
 }
 
 function removeIntentMetadata(intent: string): void {
-  for (const suffix of ['', '.prefix', '.start', '.owner']) {
+  for (const suffix of ['', '.prefix', '.format', '.start', '.owner']) {
     try { unlinkSync(intent + suffix); } catch { /* Metadata already consumed. */ }
   }
 }
@@ -224,7 +259,10 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
       throw error;
     }
   };
-  for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'))) {
+  let format = 'text';
+  try { format = readFileSync(intent + '.format', 'utf8').trim() || 'text'; } catch { /* Default text protocol. */ }
+  let hasDelete = false;
+  for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'), format)) {
     checkBudget();
     if (operationRefs.includes(name)) {
       const lock = checkoutFile(writer, name + '.lock');
@@ -236,11 +274,22 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     const root = privateRef ? writer : common;
     const lock = checkoutFile(root, name + '.lock');
     if (!lock || !lockContentsMatch(lock, newOid)) continue;
+    if (newOid === '') hasDelete = true;
     capture(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
     if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
         (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
       capture(join(writer, 'HEAD.lock'), join(scratch, pseudoPrefix + 'HEAD-pin'));
     }
+  }
+  if (hasDelete) {
+    const packedLock = join(common, 'packed-refs.lock');
+    let packedMatches = lockContentsMatch(packedLock, '');
+    if (!packedMatches) {
+      try {
+        packedMatches = readFileSync(packedLock, 'utf8') === readFileSync(join(common, 'packed-refs'), 'utf8');
+      } catch { /* No replacement packed store to compare. */ }
+    }
+    if (packedMatches) capture(packedLock, join(scratch, 'packed-refs.lock'));
   }
   checkBudget();
   if (removeCompleted) removeIntentMetadata(intent);

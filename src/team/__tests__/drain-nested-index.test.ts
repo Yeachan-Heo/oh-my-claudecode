@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { createMergeFixture } from './helpers/merge-fixture.js';
@@ -37,10 +37,25 @@ describe('Team drain nested index ownership capture', () => {
 
     execFileSync(hook, ['prepared'], {
       cwd: worker.worktreePath,
-      env: { ...env, OMC_DRAIN_COMMIT_INDEX: 'shared' },
+      env: { ...env, OMC_DRAIN_COMMIT_INDEX: 'shared', OMC_DRAIN_COMMIT_PID: '1', OMC_DRAIN_COMMIT_DIR: dir },
+      input: '',
+    });
+    expect(existsSync(pin)).toBe(false);
+
+    execFileSync(hook, ['prepared'], {
+      cwd: worker.worktreePath,
+      env: { ...env, OMC_DRAIN_COMMIT_INDEX: 'shared', OMC_DRAIN_COMMIT_PID: String(process.pid), OMC_DRAIN_COMMIT_DIR: dir },
       input: '',
     });
     expect(existsSync(pin)).toBe(true);
+    unlinkSync(pin);
+
+    execFileSync(hook, ['prepared'], {
+      cwd: worker.worktreePath,
+      env: { ...env, OMC_DRAIN_COMMIT_INDEX: 'shared', OMC_DRAIN_COMMIT_PID: String(process.pid), OMC_DRAIN_COMMIT_DIR: common },
+      input: '',
+    });
+    expect(existsSync(pin)).toBe(false);
   });
 
   it('records the default-index mode in the Git shim for commit commands', () => {
@@ -76,6 +91,8 @@ describe('Team drain nested index ownership capture', () => {
 
     expect(run(['-C', repoRoot, 'commit', '--all', '-m', 'nested'])).toContain('MARKER=shared');
     expect(run(['-C', repoRoot, 'commit', '--only', '-m', 'nested'])).toContain('MARKER=only');
+    expect(run(['-C', repoRoot, 'commit', '--only', '--pathspec-from-file=paths.txt', '-m', 'nested'])).toContain('MARKER=only');
+    expect(run(['-C', repoRoot, 'commit', '--only', '--pathspec-from-file', 'paths.txt', '--pathspec-file-nul', '-m', 'nested'])).toContain('MARKER=only');
     expect(run(['-C', repoRoot, 'commit', '-m', 'nested'])).toContain('MARKER=unset');
   });
 });

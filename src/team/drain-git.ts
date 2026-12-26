@@ -3,7 +3,7 @@ import { exited, registerWriter, reservationExited } from './drain-process.js';
 import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
 import { releaseNestedIndex } from './drain-nested-index.js';
 import {
-  captureOpenLocks, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
+  captureActiveGitLocks, captureOpenLocks, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
 } from './drain-platform.js';
 export { pidScanRange };
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
@@ -223,7 +223,10 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
-      if (scratch) captureOpenLocks(scratch, pid);
+      if (scratch) {
+        captureOpenLocks(scratch, pid);
+        captureActiveGitLocks(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid);
+      }
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
@@ -233,6 +236,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
           captureBatches(scratch, leaderRef, settleDeadline, cleanup, true);
           captureBatchIntents(scratch, leaderRef, settleDeadline, cleanup, false);
           captureOpenLocks(scratch, pid);
+          captureActiveGitLocks(scratch, leaderRef, settleDeadline, cleanup, pid);
         }
         try {
           process.kill(-pid, 'SIGKILL');
@@ -429,7 +433,11 @@ exec git "$@"`;
     const invoke = async () => {
       const batches = setInterval(() => {
         // TERM handlers and closing hooks can publish late batches during the grace period.
-        captureBatches(indexDir, leaderRef, expired ? Math.max(deadline, Date.now() + 250) : deadline, cleanup, expired);
+        const settleDeadline = expired ? Math.max(deadline, Date.now() + 250) : deadline;
+        captureBatches(indexDir, leaderRef, settleDeadline, cleanup, expired);
+        try {
+          captureActiveGitLocks(indexDir, leaderRef, settleDeadline, cleanup, active?.pid);
+        } catch { /* Best-effort scan for a child that bypassed the proxy hooks. */ }
       }, 10);
       try {
         return await run(cwd, args, undefined, proxy);

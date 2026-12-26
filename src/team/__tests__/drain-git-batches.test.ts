@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { captureBatchIntents } from '../drain-batch.js';
 
 describe('Team drain Git batch recovery', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -411,4 +412,87 @@ describe('Team drain Git batch recovery', () => {
       await closed;
     }
   }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('captures NUL batch locks acquired before reference preparation', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'nul-batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const names = Array.from({ length: 5000 }, (_, index) => `refs/heads/nul-prelock/${String(index).padStart(5, '0')}`);
+    const locks = join(common, 'refs/heads/nul-prelock');
+    const batch = join(repoRoot, 'nul-batch');
+    writeFileSync(batch, names.map(name => `create ${name}\0${sha}\0`).join(''));
+    vi.stubEnv('NUL_BATCH', batch);
+    vi.stubEnv('NUL_LOCK', join(common, names[0] + '.lock'));
+    const hook = installGitHook('post-index-change', [
+      'trap "" TERM',
+      'git update-ref --stdin -z < "$NUL_BATCH" >/dev/null 2>&1 &',
+      'while [ ! -e "$NUL_LOCK" ]; do :; done',
+      'touch "$0.ready"',
+      'kill -STOP 0',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(hook + '.ready')).toBe(true);
+      expect(existsSync(join(dir, 'index.lock'))).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    if (existsSync(indexLock)) recoverDrainReservation(dir, leaderRef);
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    git(repoRoot, 'update-ref', names[0], sha);
+    expect(git(repoRoot, 'rev-parse', names[0])).toBe(sha);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('captures NUL and delete batch intents with verified lock contents', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'intent-format-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-PROBE');
+    mkdirSync(scratch);
+    const refs = join(common, 'refs/heads');
+    mkdirSync(refs, { recursive: true });
+    const locks: Array<[string, string]> = [
+      ['nul-update', sha], ['nul-create', sha], ['nul-delete', ''], ['text-delete', ''],
+    ];
+    for (const [name, content] of locks) writeFileSync(join(refs, name + '.lock'), content);
+    const packedLock = join(common, 'packed-refs.lock');
+    writeFileSync(packedLock, '');
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    const writeIntent = (id: number, content: string, format: string) => {
+      const intent = join(scratch, `transaction-${id}.input`);
+      writeFileSync(intent, content);
+      writeFileSync(intent + '.prefix', '');
+      writeFileSync(intent + '.format', format);
+      writeFileSync(intent + '.start', '0');
+      writeFileSync(intent + '.owner', `${process.pid} ${start}`);
+    };
+    writeIntent(1, `update refs/heads/nul-update\0${sha}\0\0create refs/heads/nul-create\0${sha}\0delete refs/heads/nul-delete\0\0`, 'nul');
+    writeIntent(2, 'delete refs/heads/text-delete\n', 'text');
+
+    const budget = { pins: 0, exhausted: false };
+    captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
+
+    for (const [name] of locks) {
+      const lock = join(refs, name + '.lock');
+      const pin = join(scratch, 'refs/heads', name + '.lock');
+      expect(existsSync(pin), name).toBe(true);
+      expect(statSync(pin).ino).toBe(statSync(lock).ino);
+    }
+    expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(true);
+    expect(statSync(join(scratch, 'packed-refs.lock')).ino).toBe(statSync(packedLock).ino);
+    expect(readdirSync(scratch).filter(name => /\.input(?:\.|$)/.test(name))).toEqual([]);
+    expect(budget.pins).toBe(5);
+  });
 });

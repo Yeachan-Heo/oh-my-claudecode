@@ -32,6 +32,10 @@ const commitModeRules = String.raw`
          /^--(message|file|reuse-message|reedit-message|author|date|template|cleanup|trailer|fixup|squash)(=|$)/ {
            argument=(index($0,"=")==0); next
          }
+         /^--pathspec-from-file(=|$)/ {
+           path=1; argument=(index($0,"=")==0); next
+         }
+         /^--pathspec-file-nul$/ { next }
          /^--(no-)?(quiet|verbose|verify|allow-empty|allow-empty-message|signoff|amend|edit|reset-author|post-rewrite|status)$/ { next }
          /^--(no-)?(gpg-sign|untracked-files)(=|$)/ { next }
          $0 ~ /^-/ { invalid=1; next }
@@ -56,7 +60,9 @@ const awkSpace = String.raw`[ \t\n]+`;
 export const nestedIndexCapture = `
   if { [ -n "$OMC_DRAIN_COMMIT_INDEX" ] &&
        index_mode="$OMC_DRAIN_COMMIT_INDEX" &&
-       { [ "$index_mode" = shared ] || [ "$index_mode" = only ]; }; } ||
+       { [ "$index_mode" = shared ] || [ "$index_mode" = only ]; } &&
+       [ -n "$OMC_DRAIN_COMMIT_PID" ] && [ "$OMC_DRAIN_COMMIT_PID" = "$PPID" ] &&
+       [ -n "$OMC_DRAIN_COMMIT_DIR" ] && [ "$writer_dir" -ef "$OMC_DRAIN_COMMIT_DIR" ]; } ||
      { [ "$(cat /proc/$PPID/comm 2>/dev/null)" = git ] &&
        index_mode=$(awk '${commitIndexModeAwk(awkNul)}' /proc/$PPID/cmdline); } ||
      { [ "$(uname -s 2>/dev/null)" = Darwin ] &&

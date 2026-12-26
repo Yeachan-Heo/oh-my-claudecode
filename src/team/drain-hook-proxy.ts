@@ -90,8 +90,10 @@ esac`;
             capture_intent="$capture_scratch/transaction-$$.input"
             capture_owner="$capture_intent.owner"
             capture_pipe="$capture_scratch/transaction-$$.pipe"
-            rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner" "$capture_pipe"
+            rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.format" "$capture_intent.start" "$capture_owner" "$capture_pipe"
             if printf %s "$capture_prefix" > "$capture_intent.prefix"; then
+              if [ "\${capture_nul:-0}" = 1 ]; then printf %s nul > "$capture_intent.format" || rm -f "$capture_intent.format";
+              else printf %s text > "$capture_intent.format" || rm -f "$capture_intent.format"; fi
               { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
               capture_owner_line=$(awk -v pid="$$" '{print pid, $22}' "/proc/$$/stat" 2>/dev/null) || :
               if [ -n "$capture_owner_line" ]; then
@@ -101,7 +103,7 @@ esac`;
                 cat /proc/$$/fd/0 > "$capture_intent" 2>/dev/null || :
                 git "$@"
                 capture_status=$?
-                rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
+                rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.format" "$capture_intent.start" "$capture_owner"
                 exit "$capture_status"
               fi
               if mkfifo "$capture_pipe" 2>/dev/null; then
@@ -116,12 +118,12 @@ esac`;
                   capture_status=$?
                   kill "$capture_tee" 2>/dev/null || :
                   wait "$capture_tee" 2>/dev/null || :
-                  rm -f "$capture_pipe" "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
+                  rm -f "$capture_pipe" "$capture_intent" "$capture_intent.prefix" "$capture_intent.format" "$capture_intent.start" "$capture_owner"
                   exit "$capture_status"
                 fi
               fi
             fi
-            rm -f "$capture_intent.prefix" "$capture_intent.start" "$capture_owner" "$capture_pipe"
+            rm -f "$capture_intent.prefix" "$capture_intent.format" "$capture_intent.start" "$capture_owner" "$capture_pipe"
           fi
         fi
 ` : '';
@@ -149,7 +151,7 @@ fi
 select_hooks() {
   shift "$remaining"
   [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] || return 1
-  if [ "$capture_batch" = 1 ]; then
+  if [ "$capture_batch" = 1 ] || [ "$command_name" = commit ]; then
     writer_git_dir=$(git "$@" rev-parse --path-format=absolute --absolute-git-dir) || return 1
   fi
 }
@@ -241,9 +243,13 @@ track_writer() {
       *)
         needs_tracking "$@" || return
         capture_batch=0
+        capture_nul=0
         if [ "$command_name" = update-ref ]; then
           for capture_arg in "$@"; do
-            case "$capture_arg" in --stdin) capture_batch=1 ;; esac
+            case "$capture_arg" in
+              --stdin) capture_batch=1 ;;
+              -z) capture_nul=1 ;;
+            esac
           done
         fi
         if [ -n "$alias_options" ]; then
@@ -275,8 +281,10 @@ track_writer() {
         fi
         if [ -n "$commit_mode" ]; then
           export OMC_DRAIN_COMMIT_INDEX="$commit_mode"
+          export OMC_DRAIN_COMMIT_PID="$$"
+          export OMC_DRAIN_COMMIT_DIR="$writer_git_dir"
         else
-          unset OMC_DRAIN_COMMIT_INDEX
+          unset OMC_DRAIN_COMMIT_INDEX OMC_DRAIN_COMMIT_PID OMC_DRAIN_COMMIT_DIR
         fi
         set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
@@ -297,18 +305,16 @@ ${captureIntent}        exec git "$@" ;;
 shell_alias=0
 alias_options=
 expanded=0
-unset OMC_DRAIN_COMMIT_INDEX
+unset OMC_DRAIN_COMMIT_INDEX OMC_DRAIN_COMMIT_PID OMC_DRAIN_COMMIT_DIR
 track_writer "$@"
 if [ "$shell_alias" != 0 ]; then
   # Git prepends its exec directory to PATH before invoking the shell.
   # Put the shim there so each child selects tracking independently.
   export OMC_DRAIN_GIT_PATH="$PATH"
   export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
-  # Absolute children of shell functions and read helpers bypass the shim. Restore the
+  # Absolute children of shell functions, external helpers and read helpers bypass the shim. Restore the
   # repository-scoped include; shimmed children strip it on entry.
-  if [ "$shell_alias" = complex ]; then
-    export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
-  fi
+  export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
   PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
   exec git --exec-path=${pathArg(bin)} "$@"
 fi
@@ -609,7 +615,7 @@ if [ "$OMC_DRAIN_NESTED" = 1 ] || [ "$OMC_DRAIN_IN_HOOK" = 1 ] ||
   original="$selected/${name}"
 fi
 [ -f "$original" ] && [ -x "$original" ] || exit 0
-unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_COMMIT_INDEX
+unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_COMMIT_INDEX OMC_DRAIN_COMMIT_PID OMC_DRAIN_COMMIT_DIR
 export OMC_DRAIN_IN_HOOK=1
 export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
