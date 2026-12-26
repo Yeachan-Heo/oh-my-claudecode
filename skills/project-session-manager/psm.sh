@@ -40,6 +40,27 @@ psm_pr_text() {
     printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
 }
 
+# Whether owner/name and a PR number name a pull request that a consent command may print: the repository format of a consent.
+# Usage: _psm_pr_target_valid <repo> <pr_number>
+_psm_pr_target_valid() {
+    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+    [[ "$1" =~ $re_repo && "$2" =~ ^[1-9][0-9]*$ ]]
+}
+
+# The full approve command as the user types it in a terminal. It names psm.sh by its full path and sets the switch on the command
+# line, so it runs without a psm command and without the switch in the environment. Callers check the target and the SHA first.
+# Usage: psm_approve_command <repo> <pr_number> <sha>
+psm_approve_command() {
+    printf 'OMC_PSM_PR_CONSENT=1 bash %s approve "%s#%s" --sha "%s"' "$(printf '%q' "$SCRIPT_DIR/psm.sh")" "$1" "$2" "$3"
+}
+
+# Login of a pull request author from the REST pull: the source that review and approve both use. A bot shows there as
+# dependabot[bot]; gh pr view shows app/dependabot, which no consent matches.
+# Usage: psm_pull_login <repo> <pr_number>
+psm_pull_login() {
+    gh api "repos/${1}/pulls/${2}" --jq '.user.login // empty' 2>/dev/null
+}
+
 # Validate a worktree-creation result string against the expected protocol schema.
 # Fails closed on any contamination so a malformed result never becomes a wrong/empty cwd.
 # Usage: psm_validate_worktree_result <raw_result> <schema>   (schema: pr|branched)
@@ -237,24 +258,40 @@ psm_consent_prepare_worktree() {
 
 # Before a review reset deletes the worktree and its branch: both must still be at the head the review registered. A commit made in
 # them is the user's work, and git branch -D would delete it. Stops (exit 1) with the state and what to do, and deletes nothing, when
-# the worktree or the branch is elsewhere, when a path cannot be read, or when no head SHA is registered.
+# the worktree or the branch is elsewhere, when a path cannot be read, or when no head SHA is registered. When neither the worktree
+# nor the branch is left, nothing can be lost and the reset may go on. The lines it prints are git branch commands that keep each
+# head that is not the registered one.
 # Usage: psm_consent_check_reset_head <local_repo> <worktree_path> <pr_number> <registered_sha>
 psm_consent_check_reset_head() {
     local local_repo="$1" worktree_path="$2" pr_number="$3" registered_sha="$4"
-    local branch="psm-pr-${pr_number}-review" wt_head="" tip=""
+    local branch="psm-pr-${pr_number}-review" wt_head="" tip="" wt_present=0 branch_present=0
 
-    if [[ -e "$worktree_path" ]]; then
+    if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
+        wt_present=1
+    fi
+    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+        branch_present=1
+    fi
+    # Neither the worktree nor the branch is left: nothing can be lost, so the reset may go on.
+    if [[ "$wt_present" == 0 && "$branch_present" == 0 ]]; then
+        return 0
+    fi
+
+    if [[ "$wt_present" == 1 ]]; then
         if [[ -e "$worktree_path/.git" ]]; then
             wt_head=$(git -C "$worktree_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || wt_head="unreadable"
         else
             wt_head="unreadable"
         fi
     fi
-    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+    if [[ "$branch_present" == 1 ]]; then
         tip=$(git -C "$local_repo" rev-parse --verify --quiet "refs/heads/${branch}^{commit}" 2>/dev/null) || tip="unreadable"
     fi
 
-    if [[ -n "$registered_sha" && ( -z "$wt_head" || "$wt_head" == "$registered_sha" ) && ( -z "$tip" || "$tip" == "$registered_sha" ) ]]; then
+    # Each part still there must be at the registered head: that is the only way to tell the PR head from the user's commits.
+    if [[ -n "$registered_sha" ]] \
+        && { [[ -z "$wt_head" || "$wt_head" == "$registered_sha" ]]; } \
+        && { [[ -z "$tip" || "$tip" == "$registered_sha" ]]; }; then
         return 0
     fi
 
@@ -269,7 +306,15 @@ psm_consent_check_reset_head() {
     if [[ -n "$registered_sha" && -n "$tip" && "$tip" != "$registered_sha" ]]; then
         log_error "Commits on the branch that are not the registered head: git -C \"${local_repo}\" log --oneline ${registered_sha}..${branch}"
     fi
-    log_error "To keep them: git -C \"${local_repo}\" branch <name> ${tip:-<commit>}. Then remove the worktree and the branch by hand and run psm review again."
+    local repo_q keep_worktree="psm-keep-pr-${pr_number}-worktree" keep_branch="psm-keep-pr-${pr_number}-review"
+    repo_q=$(printf '%q' "$local_repo")
+    log_error "To keep the commits, run these lines, then remove the worktree and the branch by hand and run psm review again:"
+    if [[ -n "$wt_head" && "$wt_head" != unreadable && "$wt_head" != "$registered_sha" ]]; then
+        printf '    git -C %s branch %s %s\n' "$repo_q" "$keep_worktree" "$wt_head" >&2
+    fi
+    if [[ -n "$tip" && "$tip" != unreadable && "$tip" != "$registered_sha" ]]; then
+        printf '    git -C %s branch %s %s\n' "$repo_q" "$keep_branch" "$tip" >&2
+    fi
     return 1
 }
 
@@ -392,10 +437,12 @@ cmd_review() {
     fi
     # Consent: a pull request that is not from a collaborator, or that the precheck flagged, runs only with a consent for this exact
     # commit and author. Without one the review is read-only: no PR code runs at any step (review_access readonly).
-    local review_access=not-needed
+    local review_access=not-needed consent_login="" review_approve_cmd=""
     if [[ "$consent_on" == 1 && ("$review_trust" != "collaborator" || $precheck_rc -eq 3) ]]; then
         review_access=readonly
-        if psm_has_consent "$repo" "$pr_number" "$precheck_sha" "$pr_author"; then
+        # The consent is for the login the REST pull names, the one approve records; gh pr view names a bot as app/<name> instead.
+        consent_login=$(psm_pull_login "$repo" "$pr_number") || consent_login=""
+        if psm_has_consent "$repo" "$pr_number" "$precheck_sha" "$consent_login"; then
             review_access=approved
         fi
     fi
@@ -416,7 +463,12 @@ cmd_review() {
             return 4
         fi
         review_backend=readonly
-        review_note="read-only review: no consent for commit ${precheck_sha}. Only you can give it, not the model: after you check the PR, type this in your own terminal: psm approve \"${repo}#${pr_number}\" --sha \"${precheck_sha}\""
+        review_note="read-only review: no consent for commit ${precheck_sha}. Only you can give it, not the model. After you check the PR, type the command below in your own terminal."
+        if [[ "$precheck_sha" =~ ^[0-9a-f]{40}$ ]] && _psm_pr_target_valid "$repo" "$pr_number"; then
+            review_approve_cmd=$(psm_approve_command "$repo" "$pr_number" "$precheck_sha")
+        else
+            review_note+=" No command is printed: the head SHA or the repository is not in the form approve accepts."
+        fi
     else
         review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
         IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
@@ -427,6 +479,9 @@ cmd_review() {
     fi
     if [[ -n "$review_note" ]]; then
         log_warn "$review_note"
+    fi
+    if [[ -n "$review_approve_cmd" ]]; then
+        printf '    %s\n' "$review_approve_cmd"
     fi
     log_info "Review trust: ${review_trust}; execution boundary: ${review_backend}"
     if [[ "$review_trust" != "collaborator" || -n "$review_escalations" ]]; then
@@ -661,31 +716,33 @@ cmd_approve() {
         return 1
     fi
 
-    # Only the user gives consent: the answer is read from the terminal on stdin, so a pipe or a closed input records nothing.
-    if [[ ! -t 0 ]]; then
-        log_error "psm approve needs an interactive terminal; nothing was recorded. Type this command yourself in your own terminal: psm approve \"${ref}\" --sha \"${sha}\""
-        return 1
-    fi
-
     local parsed type alias repo pr_number local_path base provider provider_ref
     parsed=$(psm_parse_ref "$ref") || parsed="error"
     if [[ "$parsed" == error* ]]; then
-        log_error "Failed to parse reference: $ref"
+        log_error "approve needs a pull request reference: owner/repo#N, alias#N or a GitHub pull request URL. Nothing was recorded."
         return 1
     fi
     IFS='|' read -r type alias repo pr_number local_path base provider provider_ref <<< "$parsed"
-    # A pull request reference: a URL, owner/repo#N, alias#N or #N in a repository. An issue, a Jira reference or a reference
-    # without a repository is not a pull request, so it cannot get consent.
+    # Only a GitHub pull request can get consent. The messages print no reference text: the repository and the number are printed
+    # only after _psm_pr_target_valid passes, and they are the only reference values that ever reach a command.
     if [[ "$provider" != "github" ]]; then
-        log_error "approve needs a GitHub pull request; ${ref} is a ${provider} reference, which has no pull requests. Nothing was recorded."
+        log_error "approve needs a GitHub pull request; this reference is not on GitHub. Nothing was recorded."
         return 1
     fi
     if [[ "$type" != "pr" && "$type" != "ref" ]]; then
-        log_error "approve needs a pull request reference; ${ref} is an ${type} reference, which cannot get consent. Nothing was recorded."
+        log_error "approve needs a pull request; this is an ${type}, which cannot get consent. Nothing was recorded."
         return 1
     fi
-    if [[ -z "$repo" || ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
-        log_error "approve needs a pull request reference with a repository (owner/repo#N, alias#N or a URL): ${ref}. Nothing was recorded."
+    if ! _psm_pr_target_valid "$repo" "$pr_number"; then
+        log_error "approve needs a pull request reference with a repository (owner/repo#N, alias#N or a GitHub pull request URL). Nothing was recorded."
+        return 1
+    fi
+
+    # Only the user gives consent: the answer is read from the terminal on stdin, so a pipe or a closed input records nothing.
+    # The command the user types is printed on its own line, indented, so it can be copied as it is.
+    if [[ ! -t 0 ]]; then
+        log_error "psm approve needs an interactive terminal; nothing was recorded. Type this command yourself in your own terminal:"
+        printf '    %s\n' "$(psm_approve_command "$repo" "$pr_number" "$sha")" >&2
         return 1
     fi
 

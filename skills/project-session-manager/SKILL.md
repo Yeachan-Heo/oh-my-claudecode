@@ -232,10 +232,10 @@ Parse `{{ARGUMENTS}}` to determine:
 
    **Consent (`OMC_PSM_PR_CONSENT=1`)**: a PR that is not from a collaborator, or that the precheck flagged, is reviewed only with consent for its exact commit and author. Only the user can give consent: the model and no script ever do. The flow:
 
-   1. Run the review from the paragraph above. Without consent `psm.sh` only reads the PR, so the review is `readonly`. Its output shows the head SHA, the reason codes (the lines starting with `- ` after `Head SHA:`) and the line `read-only review: no consent for commit <sha>` with the exact approve command.
+   1. Run the review from the paragraph above. Without consent `psm.sh` only reads the PR, so the review is `readonly`. Its output shows the head SHA, the reason codes (the lines starting with `- ` after `Head SHA:`) and the line `read-only review: no consent for commit <sha>`. Below it `psm.sh` prints the approve command on its own indented line.
    2. Show the user the PR number and title, the head SHA and the reason codes. They are signals for a person, not proof that the PR is safe.
    3. Ask the user: "Do you agree to review commit <sha> of PR #<number>?" Wait for the answer. On no, stop: nothing is recorded and the review stays `readonly`.
-   4. On yes, give the user the approve command exactly as `psm.sh` printed it, of the form `psm approve "<repo>#<number>" --sha "<sha>"`, and ask them to type this in their own terminal. `psm approve` asks for a y/N answer on that terminal and refuses without one. Do not run it, do not write it into a script and do not pipe an answer into it.
+   4. On yes, give the user the approve line exactly as `psm.sh` printed it: it starts with `OMC_PSM_PR_CONSENT=1 bash` and has the form `OMC_PSM_PR_CONSENT=1 bash <path to psm.sh> approve "<repo>#<number>" --sha "<sha>"`. Copy that line unchanged; do not build your own. Ask the user to type this line in their own terminal. `psm approve` asks for a y/N answer on that terminal and refuses without one. Do not run it, do not write it into a script and do not pipe an answer into it.
    5. When the user says it is done, run the review again with the same command as above. The summary shows `approved` when the consent holds for that commit.
    6. A new commit or a force-push on the PR needs a new consent; until then the review is `readonly`. The consent record in `~/.psm/review-consents.jsonl` shows the decision; it is not a security boundary.
 

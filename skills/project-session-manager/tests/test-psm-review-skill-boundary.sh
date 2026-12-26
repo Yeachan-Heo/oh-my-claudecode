@@ -2,7 +2,7 @@
 # psm review under OMC_PSM_REVIEW_SANDBOX and OMC_PSM_PR_CONSENT: the review steps of SKILL.md and psm.sh review.
 # With the switch set (not empty, not off; an unknown value counts as set) or with OMC_PSM_PR_CONSENT=1, steps 4, 7 and 8 of
 # SKILL.md refuse with exit 4 before they create a worktree, start tmux or send a prompt, and psm.sh review refuses the same
-# review before any worktree. The consent route of SKILL.md tells the user to type psm approve in their own terminal; no bash
+# review before any worktree. The consent route of SKILL.md tells the user to type the approve line that psm.sh prints in their own terminal; no bash
 # block of SKILL.md runs it.
 # With the switch unset, empty or off the steps run as before. Everything runs in a temporary directory; gh, tmux and
 # claude are stubs that log their calls. Nothing calls the real gh, tmux or claude.
@@ -301,8 +301,9 @@ echo "=== SKILL.md consent route: the user decides and types approve, the skill 
 skill_bash="$(awk '/^ *```bash$/ { inside = 1; next } inside && /^ *```$/ { inside = 0; next } inside { print }' "${SCRIPT_DIR}/../SKILL.md")"
 assert_equals "no bash block of SKILL.md runs approve" "no" "$([[ "$skill_bash" == *approve* ]] && echo yes || echo no)"
 assert_contains "consent route: step 2 stops with consent on too" 'or `OMC_PSM_PR_CONSENT=1`, stop here' "$skill_text"
-assert_contains "consent route: the user is asked to type the approve command in their own terminal" 'type this in their own terminal' "$skill_text"
-assert_contains "consent route: the approve command is given as text" 'psm approve "<repo>#<number>" --sha "<sha>"' "$skill_text"
+assert_contains "consent route: the user is asked to type the approve command in their own terminal" 'type this line in their own terminal' "$skill_text"
+assert_contains "consent route: the approve line is given as text" 'OMC_PSM_PR_CONSENT=1 bash <path to psm.sh> approve "<repo>#<number>" --sha "<sha>"' "$skill_text"
+assert_contains "consent route: the approve line is copied unchanged, not built" 'Copy that line unchanged; do not build your own' "$skill_text"
 assert_contains "consent route: the review is run again after the user says it is done" 'run the review again' "$skill_text"
 assert_contains "consent route: a new commit needs a new consent" 'needs a new consent' "$skill_text"
 assert_contains "consent route: the consent record is not a security boundary" 'not a security boundary' "$skill_text"
