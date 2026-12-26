@@ -546,7 +546,7 @@ Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gatewa
 | `pre-tool-use`      | Before an allowed tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 | `post-tool-use`     | After a tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 
-The plugin's script hooks (`scripts/*.mjs`) and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not sent to OpenClaw. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing.
+The plugin's script hooks (`scripts/*.mjs`), the standalone hooks that `omc setup` installs from `templates/hooks`, and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not one of the six. Only the plugin's SessionEnd worker (`src/hooks/session-end/worker.ts`) sends it, when `OMC_OPENCLAW=1`; the standalone hooks from `omc setup` do not. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing. `DISABLE_OMC=1` and an `OMC_SKIP_HOOKS` entry named after the event stop the wake.
 
 **Reply channel environment variables:**
 

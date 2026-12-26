@@ -9,6 +9,9 @@ import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 const SENDER = fileURLToPath(new URL('./openclaw-wake-send.mjs', import.meta.url));
 
 export function wakeOpenClawForHook(event, context) {
+  // DISABLE_OMC and OMC_SKIP_HOOKS (by event token) turn the wake off, as they turn off the script hooks.
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
+  if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true' || skipHooks.includes(event)) return;
   const { prompt, toolInput, toolOutput, question, ...openClawContext } = context;
   if (isOffRecordEgress({ sessionId: openClawContext.sessionId, prompt })) return;
   // The same stored secret literals the scripts mask their other outputs with. The gate above sees the raw prompt.
