@@ -25,15 +25,61 @@ export function isExecutableFile(path) {
   }
 }
 
+/**
+ * The suffixes a name is tried with on PATH. On Windows these are the PATHEXT extensions (`.COM;.EXE;.BAT;.CMD` when unset),
+ * unless the name already ends with one of them. Other platforms try the name as it is.
+ */
+function suffixesOf(name, env, platform) {
+  if (platform !== 'win32') return [''];
+  const extensions = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').map((ext) => ext.trim()).filter((ext) => ext !== '');
+  const lower = name.toLowerCase();
+  if (extensions.some((ext) => lower.endsWith(ext.toLowerCase()))) return [''];
+  return extensions;
+}
+
 /** Find an executable on PATH; returns its full path or null. PATH is split with the separator of `platform`. */
 export function findOnPath(name, env = process.env, platform = process.platform) {
   const separator = platform === 'win32' ? ';' : ':';
+  const suffixes = suffixesOf(name, env, platform);
   for (const dir of (env.PATH ?? '').split(separator)) {
     if (!dir) continue;
-    const candidate = join(dir, name);
-    if (isExecutableFile(candidate)) return candidate;
+    for (const suffix of suffixes) {
+      const candidate = join(dir, name + suffix);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   return null;
+}
+
+/**
+ * The folder of Playwright's own Firefox build (`firefox-<number>`, written by `install-browser firefox`), or null when none is
+ * there. PLAYWRIGHT_BROWSERS_PATH names the cache when it is set; otherwise it is Playwright's default folder for the platform.
+ */
+export function findPlaywrightFirefox({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  const pathMod = platform === 'win32' ? win32 : posix;
+  let root;
+  if (env.PLAYWRIGHT_BROWSERS_PATH) root = env.PLAYWRIGHT_BROWSERS_PATH;
+  else if (platform === 'darwin') root = pathMod.join(home, 'Library', 'Caches', 'ms-playwright');
+  else if (platform === 'win32') root = pathMod.join(env.LOCALAPPDATA || pathMod.join(home, 'AppData', 'Local'), 'ms-playwright');
+  else root = pathMod.join(env.XDG_CACHE_HOME || pathMod.join(home, '.cache'), 'ms-playwright');
+  let names;
+  try {
+    names = readdirSync(root);
+  } catch {
+    return null;
+  }
+  const folder = names.find((name) => /^firefox-\d+$/.test(name));
+  return folder === undefined ? null : pathMod.join(root, folder);
+}
+
+/**
+ * The browser a managed profile starts, as { name, path }: its executablePath when it names one, otherwise the one
+ * detectBrowser finds. Throws when that file is not executable or no browser is found.
+ */
+export function profileExecutable(profile, env = process.env) {
+  if (profile.executablePath === undefined) return detectBrowser({ env });
+  if (!isExecutableFile(profile.executablePath)) throw new Error(`executablePath is not an executable file: ${profile.executablePath}`);
+  return { name: 'executablePath', path: profile.executablePath };
 }
 
 // Per browser: command names looked up on PATH, and absolute system paths (fsRoot is prefixed).

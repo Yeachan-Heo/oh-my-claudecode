@@ -10,7 +10,6 @@ const group: GroupFile = {
       summary: 'Refuse git commands that discard uncommitted work. Unset, only unattended modes are guarded.',
       switch: { kind: 'env', env: 'OMC_GIT_GUARDRAILS', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Refuses destructive git commands only while an unattended mode is active.' },
-      reader: 'GIT_GUARDRAILS',
       effects: [
         {
           kind: 'blocks',

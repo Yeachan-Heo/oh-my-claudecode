@@ -24,14 +24,13 @@ import {
   profileWarnings,
   readBrowserProfiles,
   redactUrl,
-  profileExecutable,
   refusePersonalProfile,
   resolveNpx,
   selectProfile,
   browserDataDir,
-  findPlaywrightFirefox,
   PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
+import { findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {

@@ -24,7 +24,6 @@ const file: GroupFile = {
         ],
       },
       whenUnset: { state: 'depends', note: 'Does nothing without a run budget. With a budget from the environment it only logs; a run limit file makes it hard.' },
-      reader: 'BUDGET_ENFORCE',
       effects: [
         {
           kind: 'blocks',

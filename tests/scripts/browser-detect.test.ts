@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
-import { detectBrowser } from '../../scripts/lib/browser-detect.mjs';
+import { detectBrowser, findOnPath } from '../../scripts/lib/browser-detect.mjs';
 import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
 const ORDER = 'Chrome, Brave, Edge, Chromium, Chrome Canary, Playwright Chromium, Opera';
@@ -161,6 +161,38 @@ describe('detectBrowser on macOS', () => {
     const fsRoot = sandbox();
     const binary = touch(join(fsRoot, 'Applications', 'Opera.app', 'Contents', 'MacOS', 'Opera'));
     expect(detectBrowser({ fsRoot, env: {}, platform: 'darwin', home: join(fsRoot, 'home') })).toEqual({ name: 'Opera', path: binary });
+  });
+});
+
+describe('findOnPath on Windows', () => {
+  it('finds a name without extension by PATHEXT', () => {
+    const tools = join(sandbox(), 'tools');
+    const exe = touch(join(tools, 'gh.EXE'));
+    expect(findOnPath('gh', { PATH: tools, PATHEXT: '.COM;.EXE' }, 'win32')).toBe(exe);
+  });
+
+  it('uses the default PATHEXT when the variable is unset', () => {
+    const tools = join(sandbox(), 'tools');
+    const exe = touch(join(tools, 'git.EXE'));
+    expect(findOnPath('git', { PATH: tools }, 'win32')).toBe(exe);
+  });
+
+  it('keeps a name that already has a PATHEXT extension, without adding another', () => {
+    const tools = join(sandbox(), 'tools');
+    const exe = touch(join(tools, 'chrome.exe'));
+    expect(findOnPath('chrome.exe', { PATH: tools, PATHEXT: '.COM;.EXE' }, 'win32')).toBe(exe);
+  });
+
+  it('does not try the bare name on Windows: a file without an extension is not found', () => {
+    const tools = join(sandbox(), 'tools');
+    touch(join(tools, 'gh'));
+    expect(findOnPath('gh', { PATH: tools, PATHEXT: '.COM;.EXE' }, 'win32')).toBeNull();
+  });
+
+  it('adds no extension on other platforms', () => {
+    const tools = join(sandbox(), 'tools');
+    touch(join(tools, 'gh.EXE'));
+    expect(findOnPath('gh', { PATH: tools, PATHEXT: '.COM;.EXE' }, 'linux')).toBeNull();
   });
 });
 

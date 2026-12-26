@@ -237,7 +237,7 @@ function readerEnvOf(name: string, ctx: Ctx): NodeJS.ProcessEnv {
 function readerAnswer(reader: ReaderName | undefined, name: string, ctx: Ctx): ReaderOutcome | null | undefined {
   const read = reader === undefined ? undefined : READERS[reader];
   if (read === undefined) return undefined;
-  return read({ env: readerEnvOf(name, ctx), cwd: ctx.deps.cwd, home: ctx.deps.home });
+  return read({ env: readerEnvOf(name, ctx), lookup: (variable) => ctx.layers.lookup(variable), cwd: ctx.deps.cwd, home: ctx.deps.home });
 }
 
 const ALSO_ON_START = 'Also on through another variable';
@@ -449,6 +449,7 @@ function buildPanel(deps: PanelDeps): Built {
     };
   });
   const needsOf = (featureCtx: Ctx): NeedContext => ({
+    cwd: deps.cwd,
     valueOf(name) {
       const found = featureCtx.layers.lookup(name);
       return found !== undefined && typeof found.value === 'string' ? found.value : undefined;
