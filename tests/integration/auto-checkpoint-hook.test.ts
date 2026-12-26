@@ -100,6 +100,7 @@ async function userTurn(cwd: string, home: string, env: NodeJS.ProcessEnv, promp
 
 const WRITE_A = { tool_name: 'Write', tool_input: { file_path: 'a.txt' } };
 const BASH_AG1 = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'ls' } };
+const WRITE_AG1 = { tool_name: 'Write', agent_id: 'ag1', tool_input: { file_path: 'a.txt' } };
 
 describe('auto checkpoints from the keyword and pre-tool hooks', () => {
   it('writes one checkpoint per turn and none for a later agent whose tree is unchanged, and moves no HEAD', async () => {
@@ -122,7 +123,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     const main = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...WRITE_A }, dir, hookEnv(home, env));
     expect(main.code).toBe(0);
     writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
-    const ag1 = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...BASH_AG1 }, dir, hookEnv(home, env));
+    const ag1 = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...WRITE_AG1 }, dir, hookEnv(home, env));
     expect(ag1.code).toBe(0);
 
     const labels = listCheckpoints(dir).map((entry) => entry.label).sort();
