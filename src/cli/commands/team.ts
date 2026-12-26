@@ -562,22 +562,6 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun };
 }
 
-export function buildStartupTasks(parsed: ParsedTeamArgs): Array<{ subject: string; description: string; owner?: string; delegation?: TeamTaskDelegationPlan }> {
-  return Array.from({ length: parsed.workerCount }, (_, index) => {
-    const workerSpec = parsed.workerSpecs[index];
-    const roleLabel = workerSpec?.role ? ` (${workerSpec.role})` : '';
-    const delegation = inferDelegationPlanForTeamTask(parsed.task);
-    return {
-      subject: parsed.workerCount === 1
-        ? parsed.task.slice(0, 80)
-        : `Worker ${index + 1}${roleLabel}: ${parsed.task}`.slice(0, 80),
-      description: parsed.task,
-      ...(workerSpec?.role ? { owner: `worker-${index + 1}` } : {}),
-      ...(delegation ? { delegation } : {}),
-    };
-  });
-}
-
 export interface TeamLaunchTask {
   subject: string;
   description: string;

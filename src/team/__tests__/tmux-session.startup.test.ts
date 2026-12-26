@@ -302,7 +302,7 @@ import {
   type StartupPaneContext,
   type WorkerPaneOwnership,
 } from '../tmux-session.js';
-import { paneLineLooksLikeIdlePrompt } from '../pane-readiness.js';
+import { observePane } from '../pane-readiness.js';
 import {
   awaitWorkerLaunchAcknowledgement,
   prepareWorkerLaunchAttempt,
@@ -461,7 +461,7 @@ describe('worker pane startup safety', () => {
     ['Cursor rejects embedded arrow', 'cursor', 'completed → next', false],
     ['existing Gemini prompt behavior', 'gemini', '❯ ', true],
   ] as const)('detects %s', (_name, provider, line, expected) => {
-    expect(paneLineLooksLikeIdlePrompt(line, provider)).toBe(expected);
+    expect(observePane(line, provider).idlePrompt).toBe(expected);
   });
 
   strictTmuxIt.each([
