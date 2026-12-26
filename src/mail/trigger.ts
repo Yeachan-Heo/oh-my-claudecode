@@ -382,30 +382,40 @@ async function pushSettled(trigger: MailTrigger, key: string): Promise<boolean> 
   });
 }
 
-/** Runs the pushes that are not already in flight. A push in flight keeps its key through its retries. */
+/**
+ * Runs the first attempt of the pushes that are not already in flight, one after another in batch order.
+ * A push that does not settle then retries in the background on its own, so its waits do not hold back the others.
+ * A push in flight keeps its key through its retries.
+ */
 async function processPush(trigger: MailTrigger, entries: PendingPush[]): Promise<void> {
   for (const entry of entries) {
     if (pushInFlight.has(entry.key)) continue;
     pushInFlight.add(entry.key);
+    let settled: boolean;
     try {
-      await settlePush(trigger, entry);
-    } finally {
+      settled = await attemptPush(trigger, entry);
+    } catch (error) {
       pushInFlight.delete(entry.key);
+      throw error;
     }
+    if (settled) {
+      pushInFlight.delete(entry.key);
+      continue;
+    }
+    void retryPush(trigger, entry)
+      .catch((error: unknown) => trigger.log(`push ${entry.message.id} failed: ${errorMessage(error)}`))
+      .finally(() => pushInFlight.delete(entry.key));
   }
 }
 
-/** Tries one push until it settles, with the waits of the retry list between the attempts. */
-async function settlePush(trigger: MailTrigger, entry: PendingPush): Promise<void> {
+/** Retries one push after its first attempt failed, with the waits of the retry list before each attempt. */
+async function retryPush(trigger: MailTrigger, entry: PendingPush): Promise<void> {
   const delays = trigger.retryDelaysMs ?? PUSH_RETRY_DELAYS_MS;
-  for (let retry = 0; ; retry += 1) {
+  for (const delay of delays) {
+    await wait(delay);
     if (await attemptPush(trigger, entry)) return;
-    if (retry >= delays.length) {
-      trigger.log(`push ${entry.message.id} kept pending after ${retry + 1} attempts; a relay retry or a restart delivers it`);
-      return;
-    }
-    await wait(delays[retry]);
   }
+  trigger.log(`push ${entry.message.id} kept pending after ${delays.length + 1} attempts; a relay retry or a restart delivers it`);
 }
 
 /** One attempt at a push. True when it settled: delivered, or dropped by the admission. */

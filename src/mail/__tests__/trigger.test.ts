@@ -374,6 +374,56 @@ describe('mail trigger', () => {
     expect(logged.some((line) => line.includes('message-too-old'))).toBe(false);
   });
 
+  it('delivers an allowed push behind a refused one in the same batch, without waiting for the refused retry', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    trigger.retryDelaysMs = [60_000];
+    trigger.emit = async (event) => {
+      emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      return !event.content.includes('odrzucony');
+    };
+    const refused = mail(['From: szef@firma.pl', 'Subject: odrzucony', fresh()], 'odrzucony wpis.');
+    const allowed = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh()], 'Zrób kopię po odrzuceniu.');
+    const body = {
+      messages: [
+        { id: 'g-refused', from: 'szef@firma.pl', subject: 'odrzucony', body: 'x', raw: refused },
+        { id: 'g-allowed', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw: allowed },
+      ],
+    };
+    expect(await acceptPush(trigger, body)).toEqual({ status: 202 });
+    await waitFor(() => emitted.some((event) => event.content.includes('Zrób kopię')));
+    expect(emitted.filter((event) => event.content.includes('Zrób kopię'))).toHaveLength(1);
+  });
+
+  it('resumes a batch with a refused push first and delivers the allowed one without waiting for the refused retry', async () => {
+    vi.mocked(authenticate).mockResolvedValue({ dmarc: { status: { result: 'pass' } } } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, delivery: 'inject' };
+    trigger.retryDelaysMs = [60_000];
+    trigger.emit = async (event) => {
+      emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      return !event.content.includes('odrzucony');
+    };
+    const refused = mail(['From: szef@firma.pl', 'Subject: odrzucony', fresh()], 'odrzucony wpis.');
+    const allowed = mail(['From: szef@firma.pl', 'Subject: Zrób kopię', fresh()], 'Zrób kopię po restarcie.');
+    mkdirSync(join(trigger.stateDir, 'push'), { recursive: true });
+    writeFileSync(
+      join(trigger.stateDir, 'push', `${ACCOUNT}.json`),
+      JSON.stringify({
+        seen: [],
+        pending: [
+          { key: `mail:${ACCOUNT}:push:g-refused`, message: { id: 'g-refused', from: 'szef@firma.pl', subject: 'odrzucony', body: 'x', raw: refused }, at: NOW },
+          { key: `mail:${ACCOUNT}:push:g-allowed`, message: { id: 'g-allowed', from: 'szef@firma.pl', subject: 'Zrób kopię', body: 'x', raw: allowed }, at: NOW },
+        ],
+      }),
+    );
+    await resumePendingPushes(trigger);
+
+    expect(emitted.filter((event) => event.content.includes('Zrób kopię'))).toHaveLength(1);
+    const state = JSON.parse(readFileSync(join(trigger.stateDir, 'push', `${ACCOUNT}.json`), 'utf8')) as { seen: string[]; pending: { key: string }[] };
+    expect(state.seen).toContain(`mail:${ACCOUNT}:push:g-allowed`);
+    expect(state.pending.map((entry) => entry.key)).toEqual([`mail:${ACCOUNT}:push:g-refused`]);
+  });
+
   it('reads the trigger config file and refuses an unknown trust level', () => {
     expect(readTriggerConfig(trigger.stateDir, undefined)).toBeUndefined();
     mkdirSync(trigger.stateDir, { recursive: true });
