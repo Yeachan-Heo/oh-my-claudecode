@@ -1,35 +1,83 @@
 import { readFileSync } from 'node:fs';
 
-// Retain raw spelling: quoted and escaped words cannot become control tokens.
-function* words(text) {
-  let quote = '';
-  let backticks = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (backticks) {
-      if (c === '`') {
-        let end = i + 1;
-        while (text[end] === '`') end++;
-        if (end - i === backticks) backticks = 0;
-        i = end - 1;
-      }
-    } else if (c === '\\' && quote !== "'") i++;
-    else if (quote) {
-      if (c === quote) quote = '';
-    } else if (c === '"' || (c === "'" && i === start)) quote = c;
-    else if (c === '`') {
-      let end = i + 1;
-      while (text[end] === '`') end++;
-      backticks = end - i;
-      i = end - 1;
-    } else if (/\s/.test(c)) {
-      if (start < i) yield text.slice(start, i);
-      start = i + 1;
+const SLUG = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+
+function countRun(text, index, character) {
+  let end = index;
+  while (text[end] === character) end += 1;
+  return end - index;
+}
+
+// Mirror the built-in parser: quoted, escaped and backticked spans stay literal.
+// Word-internal apostrophes are prose; other single quotes (including example='...') open a span.
+function maskInvocationScope(args) {
+  let result = '';
+  let index = 0;
+  while (index < args.length) {
+    const start = index;
+    const quote = args[index];
+    if (quote === "'" && /\w/.test(args[index - 1] ?? '') && /\w/.test(args[index + 1] ?? '')) {
+      result += args[index++];
+      continue;
     }
+    if (quote === '\\') {
+      const backslashes = countRun(args, index, '\\');
+      index += backslashes;
+      if (index < args.length && backslashes % 2 === 1) {
+        index += args[index] === '`' ? countRun(args, index, '`') : 1;
+      }
+    } else if (quote === '"' || quote === "'" || quote === '`') {
+      const delimiterLength = quote === '`' ? countRun(args, index, '`') : 1;
+      index += delimiterLength;
+      let closed = false;
+      while (index < args.length) {
+        if (args[index] === '\\' && quote !== "'") {
+          const backslashes = countRun(args, index, '\\');
+          index += backslashes;
+          if (index < args.length && backslashes % 2 === 1) {
+            if (quote === '`' && args[index] === '`') index += countRun(args, index, '`');
+            else index += 1;
+          }
+        } else if (args[index] === quote) {
+          const runLength = quote === '`' ? countRun(args, index, '`') : 1;
+          if (runLength === delimiterLength) {
+            index += runLength;
+            closed = true;
+            break;
+          }
+          index += runLength;
+        } else {
+          index += 1;
+        }
+      }
+      if (!closed) index = args.length;
+    } else {
+      result += args[index++];
+      continue;
+    }
+    result += 'x'.repeat(index - start);
   }
-  if (quote || backticks) throw new Error('Unclosed quotation');
-  if (start < text.length) yield text.slice(start);
+  return result;
+}
+
+function playbookId(args) {
+  const masked = maskInvocationScope(args);
+  const end = /(?:^|\s)--(?=\s|$)/.exec(masked)?.index ?? args.length;
+  const flags = [...masked.slice(0, end).matchAll(/(?:^|\s)--playbook(?==|\s|$)/g)];
+  if (flags.length === 0) return null;
+  const flag = flags[0];
+  let offset = flag.index + flag[0].length;
+  if (args[offset] === '=') offset += 1;
+  else while (/\s/.test(args[offset] ?? '') && offset < end) offset += 1;
+  const value = /^(?:"([^"]*)"|'([^']*)'|([^\s]+))(?=\s|$)/.exec(args.slice(offset, end));
+  const id = value?.[1] ?? value?.[2] ?? value?.[3];
+  if (!id || id.startsWith('--')) throw new Error('Missing playbook ID');
+  if (flags.length > 1) throw new Error('Repeated --playbook');
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(args)) {
+    throw new Error('Control characters are not valid playbook arguments');
+  }
+  if (!SLUG.test(id)) throw new Error('Invalid playbook ID');
+  return id;
 }
 
 function select({ invocation, intent = 'help', owner }) {
@@ -38,17 +86,7 @@ function select({ invocation, intent = 'help', owner }) {
     throw new Error('Expected /oh-my-claudecode:map');
   }
   const args = invocation.slice(command.length).replace(/^\s/, '');
-  const tokens = words(args);
-  let id;
-  let selected = false;
-  for (const token of tokens) {
-    if (token === '--') break;
-    if (token !== '--playbook' && !token.startsWith('--playbook=')) continue;
-    if (selected) throw new Error('Repeated --playbook');
-    selected = true;
-    id = token === '--playbook' ? tokens.next().value : token.slice('--playbook='.length);
-    if (!id || id.startsWith('--')) throw new Error('Missing playbook ID');
-  }
+  const id = playbookId(args);
   if (!id) return null;
   const { recipes } = JSON.parse(readFileSync(new URL('./playbooks/index.json', import.meta.url), 'utf8'));
   if (!Object.hasOwn(recipes, id)) throw new Error('Unknown playbook');

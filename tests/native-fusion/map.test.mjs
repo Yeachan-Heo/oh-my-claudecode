@@ -92,3 +92,33 @@ test('equals selectors preserve the exact raw arguments', () => {
   assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
     { skill: 'oh-my-claudecode:execute', args });
 });
+
+test('assignment-prefixed quoted examples stay task data while real selectors dispatch', () => {
+  const example = "update README with example='demo --playbook feature text'";
+  assert.equal(invoke(example, { intent: 'work' }), null);
+  const args = `--playbook bug-fix ${example}`;
+  assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
+    { skill: 'oh-my-claudecode:debug', args });
+  const prose = "update the user's guide --playbook feature";
+  assert.deepEqual(invoke(prose, { intent: 'work' }).dispatch,
+    { skill: 'oh-my-claudecode:execute', args: prose });
+});
+
+test('fully quoted playbook IDs normalize before catalog validation', () => {
+  for (const selector of ['--playbook "feature"', "--playbook 'feature'", '--playbook="feature"', "--playbook='feature'"]) {
+    const args = `${selector} implement the endpoint`;
+    assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
+      { skill: 'oh-my-claudecode:execute', args });
+  }
+  invoke('--playbook "not-shipped" implement', { intent: 'work' }, /Unknown/);
+});
+
+test('unmatched task prose delimiters do not reject a valid selection', () => {
+  for (const task of ['fix the 6" display layout', 'fix the ` display layout', '"unterminated task', '`unterminated task']) {
+    const args = `--playbook feature ${task}`;
+    assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
+      { skill: 'oh-my-claudecode:execute', args });
+  }
+  assert.equal(invoke('fix the 6" display layout', { intent: 'work' }), null);
+  assert.equal(invoke('fix the ` display layout', { intent: 'work' }), null);
+});
