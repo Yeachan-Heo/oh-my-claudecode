@@ -34,15 +34,20 @@ function makeFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), "omc-branch-note-"));
   const project = join(root, "project");
   const home = join(root, "home");
-  mkdirSync(project, { recursive: true });
   mkdirSync(home, { recursive: true });
-  git(project, ["init", "-q"]);
-  writeFileSync(join(project, "a.txt"), "x\n");
-  git(project, ["add", "a.txt"]);
-  git(project, ["commit", "-q", "-m", "init"]);
-  git(project, ["checkout", "-q", "-b", "feat/a"]);
+  makeRepo(project, "feat/a");
   git(project, ["branch", "feat/b"]);
   return { root, project, home };
+}
+
+// A repository with one commit, checked out on `branch`.
+function makeRepo(dir: string, branch: string): void {
+  mkdirSync(dir, { recursive: true });
+  git(dir, ["init", "-q"]);
+  writeFileSync(join(dir, "a.txt"), "x\n");
+  git(dir, ["add", "a.txt"]);
+  git(dir, ["commit", "-q", "-m", "init"]);
+  git(dir, ["checkout", "-q", "-B", branch]);
 }
 
 function runHook(script: string, payload: Record<string, unknown>, home: string, extraEnv: Record<string, string>): string {
@@ -85,15 +90,16 @@ function bootId(): string | undefined {
 
 // Writes each message through recordBranchNote as the note of feat/a, in a child process, and returns the stored text after each write.
 const RECORD_SCRIPT = `
-const { recordBranchNote, branchNotePath } = await import(process.env.LIB_URL);
+const { recordBranchNote, branchNotePath, checkedOutBranch } = await import(process.env.LIB_URL);
 const { readFileSync } = await import("node:fs");
 const { join } = await import("node:path");
 const messages = JSON.parse(readFileSync(0, "utf-8"));
 const omcRoot = join(process.env.PROJECT, ".omc");
+const { repo } = checkedOutBranch(process.env.PROJECT);
 const out = [];
 for (const lastMessage of messages) {
   recordBranchNote(omcRoot, { directory: process.env.PROJECT, sessionId: "s-1", lastMessage, env: { OMC_HANDOFF: "1" } });
-  out.push(JSON.parse(readFileSync(branchNotePath(omcRoot, "feat/a"), "utf-8")).text);
+  out.push(JSON.parse(readFileSync(branchNotePath(omcRoot, repo, "feat/a"), "utf-8")).text);
 }
 process.stdout.write(JSON.stringify(out));
 `;
@@ -104,6 +110,33 @@ function storedNotes(fx: Fixture, messages: string[]): string[] {
     input: JSON.stringify(messages),
     encoding: "utf-8",
     env: { PATH: process.env.PATH ?? "", LIB_URL, PROJECT: fx.project },
+    timeout: 60000,
+  });
+  return JSON.parse(out);
+}
+
+// Runs the library in a child process over one state root, in order: a record step writes the last turn of a directory, any other step
+// returns the start block that directory gets (null when none).
+const SHARED_SCRIPT = `
+const { recordBranchNote, prepareBranchNote } = await import(process.env.LIB_URL);
+const { readFileSync } = await import("node:fs");
+const { omcRoot, steps } = JSON.parse(readFileSync(0, "utf-8"));
+const out = [];
+for (const step of steps) {
+  if (step.record !== undefined) {
+    recordBranchNote(omcRoot, { directory: step.directory, sessionId: step.sessionId, lastMessage: step.record, env: { OMC_HANDOFF: "1" } });
+  } else {
+    out.push(prepareBranchNote({ directory: step.directory, omcRoot, data: { session_id: step.sessionId, source: "startup" }, env: { OMC_HANDOFF: "1" } })?.full ?? null);
+  }
+}
+process.stdout.write(JSON.stringify(out));
+`;
+
+function sharedRun(omcRoot: string, steps: Array<{ record?: string; directory: string; sessionId: string }>): Array<string | null> {
+  const out = execFileSync(NODE, ["--input-type=module", "-e", SHARED_SCRIPT], {
+    input: JSON.stringify({ omcRoot, steps }),
+    encoding: "utf-8",
+    env: { PATH: process.env.PATH ?? "", LIB_URL },
     timeout: 60000,
   });
   return JSON.parse(out);
@@ -176,7 +209,7 @@ describe("per-branch note of the last turn", () => {
     rmSync(fx.root, { recursive: true, force: true });
   }, 60000);
 
-  it("names the file by a hash of the branch, so names that differ only in case get two files", () => {
+  it("names the file by a hash of the repository and the branch, so names that differ only in case get two files", () => {
     const fx = makeFixture();
     git(fx.project, ["checkout", "-q", "-b", "Feat/Case"]);
     stop(fx, "s-1", "Upper case branch.");
@@ -296,6 +329,53 @@ describe("per-branch note of the last turn", () => {
       expect(text).not.toContain("ghp_abc");
       expect(LONE_SURROGATE.test(text)).toBe(false);
     }
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("keeps the notes of two repositories on main apart under one state root", () => {
+    const fx = makeFixture();
+    const a = join(fx.root, "a");
+    const b = join(fx.root, "b");
+    makeRepo(a, "main");
+    makeRepo(b, "main");
+    const omcRoot = join(fx.root, "omc");
+    const [startB, startA] = sharedRun(omcRoot, [
+      { record: "Repo A: last turn.", directory: a, sessionId: "s-1" },
+      { record: "Repo B: last turn.", directory: b, sessionId: "s-2" },
+      { directory: b, sessionId: "s-3" },
+      { directory: a, sessionId: "s-4" },
+    ]);
+    expect(startB).toContain("Repo B: last turn.");
+    expect(startB).not.toContain("Repo A");
+    expect(startA).toContain("Repo A: last turn.");
+    expect(startA).not.toContain("Repo B");
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("shares the note between two worktrees of one repository", () => {
+    const fx = makeFixture();
+    const worktree = join(fx.root, "worktree");
+    git(fx.project, ["worktree", "add", "-q", "-f", worktree, "feat/a"]);
+    const omcRoot = join(fx.root, "omc");
+    const [block] = sharedRun(omcRoot, [
+      { record: "Turn in the main worktree.", directory: fx.project, sessionId: "s-1" },
+      { directory: worktree, sessionId: "s-2" },
+    ]);
+    expect(block).toContain("Turn in the main worktree.");
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("does not offer a note that names another repository, or names none", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Work on feat/a.");
+    const path = join(fx.project, NOTE_DIR, noteFiles(fx)[0]);
+    const note = JSON.parse(readFileSync(path, "utf-8"));
+    writeFileSync(path, JSON.stringify({ ...note, repo: join(fx.root, "other", ".git") }));
+    expect(start(fx, "s-2")).not.toMatch(NOTE_BLOCK);
+    const withoutRepo = { ...note };
+    delete withoutRepo.repo;
+    writeFileSync(path, JSON.stringify(withoutRepo));
+    expect(start(fx, "s-3")).not.toMatch(NOTE_BLOCK);
     rmSync(fx.root, { recursive: true, force: true });
   }, 60000);
 });
