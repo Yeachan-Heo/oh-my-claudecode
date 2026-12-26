@@ -644,7 +644,7 @@ function canonicalizeWithMissingTail(path: string): string {
   }
 }
 
-function sameCanonicalPath(left: string, right: string): boolean {
+export function sameCanonicalPath(left: string, right: string): boolean {
   const a = expandPathForCompare(left);
   const b = expandPathForCompare(right);
   if (!a || !b) {

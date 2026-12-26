@@ -58,10 +58,14 @@ async function runAlias(cwd: string, extra: string[] = []): Promise<string[]> {
 describe('omc acp run (end to end through the stub agent)', () => {
   let previousSwitch: string | undefined;
   let previousStateDir: string | undefined;
+  let previousTrust: string | undefined;
   beforeEach(() => {
     previousSwitch = process.env.OMC_ACP;
     previousStateDir = process.env.OMC_STATE_DIR;
+    previousTrust = process.env.OMC_TRUST_PROJECT_TOOLS;
     process.env.OMC_ACP = '1';
+    // The user's consent to the project alias that projectWithAlias writes.
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
     // Isolates the state root: never the real ~/.omc.
     process.env.OMC_STATE_DIR = mkdtempSync(join(tmpdir(), 'omc-acp-state-'));
     process.exitCode = undefined;
@@ -71,6 +75,8 @@ describe('omc acp run (end to end through the stub agent)', () => {
     else process.env.OMC_ACP = previousSwitch;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+    if (previousTrust === undefined) delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    else process.env.OMC_TRUST_PROJECT_TOOLS = previousTrust;
   });
 
   it('prints the agent reply, exits 0, stops the adapter and records session/update events in order', async () => {
