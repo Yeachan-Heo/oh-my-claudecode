@@ -49,21 +49,30 @@ function fileSessionId(name: string, replay: boolean): string | undefined {
   }
 }
 
+/** True for a real directory that is not ~/.omc under another name. */
+export function isStateDirectorySeparateFromHome(root: string): boolean {
+  try {
+    const state = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (!state?.isDirectory()) return false;
+
+    // Non-Git sessions share ~/.omc even when HOME is a Git repository.
+    // Compare directory identities so aliases of the same location also match.
+    const shared = statSync(join(homedir(), OmcPaths.ROOT), { bigint: true, throwIfNoEntry: false });
+    return !shared || state.dev !== shared.dev || state.ino !== shared.ino;
+  } catch {
+    return false; // Inaccessible paths cannot establish ownership.
+  }
+}
+
 export function isProjectStateRoot(projectRoot: string, root: string): boolean {
   // getOmcRoot ignores sensitive workspace anchors only for local storage.
   const workspace = findWorkspaceRoot(projectRoot);
   if (workspace && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspace))) return false;
   if (probeGitTopLevel(projectRoot).status !== 'ok') return false;
 
+  if (!process.env.OMC_STATE_DIR) return isStateDirectorySeparateFromHome(root);
   try {
-    const state = lstatSync(root, { bigint: true, throwIfNoEntry: false });
-    if (!state?.isDirectory()) return false;
-    if (process.env.OMC_STATE_DIR) return true;
-
-    // Non-Git sessions share ~/.omc even when HOME is a Git repository.
-    // Compare directory identities so aliases of the same location also match.
-    const shared = statSync(join(homedir(), OmcPaths.ROOT), { bigint: true, throwIfNoEntry: false });
-    return !shared || state.dev !== shared.dev || state.ino !== shared.ino;
+    return lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
   } catch {
     return false; // Inaccessible paths cannot establish ownership.
   }

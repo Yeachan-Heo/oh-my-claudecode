@@ -14,7 +14,7 @@ import {
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { isProjectStateRoot, isStateDirectorySeparateFromHome, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { archiveRoot } from '../session-archive/store.js';
@@ -260,7 +260,9 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     const isWorkspaceMember = !isWorkspaceAnchor && findWorkspaceRoot(projectRoot) !== null;
     sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
       || isWorkspaceAnchor
-      || (!isWorkspaceMember && !isProjectStateRoot(projectRoot, stateRoot));
+      || !(isWorkspaceMember
+        ? isStateDirectorySeparateFromHome(stateRoot)
+        : isProjectStateRoot(projectRoot, stateRoot));
   } catch {
     // Unreadable roots cannot establish ownership.
   }
@@ -678,9 +680,9 @@ async function collectMatchesFromFile(
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
+  if (options.excludeSessionId && belongsToSession(target.filePath, options.excludeSessionId)) return;
   const handle = options.workspace ? await openWorkspaceFile(target.filePath, target.workspaceBoundary) : undefined;
   if (options.workspace && !handle) return;
-  if (options.excludeSessionId && belongsToSession(target.filePath, options.excludeSessionId)) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
       const text = handle ? await handle.readFile('utf8') : await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8'));

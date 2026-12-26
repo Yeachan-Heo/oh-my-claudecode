@@ -457,6 +457,34 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it.each([false, true])('reads a member repository .omc unless HOME .omc links to it (linked: %s)', async (linked) => {
+    fs.writeFileSync(join(main, '.omc-workspace'), '{}');
+    const summary = writeJson(join(active, '.omc', 'sessions', 'member.json'), { session_id: 'member', summary: query });
+    if (linked) {
+      fs.symlinkSync(join(active, '.omc'), join(home, '.omc'), 'junction');
+      canaries.push(summary);
+    }
+    clearReadEvidence();
+
+    expect((await search()).results.map(result => result.sessionId)).toEqual(linked ? [] : ['member']);
+    expectNoForeignReads();
+  });
+
+  it('never opens the transcripts of an excluded session', async () => {
+    transcript(active, 'own');
+    const excluded = transcript(active, 'excluded');
+    const subagent = writeJson(
+      join(claude, 'projects', encodeProjectPath(active), 'excluded', 'subagents', 'agent-a.jsonl'),
+      { ...row('excluded', active), agentId: 'a' },
+    );
+    canaries.push(excluded, subagent);
+    clearReadEvidence();
+
+    const report = await search({ excludeSessionId: 'excluded' });
+    expect(report.results.map(result => result.sessionId)).toEqual(['own']);
+    expectNoForeignReads();
+  });
+
   it('fails closed when the current Git worktree cannot be established', async () => {
     const unknown = join(home, 'unknown');
     fs.mkdirSync(unknown);
