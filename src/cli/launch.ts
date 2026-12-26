@@ -949,7 +949,6 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       ? sourceClaudeJson
       : readJsonObject(mcpServersSourcePath);
 
-    const baseHadCredentials = lstatOrNull(join(baseConfigDir, '.credentials.json')) !== null;
     adoptRuntimeCredentials(
       baseConfigDir,
       runtimeCredentialsPath,
@@ -957,6 +956,8 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       preservedRuntimeClaudeJson,
       typeof previousProfile?.baseHadCredentials === 'boolean' ? previousProfile.baseHadCredentials : undefined,
     );
+    // Counted after the adoption: a login this start moved into the base makes the base have one for the next start.
+    const baseHadCredentials = lstatOrNull(join(baseConfigDir, '.credentials.json')) !== null;
     reconcileRuntimeCredentials(
       baseConfigDir,
       runtimeCredentialsPath,
