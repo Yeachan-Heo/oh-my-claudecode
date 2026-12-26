@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,16 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: Removed CLI Commands
+
+These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal. `omc teleport` is not removed yet: it still works, prints a notice on stderr, and is removed in the next major release.
+
+| Removed | Replacement |
+| --- | --- |
+| `omc config-star-reminder on` or `off` | none: the star request is removed. The `starReminder` key in `.omc-config.json` is ignored and can be deleted. |
 
 ---
 
