@@ -7,7 +7,9 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout } from '../drain-git.js';
-import { gitLocksLooseRefFirst, installDrainHooks, readGitVersion } from '../drain-hook-proxy.js';
+import { gitLocksLooseRefFirst, installDrainHooks } from '../drain-hook-proxy.js';
+
+const gitVersion = spawnSync('git', ['--version'], { encoding: 'utf8' }).stdout;
 
 describe('Team drain foreign loose ref locks', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -89,7 +91,7 @@ describe('Team drain foreign loose ref locks', () => {
     }
   }, 20000);
 
-  it.skipIf(process.platform !== 'linux' || !gitLocksLooseRefFirst(readGitVersion()))('removes its own loose tag lock when a drain times out deleting a packed tag', async () => {
+  it.skipIf(process.platform !== 'linux' || !gitLocksLooseRefFirst(gitVersion))('removes its own loose tag lock when a drain times out deleting a packed tag', async () => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'packed-tag-merger');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);

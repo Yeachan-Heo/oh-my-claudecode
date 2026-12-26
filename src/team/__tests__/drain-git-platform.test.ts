@@ -10,6 +10,7 @@ import {
 import { processTreePids } from '../drain-batch.js';
 
 const revisionQueries: Array<{ timeout?: number }> = [];
+const commonQueries: Array<{ timeout?: number }> = [];
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -30,7 +31,8 @@ vi.mock('node:child_process', async importOriginal => {
     ...actual,
     spawnSync: ((command: string, args?: readonly string[], options?: Record<string, unknown>) => {
       if (Array.isArray(args) && args.includes('rev-parse')) {
-        revisionQueries.push({ timeout: options?.timeout as number | undefined });
+        if (args.includes('--verify')) revisionQueries.push({ timeout: options?.timeout as number | undefined });
+        else if (args.includes('--git-common-dir')) commonQueries.push({ timeout: options?.timeout as number | undefined });
       }
       return actual.spawnSync(command, args as string[], options as never);
     }) as typeof actual.spawnSync,
@@ -202,6 +204,49 @@ describe('Team drain Darwin platform probes', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('keeps a same-OID local lock for a writer in another repository', async () => {
+    const { repo, common, scratch, sha } = activeFixture();
+    const other = join(dirname(repo), 'other-repo');
+    execFileSync('git', ['clone', '-q', repo, other], { stdio: 'ignore' });
+    const localHooks = join(dirname(repo), 'local-hooks');
+    const foreignHooks = join(dirname(repo), 'foreign-hooks');
+    mkdirSync(localHooks);
+    mkdirSync(foreignHooks);
+    const transaction = '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n';
+    writeFileSync(join(localHooks, 'reference-transaction'), transaction, { mode: 0o755 });
+    writeFileSync(join(foreignHooks, 'reference-transaction'), transaction, { mode: 0o755 });
+    const local = spawn('git', ['-c', `core.hooksPath=${localHooks}`, 'update-ref', 'refs/heads/target', sha], {
+      cwd: repo, stdio: 'ignore', detached: true,
+    });
+    const localClosed = new Promise<void>(resolve => local.once('close', () => resolve()));
+    const foreign = spawn('git', [
+      '-C', other, '-c', `core.hooksPath=${foreignHooks}`, 'update-ref', 'refs/heads/target', sha,
+    ], { cwd: repo, stdio: 'ignore', detached: true });
+    const foreignClosed = new Promise<void>(resolve => foreign.once('close', () => resolve()));
+    try {
+      const localLock = join(common, 'refs/heads/target.lock');
+      const foreignLock = join(other, '.git/refs/heads/target.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(join(localHooks, 'reference-transaction.ready'))).toBe(true);
+        expect(existsSync(join(foreignHooks, 'reference-transaction.ready'))).toBe(true);
+        expect(existsSync(localLock)).toBe(true);
+        expect(existsSync(foreignLock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const inode = lstatSync(localLock, { bigint: true }).ino;
+      expect(readFileSync(localLock, 'utf8')).toBe(`${sha}\n`);
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, foreign.pid);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'refs/heads/target.lock'))).toBe(false);
+      expect(lstatSync(localLock, { bigint: true }).ino).toBe(inode);
+      expect(local.exitCode).toBeNull();
+    } finally {
+      stopChild(local);
+      stopChild(foreign);
+      await Promise.all([localClosed, foreignClosed]);
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('falls back to a PPID scan when task children is unavailable', async () => {
     root = mkdtempSync(join(tmpdir(), 'omc-drain-tree-'));
     const pidFile = join(root, 'grandchild.pid');
@@ -240,21 +285,27 @@ describe('Team drain Darwin platform probes', () => {
       expect(first.child.exitCode).toBeNull();
       expect(second.child.exitCode).toBeNull();
       revisionQueries.length = 0;
+      commonQueries.length = 0;
       const cache = new Map<string, string | undefined>();
       const budget = { pins: 0, exhausted: false };
       captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
       expect(budget.pins).toBe(1);
       expect(revisionQueries).toHaveLength(1);
+      expect(commonQueries).toHaveLength(1);
       captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
       captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
       expect(revisionQueries).toHaveLength(1);
+      expect(commonQueries).toHaveLength(1);
 
       revisionQueries.length = 0;
-      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 120, budget, second.child.pid);
+      commonQueries.length = 0;
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 300, budget, second.child.pid);
       expect(revisionQueries).toHaveLength(1);
+      expect(commonQueries).toHaveLength(1);
       expect(revisionQueries[0]?.timeout).toBeDefined();
       expect(revisionQueries[0]!.timeout!).toBeLessThan(500);
-      expect(revisionQueries[0]!.timeout!).toBeLessThanOrEqual(120);
+      expect(revisionQueries[0]!.timeout!).toBeLessThanOrEqual(300);
+      expect(commonQueries[0]!.timeout).toBeLessThanOrEqual(300);
     } finally {
       stopChild(first.child);
       stopChild(second.child);

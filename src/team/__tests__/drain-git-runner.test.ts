@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import childProcess, { spawn } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { startWindowsDrainGit } from '../windows-drain-git.js';
-import { createDrainGit } from '../drain-git.js';
+import { createDrainGit, DrainTimeout } from '../drain-git.js';
 
 describe('Team drain Git runner', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -32,6 +32,37 @@ describe('Team drain Git runner', () => {
       syncBuiltinESMExports();
     }
   });
+
+  it.skipIf(process.platform === 'win32')('bounds a stalled Git version probe by the drain deadline', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'version-probe-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const shimDir = join(repoRoot, 'version-shims');
+    mkdirSync(shimDir);
+    const probeStarted = join(repoRoot, 'version-probe.started');
+    writeFileSync(join(shimDir, 'git'), [
+      '#!/bin/sh',
+      'for arg do',
+      '  if [ "$arg" = "--version" ]; then',
+      `    : > ${JSON.stringify(probeStarted)}`,
+      '    sleep 3',
+      '  fi',
+      'done',
+      `exec ${JSON.stringify(realGit)} "$@"`,
+      '',
+    ].join('\n'), { mode: 0o700 });
+    vi.stubEnv('PATH', `${shimDir}:${process.env.PATH}`);
+    const runner = createDrainGit(Date.now() + 400, merger, `refs/heads/${leaderBranch}`);
+    try {
+      const started = Date.now();
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(probeStarted)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(1500);
+    } finally {
+      await runner.dispose();
+    }
+  }, 10000);
 
   it.runIf(process.platform === 'win32')('releases redirected writer pins on normal Windows Job disposal', async () => {
     const { repoRoot, leaderBranch } = config;

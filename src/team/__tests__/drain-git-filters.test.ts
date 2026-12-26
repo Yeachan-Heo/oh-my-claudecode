@@ -68,13 +68,18 @@ describe('Team drain Git filter configuration', () => {
     const lock = join(common, ref + '.lock');
     const runner = createDrainGit(Date.now() + 3000, merger, leaderRef);
     try {
-      const reset = expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);
+      const reset = runner.git(merger, 'reset', '--hard', sha);
+      const resetOutcome = reset.then(() => undefined, (error: unknown) => error);
       await vi.waitFor(() => expect(existsSync(validator + '.ready')).toBe(true), { timeout: 2000 });
-      const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
-      const pin = join(dir, scratch, ref + '.lock');
-      expect(statSync(pin).ino).toBe(statSync(lock).ino);
-      expect(statSync(pin).dev).toBe(statSync(lock).dev);
-      await reset;
+      await vi.waitFor(() => {
+        const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'));
+        expect(scratch).toBeDefined();
+        const pin = join(dir, scratch!, ref + '.lock');
+        expect(existsSync(pin)).toBe(true);
+        expect(statSync(pin).ino).toBe(statSync(lock).ino);
+        expect(statSync(pin).dev).toBe(statSync(lock).dev);
+      }, { timeout: 2000, interval: 10 });
+      expect(await resetOutcome).toBeInstanceOf(DrainTimeout);
     } finally {
       await runner.dispose();
     }
@@ -107,13 +112,18 @@ describe('Team drain Git filter configuration', () => {
     const lock = join(common, ref + '.lock');
     const runner = createDrainGit(Date.now() + 3000, merger, leaderRef);
     try {
-      const reset = expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);
+      const reset = runner.git(merger, 'reset', '--hard', sha);
+      const resetOutcome = reset.then(() => undefined, (error: unknown) => error);
       await vi.waitFor(() => expect(existsSync(validator + '.ready')).toBe(true), { timeout: 2000 });
-      const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
-      const pin = join(dir, scratch, ref + '.lock');
-      expect(statSync(pin).ino).toBe(statSync(lock).ino);
-      expect(statSync(pin).dev).toBe(statSync(lock).dev);
-      await reset;
+      await vi.waitFor(() => {
+        const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'));
+        expect(scratch).toBeDefined();
+        const pin = join(dir, scratch!, ref + '.lock');
+        expect(existsSync(pin)).toBe(true);
+        expect(statSync(pin).ino).toBe(statSync(lock).ino);
+        expect(statSync(pin).dev).toBe(statSync(lock).dev);
+      }, { timeout: 2000, interval: 10 });
+      expect(await resetOutcome).toBeInstanceOf(DrainTimeout);
     } finally {
       await runner.dispose();
     }

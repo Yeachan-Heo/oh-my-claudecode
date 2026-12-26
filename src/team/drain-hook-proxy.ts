@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { commitIndexModeAwk, nestedIndexCapture } from './drain-nested-index.js';
@@ -6,15 +5,6 @@ import { shellQuote } from './tmux-session.js';
 
 export const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_HEAD', 'BISECT_HEAD'];
 const commitIndexAwk = commitIndexModeAwk(String.raw`\0`);
-
-// `git --version` output, e.g. "git version 2.39.5 (Apple Git-154)" or "git version 2.47.1.windows.1".
-export function readGitVersion(): string | undefined {
-  try {
-    return execFileSync('git', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-  } catch {
-    return undefined;
-  }
-}
 
 // Git 2.44 takes the loose ref lock before it writes packed-refs.new; 2.43 and
 // older write the packed pair first. An unreadable version is not proven newer.
@@ -28,7 +18,7 @@ export function gitLocksLooseRefFirst(version: string | undefined): boolean {
 
 // During 'prepared' Git holds the listed refs and also locks HEAD when
 // updating its checked-out branch. Pin those files before the hook can block.
-export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string, trace2Target?: string, gitVersion = readGitVersion()) {
+export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string, trace2Target?: string, gitVersion?: string) {
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   // Read once per installation: the packed-only callback check is needed
   // only when the installed Git can prepare packed-refs.new before its loose lock.

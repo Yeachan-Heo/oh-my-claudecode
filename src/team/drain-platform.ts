@@ -3,7 +3,7 @@ import {
   existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, statSync, unlinkSync,
 } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { checkoutFile, commonDir, openLockIdentities, parseBatchRefs, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
@@ -304,9 +304,12 @@ function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; del
   return { stdin, nul, deleteMode, positional };
 }
 
-function resolveRevision(pid: number, globalArgs: string[], revision: string, deadline: number): string | undefined {
-  const timeout = Math.min(500, Math.floor(deadline - Date.now()));
-  if (timeout <= 0) return undefined;
+const CHILD_GIT_LOCATION_ENV = new Set([
+  'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+]);
+
+function childGitContext(pid: number): { executable: string; cwd: string; env: NodeJS.ProcessEnv } | undefined {
   let executable: string;
   let cwd: string;
   try {
@@ -316,19 +319,37 @@ function resolveRevision(pid: number, globalArgs: string[], revision: string, de
     return undefined;
   }
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of CHILD_GIT_LOCATION_ENV) delete env[key];
   try {
     for (const entry of readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) {
       const separator = entry.indexOf('=');
       if (separator <= 0) continue;
       const key = entry.slice(0, separator);
-      if (key === 'GIT_DIR' || key === 'GIT_COMMON_DIR' || key === 'GIT_WORK_TREE' ||
-          key === 'GIT_OBJECT_DIRECTORY' || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES') {
-        env[key] = entry.slice(separator + 1);
-      }
+      if (CHILD_GIT_LOCATION_ENV.has(key)) env[key] = entry.slice(separator + 1);
     }
   } catch { /* Use the drain environment. */ }
-  const result = nodeSpawnSync(executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
-    cwd, env, encoding: 'utf8', timeout, windowsHide: true,
+  return { executable, cwd, env };
+}
+
+function resolveChildCommonDir(pid: number, globalArgs: string[], deadline: number): string | undefined {
+  const timeout = Math.min(500, Math.floor(deadline - Date.now()));
+  if (timeout <= 0) return undefined;
+  const context = childGitContext(pid);
+  if (!context) return undefined;
+  const result = nodeSpawnSync(context.executable, [...globalArgs, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    cwd: context.cwd, env: context.env, encoding: 'utf8', timeout, windowsHide: true,
+  });
+  const dir = result.status === 0 ? result.stdout.trim() : '';
+  return dir ? resolve(context.cwd, dir) : undefined;
+}
+
+function resolveRevision(pid: number, globalArgs: string[], revision: string, deadline: number): string | undefined {
+  const timeout = Math.min(500, Math.floor(deadline - Date.now()));
+  if (timeout <= 0) return undefined;
+  const context = childGitContext(pid);
+  if (!context) return undefined;
+  const result = nodeSpawnSync(context.executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
+    cwd: context.cwd, env: context.env, encoding: 'utf8', timeout, windowsHide: true,
   });
   const oid = result.status === 0 ? result.stdout.trim() : '';
   return /^[0-9a-fA-F]{40,64}$/.test(oid) ? oid.toLowerCase() : undefined;
@@ -414,6 +435,21 @@ export function captureActiveGitLocks(
       budget.pins++;
     } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
   };
+  const sameRepository = (pid: number, invocation: GitInvocation): boolean => {
+    const cacheKey = `repo:${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}`;
+    let resolved = resolvedCache.get(cacheKey);
+    if (!resolvedCache.has(cacheKey)) {
+      if (resolvedCache.size > 1024) resolvedCache.clear();
+      resolved = resolveChildCommonDir(pid, invocation.globalArgs, deadline);
+      resolvedCache.set(cacheKey, resolved);
+    }
+    if (!resolved) return false;
+    try {
+      return realpathSync(resolved) === realpathSync(common);
+    } catch {
+      return false;
+    }
+  };
   for (const pid of pids) {
     if (Date.now() >= deadline) return;
     let argv: string[];
@@ -427,6 +463,9 @@ export function captureActiveGitLocks(
     const invocation = parseGitInvocation(argv);
     if (!invocation || invocation.command !== 'update-ref') continue;
     if (!invocation.configs.some(value => /^core\.hookspath=/i.test(value))) continue;
+    // A child can target another clone with -C or --git-dir while asking for the
+    // same ref and OID. Only pin locks in the drain's own repository.
+    if (!sameRepository(pid, invocation)) continue;
     const { stdin, nul, deleteMode, positional } = parseUpdateRefArgs(invocation.args);
     if (stdin) {
       try {

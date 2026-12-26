@@ -210,6 +210,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let unverifiedGroup = false;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
+  let gitVersionLoaded = false;
+  let gitVersion: string | undefined;
   let terminationDeadline = Infinity;
   const cleanup = { pins: 0, exhausted: false };
   const resolvedCache = new Map<string, string | undefined>();
@@ -435,7 +437,16 @@ exec git "$@"`;
     // Index hooks, preview drivers and diagnostic diff clean filters can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
-    const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock, trace2Target);
+    if (!gitVersionLoaded) {
+      try {
+        gitVersion = await run(mergerPath, ['--version']);
+      } catch (err) {
+        if (err instanceof DrainTimeout || expired) throw err;
+        gitVersion = undefined;
+      }
+      gitVersionLoaded = true;
+    }
+    const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock, trace2Target, gitVersion);
     const indexDir = scratch;
     const invoke = async () => {
       const batches = setInterval(() => {
