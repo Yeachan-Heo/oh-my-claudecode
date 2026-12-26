@@ -68,6 +68,7 @@ import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { sandboxHint } from './lib/tool-hints.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { evaluateSecretSubagentCall, isCodexPreToolUse, loadSecretCommandRules, secretDenyOutput, secretSandboxDeny, withSecretCommand } from './lib/secret-hook.mjs';
@@ -3024,6 +3025,22 @@ function withContentRuleContext(output) {
   return merged;
 }
 
+// The large-output hint (sandboxHint, tool-hints.mjs) rides on the output of an allowed Bash call: a deny, an ask or a stop keeps it for a
+// later call. Its marker is written only when the hint is attached here, so a call that a later guard refuses does not use up the session's hint.
+let toolHintContext = null;
+function withToolHintContext(output) {
+  if (!toolHintContext || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if ((hookOutput.permissionDecision !== undefined && hookOutput.permissionDecision !== 'allow') || output.decision === 'block' || output.continue === false) return output;
+  const { text, commit } = toolHintContext;
+  toolHintContext = null;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the hint is meant to be seen
+  commit();
+  return merged;
+}
+
 // The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
 // (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
 // for the next call that passes.
@@ -3408,6 +3425,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withPendingToolAsk(output);
   // After the tool ask, so that the memory reason is shown next to it.
   output = withPendingMemoryAsk(output);
+  output = withToolHintContext(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -5163,6 +5181,11 @@ async function main() {
         }, data);
         return;
       }
+    }
+
+    // Opt-in large-output hint (sandbox-run group, tool-hints.mjs): judged after the intercept, so a refused call gets no hint. Bash only, not Codex.
+    if (toolName === 'Bash' && !isCodexPreToolUse(data) && isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+      toolHintContext = sandboxHint({ command: bashCommand, cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory, stateDir, sessionId });
     }
 
     const modeActive = hasActiveMode(stateDir, sessionId);
