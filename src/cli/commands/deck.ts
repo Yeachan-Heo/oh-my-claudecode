@@ -150,9 +150,10 @@ function hostStateFor(agent: HostAgent | undefined, kind: DeckKind): HostState {
 
 /**
  * The surface shows this session's action. An idle prompt is recognised by paneLooksReady. A question's stored first line is
- * already masked, so only its whitespace is normalised before the masked screen is searched for it: masking it again would
- * let a credential field rule replace an existing [REDACTED] token with ***. A permission is its tool name, searched in the
- * last lines of the screen only; stored-literal masking is skipped there so the tool-name anchor stays intact.
+ * already masked by the same whitespace-equivalent stored-literal rule as the screen, so only its whitespace is normalised
+ * before the masked screen is searched for it: masking it again would let a credential field rule replace an existing
+ * [REDACTED] token with ***. A permission is its tool name, searched in the last lines of the screen only; stored-literal
+ * masking is skipped there so the tool-name anchor stays intact.
  */
 function screenShowsAction(entry: DeckEntry, screen: string): boolean {
   if (entry.kind === 'idle') return paneLooksReady(screen, 'claude');

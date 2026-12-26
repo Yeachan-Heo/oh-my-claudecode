@@ -33,7 +33,7 @@ export function cmuxVariables(env: NodeJS.ProcessEnv): Record<string, string>;
 /** True when a parsed entry has the shape the readers rely on. */
 export function isDeckEntry(value: unknown): value is DeckEntry;
 
-/** Text as compared on a screen: secrets masked (stored literals with whitespace equivalence, line wraps included), whitespace runs collapsed, ends trimmed. Pass `literals: false` to skip stored-secret literal masking. */
+/** Text as compared on a screen: secrets masked (stored literals with whitespace equivalence, line wraps included), whitespace runs collapsed, ends trimmed. The stored question is masked by the same rule. Pass `literals: false` to skip stored-secret literal masking. */
 export function deckMatchText(text: string, options?: { literals?: boolean }): string;
 
 /** Writes the entry of a session while deck.enabled is on; null when the switch is off or a question cannot be masked because the secret store is unreadable. The file mode is 0600. */
