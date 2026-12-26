@@ -7,6 +7,7 @@ import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { stripJsoncComments } from './lib/agent-model-config.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -707,6 +708,42 @@ async function runUpdateChecks() {
   return updateInfo;
 }
 
+// Standalone silent update. The hook starts `omc update --background` detached only when the user wrote silentAutoUpdate: true in
+// the OMC config. The disableAutoUpdate reads are raw, as in scripts/lib/external-llm.mjs; the CLI repeats the check through
+// isSilentAutoUpdateEnabled(), and a config the hook cannot read starts nothing.
+function autoUpdateDisabledInConfig(projectDir) {
+  if (process.env.OMC_SECURITY === 'strict') return true;
+  const xdgConfig = process.platform === 'win32'
+    ? process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+    : process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return [join(xdgConfig, 'claude-omc', 'config.jsonc'), join(projectDir, '.claude', 'omc.jsonc')].some((path) => {
+    if (!existsSync(path)) return false;
+    try {
+      return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8')))?.security?.disableAutoUpdate === true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function startSilentAutoUpdateInBackground(projectDir) {
+  try {
+    if (readJsonFile(join(configDir, '.omc-config.json'))?.silentAutoUpdate !== true) return;
+    if (autoUpdateDisabledInConfig(projectDir)) return;
+    const child = spawn('omc', ['update', '--background'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      // On Windows npm installs omc as omc.cmd, which only the shell starts. The arguments are constants.
+      shell: process.platform === 'win32',
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The update is best-effort and must never change hook output.
+  }
+}
+
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
 function refreshUpdateCacheInBackground() {
@@ -1207,6 +1244,7 @@ async function main() {
       } catch {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
+      startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
       if (beadsContext) {
@@ -1289,6 +1327,7 @@ async function main() {
       } catch { /* non-fatal */ }
     }
 
+    startSilentAutoUpdateInBackground(directory);
     const updateInfo = await runUpdateChecks();
     if (updateInfo) {
       const configPath = join(getClaudeConfigDir(), '.omc-config.json');

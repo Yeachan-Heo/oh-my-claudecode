@@ -182,12 +182,35 @@ Perform a focused security review of the relevant changes or target area. Check 
 ---
 `;
 
+// Added for a custom magicKeywords.ultrathink word only: no built-in ultrathink trigger exists in this hook.
+// Same instructions as src/features/magic-keywords.ts.
+const ULTRATHINK_MESSAGE = `<ultrathink-mode>
+[ULTRATHINK MODE - EXTENDED REASONING ACTIVATED]
+
+## Deep Thinking Instructions
+- Take your time to think through this problem thoroughly
+- Consider multiple approaches before settling on a solution
+- Identify edge cases, risks, and potential issues
+- Think step-by-step through complex logic
+- Question your assumptions
+- Consider what could go wrong
+- Evaluate trade-offs between different solutions
+- Look for patterns from similar problems
+
+IMPORTANT: Do not rush. Quality of reasoning matters more than speed.
+Use maximum cognitive effort before responding.
+</ultrathink-mode>
+
+---
+`;
+
 const MODE_MESSAGE_KEYWORDS = new Map([
   ['deepsearch', SEARCH_MESSAGE],
   ['analyze', ANALYZE_MESSAGE],
   ['tdd', TDD_MESSAGE],
   ['code-review', CODE_REVIEW_MESSAGE],
   ['security-review', SECURITY_REVIEW_MESSAGE],
+  ['ultrathink', ULTRATHINK_MESSAGE],
 ]);
 
 // Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
@@ -2491,6 +2514,50 @@ function loadDisabledKeywords(directory) {
 }
 
 
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
+// so the example copied from the documentation leaves the hook as it was.
+const MAGIC_KEYWORD_DEFAULTS = {
+  search: ['search', 'find', 'locate'],
+  analyze: ['analyze', 'investigate', 'examine'],
+  ultrathink: ['ultrathink', 'think', 'reason', 'ponder'],
+};
+
+/**
+ * Custom magicKeywords words per category, read from the raw config files the way loadDisabledKeywords reads them: the
+ * project `.claude/omc.jsonc` first, then the user config. A value that is not an array counts as unset for that layer.
+ * Non-string entries and the category's defaults are dropped; the rest are lowercased.
+ * @param {string} directory project working directory
+ * @returns {{ search: string[], analyze: string[], ultrathink: string[] }}
+ */
+function loadCustomMagicKeywords(directory) {
+  const configs = [
+    loadJsoncConfig(join(directory || process.cwd(), '.claude', 'omc.jsonc')),
+    loadJsoncConfig(join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc')),
+  ];
+  const custom = { search: [], analyze: [], ultrathink: [] };
+  for (const category of Object.keys(custom)) {
+    const words = configs.map((config) => config?.magicKeywords?.[category]).find(Array.isArray);
+    if (!words) continue;
+    custom[category] = words
+      .filter((word) => typeof word === 'string')
+      .map((word) => word.trim().toLowerCase())
+      .filter((word) => word !== '' && !MAGIC_KEYWORD_DEFAULTS[category].includes(word));
+  }
+  return custom;
+}
+
+/**
+ * Whole-word pattern for custom words. \b sees only ASCII letters, so a word ending in a letter such as "ź" would never
+ * match with it. Returns null when there are no words.
+ * @param {string[]} words lowercased custom words
+ * @returns {RegExp | null}
+ */
+function customMagicKeywordPattern(words) {
+  if (words.length === 0) return null;
+  const alternatives = words.map((word) => escapeRegExp(word)).join('|');
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives})(?![\\p{L}\\p{N}_])`, 'iu');
+}
+
 /**
  * Create a compact skill invocation guide without inlining SKILL.md bodies.
  * Full skill text remains available by path, avoiding UserPromptSubmit token blowups.
@@ -2691,6 +2758,28 @@ function attachSystemMessage(text) {
     }
     print(...args);
   };
+}
+
+const ALIAS_FLAG_ON = ['1', 'true', 'on', 'enabled'];
+
+/**
+ * Alias warning (src/workflow/alias-resolver.ts, with the registry in src/workflow/registry.ts). The dist modules load only
+ * when OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
+ * turns the resolver or the registry off, and the fixed alias table stays. Only a slash command is resolved, by its first
+ * word. The warning joins the single JSON this hook prints, as systemMessage, and is shown once per session. Any failure
+ * leaves the hook unchanged.
+ */
+async function attachAliasWarning(prompt, sessionId, directory) {
+  const flagOn = (name) => ALIAS_FLAG_ON.includes(String(process.env[name] ?? '').trim().toLowerCase());
+  if (!flagOn('OMC_ALIAS_RESOLVER_ENABLED') && !flagOn('OMC_WORKFLOW_REGISTRY')) return;
+  const name = /^\s*\//.test(prompt) ? prompt.trim().split(/\s+/, 1)[0] : '';
+  if (!name) return;
+  try {
+    const { resolveWorkflowInputWithWarning } = await import('../dist/workflow/alias-resolver.js');
+    const { registryAliasLookup } = await import('../dist/workflow/registry.js');
+    const { warningToEmit } = resolveWorkflowInputWithWarning(name, sessionId || undefined, directory, registryAliasLookup);
+    if (warningToEmit) attachSystemMessage(warningToEmit);
+  } catch { /* the warning never breaks the hook */ }
 }
 
 /**
@@ -2969,6 +3058,7 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    await attachAliasWarning(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
@@ -3217,6 +3307,17 @@ async function main() {
     // Analyze keywords
     if (hasActionableKeyword(cleanPrompt, /\b(deep[\s-]?analyze|deepanalyze)\b|(딥\s?분석)|(ディープ\s?アナライズ)/i)) {
       matches.push({ name: 'analyze', args: '' });
+    }
+
+    // Custom magicKeywords words join the built-in trigger of their mode. Code blocks and inline code do not count,
+    // as in src/features/magic-keywords.ts. keywordDetector.disabled still applies below, by mode name.
+    const customMagicKeywords = loadCustomMagicKeywords(directory);
+    const customPromptText = cleanPrompt.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]+`/g, ' ');
+    for (const [category, name] of [['search', 'deepsearch'], ['analyze', 'analyze'], ['ultrathink', 'ultrathink']]) {
+      const pattern = customMagicKeywordPattern(customMagicKeywords[category]);
+      if (pattern && hasActionableKeyword(customPromptText, pattern)) {
+        matches.push({ name, args: '' });
+      }
     }
 
     // Wiki keywords

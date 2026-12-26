@@ -282,7 +282,8 @@ export function resolveWorkflowAlias(rawInput: string): AliasResolution {
   };
 }
 
-// Adapter seam for future registry (#3703): callers can inject a lookup function
+// Adapter seam for the workflow registry (#3703): callers inject a lookup. Names the lookup does not serve fall back to
+// the merged table above.
 export type AliasRegistryLookup = (normalized: string) => AliasEntry | undefined;
 export function resolveWorkflowAliasViaRegistry(rawInput: string, lookup: AliasRegistryLookup): AliasResolution {
   const normalized = normalizeWorkflowInput(rawInput);
@@ -302,7 +303,7 @@ export function resolveWorkflowAliasViaRegistry(rawInput: string, lookup: AliasR
       enabled: false,
     };
   }
-  const entry = lookup(normalized);
+  const entry = lookup(normalized) ?? aliasLookup.get(normalized);
   if (entry) {
     const isAlias = entry.alias.toLowerCase() !== entry.canonical.toLowerCase() || !CANONICAL_SET.has(normalized);
     if (entry.alias.toLowerCase() === entry.canonical.toLowerCase() && CANONICAL_SET.has(normalized)) {
@@ -608,8 +609,10 @@ export function clearAliasWarningsForTests(sessionId?: string, worktreeRoot?: st
 // Hook integration helper (narrow seam for bridge/keyword-detector)
 // ---------------------------------------------------------------------------
 
-export function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string): AliasResolution & { warningToEmit: string | null } {
-  const res = resolveWorkflowAlias(rawInput);
+export function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string, lookup?: AliasRegistryLookup): AliasResolution & { warningToEmit: string | null } {
+  const res = lookup ? resolveWorkflowAliasViaRegistry(rawInput, lookup) : resolveWorkflowAlias(rawInput);
+  // Resolver off (OMC_ALIAS_RESOLVER_ENABLED=0): nothing is warned, counted or written.
+  if (!res.enabled) return { ...res, warningToEmit: null };
   let warningToEmit: string | null = null;
   if (res.isAlias && res.warning) {
     warningToEmit = maybeGetAliasWarning(res, sessionId, worktreeRoot);

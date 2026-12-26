@@ -158,7 +158,7 @@ const file: GroupFile = {
       group: 'messages',
       title: 'Mail from the agent mailbox',
       summary: 'Delivers mail that arrives in the agent mailbox to the session.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'email' },
+      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'email', unsetItems: ['inbox'] },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -185,7 +185,7 @@ const file: GroupFile = {
       group: 'messages',
       title: 'Home Assistant state changes',
       summary: 'Sends Home Assistant state changes to the session, filtered and with a cooldown.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'homeassistant' },
+      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'homeassistant', unsetItems: ['inbox'] },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -208,7 +208,7 @@ const file: GroupFile = {
       group: 'messages',
       title: 'Microsoft Graph notifications',
       summary: 'Receives Microsoft Graph change notifications on a local port and passes them to the session.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'msgraph' },
+      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'msgraph', unsetItems: ['inbox'] },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -1084,15 +1084,15 @@ const file: GroupFile = {
       id: 'magic-keywords',
       group: 'planning',
       title: 'Mode trigger words',
-      summary: 'Changes the words that start search, analyze and ultrathink in the omc test-prompt preview only.',
+      summary: 'Adds your own words to the ones that start search, analyze and ultrathink. The built-in words stay.',
       switch: {
         kind: 'manual',
         howTo:
-          'Set the magicKeywords block in the user config (~/.config/claude-omc/config.jsonc) or in the project .claude/omc.jsonc. Each of search, analyze and ultrathink takes a list of words. Claude Code hooks keep their built-in words.',
+          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc). Each of search, analyze and ultrathink takes a list of words. A list in the project file replaces the user list for that mode. A word equal to a built-in word of its mode adds nothing.',
       },
       whenUnset: { state: 'on' },
       effects: [],
-      surface: 'cli',
+      surface: 'session',
       needs: [],
       docs: 'docs/GETTING-STARTED.md',
     },

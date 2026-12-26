@@ -2370,6 +2370,19 @@ async function taskListStopReminder(data, sessionId) {
   return notes.stopReminder(open, reminder);
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS): the bash slots the host no longer lists as running are freed.
+// It changes no stop decision. Fail-open.
+async function reconcileBackgroundSlots(data) {
+  try {
+    const directory = data.cwd || data.directory || process.cwd();
+    const { backgroundTaskLimit, reconcileWithHost } = await import(pathToFileURL(join(__dirname, "lib", "background-limit.mjs")).href);
+    if (backgroundTaskLimit(directory, process.env) === null) return;
+    const sessionId = data.session_id || data.sessionId;
+    if (typeof sessionId !== "string" || sessionId === "") return;
+    reconcileWithHost(await resolveOmcStateRoot(directory), sessionId, data.background_tasks);
+  } catch { /* fail-open: the stop decision does not depend on the limit */ }
+}
+
 async function main() {
   if (yieldToDispatcher()) return;
   try {
@@ -2387,6 +2400,7 @@ async function main() {
       return;
     }
     stopInput = data;
+    await reconcileBackgroundSlots(data);
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);
     if (process.env.OMC_CHANNEL_STREAM) {

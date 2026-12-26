@@ -41,6 +41,7 @@ import {
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { accountPoolView, accountsStateDir, noticeCommandOf } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
+import { isHudDebugOn } from "./debug.js";
 import { alignHudOutput, render } from "./render.js";
 import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
@@ -289,7 +290,7 @@ function spawnSessionSummaryScript(
   );
 
   if (!existsSync(scriptPath)) {
-    if (process.env.OMC_DEBUG) {
+    if (isHudDebugOn()) {
       console.error("[HUD] session-summary script not found:", scriptPath);
     }
     return;
@@ -308,7 +309,7 @@ function spawnSessionSummaryScript(
     child.unref();
     recordSessionSummaryPid(stateDir, sessionId, child.pid);
   } catch (error) {
-    if (process.env.OMC_DEBUG) {
+    if (isHudDebugOn()) {
       console.error(
         "[HUD] Failed to spawn session-summary:",
         error instanceof Error ? error.message : error,
@@ -540,7 +541,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       if (omcVersion === "unknown") omcVersion = null;
     } catch (error) {
       // Ignore version detection errors
-      if (process.env.OMC_DEBUG) {
+      if (isHudDebugOn()) {
         console.error(
           "[HUD] Version detection error:",
           error instanceof Error ? error.message : error,
@@ -569,7 +570,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       }
     } catch (error) {
       // Ignore update cache read errors - expected if file doesn't exist yet
-      if (process.env.OMC_DEBUG) {
+      if (isHudDebugOn()) {
         console.error(
           "[HUD] Update cache read error:",
           error instanceof Error ? error.message : error,
@@ -702,7 +703,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     };
 
     // Debug: log data if OMC_DEBUG is set
-    if (process.env.OMC_DEBUG) {
+    if (isHudDebugOn()) {
       console.error(
         "[HUD DEBUG] stdin.context_window:",
         JSON.stringify(stdin.context_window),
@@ -736,7 +737,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         );
       } catch (error) {
         // Silent failure — don't break HUD rendering
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
           console.error(
             "[HUD] Auto-compact trigger write error:",
             error instanceof Error ? error.message : error,

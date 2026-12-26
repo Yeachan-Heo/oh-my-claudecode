@@ -9,6 +9,7 @@ import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../
 import { claudeMemContext, claudeMemEnvelope } from '../../lib/memory-provider/claude-mem.js';
 import { createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope } from '../../lib/memory-provider/provider.js';
 import { getSecurityConfig } from '../../lib/security-config.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 const SEARCH_LIMIT = 5;
 
@@ -28,6 +29,8 @@ export async function externalRecallText(
   const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null) return null;
   if (!isInsideRepository(config.autoRecall.repositoryRoot, root)) return null;
+  // The query is the prompt: under disableExternalLLM only a loopback provider is searched. A refused search is a failed one.
+  if (getSecurityConfig(root).disableExternalLLM && !isLoopbackJevEndpoint(config.baseUrl)) return null;
   const result = await createMemoryProvider(config, env).search(query, SEARCH_LIMIT, config.autoRecall.timeoutMs);
   if (!result.ok) return null;
   return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: mask(memory.id), content: mask(memory.content) })));

@@ -38,7 +38,7 @@ import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-re
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
-import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { resolveConfiguredAgentModel, resolveConfiguredModelAlias } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -1030,6 +1030,19 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
     if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
   }
   return null;
+}
+
+// The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
+// of the agent definition's model. `inherit` takes the tier of the session model. On Bedrock and Vertex the alias must
+// resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
+function resolveGroupAliasModel(subagentType, directory) {
+  const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
+  if (!group) return null;
+  const target = resolveConfiguredModelAlias(group, directory);
+  const model = target === 'inherit' ? normalizeToCcAlias(normalizedSessionModelId()) : target;
+  if (!model || !isTierAlias(model)) return null;
+  if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
+  return model;
 }
 
 const PARENT_MESSAGE_MAX_CHARS = 4000;
@@ -3304,6 +3317,30 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
   } catch { /* fail-open: the stop then sees no owned job */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). A background Bash, Task or
+// Agent call takes a slot; with the slots full the call is refused with the count and the key that sets the limit. Fail-open: a failure passes the call.
+async function evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId) {
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (toolInput.run_in_background !== true || !sessionId) return undefined;
+  try {
+    const { backgroundTaskLimit, takeBackgroundSlot } = await import('./lib/background-limit.mjs');
+    const setting = backgroundTaskLimit(directory, process.env);
+    if (setting === null) return undefined;
+    const outcome = takeBackgroundSlot({ omcRoot, sessionId, setting, toolName, toolInput, toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : undefined });
+    if (outcome?.taken !== false) return undefined;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `Background task limit reached (${outcome.count}/${outcome.limit}, set by ${outcome.key}). Each running background Bash, Task or Agent call holds a slot: a finished agent frees its slot at its SubagentStop, a finished Bash command at the next Stop, and every slot after 30 minutes. Wait for a running task, or raise the limit.`,
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 // Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
 // scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
@@ -5087,6 +5124,12 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
+    // Opt-in background limit (permissions.maxBackgroundTasks or OMC_MAX_BACKGROUND_TASKS): a background call takes a slot, or is refused when the slots are full.
+    const backgroundDeny = await evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId);
+    if (backgroundDeny) {
+      emitPreToolUseOutput(backgroundDeny, data);
+      return;
+    }
     // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
     if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
       await recordPermissionMode(directory, sessionId, data.permission_mode);
@@ -5337,6 +5380,10 @@ async function main() {
           if (normalizedModel) {
             updatedToolInput = { ...toolInput, model: normalizedModel };
           }
+        } else if (!configuredModel) {
+          // No agents.<name>.model: the model alias of the agent's model group applies (routing.modelAliases).
+          const aliasModel = resolveGroupAliasModel(toolInput.subagent_type, directory);
+          if (aliasModel) updatedToolInput = { ...toolInput, model: aliasModel };
         }
       }
     }

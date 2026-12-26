@@ -378,13 +378,38 @@ export async function assertTeamSpawnAllowed(cwd: string, env: NodeJS.ProcessEnv
   }
 }
 
+/**
+ * The worker ceiling for `omc team`: `team.ops.maxAgents` when it is an integer from 1 to MAX_WORKER_COUNT. Any other value
+ * keeps MAX_WORKER_COUNT and returns a warning for stderr, so a bad setting never blocks a start.
+ */
+export function resolveTeamWorkerLimit(maxAgents: unknown): { limit: number; warning?: string } {
+  if (maxAgents === undefined) return { limit: MAX_WORKER_COUNT };
+  if (
+    typeof maxAgents === 'number' &&
+    Number.isInteger(maxAgents) &&
+    maxAgents >= MIN_WORKER_COUNT &&
+    maxAgents <= MAX_WORKER_COUNT
+  ) {
+    return { limit: maxAgents };
+  }
+  return {
+    limit: MAX_WORKER_COUNT,
+    warning: `[OMC] team.ops.maxAgents: invalid value ${JSON.stringify(maxAgents)}; expected an integer from ${MIN_WORKER_COUNT} to ${MAX_WORKER_COUNT}. Using ${MAX_WORKER_COUNT}.`,
+  };
+}
+
+function workerLimitHint(maxWorkers: number): string {
+  return maxWorkers < MAX_WORKER_COUNT ? ' The maximum is set by team.ops.maxAgents.' : '';
+}
+
 /** Regex for a single worker spec segment: N[:type[:role]] */
 const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?$/i;
 
-function normalizeWorkerSpecSegment(match: RegExpMatchArray): NormalizedWorkerSpecSegment {
+function normalizeWorkerSpecSegment(match: RegExpMatchArray, maxWorkers: number): NormalizedWorkerSpecSegment {
   const count = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(count) || count < MIN_WORKER_COUNT || count > MAX_WORKER_COUNT) {
-    throw new Error(`Invalid worker count "${match[1]}". Expected ${MIN_WORKER_COUNT}-${MAX_WORKER_COUNT}.`);
+  if (!Number.isFinite(count) || count < MIN_WORKER_COUNT || count > maxWorkers) {
+    const hint = count > maxWorkers ? workerLimitHint(maxWorkers) : '';
+    throw new Error(`Invalid worker count "${match[1]}". Expected ${MIN_WORKER_COUNT}-${maxWorkers}.${hint}`);
   }
 
   const token = match[2]?.toLowerCase();
@@ -412,7 +437,11 @@ function normalizeWorkerSpecSegment(match: RegExpMatchArray): NormalizedWorkerSp
 }
 
 /** @internal Exported for testing */
-export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'claude'): ParsedTeamArgs {
+export function parseTeamArgs(
+  tokens: string[],
+  defaultAgentType: string = 'claude',
+  maxWorkers: number = MAX_WORKER_COUNT,
+): ParsedTeamArgs {
   const args = [...tokens];
   let workerCount = 3;
   let agentTypes: string[] = [];
@@ -466,7 +495,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
     for (const seg of segments) {
       const m = seg.match(SINGLE_SPEC_RE);
       if (!m) { allValid = false; break; }
-      parsedSegments.push(normalizeWorkerSpecSegment(m));
+      parsedSegments.push(normalizeWorkerSpecSegment(m, maxWorkers));
     }
 
     if (allValid && parsedSegments.length > 0) {
@@ -477,9 +506,6 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
           agentTypes.push(seg.agentType);
           workerSpecs.push({ agentType: seg.agentType, ...(seg.role ? { role: seg.role } : {}) });
         }
-      }
-      if (workerCount > MAX_WORKER_COUNT) {
-        throw new Error(`Total worker count ${workerCount} exceeds maximum ${MAX_WORKER_COUNT}.`);
       }
       // If every segment specifies the same role, use it; otherwise leave undefined
       const roles = parsedSegments.map(s => s.role);
@@ -495,7 +521,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   if (!specMatched) {
     const match = first.match(SINGLE_SPEC_RE);
     if (match) {
-      const normalized = normalizeWorkerSpecSegment(match);
+      const normalized = normalizeWorkerSpecSegment(match, maxWorkers);
       workerCount = normalized.count;
       role = normalized.role;
       agentTypes = Array.from({ length: workerCount }, () => normalized.agentType);
@@ -523,6 +549,10 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   if (agentTypes.length === 0) {
     agentTypes = Array.from({ length: workerCount }, () => normalizedDefaultAgentType);
     workerSpecs = Array.from({ length: workerCount }, () => ({ agentType: normalizedDefaultAgentType }));
+  }
+
+  if (workerCount > maxWorkers) {
+    throw new Error(`Total worker count ${workerCount} exceeds maximum ${maxWorkers}.${workerLimitHint(maxWorkers)}`);
   }
 
   let task: string;
@@ -1237,7 +1267,9 @@ export async function teamCommand(args: string[]): Promise<void> {
     // Honor team.ops.defaultAgentType when user hasn't supplied N:agent-type.
     const cfg = loadConfig();
     const defaultAgentType = cfg.team?.ops?.defaultAgentType ?? DEFAULT_TEAM_CLI_AGENT_TYPE;
-    const parsed = parseTeamArgs(args, defaultAgentType);
+    const workerLimit = resolveTeamWorkerLimit(cfg.team?.ops?.maxAgents);
+    if (workerLimit.warning) console.error(workerLimit.warning);
+    const parsed = parseTeamArgs(args, defaultAgentType, workerLimit.limit);
     await handleTeamStart(parsed, cwd);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

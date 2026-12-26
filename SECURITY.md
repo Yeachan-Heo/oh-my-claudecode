@@ -13,8 +13,9 @@ export OMC_SECURITY=strict
 This enables:
 - Tool path restriction (AST tools confined to project root)
 - Python REPL sandbox (dangerous modules/builtins blocked)
-- Remote MCP server disable (Exa, Context7 not started)
-- External LLM disable (Codex, Gemini, Grok workers blocked in team mode)
+- Project skill disable (project skills are not used, and their MCP servers are not started)
+- Remote MCP disable (Exa and Context7 not started; remote MCP servers of skills refused)
+- External LLM disable (non-Claude workers, media generation, vision, and remote Jev and embedding endpoints refused; see below)
 - Auto-update disable (prevents unverified version installs)
 - Hard max iterations for persistent modes (200 cap)
 
@@ -44,6 +45,13 @@ Granular overrides via `~/.config/claude-omc/config.jsonc` (user) or `.claude/om
 }
 ```
 
+### Where a switch is read
+
+- The user config file (`claude-omc/config.jsonc` in the config directory) applies to every command and hook.
+- A project file (`.claude/omc.jsonc`) applies only to the directory it is read from. The TypeScript checks (`getSecurityConfig()`) read the process working directory. The scripts (`scripts/lib/external-llm.mjs`) also read `CLAUDE_PROJECT_DIR` and the working directory of the hook payload. A project file in any other directory is not read.
+- `OMC_SECURITY` is read from the process environment only. An `env` block in `settings.json` reaches the processes that Claude Code starts (hooks and tools). `omc jev status` and `omc doctor jev` run from a shell do not see a value that is set only there: they read only the Jev variables of that block (`src/hooks/jev/live-state.ts`). Set the switch in the user config file, which every command reads.
+- A change needs a restart of the process that reads it. A process keeps the security config it read first (`getSecurityConfig()` caches it), so a long-running MCP server keeps its old value. The local Jev server (`scripts/jev-local-server.mjs`) checks `disableExternalLLM` once, at start.
+
 ### Precedence
 
 - **Strict mode**: Config file can only **tighten** security, never relax it. Boolean flags use `||` (true stays true), `hardMaxIterations` uses `Math.min` (only decreases).
@@ -53,25 +61,56 @@ Granular overrides via `~/.config/claude-omc/config.jsonc` (user) or `.claude/om
 
 ### Tool Path Restriction (`restrictToolPaths`)
 
-Confines `ast_grep_search` and `ast_grep_replace` to the project root directory. Prevents reading or modifying files outside the current project.
+With the setting on, `ast_grep_search`, `ast_grep_replace` and the file arguments of the tools that resolve files through `resolveToolFile` (`src/tools/tool-output.ts`) are confined to the project root.
 
 ### Python REPL Sandbox (`pythonSandbox`)
 
-Blocks dangerous modules and builtins in the Python REPL:
+With `pythonSandbox` (or `OMC_SECURITY=strict`), `research_exec` refuses to run, so Python code goes through `python_repl`. The `python_repl` bridge (`src/tools/python-repl/gyoshu_bridge.py`) restricts the code it runs whatever the setting:
 
-**Blocked modules**: `os`, `subprocess`, `shutil`, `socket`, `ctypes`, `multiprocessing`, `webbrowser`, `http.server`, `xmlrpc.server`, `importlib`, `sys`, `io`, `pathlib`, `signal`
+- import statements are refused before the code runs, and imports fail with `ImportError` at run time;
+- attribute names that start with `__` are refused;
+- builtins come from an allowlist, and the names in `SANDBOX_BLOCKED_BUILTINS` (among them `open`, `exec`, `eval`, `compile`, `getattr`, `setattr` and `type`) are never available.
 
-**Blocked builtins**: `exec`, `eval`, `compile`, `__import__`, `open`, `breakpoint`
-
-> Note: `sys`, `io`, and `pathlib` are intentionally blocked despite limiting some legitimate REPL usage. This is a defense-in-depth tradeoff. The Python-level blocklist is not a security boundary on its own; OS-level process isolation is recommended for untrusted code execution.
+> Note: These restrictions are defense-in-depth, not an OS sandbox. OS-level process isolation is recommended for untrusted code execution.
 
 ### Remote MCP Disable (`disableRemoteMcp`)
 
-Prevents Exa (web search) and Context7 (external documentation) MCP servers from starting. No queries are sent to external servers when enabled.
+Set in the user config, in a project file (for its own directory, see above), or with `OMC_SECURITY=strict`. Effects:
+
+- `createOmcSession` (used by `omc serve`, ACP and the SDK session) does not start the Exa and Context7 MCP servers, and drops their entries from the allowed tools.
+- A skill MCP server of type `http` or `sse` is refused before any connection is made. A `stdio` skill server still starts. This check reads the user config and the project file of the process directory.
+- `omc mcp add` (Smithery servers) and `omc mcp call` (remote URLs) are refused.
+- Not covered: MCP servers that Claude Code loads from its own settings or from `.mcp.json`; OMC does not read them for this switch. `web_search` is not an MCP server and is not covered either.
+
+### Project Skills Disable (`disableProjectSkills`)
+
+Set in the user config, in the project file (where it can only be `true`), or with `OMC_SECURITY=strict`. A `true` in the user config stays in force whatever the project file says. Effects:
+
+- Learned skills: project skills in `.omc/skills` and `.agents/skills` are not matched by the skill injector. The skill tools do not load them: `load_omc_skills_local` and `list_omc_skills` give the reason. User skills keep working.
+- Skill MCP servers: project skills in `.omc/skills` and `.claude/skills` are not used, even with `OMC_TRUST_PROJECT_TOOLS=1`. The error names `disableProjectSkills`.
+- `OMC_TRUST_PROJECT_SKILLS=0` is a separate switch. It stops the matching of project skills and their MCP servers, but `list_omc_skills` still lists them.
 
 ### External LLM Disable (`disableExternalLLM`)
 
-Blocks Codex (OpenAI), Gemini (Google), and Grok (xAI, "Grok Build") CLI workers from being spawned in team mode. Only Claude workers are allowed. Enforced at the `getContract()` level in the team worker contract system: any non-Claude provider throws `External LLM provider "<provider>" is blocked by security policy (disableExternalLLM)`. `OMC_SECURITY=strict` sets this on. Affects `omc team N:<provider>` and `omc ask <provider>` alike, and `omc acp run|spawn|doctor` and the `acp_run` tool for every ACP alias except `claude`. The project file `.claude/omc.jsonc` of the `--cwd` directory (the tool's `cwd`) counts too, not only the one in the current directory.
+Set in the user config, in the project file `.claude/omc.jsonc`, or with `OMC_SECURITY=strict`. Only Claude is allowed as a worker or provider. The switch is checked in these places:
+
+- Team workers: any worker CLI other than `claude` is refused by `getContract()` (`src/team/model-contract.ts`), so `omc team N:<provider>` fails with `External LLM provider "<provider>" is blocked by security policy (disableExternalLLM)`. The providers named in the other entries (for example Codex, Gemini and Grok) are refused the same way.
+- `omc ask <provider>`, `omc infer`, `omc council` (non-Claude seats), `aside exec|mcp|repl`, `omc acp run|spawn|doctor` and the `acp_run` tool (every ACP alias except `claude`). For ACP the project file of the `--cwd` directory counts too; the other checks read the user config and the project file of the process directory.
+- Media: `generate_image`, `generate_music`, `video_generate`, every TTS provider (each one is skipped), `vision_describe`, `x_search`, realtime voice mode, and the `Read` hook of `OMC_VISION_BRIDGE` (the result is kept and no file is sent).
+- Memory recall judge and reranker (`OMC_MEMORY_JUDGE_URL`, `OMC_MEMORY_RERANK_URL`): an address other than a literal `127.0.0.1` or `[::1]` gets no request; the recall hook then behaves as if the service did not answer. `localhost` counts as remote here.
+- Memory: the claude-mem context endpoint makes no request, also at a loopback address. A generic external memory service (`OMC_MEMORY_EXTERNAL_CONFIG`) is searched by the recall hook only at a literal loopback address. The remote event spool (`OMC_MEMORY_REMOTE_INGEST`) queues and sends nothing; `omc memory publish` keeps only the Obsidian sink.
+- Jev (`scripts/lib/jev-profile.mjs`): a remote endpoint gets no key, so Jev is off, and `omc jev status` gives the reason `external_llm_disabled`. That reason needs the switch in the process environment or a config file; `omc jev status` and `omc doctor jev` do not see a value set only in the `env` block of `settings.json`. The default endpoint is remote. Only the literal addresses `127.0.0.1` and `[::1]` count as local here: `localhost` counts as remote. The local Jev server (`scripts/jev-local-server.mjs`) is different: it refuses an `OMC_JEV_LOCAL_BACKEND` that is not local, and there `localhost` is accepted.
+- Embeddings (`OMC_EMBED_URL`): a URL that is not `127.0.0.1` or `[::1]` is not configured, so memory search uses words only, and `omc infer embed` and the semantic embedder refuse. `localhost` counts as remote here.
+- Background model: with `OMC_BACKGROUND_BACKEND=endpoint` (used by the auto-memory pipeline), a remote endpoint profile is refused and `localhost`, `127.0.0.1` and `[::1]` profiles are allowed. The default backend (`claude`, a `claude` child process) is not covered by this switch.
+
+Not covered by this switch:
+
+- `web_search`. Its providers are Brave, Perplexity, Exa, Tavily and SearXNG, and none of them reads the switch. Perplexity is outside this switch: with only `OPENROUTER_API_KEY` set, Perplexity is reached through OpenRouter and asks the model `perplexity/sonar`.
+- The default background `claude` backend described above.
+
+The list above is what the code checks. It is not a guarantee that every outgoing request is covered; check the code before you rely on the switch for a specific call.
+
+`OMC_SECURITY=strict` sets this switch on.
 
 > **Auto-approval risk class.** Headless CLI workers launch with auto-approve flags so they can run unattended: Codex uses `--dangerously-bypass-approvals-and-sandbox`, Gemini uses `--approval-mode yolo`, and Grok uses `--always-approve`. All three auto-approve the worker's own tool calls — treat them as the same risk class as Claude's `--dangerously-skip-permissions`. The resolved CLI binary path is checked against a trusted-prefix allowlist — `/usr/local/bin`, `/usr/bin`, `/opt/homebrew/`, `~/.local/bin`, `~/.nvm/`, `~/.cargo/bin`, and the Grok-specific `~/.grok/bin` (extend via `OMC_TRUSTED_CLI_DIRS`); the check is directory-boundary safe, so a sibling like `~/.grok/bin-evil` is not treated as trusted. A binary resolving outside the allowlist logs a security **warning** (advisory, not a hard block); only temp/shared-memory locations (`/tmp`, `/var/tmp`, `/dev/shm`) and relative paths are hard-rejected. Use `OMC_SECURITY=strict` (or `"disableExternalLLM": true`) to disable all external providers — including Grok — in untrusted environments.
 
@@ -127,7 +166,8 @@ These are structural characteristics that cannot be fully resolved by configurat
 
 | Limitation | Severity | Mitigation |
 |------------|----------|------------|
-| No OS-level process sandbox | Medium | Python blocklist provides defense-in-depth; recommend OS-level isolation for untrusted code |
+| Switches are checked only at the call sites that read them | Medium | The External LLM section lists the checked and the uncovered calls; check the code for a specific call before you rely on a switch |
+| No OS-level process sandbox | Medium | The Python restrictions are defense-in-depth; recommend OS-level isolation for untrusted code |
 | No security boundary between agents | Medium | Agents share filesystem and MCP access; env vars are allowlisted for worker processes |
 | Background agent monitoring gap | Low | Users cannot watch all parallel agents in team mode; operational acceptance |
 

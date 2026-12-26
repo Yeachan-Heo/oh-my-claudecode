@@ -398,9 +398,19 @@ export function collectJevStatus(
 /** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
 export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
 
+/**
+ * What the endpoint refusal is about. A named profile that is refused is not used; the default address refused by the switch names no
+ * profile, since none was chosen.
+ */
+export function endpointNotUsed(config: Pick<JevConfig, 'endpointProfile' | 'endpointProfileReason'>): string {
+  return config.endpointProfileReason === 'external_llm_disabled' && config.endpointProfile === null
+    ? 'the default endpoint is not used'
+    : 'endpoint profile not used';
+}
+
 function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.endpointProfileReason) return `endpoint profile not used, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
+  if (config.endpointProfileReason) return `${endpointNotUsed(config)}, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
   if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }

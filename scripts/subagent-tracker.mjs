@@ -169,6 +169,19 @@ async function saveAgentResult(omcRoot, data, result) {
   } catch { /* fail-open: the stop was answered already */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS): a stopped agent frees one agent slot. Called only for a stop
+// that is not blocked, and only when the limit is set. Fail-open.
+async function releaseBackgroundSlot(data) {
+  try {
+    const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const { backgroundTaskLimit, releaseAgentSlot } = await import('./lib/background-limit.mjs');
+    if (backgroundTaskLimit(cwd, process.env) === null) return;
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    releaseAgentSlot(await resolveOmcStateRoot(cwd), sessionId);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
@@ -235,7 +248,10 @@ async function main() {
         result = contentBlock ?? await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') {
+          await runAgentPool(data);
+          await releaseBackgroundSlot(data);
+        }
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);

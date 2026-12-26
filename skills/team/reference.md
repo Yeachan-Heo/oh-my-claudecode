@@ -38,21 +38,27 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
       "defaultAgentType": "claude",
       "monitorIntervalMs": 30000,
       "shutdownTimeoutMs": 15000,
+      "costMode": "normal",
     },
+  },
+  "guards": {
+    "sentinel": { "enabled": false },
   },
 }
 ```
 
-- **ops.maxAgents** - Maximum teammates (default: 20)
+- **ops.maxAgents** - Worker ceiling for `omc team`: an integer from 1 to 20 (default: 20). Any other value (0, a non-integer, or above 20) keeps 20 and prints a warning on stderr. A start whose worker count exceeds the limit fails before any pane, state or cost reservation is created. This includes the default of 3 workers when no count is given, so pass an explicit count below the limit.
 - **ops.defaultAgentType** - CLI provider when a `/team` invocation does not specify one (`claude` | `codex` | `gemini` | `antigravity` | `grok` | `cursor`, default: `claude`)
-- **ops.monitorIntervalMs** - How often to review TodoWrite or the active task-list surface (default: 30s)
-- **ops.shutdownTimeoutMs** - How long to wait for shutdown responses (default: 15s)
+- **ops.monitorIntervalMs** - How often the team skill reviews TodoWrite or the active task-list surface (default: 30s)
+- **ops.shutdownTimeoutMs** - How long the team skill waits for each shutdown response (default: 15s)
+- **ops.costMode** - `normal` (default) or `downgrade`. `downgrade` makes the team skill use cheaper model tiers for its Claude agents (SKILL.md, Stage Agent Routing). It does not change the models of `omc team` CLI workers.
+- **guards.sentinel.enabled** - `true` makes the team skill run `omc factcheck readiness` before it reports success (SKILL.md, Phase 7). Default: `false`.
 
 > **Note:** Native Claude Code teammates do not have a hardcoded model default; each teammate inherits the lead session's configured model unless overridden per role. OMC's legacy CLI workers are separate processes: their provider and model come from OMC's team routing, not native teammate inheritance.
 >
 > **Nesting (Claude Code 2.1.217+):** Claude teammates are full, independent Claude Code sessions in the session's implicit team (see Phase 5). Do not assume a teammate can or cannot spawn nested subagents: Claude Code 2.1.217–2.1.218 defaulted `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` to 1, while 2.1.219+ defaults to 3, and the current setting controls subagent layers below the main conversation. Plan each teammate as the unit that does the work unless nested delegation is deliberate and supported by the active runtime. OMC CLI workers (`claude`, `codex`, `gemini`, `grok`, `cursor`, and `antigravity` via `ops.defaultAgentType`) are separate processes, not Claude Code subagents, and are unaffected by Claude's subagent depth setting.
 >
-> **Concurrency:** The current OMC team CLI caps worker fan-out at 20 (`MAX_WORKER_COUNT`); although `ops.maxAgents` exists in the config schema, the current launcher does not consult it. Claude Code's `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` also defaults to 20, but that limit applies to Agent-spawned subagents; Claude Code documents agent-team teammates as following their own limits. Do not treat the two values as a shared cap or assume a full-size OMC team leaves exactly zero headroom for ordinary subagents; size OMC teams conservatively when the lead also needs Agent-spawned work.
+> **Concurrency:** The OMC team CLI caps worker fan-out at `ops.maxAgents` (default and maximum 20). Claude Code's `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` also defaults to 20, but that limit applies to Agent-spawned subagents; Claude Code documents agent-team teammates as following their own limits. Do not treat the two values as a shared cap or assume a full-size OMC team leaves exactly zero headroom for ordinary subagents; size OMC teams conservatively when the lead also needs Agent-spawned work.
 
 ## Per-Role Provider & Model Routing
 

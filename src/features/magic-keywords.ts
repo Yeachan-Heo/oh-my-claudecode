@@ -42,8 +42,16 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * A trigger as a whole word: no letter, digit or underscore (Unicode) on either side. ASCII \b would end a word such as
+ * `znajdź` at its last ASCII letter. Same boundary as customMagicKeywordPattern in scripts/keyword-detector.mjs.
+ */
+function triggerPattern(trigger: string): RegExp {
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(trigger)}(?![\\p{L}\\p{N}_])`, 'giu');
+}
+
 function hasActionableTrigger(text: string, trigger: string): boolean {
-  const pattern = new RegExp(`\\b${escapeRegExp(trigger)}\\b`, 'gi');
+  const pattern = triggerPattern(trigger);
 
   for (const match of text.matchAll(pattern)) {
     if (match.index === undefined) {

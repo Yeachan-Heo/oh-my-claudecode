@@ -967,12 +967,7 @@ const settings: SettingEntry[] = [
     whenUnset: { state: 'off' },
     effects: [],
   },
-  // session resources and archive (features of other groups)
-  {
-    kind: 'value',
-    name: 'OMC_MAX_SIBLING_SESSIONS',
-    feature: 'session-resources',
-  },
+  // session archive (feature of another group)
   {
     kind: 'option',
     name: 'OMC_MIGRATE_LEGACY_STATE',
@@ -1326,19 +1321,23 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'omc-jsonc:team.ops.costMode',
-    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+    reason: 'Read by skills/team/SKILL.md, an instruction for the model: downgrade picks cheaper model tiers for the Claude agents of the team skill. No TypeScript reads it; omc team CLI workers keep their models.',
   },
   {
     name: 'omc-jsonc:team.ops.maxAgents',
-    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+    reason: 'Read by resolveTeamWorkerLimit (src/cli/commands/team.ts): caps the worker count of omc team at an integer from 1 to 20; any other value keeps 20 and prints a warning. skills/team/SKILL.md also reads it as an instruction for the model: the N range.',
   },
   {
     name: 'omc-jsonc:team.ops.monitorIntervalMs',
-    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+    reason: 'Read by skills/team/SKILL.md, an instruction for the model: how often the lead reviews the task list (default 30000 ms). No TypeScript reads it.',
   },
   {
     name: 'omc-jsonc:team.ops.shutdownTimeoutMs',
-    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+    reason: 'Read by skills/team/SKILL.md, an instruction for the model: how long the lead waits for each shutdown response (default 15000 ms). No TypeScript reads it.',
+  },
+  {
+    name: 'OMC_MAX_SIBLING_SESSIONS',
+    reason: 'Read by hostLoadGateMode and admitHostLoadForStart in src/lib/host-load-gate.ts. Set to a number, it selects warn mode for the host load gate and gates the sibling-session count, which also counts the directories of ended sessions. Unset, the count is not gated.',
   },
 ];
 

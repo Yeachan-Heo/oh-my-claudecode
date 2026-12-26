@@ -22,7 +22,7 @@ The `swarm` compatibility alias was removed in #1131.
 
 ### Parameters
 
-- **N** - Number of teammate agents (1-20). Optional; defaults to auto-sizing based on task decomposition.
+- **N** - Number of teammate agents (1 to `team.ops.maxAgents`, default 20). Optional; defaults to auto-sizing based on task decomposition.
 - **agent-type** - OMC agent to spawn for the `team-exec` stage (e.g., executor, debugger, designer, codex, gemini, antigravity). Optional; defaults to stage-aware routing. Use `codex` to spawn Codex CLI workers, `gemini` for Gemini CLI workers (enterprise/API-key tier), or `antigravity` for Antigravity CLI (`agy`) workers (Google's successor to the Gemini CLI; requires respective CLIs installed). See Stage Agent Routing below.
 - **task** - High-level task to decompose and distribute among teammates
 - **ralph** - Optional modifier. When present, wraps the team pipeline in Ralph's persistence loop (retry on failure, architect verification before completion). See Team + Ralph Composition below.
@@ -74,7 +74,7 @@ Each pipeline stage uses **specialized agents** -- not just executors. The lead 
 
 1. **The lead picks agents per stage, not the user.** The user's `N:agent-type` parameter only overrides the `team-exec` stage worker type. All other stages use stage-appropriate specialists.
 2. **Specialist agents complement executor agents.** Route analysis/review to architect/critic Claude agents and UI work to designer agents. Tmux CLI workers do not participate in Claude's native team messaging.
-3. **Cost mode affects model tier.** In downgrade: `opus` agents to `sonnet`, `sonnet` to `haiku` where quality permits. `team-verify` always uses at least `sonnet`.
+3. **Cost mode affects model tier.** When `team.ops.costMode` is `downgrade` (default `normal`: no change), use `sonnet` for `opus` agents and `haiku` for `sonnet` agents where quality permits. `team-verify` always uses at least `sonnet`.
 4. **Risk level escalates review.** Security-sensitive or >20 file changes must include `security-reviewer` + `code-reviewer` (opus) in `team-verify`.
 
 ### Stage Entry/Exit Criteria
@@ -153,7 +153,7 @@ The following initialization phases apply only to a new run with no active, scop
 
 ### Phase 1: Parse Input
 
-- Extract **N** (agent count), validate 1-20
+- Extract **N** (agent count), validate 1 to `team.ops.maxAgents` (default 20)
 - Extract **agent-type**, validate it maps to a known OMC subagent
 - Extract **task** description
 
@@ -306,7 +306,7 @@ The lead orchestrator monitors progress through two channels:
 
 1. **Inbound messages** -- Teammates message `team-lead` when they complete tasks or need help. These arrive through the active team/conversation surface.
 
-2. **Task-list polling/review** -- Periodically check TodoWrite or the active task-list surface for overall progress:
+2. **Task-list polling/review** -- Every `team.ops.monitorIntervalMs` (default 30000 ms), check TodoWrite or the active task-list surface for overall progress:
    ```
    #1 [completed] Fix type errors in src/auth/ (worker-1)
    #3 [in_progress] Fix type errors in src/api/ (worker-2)
@@ -358,7 +358,8 @@ This enables:
 When all real tasks (non-internal) are completed or failed:
 
 1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface. For a verification or measurement result, drop any result that omits the exact SHAs or method its brief names and respawn that worker once through the active team surface. After a second miss, record an explicit non-pass gap; a completion summary is not a pass.
-2. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
+2. **Sentinel readiness** -- Only when the raw config sets `guards.sentinel.enabled` to `true` (read the files as Step 7.7 of `skills/ralph/SKILL.md` describes). First write `.omc/state/factcheck/claims.json` from this run's facts, in the format of Step 7.7 of `skills/ralph/SKILL.md`, then run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root, then run `omc factcheck readiness`. A gate that did not run stays `false`. A FAIL verdict or a not-ready result is a blocker: report it with the command output and the missing evidence, then continue with shutdown and cleanup. Do not loop back to team-fix for it and do not announce success.
+3. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
    ```json
    {
      "type": "shutdown_request",
@@ -366,11 +367,11 @@ When all real tasks (non-internal) are completed or failed:
      "content": "All work complete, shutting down team"
    }
    ```
-3. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
-4. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
+4. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
+5. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
    `skills/cancel/SKILL.md` for the selected session and any linked Ralph;
    native Claude Code 2.1.178+ has no `TeamDelete`.
-5. **Report summary** -- Present results to the user
+6. **Report summary** -- Present results to the user
 
 ## Agent Preamble
 
@@ -474,7 +475,7 @@ Verify via TodoWrite or the active task-list surface — all real tasks (non-int
 
 **Step 3: Wait for responses (BLOCKING)**
 
-- Follow the canonical cancel flow: wait up to 15 seconds per teammate for
+- Follow the canonical cancel flow: wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per teammate for
   `shutdown_response`, then reconcile for 5 more seconds
 - Track which teammates confirmed vs timed out
 - If a teammate doesn't respond after those waits: log warning, mark as unresponsive
@@ -549,7 +550,7 @@ restate a second session-operation recipe here.
 
 ## Configuration
 
-Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md).
+Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md). This skill reads `team.ops.maxAgents`, `team.ops.monitorIntervalMs`, `team.ops.shutdownTimeoutMs`, `team.ops.costMode` and `guards.sentinel.enabled` from the project `.claude/omc.jsonc`, then the user config; the project value wins, and a missing key takes the default stated in reference.md.
 
 ## State Cleanup
 
