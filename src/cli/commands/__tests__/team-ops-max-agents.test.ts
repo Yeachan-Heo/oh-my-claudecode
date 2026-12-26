@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -34,6 +34,30 @@ function setUp(ops?: Record<string, unknown>): string {
   vi.spyOn(process, 'cwd').mockReturnValue(cwd);
   return cwd;
 }
+
+describe('skills/team/SKILL.md sentinel readiness step', () => {
+  const skill = readFileSync(new URL('../../../../skills/team/SKILL.md', import.meta.url), 'utf-8');
+
+  it('writes the claims file, runs --claims, then readiness, in that order', () => {
+    const claims = skill.indexOf('.omc/state/factcheck/claims.json');
+    const check = skill.indexOf('omc factcheck --claims .omc/state/factcheck/claims.json');
+    const readiness = skill.indexOf('omc factcheck readiness');
+    expect(claims).toBeGreaterThan(-1);
+    expect(check).toBeGreaterThan(claims);
+    expect(readiness).toBeGreaterThan(check);
+  });
+
+  it('points to the Ralph claims format instead of repeating it', () => {
+    expect(skill).toContain('skills/ralph/SKILL.md');
+    expect(skill).not.toContain('"schema_version"');
+  });
+
+  it('treats a failed or not-ready gate as a blocker that does not stop shutdown', () => {
+    expect(skill).toContain('A gate that did not run stays `false`');
+    expect(skill).toContain('continue with shutdown and cleanup');
+    expect(skill).not.toContain('wait for it');
+  });
+});
 
 describe('resolveTeamWorkerLimit', () => {
   it('keeps 20 when the key is absent', () => {
