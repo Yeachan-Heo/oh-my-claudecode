@@ -63,8 +63,17 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     expect(out.updatedToolOutput.stdout).toContain('ok');
   });
 
-  it('returns no replacement when the switch is off', () => {
-    const out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+  it('returns no replacement when the switch and the compression are off', () => {
+    // With the compression on (its default), a Bash result is masked by its credential patterns whatever the switch says; this case is the switch alone.
+    const previous = process.env.OMC_COMPRESS_OUTPUT;
+    process.env.OMC_COMPRESS_OUTPUT = '0';
+    let out;
+    try {
+      out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+    } finally {
+      if (previous === undefined) delete process.env.OMC_COMPRESS_OUTPUT;
+      else process.env.OMC_COMPRESS_OUTPUT = previous;
+    }
     expect(out.updatedToolOutput).toBeUndefined();
   });
 
