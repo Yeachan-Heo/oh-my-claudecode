@@ -137,6 +137,20 @@ describe('the endpoint pool of the background model', () => {
     expect(backgroundRefusal(env)).toContain('security.disableExternalLLM');
   });
 
+  it('reads the switch of projectDir when the working directory does not hold it, and refuses the remote profile', async () => {
+    const box = sandbox();
+    projectConfig(box.project, '{"security":{"disableExternalLLM":true}}');
+    const fetchStub = vi.fn(async () => okResponse('remote says hi'));
+    vi.stubGlobal('fetch', fetchStub);
+    profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+    const env = endpointEnv(box);
+    expect(backgroundRefusal(env)).toBeUndefined();
+    expect(backgroundRefusal(env, box.project)).toContain('security.disableExternalLLM');
+    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold, projectDir: box.project }).catch((caught) => caught);
+    expect(error).toMatchObject({ kind: 'refused' });
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   it('still answers a profile on this machine', async () => {
     const box = sandbox();
     userConfig(box, DISABLED);
@@ -208,6 +222,16 @@ describe('auto memory run as a process', () => {
   it('with the switch sends no request to a remote profile and says why', async () => {
     const box = sandbox();
     userConfig(box, DISABLED);
+    profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+    const result = await runAutoMemory(box);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(existsSync(result.fetchLog)).toBe(false);
+  }, 90000);
+
+  it('with the switch in the project config of --project sends no request, run from another working directory', async () => {
+    const box = sandbox();
+    projectConfig(box.project, '{"security":{"disableExternalLLM":true}}');
     profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
     const result = await runAutoMemory(box);
     expect(result.status).toBe(2);

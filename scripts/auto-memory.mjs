@@ -201,7 +201,7 @@ const firstLine = (text) => (text.split('\n').find((line) => line.trim()) ?? '')
 
 // One call of the background model: the role is the system message, the prompt the user message. Resolves { text, costUsd };
 // throws a ProviderCallError (its kind tells the pipeline whether the session is retried later).
-async function ask(env, role, prompt, holdFile) {
+async function ask(env, role, prompt, holdFile, projectDir) {
   return completeInBackground({
     purpose: 'auto-memory',
     messages: [{ role: 'system', content: role }, { role: 'user', content: prompt }],
@@ -209,6 +209,7 @@ async function ask(env, role, prompt, holdFile) {
     maxTurns: 1,
     env,
     holdFile,
+    projectDir,
   });
 }
 
@@ -249,7 +250,7 @@ export function skillDraft({ name, body }) {
 
 // Phase 2: one call over all extracts. Writes the summary (cut to SUMMARY_CHARS at a line boundary), the index MEMORY.md and the
 // skill drafts into skills/ of the store. Drafts are never written into the project: they stay inert until promoted.
-async function summarize(env, dir, report, holdFile, mode) {
+async function summarize(env, dir, report, holdFile, mode, projectDir) {
   const rawDir = join(dir, 'raw');
   const extracts = readdirSync(rawDir)
     .filter((name) => name.endsWith('.md'))
@@ -260,7 +261,7 @@ async function summarize(env, dir, report, holdFile, mode) {
     .map(({ name }) => ({ name: name.slice(0, -'.md'.length), text: readFileSync(join(rawDir, name), 'utf8') }));
   let answer;
   try {
-    answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(extracts), holdFile);
+    answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(extracts), holdFile, projectDir);
   } catch {
     report.summaryFailed = true; // the summary is tried again by the next rebuild while it is missing or older than an extract
     return;
@@ -294,11 +295,11 @@ function isSessionVerdict(error) {
 // fails with a retriable error is charged to its session when the endpoint answered and no single request of the pass failed just before it. A failed shared request is not counted.
 // Otherwise the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
 // Throws for every other failure; the answers written before stay in `answers`.
-async function extractAnswers(env, batch, holdFile, answers, failures, pass, mode) {
+async function extractAnswers(env, batch, holdFile, answers, failures, pass, mode, projectDir) {
   if (batch.length > 1) {
     let shared = null;
     try {
-      shared = await ask(env, phaseRole(EXTRACT_ROLE, mode), batchExtractPrompt(batch), holdFile);
+      shared = await ask(env, phaseRole(EXTRACT_ROLE, mode), batchExtractPrompt(batch), holdFile, projectDir);
       pass.answered = true;
       pass.errorsInRow = 0;
     } catch (error) {
@@ -318,7 +319,7 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass, mod
   for (const { session, condensed } of batch) {
     if (answers.has(session.sid) || offRecordEverSync(session.sid, env)) continue;
     try {
-      const single = await ask(env, phaseRole(EXTRACT_ROLE, mode), extractPrompt(condensed), holdFile);
+      const single = await ask(env, phaseRole(EXTRACT_ROLE, mode), extractPrompt(condensed), holdFile, projectDir);
       pass.answered = true;
       pass.errorsInRow = 0;
       // A 200 without text is the endpoint's verdict on this session, as a 2xx without content is (see isSessionVerdict).
@@ -371,7 +372,7 @@ function recordAnswers(batch, answers, { dir, jobs, now, report }) {
 // { status: 'busy' } while another rebuild holds the lease, { status: 'today' } for a daily run that already began today, otherwise a report.
 export async function runRebuild({ project, env = process.env, now = Date.now(), limit = MAX_SESSIONS_PER_RUN, excludeSession = '', daily = false }) {
   if (!autoMemoryEnabled(env, project)) return { status: 'off' };
-  const refusal = backgroundRefusal(env);
+  const refusal = backgroundRefusal(env, project);
   if (refusal) return { status: 'refused', reason: refusal };
   // The transcripts are those of this directory. The store, the day mark and the lease belong to the project (autoMemoryProjectOf).
   const memoryRoot = projectMemoryRootOf(project);
@@ -387,7 +388,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode });
+    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, projectDir: project });
   } finally {
     releaseLease(dir, owner);
   }
@@ -404,7 +405,7 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
-async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile, mode }) {
+async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile, mode, projectDir }) {
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
@@ -442,7 +443,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it; among the
   // pending ones the session asked longest ago (the `at` of its record) comes first.
   queue.sort((a, b) => Number(a.retry) - Number(b.retry) || (a.retry ? jobs[a.session.sid].at - jobs[b.session.sid].at : 0));
-  const batchSize = backgroundBatchSize(env);
+  const batchSize = backgroundBatchSize(env, projectDir);
   const endpointBackend = backgroundBackendOf(env) === 'endpoint';
   // The endpoint's answers and failures of this pass, and the sessions held before any answer (see extractAnswers).
   const pass = { answered: false, errorsInRow: 0, held: new Map(), configError: false };
@@ -457,7 +458,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     // A lease lost to another process stops the run: nothing more is read or written for this store.
     if (!renewLease(dir, owner)) return report;
     try {
-      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass, mode);
+      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass, mode, projectDir);
     } catch (error) {
       failure = error;
     }
@@ -531,7 +532,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
     if (!renewLease(dir, owner)) return report;
-    await summarize(env, dir, report, holdFile, mode);
+    await summarize(env, dir, report, holdFile, mode, projectDir);
   }
   return report;
 }
