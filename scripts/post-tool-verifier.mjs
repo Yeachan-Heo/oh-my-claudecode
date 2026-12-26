@@ -1725,6 +1725,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
         composed.rows.push({ tool_name: toolName, reason: 'error' });
         // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
         if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
+      } else if (computerUseEnabled() && isComputerTool(toolName)) {
+        // The element tree is cut from the masked text only: with the masking failed the tree is not cut, and the notice says so.
+        notices.push(CUT_FAILED_NOTICE);
+        composed.rows.push({ tool_name: toolName, reason: 'cut-error' });
       }
     }
   }
