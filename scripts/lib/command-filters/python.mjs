@@ -4,6 +4,8 @@
  * the code is written here.
  */
 
+import { isErrorOrSummary } from '../tool-output-compress.mjs';
+
 const PYTEST_NOISE = [
   /^=+ test session starts =+$/,
   /^(platform |cachedir: |rootdir: |configfile: |plugins: )/,
@@ -16,7 +18,7 @@ const PYTEST_NOISE = [
 function cutPytest(text) {
   const out = [];
   for (const line of text.split('\n')) {
-    if (PYTEST_NOISE.some((pattern) => pattern.test(line))) continue;
+    if (!isErrorOrSummary(line) && PYTEST_NOISE.some((pattern) => pattern.test(line))) continue;
     if (line.trim() === '' && (out.length === 0 || out[out.length - 1].trim() === '')) continue;
     out.push(line);
   }

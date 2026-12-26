@@ -16,15 +16,18 @@ import { fileURLToPath } from 'node:url';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { registerCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 const KEY = 'sk-ant-api03-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_COMPUTER', 'OMC_REDACT_TOOL_OUTPUT'] as const;
 
-// About 60 KB of distinct lines with an error line and a summary line; the key sits in the middle, where the cut drops it.
+// The command of a known test run: its filter drops the passing lines and keeps the error and summary lines.
+const VITEST = { command: 'npx vitest run' };
+// About 60 KB of vitest output with an error line and a summary line; the key sits in the middle, where it is masked.
 const bigLog = () => {
-  const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
+  const lines = Array.from({ length: 700 }, (_, i) => `✓ src/module-${i}.test.ts > case ${i} ${'x'.repeat(80)}`);
   lines[300] = `ANTHROPIC_API_KEY=${KEY}`;
   lines[350] = 'ERROR: connection refused on port 5432';
   lines[699] = '3 failed, 997 passed in 41.2s';
@@ -119,7 +122,7 @@ const runHook = (input: Record<string, unknown>, env: Record<string, string> = {
 describe('composeToolOutput: the replacement of a Bash result', () => {
   it('cuts stdout to at most 9 KiB and keeps stderr, interrupted and isImage', () => {
     const response = bashResult(bigLog());
-    const out = compressed({ tool_name: 'Bash', session_id: 'sess-1', agent_id: 'a1', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-1', agent_id: 'a1', tool_input: VITEST, tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
 
     expect(out.updatedToolOutput).toBeDefined();
     expect(bytes(out.updatedToolOutput.stdout)).toBeLessThanOrEqual(9 * 1024);
@@ -132,7 +135,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 
   it('stores the original with the key masked, under the session of the call', () => {
-    compressed({ tool_name: 'Bash', session_id: 'sess-store', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
+    compressed({ tool_name: 'Bash', session_id: 'sess-store', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
     const dir = join(stateRoot, 'state', 'compress', 'sess-store');
     const files = readdirSync(dir).filter((name) => name.endsWith('.txt'));
 
@@ -143,19 +146,38 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 
   it('with the shadow switch changes nothing and counts the saving with the agent', () => {
-    const out = compressed({ tool_name: 'Bash', session_id: 'sess-shadow', agent_id: 'a1', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-shadow', agent_id: 'a1', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.savings).toHaveLength(1);
-    expect(out.savings[0]).toMatchObject({ agent: 'a1', tool: 'Bash', kind: 'log', shadow: true });
+    expect(out.savings[0]).toMatchObject({ agent: 'a1', tool: 'Bash', kind: 'filter', rule: 'js-test', shadow: true });
     expect(out.savings[0].before - out.savings[0].after).toBeGreaterThan(40_000);
   });
 
-  it('returns no replacement and no saving without the switch', () => {
-    const out = compressed({ tool_name: 'Bash', tool_response: bashResult(bigLog()) }, {});
+  it('returns no replacement and no saving for an unknown command, with the switch unset', () => {
+    const data = { tool_name: 'Bash', tool_input: { command: 'make-report --all' }, tool_response: bashResult(bigLog()) };
+    const out = compressed(data, {});
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.savings).toEqual([]);
   });
+
+  it('cuts a known test run with the switch unset, and nothing with OMC_COMPRESS_OUTPUT=0', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-default', tool_input: VITEST, tool_response: bashResult(bigLog()) };
+    expect(compressed(data, {}).savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'js-test', shadow: false })]);
+    const off = compressed(data, { OMC_COMPRESS_OUTPUT: '0' });
+    expect(off.updatedToolOutput).toBeUndefined();
+    expect(off.savings).toEqual([]);
+  });
+
+  it.each(['cat big.log', 'sudo cat big.log', "sed -n '1,400p' big.log", 'head -n 400 big.log', 'tail -n 400 big.log', 'cat big.log | head -n 300', 'grep -rn ERROR .', 'rg ERROR .'])(
+    'leaves the output of %s as it is, with the switch unset',
+    (command) => {
+      const data = { tool_name: 'Bash', session_id: 'sess-reads', tool_input: { command }, tool_response: bashResult(bigLog()) };
+      const out = compressed(data, {});
+      expect(out.updatedToolOutput).toBeUndefined();
+      expect(out.savings).toEqual([]);
+    },
+  );
 
   it('keeps a Read result whatever the switch says', () => {
     const out = compressed({ tool_name: 'Read', tool_response: bigLog() }, { OMC_COMPRESS_OUTPUT: '1' });
@@ -166,7 +188,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     const blocker = join(stateDir, 'not-a-directory');
     writeFileSync(blocker, 'x');
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(bigLog()) }, 'message', { stateRoot: blocker }),
+      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_input: VITEST, tool_response: bashResult(bigLog()) }, 'message', { stateRoot: blocker }),
     );
     // bigLog holds a key, so masking changed the result and its masked replacement stays; the cut is not made.
     expect(out.updatedToolOutput.stdout).not.toContain(KEY);
@@ -180,7 +202,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     writeFileSync(blocker, 'x');
     const plain = bigLog().replace(`ANTHROPIC_API_KEY=${KEY}`, 'no credential here');
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(plain) }, 'message', { stateRoot: blocker }),
+      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_input: VITEST, tool_response: bashResult(plain) }, 'message', { stateRoot: blocker }),
     );
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.message).toBe('message');
@@ -222,20 +244,14 @@ const goTestJson = () => {
   return [...noise, JSON.stringify(items, null, 2), '--- PASS: TestReport (0.02s)', 'PASS', 'ok  \texample/pkg\t0.021s', ''].join('\n');
 };
 
-describe('composeToolOutput: a filtered result that is JSON', () => {
-  it('stores the original and adds the marker, as for any other filtered kind', () => {
+describe('composeToolOutput: a go test -json result', () => {
+  it('keeps a go test -json result whole, since no filter line drops in it', () => {
     const stdout = goTestJson();
     const data = { tool_name: 'Bash', session_id: 'sess-filter-json', tool_input: { command: 'go test -v ./...' }, tool_response: bashResult(stdout) };
     const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
 
-    expect(out.updatedToolOutput.stdout.startsWith('[{"id":0,')).toBe(true);
-    expect(out.updatedToolOutput.stdout).toContain('kind=json');
-    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
-    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'json', rule: 'go-test', shadow: false })]);
-    const dir = join(stateRoot, 'state', 'compress', 'sess-filter-json');
-    const files = readdirSync(dir).filter((name) => name.endsWith('.txt'));
-    expect(files).toHaveLength(1);
-    expect(readFileSync(join(dir, files[0]), 'utf8')).toBe(stdout);
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
   });
 
   it('does not cut a text that already carries the marker, even when a filter applies to its command', () => {
@@ -261,10 +277,10 @@ const bigJson = () =>
 
 describe('composeToolOutput: shadow counts the cut the on mode writes', () => {
   it('counts a JSON cut with the size of the on mode row, and stores nothing', () => {
-    const response = bashResult(bigJson());
-    const shadow = compressed({ tool_name: 'Bash', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    const response = bigJson();
+    const shadow = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-parity'))).toBe(false);
-    const on = compressed({ tool_name: 'Bash', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+    const on = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
 
     expect(shadow.savings).toHaveLength(1);
     expect(shadow.savings[0]).toMatchObject({ kind: 'json', shadow: true });
@@ -274,11 +290,11 @@ describe('composeToolOutput: shadow counts the cut the on mode writes', () => {
 
   it('counts a log cut with the marker the on mode adds', () => {
     const response = bashResult(bigLog());
-    const shadow = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    const shadow = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_input: VITEST, tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-parity-log'))).toBe(false);
-    const on = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+    const on = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_input: VITEST, tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
 
-    expect(shadow.savings[0]).toMatchObject({ kind: 'log', shadow: true });
+    expect(shadow.savings[0]).toMatchObject({ kind: 'filter', rule: 'js-test', shadow: true });
     expect(shadow.savings[0].after).toBe(on.savings[0].after);
   });
 });
@@ -287,7 +303,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
   it('cuts the masked text, so a key in a kept tail line is not in the replacement', () => {
     const text = bigLog().replace('3 failed, 997 passed in 41.2s', `ANTHROPIC_API_KEY=${KEY}`);
     const out = compressed(
-      { tool_name: 'Bash', session_id: 'sess-mask-tail', tool_response: bashResult(text) },
+      { tool_name: 'Bash', session_id: 'sess-mask-tail', tool_input: VITEST, tool_response: bashResult(text) },
       { OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' },
     );
 
@@ -299,7 +315,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
     const blocker = join(stateDir, 'blocked-state-root');
     writeFileSync(blocker, 'x');
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-mask-store', tool_response: bashResult(bigLog()) }, '', { stateRoot: blocker }),
+      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-mask-store', tool_input: VITEST, tool_response: bashResult(bigLog()) }, '', { stateRoot: blocker }),
     );
 
     expect(out.updatedToolOutput.stdout).not.toContain(KEY);
@@ -316,7 +332,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
 
   it('keeps the content rules text in the message with the switch on', () => {
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-rules', tool_response: bashResult(bigLog()) }, 'message', {
+      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-rules', tool_input: VITEST, tool_response: bashResult(bigLog()) }, 'message', {
         stateRoot,
         contentRules: { text: 'RULE TEXT', commit: () => {} },
       }),
@@ -467,12 +483,12 @@ describe('composeToolOutput: a computer-use result whose element tree is cut', (
 
 describe('the hook process', () => {
   it('writes one saving row per compressed call and no replacement in shadow mode', () => {
-    const out = runHook({ tool_name: 'Bash', session_id: 'hook-shadow', agent_id: 'a1', tool_input: { command: 'cat big.log' }, tool_response: bashResult(bigLog()) }, { OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: 'shadow' });
+    const out = runHook({ tool_name: 'Bash', session_id: 'hook-shadow', agent_id: 'a1', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(out.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
 
     const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows.filter((row) => row.session === 'hook-shadow')).toHaveLength(1);
-    expect(rows.at(-1)).toMatchObject({ session: 'hook-shadow', agent: 'a1', tool: 'Bash', kind: 'log', rule: null, shadow: true });
+    expect(rows.at(-1)).toMatchObject({ session: 'hook-shadow', agent: 'a1', tool: 'Bash', kind: 'filter', rule: 'js-test', shadow: true });
     expect(typeof rows.at(-1).ts).toBe('string');
   });
 
@@ -484,14 +500,14 @@ describe('the hook process', () => {
   });
 
   it('replaces stdout with the switch on and writes no row when the switch is off', () => {
-    const on = runHook({ tool_name: 'Bash', session_id: 'hook-on', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const on = runHook({ tool_name: 'Bash', session_id: 'hook-on', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
     expect(bytes(on.hookSpecificOutput.updatedToolOutput.stdout)).toBeLessThanOrEqual(9 * 1024);
 
     const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows.filter((row) => row.session === 'hook-on' && row.shadow === false)).toHaveLength(1);
 
     const before = existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '';
-    const off = runHook({ tool_name: 'Bash', session_id: 'hook-off', tool_response: bashResult(bigLog()) });
+    const off = runHook({ tool_name: 'Bash', session_id: 'hook-off', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '0' });
     expect(off.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
     expect(existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '').toBe(before);
   });
@@ -516,7 +532,7 @@ describe('the hook process', () => {
     ].join('\n'));
 
     rmSync(`${savingsPath()}.pruned`, { force: true });
-    runHook({ tool_name: 'Bash', session_id: 'hook-retention', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    runHook({ tool_name: 'Bash', session_id: 'hook-retention', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
     expect(sessions).not.toContain('old');
@@ -528,7 +544,7 @@ describe('the hook process', () => {
     const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
     appendFileSync(savingsPath(), JSON.stringify({ ts: old, session: 'old-again', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }) + '\n');
 
-    runHook({ tool_name: 'Bash', session_id: 'hook-same-day', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    runHook({ tool_name: 'Bash', session_id: 'hook-same-day', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
     expect(sessions).toContain('old-again');
@@ -543,7 +559,7 @@ describe('the hook process', () => {
     const dayAgo = new Date(Date.now() - 2 * 24 * 3600 * 1000);
     utimesSync(stamp, dayAgo, dayAgo);
 
-    runHook({ tool_name: 'Bash', session_id: 'hook-stale-stamp', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    runHook({ tool_name: 'Bash', session_id: 'hook-stale-stamp', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
     expect(sessions).not.toContain('old-stale');
@@ -558,7 +574,7 @@ describe('the hook process', () => {
     utimesSync(idle, old, old);
     rmSync(`${savingsPath()}.pruned`, { force: true });
 
-    runHook({ tool_name: 'Bash', session_id: 'hook-idle', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    runHook({ tool_name: 'Bash', session_id: 'hook-idle', tool_input: VITEST, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     expect(existsSync(idle)).toBe(false);
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
@@ -599,7 +615,7 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
 
   it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {
     const session = 'sess-lit-on';
-    const out = withLiteral({ tool_name: 'Bash', session_id: session, tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const out = withLiteral({ tool_name: 'Bash', session_id: session, tool_input: VITEST, tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: '1' });
     const replacement = JSON.stringify(out.updatedToolOutput);
     expect(replacement).not.toContain(LIT);
     expect(replacement).not.toContain(KEY);
@@ -621,6 +637,46 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
   it('sets no replacement when masking fails with the compression alone and no stored literal', () => {
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
     expect(out.updatedToolOutput).toBeUndefined();
+  });
+});
+
+describe('composeToolOutput: the known filters keep the error lines and the inline size', () => {
+  it('keeps every failing and summary line of a known test run, at the head, in the middle and at the tail', () => {
+    const lines = Array.from({ length: 700 }, (_, i) => `✓ case ${i} handles the request path ${'x'.repeat(60)}`);
+    lines[2] = 'FAIL src/a.test.ts > head failure';
+    lines[350] = 'FAIL src/b.test.ts > middle failure';
+    lines[697] = 'FAIL src/c.test.ts > tail failure';
+    lines.push('      Tests  3 failed | 697 passed (700)');
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-keep', tool_input: VITEST, tool_response: bashResult(lines.join('\n')) }, {});
+
+    expect(out.updatedToolOutput.stdout).toContain('FAIL src/a.test.ts > head failure');
+    expect(out.updatedToolOutput.stdout).toContain('FAIL src/b.test.ts > middle failure');
+    expect(out.updatedToolOutput.stdout).toContain('FAIL src/c.test.ts > tail failure');
+    expect(out.updatedToolOutput.stdout).toContain('      Tests  3 failed | 697 passed (700)');
+    expect(out.updatedToolOutput.stdout).not.toContain('handles the request path');
+  });
+
+  it('does not use a cut whose body is above the inline size, and stores nothing', () => {
+    const passing = Array.from({ length: 400 }, (_, i) => `✓ case ${i} passes ${'z'.repeat(80)}`);
+    const failing = Array.from({ length: 300 }, (_, i) => `FAIL src/module-${i}.test.ts > an error case ${'y'.repeat(60)}`);
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-big-cut', tool_input: VITEST, tool_response: bashResult([...passing, ...failing].join('\n')) }, {});
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-big-cut'))).toBe(false);
+  });
+
+  it('does not use a filter result that loses an error line, and keeps the result whole', () => {
+    registerCommandFilter({
+      id: 'z30-drops-errors',
+      match: /^z30-drops-errors$/,
+      apply: (text: string) => text.split('\n').filter((line) => !/error/i.test(line)).join('\n'),
+      fixtures: [],
+    });
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-invariant', tool_input: { command: 'z30-drops-errors' }, tool_response: bashResult(bigLog()) }, {});
+
+    expect(out.savings).toEqual([]);
+    expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
   });
 });
 

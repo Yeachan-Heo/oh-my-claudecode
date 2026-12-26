@@ -30,6 +30,12 @@ export const COMPRESS_BUDGET_MS = 2000;
 /** The index of the originals (output_search, output_fetch) and its retention in days. */
 export const OUTPUT_INDEX_NAME = 'output';
 export const OUTPUT_RETENTION_DAYS = 7;
+/**
+ * Largest body of a cut, in bytes, without its marker. Claude Code keeps a failing Bash result inline up to about 10,000
+ * characters and cuts a valid one only past about 30,000 (docs: tools-reference, Bash output limits). A body with its marker
+ * under this size is not cut again by Claude Code, and the marker with the path of the original is never lost.
+ */
+export const INLINE_BODY_MAX_BYTES = 8192;
 
 const NEVER_COMPRESSED = new Set(['Read', 'Edit', 'Write', 'NotebookEdit']);
 const MARKER_PREFIX = '[omc-compressed: ';
@@ -42,6 +48,8 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-r
 const SPINNER_ONLY = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*$/;
 const ERROR_LINE = /error|fail|warn|panic|exception|Traceback/i;
 const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
+/** An error or summary line. A command filter keeps it, with its text, in the result. */
+export const isErrorOrSummary = (line) => ERROR_LINE.test(line) || SUMMARY_LINE.test(line);
 // A hit is `path:line:` whose path has no space and looks like a path: a slash, an extension, or a bare name such as
 // `Makefile`. A time stamp (`2026-12-22 10:23:45`, `Dec 22 10:23:45`, `[10:23:45]`, `12:34:56`) is not a path.
 const HIT_LINE = /^([^\s:]+):\d+:/;

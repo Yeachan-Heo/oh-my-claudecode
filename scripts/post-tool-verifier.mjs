@@ -33,7 +33,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { MASKED_WRITE_WARNING, NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, maskedValueOf, withheldToolResponse } from './lib/tool-output-redact.mjs';
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, INLINE_BODY_MAX_BYTES, compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
@@ -1503,10 +1503,11 @@ const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 // OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
 const COMPRESS_DEFAULT_TOOLS = ['Bash'];
 
-// The compression mode: `on` for OMC_COMPRESS_OUTPUT=1, `shadow` for `shadow`, null otherwise.
+// The compression mode: `on` when OMC_COMPRESS_OUTPUT is unset or 1, `shadow` for `shadow`, null otherwise (0 switches all of it off).
 function compressMode() {
   const value = process.env.OMC_COMPRESS_OUTPUT;
-  return value === '1' ? 'on' : value === 'shadow' ? 'shadow' : null;
+  if (value === undefined || value === '1') return 'on';
+  return value === 'shadow' ? 'shadow' : null;
 }
 
 function compressTools() {
@@ -1539,8 +1540,9 @@ function contentBlocks(value) {
 
 /**
  * Cuts one text. The first matching rule of the rules file (scripts/lib/compress-rules.mjs, trusted project rules included) cuts
- * it first; a Bash result then goes through the filter of its command (scripts/lib/command-filters/), then through the generic
- * compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row, which names the rule and the filter in
+ * it first. A Bash result is cut only by the filter of its command (scripts/lib/command-filters/): an unknown command, a read or a
+ * search keeps its result as it is. Any other tool (OMC_COMPRESS_TOOLS) is cut by the generic compressor. A cut body above
+ * INLINE_BODY_MAX_BYTES is not used. Returns `{ text, saving }`, the cut text with its marker and the savings row, which names the rule and the filter in
  * `rule`, or null: for a text that already carries the marker, for a passthrough rule and when nothing cuts the text. In `on` mode
  * the masked original is stored; in `shadow` mode its path is named and nothing is written or indexed. Throws on a failure.
  */
@@ -1556,16 +1558,19 @@ function cutText(toolName, text, data, mode, stateRoot, rules) {
   // A rule cut meets the same floor as a filter (1 KiB and 20% saved); a smaller cut leaves the result as it was.
   if (ruled && (before - Buffer.byteLength(ruled.text, 'utf8') < COMPRESS_MIN_SAVED_BYTES
     || before - Buffer.byteLength(ruled.text, 'utf8') < before * COMPRESS_MIN_SAVED_RATIO)) ruled = null;
-  const filter = toolName === 'Bash' ? runCommandFilter(command, ruled ? ruled.text : text) : null;
-  // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store here.
-  const result = compressToolOutput({
+  const cutInput = ruled ? ruled.text : text;
+  const filter = toolName === 'Bash' ? runCommandFilter(command, cutInput) : null;
+  // The generic compressor takes a rule-cut text as its input; its original is stored below, so it gets no store here.
+  const result = toolName === 'Bash' ? null : compressToolOutput({
     toolName,
-    text: filter ? filter.text : ruled ? ruled.text : text,
-    store: filter || ruled ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
+    text: cutInput,
+    store: ruled ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
   });
   if (!filter && !result && !ruled) return null;
   const kind = result ? result.kind : filter ? 'filter' : 'rule';
   let out = result ? result.text : filter ? filter.text : ruled.text;
+  // A body above the inline size is not used: Claude Code would cut it again (see INLINE_BODY_MAX_BYTES), so nothing is stored or counted.
+  if (Buffer.byteLength(out, 'utf8') > INLINE_BODY_MAX_BYTES) return null;
   // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
   // Shadow mode indexes nothing and names the sha12 that the `on` mode would give, so its saving has the size of the `on` row.
   const indexOn = process.env.OMC_OUTPUT_INDEX === '1';

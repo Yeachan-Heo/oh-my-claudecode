@@ -4,6 +4,8 @@
  * rtk table (Apache-2.0, docs/guide/resources/what-rtk-covers.md); the code is written here.
  */
 
+import { isErrorOrSummary } from '../tool-output-compress.mjs';
+
 const PROGRESS = /^\s*(Compiling|Checking|Documenting|Downloaded|Downloading|Locking|Adding|Updating|Blocking|Finished|Fresh|Running|Doc-tests)\b/;
 const PASSED_TEST = /\.\.\. ok$/;
 const RUNNING_COUNT = /^running \d+ tests?$/;
@@ -19,7 +21,7 @@ function cutCargo(text) {
   for (const line of text.split('\n')) {
     if (FAILURE_START.test(line)) failing = true;
     else if (RESULT_LINE.test(line)) failing = false;
-    if (!failing && (PROGRESS.test(line) || PASSED_TEST.test(line) || RUNNING_COUNT.test(line))) continue;
+    if (!failing && !isErrorOrSummary(line) && (PROGRESS.test(line) || PASSED_TEST.test(line) || RUNNING_COUNT.test(line))) continue;
     out.push(line);
   }
   return out.join('\n');

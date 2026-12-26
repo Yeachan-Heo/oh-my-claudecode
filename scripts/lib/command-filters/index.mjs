@@ -7,7 +7,7 @@
 
 import { Buffer } from 'node:buffer';
 
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, isErrorOrSummary } from '../tool-output-compress.mjs';
 import { CARGO_FILTERS } from './cargo.mjs';
 import { DOCKER_FILTERS } from './docker.mjs';
 import { GIT_FILTERS } from './git.mjs';
@@ -50,6 +50,17 @@ export function filterFor(command) {
   return filter ? { id: filter.id, apply: filter.apply } : null;
 }
 
+// Every error and summary line of the input must be in the output, trimmed and exactly, or with its text inside a reformatted line
+// (a grouped path or a commit subject). A filter that loses one is not used. The exact lookup comes first, so a long result stays fast.
+function keepsErrorLines(input, out) {
+  const kept = new Set(out.split('\n').map((line) => line.trim()));
+  for (const line of input.split('\n')) {
+    const text = line.trim();
+    if (text !== '' && isErrorOrSummary(line) && !kept.has(text) && !out.includes(text)) return false;
+  }
+  return true;
+}
+
 /** The registered filters, in the order they are tried. */
 export function commandFilters() {
   return filters.slice();
@@ -58,8 +69,8 @@ export function commandFilters() {
 /**
  * Cuts a tool result with the filter of its command. Returns `{ id, text }`, or null when no filter applies, the filter
  * throws, its result is empty (a passing run can filter to nothing, and the model must still see the raw output), or its
- * result saves less than the generic compressor requires (1 KiB and 20%). ANSI sequences are removed first. A result over
- * 4 MiB is not filtered.
+ * result saves less than the generic compressor requires (1 KiB and 20%), or it loses an error or summary line. ANSI sequences
+ * are removed first. A result over 4 MiB is not filtered.
  */
 export function runCommandFilter(command, text) {
   const filter = filterFor(command);
@@ -73,6 +84,7 @@ export function runCommandFilter(command, text) {
     return null;
   }
   if (typeof out !== 'string' || out.trim() === '') return null;
+  if (!keepsErrorLines(plain, out)) return null;
   const inputBytes = Buffer.byteLength(plain, 'utf8');
   const savedBytes = inputBytes - Buffer.byteLength(out, 'utf8');
   if (savedBytes < COMPRESS_MIN_SAVED_BYTES || savedBytes < inputBytes * COMPRESS_MIN_SAVED_RATIO) return null;

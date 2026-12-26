@@ -4,11 +4,14 @@
  * what-rtk-covers.md); the code is written here.
  */
 
+import { isErrorOrSummary } from '../tool-output-compress.mjs';
+
 const JS_PASS = /^\s*(✓|✔|√|PASS\s)/;
 const GO_NOISE = /^(=== (RUN|PAUSE|CONT)\s|\s*--- PASS|PASS$|ok\s|\?\s)/;
 const PKG_PROGRESS = /^(Progress: |npm (http|timing) )/;
 
-const dropLines = (text, drop) => text.split('\n').filter((line) => !drop.test(line)).join('\n');
+// A line that drop matches goes, except an error or summary line: a passing test whose name says `error` keeps its line.
+const dropLines = (text, drop) => text.split('\n').filter((line) => isErrorOrSummary(line) || !drop.test(line)).join('\n');
 
 export const JS_FILTERS = [
   {
