@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
-import { openBoard } from '../store.js';
+import { openBoard, type Board } from '../store.js';
 
 const DEFAULT_RENEW_MS = 60_000;
 
@@ -96,6 +96,15 @@ async function waitUntil(condition: () => boolean): Promise<void> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Three failed attempts in a row: the third one blocks the task. */
+async function blockTask(board: Board, taskId: string): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const claim = await board.claim(taskId, 'w1');
+    if (!claim.ok) throw new Error(`claim refused: ${claim.error}`);
+    await board.fail(taskId, { worker: 'w1', token: claim.claimToken }, `attempt ${attempt} failed`);
+  }
 }
 
 function budgetOf(call: Call): string | undefined {
@@ -296,4 +305,89 @@ setInterval(() => {}, 1000);
     expect(calls()).toHaveLength(0);
     expect(warned.join('\n')).toMatch(/not accepted by the loop gate/);
   });
+
+  it.each(['SIGHUP', 'SIGINT', 'SIGTERM'] as const)('%s ends the session and its process group, and frees the task', async (signal) => {
+    // The session starts a background child in its own group. The child keeps a heartbeat file while it lives.
+    writeFakeClaude(String.raw`
+require('node:child_process').spawn('sh', ['-c', 'while true; do date +%s%N > beat; sleep 0.05; done'], { stdio: 'ignore' });
+setInterval(() => {}, 1000);
+`);
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'long work', description: '' });
+
+    const run = runWith();
+    const beat = join(dir, 'beat');
+    await waitUntil(() => existsSync(beat));
+    // The dispatcher's own stop listener runs in this process; no real signal reaches the test runner.
+    process.emit(signal);
+
+    expect(await run).toBe(128 + osConstants.signals[signal]);
+    expect(warned.join('\n')).toContain(`stopped by ${signal}; task 1 released`);
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+    const stopped = readFileSync(beat, 'utf8');
+    await sleep(300);
+    expect(readFileSync(beat, 'utf8')).toBe(stopped);
+  }, 60_000);
+
+  it('the session gets only ralph\'s read-only git rules and the verify rule', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'scoped', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    const [call] = calls();
+    const tools = call.args[call.args.indexOf('--allowedTools') + 1].split(',');
+    expect(tools).toEqual([
+      'Bash(git status)',
+      'Bash(git log)',
+      'Bash(git diff)',
+      'Bash(git rev-parse)',
+      'Bash(git show)',
+      'Bash(git merge-base)',
+      'Bash(omc ralph verify:*)',
+    ]);
+    expect(tools.filter((rule) => rule.startsWith('Bash(gh '))).toEqual([]);
+    expect(tools).not.toContain('Read');
+    expect(tools).not.toContain('Write');
+    expect(tools).not.toContain('Edit');
+  }, 60_000);
+
+  it('a task blocked when the run starts stays out of that run, even after a retry', async () => {
+    const gate = join(dir, 'gate');
+    writeFakeClaude(`while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`);
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'running', description: '' });
+    await board.addTask({ subject: 'blocked at start', description: '' });
+    await blockTask(board, '2');
+
+    const first = runWith();
+    await waitUntil(() => calls().length === 1);
+    expect((await board.retry('2')).ok).toBe(true);
+    writeFileSync(gate, '');
+
+    expect(await first).toBe(0);
+    expect(calls().map((call) => call.prompt)).toEqual(['/ralph --no-deslop running']);
+    expect((await board.getTask('2'))?.status).toBe('pending');
+  }, 60_000);
+
+  it('a retried task runs in the next run, and the task that depends on it follows', async () => {
+    writeFakeClaude('');
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'retried', description: '' });
+    await board.addTask({ subject: 'after', description: '', depends_on: ['1'] });
+    await blockTask(board, '1');
+
+    expect(await runWith()).toBe(0);
+    expect(calls()).toHaveLength(0);
+    expect(printed).toContain('omc board run: no task left to run');
+
+    expect((await board.retry('1')).ok).toBe(true);
+    expect(await runWith()).toBe(0);
+
+    expect(calls().map((call) => call.prompt)).toEqual(['/ralph --no-deslop retried', '/ralph --no-deslop after']);
+    expect((await board.getTask('1'))?.status).toBe('completed');
+    expect((await board.getTask('2'))?.status).toBe('completed');
+  }, 60_000);
 });

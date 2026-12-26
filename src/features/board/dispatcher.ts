@@ -12,7 +12,14 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
 import { join } from 'node:path';
-import { afkFeedbackCommands, prepareRalphSkill, ralphAfkArgv, RALPH_AFK_FEEDBACK_ENV, runFeedbackCommand } from '../../cli/commands/ralph.js';
+import {
+  afkFeedbackCommands,
+  prepareRalphSkill,
+  ralphAfkArgv,
+  RALPH_AFK_FEEDBACK_ENV,
+  RALPH_AFK_SESSION_COMMANDS,
+  runFeedbackCommand,
+} from '../../cli/commands/ralph.js';
 import { claudeCmdInvocation, parseSessionTimeoutMs } from '../../cli/commands/ralph-loop.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { killProcessTree } from '../../platform/process-utils.js';
@@ -29,7 +36,9 @@ const MIN_SESSION_USD = 0.000001;
 /** Headroom for the stdout of one session, as in `omc ralph loop`. */
 const SESSION_MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 /** Signals that stop a run: the session is killed, its task released, and the run exits with 128 plus the signal number. */
-const STOP_SIGNALS = ['SIGINT', 'SIGTERM'] as const;
+const STOP_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+/** The git rules ralph's read-only set grants. A session gets these and the verify rule, nothing else from that list. */
+const READONLY_GIT_RULE = /^Bash\(git (status|log|diff|rev-parse|show|merge-base)\)$/;
 /** The session time bound `omc ralph loop` reads; the dispatcher honours the same variable. */
 const SESSION_TIMEOUT_ENV = 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS';
 
@@ -246,10 +255,13 @@ async function runLoop(ctx: RunContext, tasks: SnapshotTask[]): Promise<number> 
   }
 }
 
-/** The first task, in order, that is pending or whose claim lease has run out, and whose dependencies are completed. */
+/**
+ * The first task, in order, that is pending or whose claim lease has run out, and whose dependencies are completed.
+ * A task that was blocked in the starting snapshot stays out of this run, even when a retry makes it pending meanwhile.
+ */
 async function nextRunnable(board: Board, tasks: SnapshotTask[], attempted: Set<string>): Promise<SnapshotTask | undefined> {
   for (const task of tasks) {
-    if (attempted.has(task.id)) continue;
+    if (attempted.has(task.id) || task.status === 'blocked') continue;
     const current = await board.getTask(task.id);
     if (!current || !isOpenForRun(current)) continue;
     let ready = true;
@@ -312,7 +324,7 @@ async function runSession(
   budgetUsd: number,
 ): Promise<{ run: SessionRun; lost?: string }> {
   const argv = [
-    ...ralphAfkArgv(promptFor(task), [], sessionId),
+    ...restrictAllowedTools(ralphAfkArgv(promptFor(task), [], sessionId)),
     '--output-format', 'json',
     '--max-budget-usd', budgetUsd.toFixed(6),
   ];
@@ -345,6 +357,18 @@ async function runSession(
     clearInterval(timer);
     ctx.state.active = undefined;
   }
+}
+
+/**
+ * Replaces the --allowedTools value with ralph's read-only git rules and its verify rule. The value ralphAfkArgv builds also
+ * grants gh posting and bare file tools; a board task must not reach them.
+ */
+function restrictAllowedTools(argv: string[]): string[] {
+  const toolsIdx = argv.indexOf('--allowedTools');
+  if (toolsIdx === -1) throw new Error('the session argv has no --allowedTools');
+  const readOnlyGit = argv[toolsIdx + 1].split(',').filter((rule) => READONLY_GIT_RULE.test(rule));
+  argv[toolsIdx + 1] = [...readOnlyGit, ...RALPH_AFK_SESSION_COMMANDS].join(',');
+  return argv;
 }
 
 function promptFor(task: SnapshotTask): string {

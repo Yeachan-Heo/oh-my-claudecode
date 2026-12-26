@@ -57,6 +57,14 @@ function addTask(subject: string): string {
   return String(JSON.parse(added.stdout).id);
 }
 
+/** Three failed attempts through the CLI: the third one blocks the task. */
+function blockByCli(taskId: string): void {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const token = claimToken(taskId, 'w1');
+    expect(runBoard(['fail', taskId, '--token', token, '--reason', `attempt ${attempt}`]).status).toBe(0);
+  }
+}
+
 function claimToken(taskId: string, worker: string): string {
   const claimed = runBoard(['claim', taskId, '--as', worker, '--json']);
   expect(claimed.status).toBe(0);
@@ -125,5 +133,34 @@ describe('omc board (CLI)', () => {
     expect(runBoard(['release', taskId, '--token', 'not-the-token']).status).toBe(1);
 
     expect(runBoard(['done', taskId, '--token', token]).status).toBe(0);
+  }, TEST_TIMEOUT_MS);
+
+  it('retry puts a blocked task back to pending and refuses every other status', () => {
+    const blocked = addTask('keeps failing');
+    blockByCli(blocked);
+    const pending = addTask('still waiting');
+
+    const refusedText = runBoard(['retry', pending]);
+    expect(refusedText.status).toBe(1);
+    expect(refusedText.stderr).toContain(`task ${pending} is pending; only a blocked task can be retried`);
+    const refusedJson = runBoard(['retry', pending, '--json']);
+    expect(refusedJson.status).toBe(1);
+    expect(JSON.parse(refusedJson.stdout)).toEqual({ ok: false, error: 'not_blocked', status: 'pending' });
+
+    const retried = runBoard(['retry', blocked, '--json']);
+    expect(retried.status).toBe(0);
+    const task = JSON.parse(retried.stdout);
+    expect(task).toMatchObject({ id: blocked, subject: 'keeps failing', status: 'pending' });
+    expect(task).not.toHaveProperty('owner');
+    expect(task).not.toHaveProperty('error');
+    expect(task.metadata).not.toHaveProperty('failed_attempts');
+    expect(runBoard(['claim', blocked, '--as', 'w2']).status).toBe(0);
+  }, TEST_TIMEOUT_MS);
+
+  it('retry on an unknown id gives exit 1', () => {
+    const result = runBoard(['retry', '99', '--json']);
+
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: false, error: 'task_not_found' });
   }, TEST_TIMEOUT_MS);
 });

@@ -60,6 +60,15 @@ export type BoardClaimResult =
     dependencies?: string[];
   };
 
+export type BoardRetryResult =
+  | { ok: true; task: TeamTaskV2 }
+  | {
+    ok: false;
+    error: 'task_not_found' | 'not_blocked' | 'claim_conflict';
+    /** With not_blocked: the status that refused the retry. */
+    status?: TeamTaskStatus;
+  };
+
 export interface Board {
   addTask(input: AddTaskInput): Promise<TeamTaskV2>;
   getTask(taskId: string): Promise<TeamTaskV2 | null>;
@@ -68,6 +77,8 @@ export interface Board {
   fail(taskId: string, lease: BoardLease, reason: string): Promise<TransitionTaskResult>;
   renew(taskId: string, lease: BoardLease): Promise<RenewTaskClaimResult>;
   release(taskId: string, lease: BoardLease): Promise<ReleaseTaskClaimResult>;
+  /** Puts a blocked task back to pending with its attempts and error cleared. Any other status is refused. */
+  retry(taskId: string): Promise<BoardRetryResult>;
 }
 
 interface BoardPaths {
@@ -328,6 +339,29 @@ export function openBoard(cwd: string, options: BoardOptions = {}): Board {
       assertTaskId(taskId);
       if (!await extendExpiredLease(paths, leaseMs, taskId, lease)) return { ok: false, error: 'claim_conflict' };
       return releaseTaskClaim(taskId, lease.token, lease.worker, teamDeps(paths, leaseMs, lease.worker));
+    },
+
+    async retry(taskId) {
+      assertTaskId(taskId);
+      const lock = await withBoardLock(claimLockPath(paths, taskId), async (): Promise<BoardRetryResult> => {
+        const current = await readBoardTask(paths, taskId);
+        if (!current) return { ok: false, error: 'task_not_found' };
+        if (current.status !== 'blocked') return { ok: false, error: 'not_blocked', status: current.status };
+        const metadata = { ...(current.metadata ?? {}) };
+        delete metadata.failed_attempts;
+        const updated: TeamTaskV2 = {
+          ...current,
+          status: 'pending',
+          owner: undefined,
+          claim: undefined,
+          error: undefined,
+          metadata,
+          version: current.version + 1,
+        };
+        await writeBoardTask(paths, updated);
+        return { ok: true, task: updated };
+      });
+      return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
     },
   };
 }

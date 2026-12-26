@@ -28,11 +28,11 @@ function taskLine(task: PrintedTask): string {
   return `${task.id}  ${task.status}  ${task.owner ?? '-'}  ${task.subject}`;
 }
 
-/** Sets the exit code to 1 and reports the refusal: a JSON object with --json, else one line on stderr. */
-function refuse(json: boolean | undefined, error: string, detail: Record<string, unknown> = {}): void {
+/** Sets the exit code to 1 and reports the refusal: a JSON object with --json, else one line on stderr with `text`. */
+function refuse(json: boolean | undefined, error: string, detail: Record<string, unknown> = {}, text = error): void {
   process.exitCode = 1;
   if (json === true) console.log(JSON.stringify({ ok: false, error, ...detail }, null, 2));
-  else console.error(`omc board: ${error}`);
+  else console.error(`omc board: ${text}`);
 }
 
 function emit(json: boolean | undefined, data: unknown, text: string): void {
@@ -124,6 +124,28 @@ export function boardCommand(): Command {
         interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
         confirm: askYesNo,
       });
+    }));
+
+  cmd
+    .command('retry <id>')
+    .description('Put a blocked task back to pending: its failed attempts and error are cleared. Other statuses are refused')
+    .option('--json', 'Print the task as JSON')
+    .action((id: string, options: JsonOption) => run(options.json, async () => {
+      const result = await openBoard(process.cwd()).retry(id);
+      if (!result.ok) {
+        if (result.error === 'not_blocked') {
+          refuse(
+            options.json,
+            result.error,
+            { status: result.status },
+            `task ${id} is ${result.status}; only a blocked task can be retried`,
+          );
+        } else {
+          refuse(options.json, result.error);
+        }
+        return;
+      }
+      emit(options.json, printedTask(result.task), `retried task ${id}; it is pending again`);
     }));
 
   cmd

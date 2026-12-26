@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,6 +37,14 @@ async function claimOk(board: Board, taskId: string, worker: string): Promise<Bo
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Three failed attempts in a row: the third one blocks the task. */
+async function blockTask(board: Board, taskId: string): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const lease = await claimOk(board, taskId, 'w1');
+    await board.fail(taskId, lease, `attempt ${attempt} failed`);
+  }
 }
 
 describe('board store', () => {
@@ -177,6 +185,54 @@ describe('board store', () => {
     execFileSync('git', ['add', '-f', '--', taskFile], { cwd: dir, stdio: 'pipe', windowsHide: true });
 
     expect(() => openFor()).toThrow('board_tracked_by_git');
+  });
+
+  it('retry puts a blocked task back to pending and keeps its definition', async () => {
+    const board = openFor();
+    await board.addTask({ subject: 'base', description: 'first' });
+    await board.done('1', await claimOk(board, '1', 'w1'));
+    await board.addTask({ subject: 'keeps failing', description: 'the work', depends_on: ['1'], verify: 'npm test' });
+    await blockTask(board, '2');
+    const before = await board.getTask('2');
+
+    const result = await board.retry('2');
+
+    expect(result.ok).toBe(true);
+    const after = await board.getTask('2');
+    expect(after).toEqual({
+      ...before,
+      status: 'pending',
+      owner: undefined,
+      claim: undefined,
+      error: undefined,
+      metadata: { verify: 'npm test' },
+      version: (before?.version ?? 0) + 1,
+    });
+    expect(after?.metadata).not.toHaveProperty('failed_attempts');
+    expect(after?.created_at).toBe(before?.created_at);
+    expect(await board.claim('2', 'w2')).toMatchObject({ ok: true, task: { status: 'in_progress', owner: 'w2' } });
+  });
+
+  it('retry is refused on every status but blocked, and on an unknown id', async () => {
+    const board = openFor();
+    await board.addTask({ subject: 'pending', description: '' });
+    await board.addTask({ subject: 'claimed', description: '' });
+    await claimOk(board, '2', 'w1');
+    await board.addTask({ subject: 'finished', description: '' });
+    await board.done('3', await claimOk(board, '3', 'w1'));
+    await board.addTask({ subject: 'failed', description: '' });
+    // Only the file holds this status: the board's own functions never write it.
+    const taskFile = join(getOmcRoot(dir), 'state', 'board', 'tasks', 'task-4.json');
+    writeFileSync(taskFile, JSON.stringify({ ...(await board.getTask('4')), status: 'failed' }));
+
+    expect(await board.retry('1')).toEqual({ ok: false, error: 'not_blocked', status: 'pending' });
+    expect(await board.retry('2')).toEqual({ ok: false, error: 'not_blocked', status: 'in_progress' });
+    expect(await board.retry('3')).toEqual({ ok: false, error: 'not_blocked', status: 'completed' });
+    expect(await board.retry('4')).toEqual({ ok: false, error: 'not_blocked', status: 'failed' });
+    expect(await board.retry('9')).toEqual({ ok: false, error: 'task_not_found' });
+
+    expect(await board.getTask('2')).toMatchObject({ status: 'in_progress', owner: 'w1' });
+    expect(JSON.parse(readFileSync(taskFile, 'utf8'))).toMatchObject({ status: 'failed' });
   });
 
   it('a dependency that does not exist is refused', async () => {
