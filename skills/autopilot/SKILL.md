@@ -87,13 +87,13 @@ Before the first unit of work, ask the user once, in one sentence in their langu
 
 Read these keys before Phase 0 from the `autopilot` object in `~/.config/claude-omc/config.jsonc` and `.claude/omc.jsonc` (raw JSONC; a missing file counts as empty). Merge per key: the project value wins, the user value fills the rest, and a key set in neither keeps its default. Apply only the keys below. A value outside the allowed type or list is ignored: keep the default and name the ignored key in the completion report.
 
-These keys are instructions for you, the model. They are not a hard block: no plugin hook enforces any of them, including `maxIterations`.
+Most keys below are instructions for you, the model. They are not a hard block: no plugin hook enforces them. The exception is `maxIterations`, which the plugin's Stop hook enforces when the key is set in `.claude/omc.jsonc` or the user config (see Configuration).
 
-- `maxIterations` (number; no default, so with the key unset there is no cap): when set, cap on iterations for the run. Count iterations yourself, one per pass through the phase loop, and state the count in each phase report. When the count reaches the cap, stop, keep the progress files for resume, and report that the cap was reached.
+- `maxIterations` (positive integer; no default, so with the key unset there is no cap): the number of resumptions the Stop hook allows for an autopilot run. A resumption is each time the hook blocks a Stop and sends the run back to work with the message `Autopilot not complete. Continue working.` The hook counts them in `reinforcement_count` in the autopilot state file, and while the key is set that message also carries `Iteration k of N`. After N resumptions the hook stops blocking for autopilot: the next Stop is not an autopilot block, so the other active modes of the session (Ralph, ultragoal, team, autoresearch) get their usual say, and if none blocks, the Stop is released. The autopilot state is kept for resume, and the release says that the `autopilot.maxIterations` cap was reached. You do not count iterations; the hook does. A value of 20 or more leaves the built-in cap of 20 in place (with `OMC_JEV_LOOP_RELEASE_ONLY=1`, a Jev answer can keep the run going past that cap). `--workflow` runs do not use this key: the hook advances them by stage.
 - `planning` (`"ralplan"`, `"direct"` or `false`; default `"direct"`): `direct` runs Phases 0 and 1 as written below. `ralplan` replaces both with `/oh-my-claudecode:ralplan` consensus (Planner, Architect, Critic), which writes the spec and the plan. `false` skips both; execution then has no spec or plan from autopilot.
 - `execution` (`"solo"` or `"team"`; default `"solo"`): `solo` runs Phase 2 as written. `team` runs executor-style work through the CLI team runtime: `omc team 1:<type> "<task>"`, where `<type>` is the first CLI worker type in `team.agentTypes`. Review roles stay with native agents. With no CLI type listed, use Claude Code's native agent team.
 - `team.agentTypes` (array of worker provider names; no default): preferred worker types for `execution: "team"`. Ignored for `solo`.
-- `verification` (`{ "engine": "ralph", "maxIterations": N }` or `false`; no default cap): the verification loop of the Ralph stage. When `verification.maxIterations` is set, count its passes yourself; at N, stop and report that the cap was reached. With the key unset, set no cap. `false` skips the Ralph verification stage.
+- `verification` (`{ "engine": "ralph", "maxIterations": N }` or `false`; no default cap): the verification loop of the Ralph stage. No plugin hook counts it; you do. A pass is one re-run of the verification reviewers after a fix; the first round is not counted. After N re-runs, stop and report that the cap was reached. With the key unset, set no cap. `false` skips the Ralph verification stage.
 - `qa` (boolean, default `true`) and `skipQa` (boolean, default `false`): `qa: false` or `skipQa: true` skips Phase 3.
 - `maxQaCycles` (number, default 5): cap on Phase 3 cycles.
 - `skipValidation` (boolean, default `false`): skips Phase 4.
@@ -210,7 +210,6 @@ Optional settings in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/conf
 ```jsonc
 {
   "autopilot": {
-    "maxIterations": 10,
     "maxQaCycles": 5,
     "maxValidationRounds": 3,
     "pauseAfterExpansion": false,
@@ -221,6 +220,8 @@ Optional settings in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/conf
   }
 }
 ```
+
+`maxIterations` is not in this example: it has no default. Set it to a positive integer to turn on the Stop-hook limit described in the key list.
 
 To run autopilot implementation through the tmux CLI team runtime and prefer Cursor executor workers:
 

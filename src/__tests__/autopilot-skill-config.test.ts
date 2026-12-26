@@ -57,15 +57,32 @@ describe('autopilot skill config keys', () => {
     expect(SKILL).toContain('`maxValidationRounds` (default 3)');
   });
 
-  it('says the keys are instructions for the model, not a hard block', () => {
-    expect(SKILL).toContain('These keys are instructions for you, the model. They are not a hard block');
+  it('says most keys are instructions for you, the model, and names the one the Stop hook enforces', () => {
+    expect(SKILL).toContain('Most keys below are instructions for you, the model. They are not a hard block');
+    expect(SKILL).toContain('The exception is `maxIterations`, which the plugin\'s Stop hook enforces');
   });
 
-  it('does not promise a hard iteration cap the plugin does not enforce', () => {
-    expect(SKILL).not.toContain('the state file enforces');
-    expect(SKILL).not.toContain('caps the Ralph loop');
-    expect(SKILL).toContain('Count iterations yourself');
-    expect(SKILL).toContain('count its passes yourself');
+  it('says what the Stop hook counts for maxIterations and where the count shows', () => {
+    expect(SKILL).toContain('A resumption is each time the hook blocks a Stop');
+    expect(SKILL).toContain('`reinforcement_count` in the autopilot state file');
+    expect(SKILL).toContain('that message also carries `Iteration k of N`');
+    expect(SKILL).toContain('After N resumptions the hook stops blocking for autopilot');
+    expect(SKILL).toContain('get their usual say, and if none blocks, the Stop is released');
+    expect(SKILL).toContain('You do not count iterations; the hook does.');
+    expect(SKILL).not.toContain('Count iterations yourself');
+    expect(SKILL).toContain('A value of 20 or more leaves the built-in cap of 20 in place');
+    expect(SKILL).toContain('`--workflow` runs do not use this key');
+  });
+
+  it('says who counts verification.maxIterations and what a pass is', () => {
+    expect(SKILL).not.toContain('count its passes yourself');
+    expect(SKILL).toContain('No plugin hook counts it; you do.');
+    expect(SKILL).toContain('A pass is one re-run of the verification reviewers after a fix');
+  });
+
+  it('keeps maxIterations out of the Advanced example, which would turn the limit on', () => {
+    expect(SKILL).not.toContain('"maxIterations": 10');
+    expect(SKILL).toContain('`maxIterations` is not in this example');
   });
 
   it('never reads NEEDS_FIX as an approval and always spends a re-validation round on it', () => {
