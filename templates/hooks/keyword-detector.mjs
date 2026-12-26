@@ -2317,15 +2317,20 @@ function loadCustomMagicKeywords(directory) {
 }
 
 /**
- * Whole-word pattern for custom words. \b sees only ASCII letters, so a word ending in a letter such as "ź" would never
- * match with it. Returns null when there are no words.
+ * Whole-word pattern for custom words. Each side follows its own edge character: an ASCII edge keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; a non-ASCII edge, such as the "ź" of "znajdź", uses
+ * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
  * @param {string[]} words lowercased custom words
  * @returns {RegExp | null}
  */
 function customMagicKeywordPattern(words) {
   if (words.length === 0) return null;
-  const alternatives = words.map((word) => escapeRegExp(word)).join('|');
-  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives})(?![\\p{L}\\p{N}_])`, 'iu');
+  const alternatives = words.map((word) => {
+    const start = /^[\x00-\x7f]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[\x00-\x7f]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return `${start}${escapeRegExp(word)}${end}`;
+  }).join('|');
+  return new RegExp(`(?:${alternatives})`, 'iu');
 }
 
 // Main

@@ -8,7 +8,9 @@ import { collectJevStatus, renderJevStatus } from '../commands/jev-status.js';
 
 const KEY = 'tsk-refusal-SECRET-KEY-2b7e';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
+const OWN_ENDPOINT = 'https://jev.firma.example/v1/systemone';
 const DEFAULT_REFUSAL = 'the default endpoint is not used, so Jev is off: external LLM use is disabled';
+const OWN_REFUSAL = 'the endpoint set by OMC_JEV_ENDPOINT is not used, so Jev is off: external LLM use is disabled';
 const PROFILE_REFUSAL = 'endpoint profile not used, so Jev is off: external LLM use is disabled';
 
 let dir: string;
@@ -66,15 +68,22 @@ describe('the refusal of the endpoint with the switch on', () => {
   it('status: a refused default endpoint with no profile set is not called a profile', () => {
     const status = collectJevStatus(envFor(), NOW);
     expect(status.state).toBe('off');
-    expect(status.reason).toMatch(new RegExp(`^${DEFAULT_REFUSAL}`));
-    expect(status.reason).not.toContain('profile');
+    expect(status.reason).toBe(DEFAULT_REFUSAL);
     expect(renderJevStatus(status)).not.toContain('endpoint profile');
+  });
+
+  it('status: a refused own OMC_JEV_ENDPOINT with no profile is not called the default', () => {
+    const status = collectJevStatus(envFor({ OMC_JEV_ENDPOINT: OWN_ENDPOINT }), NOW);
+    expect(status.state).toBe('off');
+    expect(status.reason).toBe(OWN_REFUSAL);
+    expect(status.reason).not.toContain('default');
+    expect(renderJevStatus(status)).not.toContain('default endpoint');
   });
 
   it('status: a refused named profile is said to be not used', () => {
     const status = collectJevStatus(envFor({ OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: writeRegistry(), OMC_ENDPOINT_KEY_2: 'k2' }), NOW);
     expect(status.state).toBe('off');
-    expect(status.reason).toMatch(new RegExp(`^${PROFILE_REFUSAL}`));
+    expect(status.reason).toBe(PROFILE_REFUSAL);
     expect(renderJevStatus(status)).toContain('endpoint profile not used');
   });
 
@@ -83,7 +92,17 @@ describe('the refusal of the endpoint with the switch on', () => {
     const checks = await diagnoseJev(envFor(), fetchFn);
     const key = checkOf(checks, 'key');
     expect(key.status).toBe('warn');
-    expect(key.message).toMatch(new RegExp(`^${DEFAULT_REFUSAL}`));
+    expect(key.message).toMatch(/^the default endpoint is not used: external LLM use is disabled/);
+    expect(key.message).not.toContain('profile');
+    expect(calls).toEqual([]);
+  });
+
+  it('doctor: the key check of a refused own OMC_JEV_ENDPOINT names that variable, not the default', async () => {
+    const { fetchFn, calls } = countingFetch();
+    const checks = await diagnoseJev(envFor({ OMC_JEV_ENDPOINT: OWN_ENDPOINT }), fetchFn);
+    const key = checkOf(checks, 'key');
+    expect(key.message).toMatch(/^the endpoint set by OMC_JEV_ENDPOINT is not used: /);
+    expect(key.message).not.toContain('default');
     expect(key.message).not.toContain('profile');
     expect(calls).toEqual([]);
   });

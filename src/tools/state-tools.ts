@@ -57,6 +57,7 @@ import {
   type ExecutionMode
 } from '../hooks/mode-registry/index.js';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { clearPromptPrerequisiteState } from '../hooks/prompt-prerequisites/index.js';
 import { ToolDefinition } from './types.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
@@ -1774,6 +1775,20 @@ function recoverAutopilotEmergencyTransactions(root: string, sessionId?: string)
   }
 }
 
+// Prompt prerequisites are per session: state_clear ends them for the session it names, else for every session of the root.
+function clearPromptPrerequisitesForStateClear(root: string, sessionId: string | undefined): void {
+  const sessionIds = sessionId
+    ? [sessionId]
+    : [...new Set([...getConvergedOmcRoots(root), getOmcRoot(root)].flatMap((omcRoot) => listSessionIdsUnderOmcRoot(omcRoot)))];
+  for (const sid of sessionIds) {
+    try {
+      clearPromptPrerequisiteState(root, sid);
+    } catch {
+      // An id that is not a state session has no prompt prerequisites to clear.
+    }
+  }
+}
+
 export const stateClearTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_TOOL_MODES>;
   workingDirectory: z.ZodOptional<z.ZodString>;
@@ -1796,6 +1811,7 @@ export const stateClearTool: ToolDefinition<{
     try {
       const root = resolveStateClearRoot(mode, workingDirectory, session_id);
       const sessionId = session_id as string | undefined;
+      clearPromptPrerequisitesForStateClear(root, sessionId);
       // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
       // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
       const signalsCancel = mode !== 'spec-approval';

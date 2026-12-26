@@ -3054,6 +3054,18 @@ function withToolHintContext(output) {
   return merged;
 }
 
+// The prompt prerequisites advice (promptPrerequisites.enabled: true) rides on the allowed output of the blocking call it concerns, once.
+let promptPrerequisiteAdvice = '';
+function withPromptPrerequisiteAdvice(output) {
+  if (!promptPrerequisiteAdvice || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
+  const text = promptPrerequisiteAdvice;
+  promptPrerequisiteAdvice = '';
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
+  return { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+}
+
 // The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
 // (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
 // for the next call that passes.
@@ -3463,6 +3475,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   // After the tool ask, so that the memory reason is shown next to it.
   output = withPendingMemoryAsk(output);
   output = withToolHintContext(output);
+  output = withPromptPrerequisiteAdvice(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -4681,6 +4694,18 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // Prompt prerequisites (promptPrerequisites.enabled: true): a session without a state file reads nothing more and loads nothing. A blocking
+    // tool gets advice, and a refusal only with OMC_HOOK_ROLLBACK=PreToolUse or OMC_HOOK_DISPATCHER=off. A failure here never breaks the hook.
+    try {
+      const { checkPromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+      const prerequisites = await checkPromptPrerequisites({ omcRoot, directory, sessionId, toolName, toolInput: data.tool_input ?? data.toolInput ?? {} });
+      if (prerequisites?.deny) {
+        emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: prerequisites.deny } }, data);
+        return;
+      }
+      if (prerequisites?.advice) promptPrerequisiteAdvice = prerequisites.advice;
+    } catch { /* fail-open */ }
 
     // A Write, Edit or MultiEdit that would put masked text in place of a real value is refused: the real value would be overwritten.
     // The stored secret literals are read for these tools only.
