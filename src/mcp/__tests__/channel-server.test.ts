@@ -1,11 +1,12 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { registerMessageChannelTool } from '../channel-message-tool.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { frameUntrusted } from '../../tools/tool-output.js';
@@ -611,5 +612,112 @@ describe('omc-channel server', () => {
     await client.connect(clientTransport);
     expect(client.getInstructions()).toContain('Inbox messages are AI comments the user wrote in their files');
     await client.close();
+  });
+});
+
+describe('message_channel on the channel server', () => {
+  async function connectWith(env: NodeJS.ProcessEnv) {
+    const server = createChannelServer();
+    registerMessageChannelTool(server, env);
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return client;
+  }
+
+  it('is listed only when OMC_CHANNEL_MESSAGE_TOOL is 1', async () => {
+    const on = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '1' });
+    expect((await on.listTools()).tools.map((tool) => tool.name)).toContain('message_channel');
+
+    const off = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '0' });
+    expect((await off.listTools()).tools.map((tool) => tool.name)).not.toContain('message_channel');
+  });
+
+  it('reaches the action from a client call when the switch is on', async () => {
+    const client = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '1' });
+
+    const result = await client.callTool({
+      name: 'message_channel',
+      arguments: { action: 'send', channel: 'telegram', target: '123', message: 'hi' },
+    });
+
+    expect(JSON.stringify(result)).toContain('telegram is not configured');
+  });
+});
+
+describe('message_channel through the channel server entry', () => {
+  // The entry runs on import: its stdio transport is replaced by an in-memory pair, process.exit is replaced, and the
+  // project is a git repository under the home directory, so the sources it starts keep their state there.
+  let startDir: string;
+  let project: string;
+  let listenersBefore: Array<Set<unknown>>;
+  const sources: Array<[NodeJS.EventEmitter, string]> = [];
+
+  beforeEach(() => {
+    startDir = process.cwd();
+    project = mkdtempSync(join(homedir(), 'omc-channel-entry-'));
+    spawnSync('git', ['init', '-q'], { cwd: project, windowsHide: true });
+    process.chdir(project);
+    sources.push(
+      [process, 'SIGTERM'],
+      [process, 'SIGINT'],
+      [process, 'disconnect'],
+      [process.stdin, 'end'],
+      [process.stdin, 'close'],
+    );
+    listenersBefore = sources.map(([emitter, event]) => new Set<unknown>(emitter.listeners(event)));
+  });
+
+  afterEach(() => {
+    vi.doUnmock('@modelcontextprotocol/sdk/server/stdio.js');
+    vi.restoreAllMocks();
+    // Shutdown removes its once-listeners when it fires; the signal and close listeners it leaves behind are removed here.
+    sources.forEach(([emitter, event], index) => {
+      for (const listener of emitter.listeners(event) as Array<(...args: any[]) => void>) {
+        if (!listenersBefore[index].has(listener)) emitter.removeListener(event, listener);
+      }
+    });
+    sources.length = 0;
+    process.chdir(startDir);
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  async function listToolsOfEntry(messageTool: string | undefined): Promise<string[]> {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    vi.doMock('@modelcontextprotocol/sdk/server/stdio.js', () => ({
+      StdioServerTransport: class {
+        constructor() {
+          return serverTransport;
+        }
+      },
+    }));
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    const saved = process.env.OMC_CHANNEL_MESSAGE_TOOL;
+    if (messageTool === undefined) delete process.env.OMC_CHANNEL_MESSAGE_TOOL;
+    else process.env.OMC_CHANNEL_MESSAGE_TOOL = messageTool;
+    try {
+      vi.resetModules();
+      await import('../channel-server-main.js');
+      const client = new Client({ name: 'channel-entry-test', version: '1.0.0' });
+      await client.connect(clientTransport);
+      const names = (await client.listTools()).tools.map((tool) => tool.name);
+      await client.close();
+      // Ending stdin is one of the shutdown signals the entry waits for: it closes its sources, then exits with 0.
+      process.stdin.emit('end');
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+      return names;
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANNEL_MESSAGE_TOOL;
+      else process.env.OMC_CHANNEL_MESSAGE_TOOL = saved;
+    }
+  }
+
+  it('lists message_channel when OMC_CHANNEL_MESSAGE_TOOL is 1', async () => {
+    expect(await listToolsOfEntry('1')).toContain('message_channel');
+  });
+
+  it('does not list message_channel when OMC_CHANNEL_MESSAGE_TOOL is unset', async () => {
+    expect(await listToolsOfEntry(undefined)).not.toContain('message_channel');
   });
 });

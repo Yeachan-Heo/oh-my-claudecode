@@ -14,6 +14,8 @@ export interface HttpRequest {
   url: string;
   headers: Record<string, string>;
   body?: string;
+  /** Raw bytes of a file upload. Sent in place of body. */
+  bytes?: Uint8Array;
 }
 
 export interface HttpResponse {
@@ -75,7 +77,7 @@ async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
   const response = await fetch(request.url, {
     method: request.method,
     headers: request.headers,
-    body: request.body,
+    body: request.bytes ?? request.body,
     signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
   });
   return { status: response.status, body: await response.text() };
