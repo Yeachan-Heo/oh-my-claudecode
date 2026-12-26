@@ -11,6 +11,8 @@ You know something needs doing; you do not know which skill owns it. Find the jo
 
 ## Explicit bundled recipes
 
+For a turn mentioning `--playbook`, run `node "${CLAUDE_PLUGIN_ROOT}/skills/map/select.mjs"` with JSON on stdin (never interpolate user text into shell code). Supply "invocation" (the literal `/oh-my-claudecode:map` plus raw arguments, preserving quotes and escapes), "intent" ("help" by default, "work" only for an explicit work request), and "owner" only if the user specified a required owner. On error stop and explain; if unavailable, do not dispatch. A null selection means ordinary map routing without a recipe. For a selection, read "resource" relative to the plugin root. A null "dispatch" means explain only. Otherwise use the Skill tool once with the returned "dispatch.skill" and "dispatch.args", subject to the permission checks below.
+
 For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
 
 Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.

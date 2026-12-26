@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  rmSync, symlinkSync, writeFileSync } from 'node:fs';
+  rmSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +38,8 @@ function inventory(directory) {
   return rows;
 }
 
-function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'omc-native-resync-'));
+function fixture(t, tempRoot = tmpdir()) {
+  const directory = realpathSync.native(mkdtempSync(join(tempRoot, 'omc-native-resync-')));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const snapshot = join(directory, 'snapshot');
   const put = (path, bytes) => {
@@ -57,6 +57,20 @@ function fixture(t) {
   put('assets/logo.png', Buffer.from([137, 80, 78, 71, 0, 255]));
   return { directory, snapshot, put };
 }
+
+test('canonicalizes temp fixtures created through a symlinked temporary directory', (t) => {
+  const realTemp = realpathSync.native(tmpdir());
+  const realBase = mkdtempSync(join(realTemp, 'omc-native-resync-root-'));
+  const linkedBase = join(realTemp, `omc-native-resync-alias-${process.pid}-${Date.now()}`);
+  symlinkSync(realBase, linkedBase, process.platform === 'win32' ? 'junction' : 'dir');
+  t.after(() => rmSync(linkedBase, { recursive: true, force: true }));
+  t.after(() => rmSync(realBase, { recursive: true, force: true }));
+
+  const f = fixture(t, linkedBase);
+  const result = unchanged(f.snapshot, () => compare(f.snapshot));
+  assert.equal(result.status, 'review-required');
+  assert.equal(result.exitCode, 1);
+});
 
 function unchanged(snapshot, fn) {
   const before = inventory(snapshot);
