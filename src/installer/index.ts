@@ -1991,8 +1991,12 @@ function renderCompactPluginSkillShim(skillDirName: string, content: string, sel
   frontmatter = upsertYamlStringField(frontmatter, 'description', description);
   frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
 
+  // The shim names the session id only when the skill uses the placeholder. Claude Code fills it in for the loaded skill; the full
+  // body, read as a file, keeps the placeholder as it is.
+  const placeholder = '${CLAUDE_SESSION_ID}';
+  const sessionLine = content.includes(placeholder) ? `Current session id: ${placeholder}\n` : '';
   const selectorBlock = selector ? `\n${selector}\n` : '';
-  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
+  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${sessionLine}${selectorBlock}`;
 }
 
 /** Keep the shared bounded selector only for catalog-owning skills. */

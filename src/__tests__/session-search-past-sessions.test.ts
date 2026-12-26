@@ -4,14 +4,18 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 import { searchSessionHistory } from '../features/session-history-search/index.js';
 import { sessionSearchTool } from '../tools/session-history-tools.js';
+import { compactPluginSkillPayload } from '../installer/index.js';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
 
+const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
 const FRAME_HEAD = '--- UNTRUSTED CLI RESPONSE (session_search:transcripts) ---';
 const FRAME_END = '--- END UNTRUSTED CLI RESPONSE ---';
 const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
@@ -32,6 +36,19 @@ const SECRET_CASES: Array<[name: string, query: string, text: string, secret: st
   ['exported credential assignment', 'splitpw', 'splitpw export DB_PASSWORD=hunter2value', 'hunter2value'],
 ];
 
+const PEM_BODY = 'MIIEfakeBODYone1111aaaa2222\ncccc3333BODYtwo4444eeee5555';
+const PEM_BLOCK = `-----BEGIN RSA PRIVATE KEY-----\n${PEM_BODY}\n-----END RSA PRIVATE KEY-----`;
+/** The PEM block under a field name, in the forms a transcript holds it, each with a query word of its own. */
+const PEM_FORMS: Array<[name: string, text: string]> = [
+  ['key:', `key: ${PEM_BLOCK}`],
+  ['private_key:', `private_key: ${PEM_BLOCK}`],
+  ['password:', `password: ${PEM_BLOCK}`],
+  ['secret=', `secret=${PEM_BLOCK}`],
+  ['PRIVATE_KEY=', `PRIVATE_KEY=${PEM_BLOCK}`],
+  ['JSON "key" with escaped newlines', `{"key": "${PEM_BLOCK.replace(/\n/g, '\\n')}"}`],
+  ['token: without END line', `token: -----BEGIN OPENSSH PRIVATE KEY-----\n${PEM_BODY}`],
+];
+
 let home: string;
 let projectRoot: string;
 let otherRoot: string;
@@ -40,6 +57,17 @@ let savedCwd: string;
 
 function row(sessionId: string, timestamp: string, text: string, cwd: string): string {
   return JSON.stringify({ type: 'user', sessionId, timestamp, cwd, message: { role: 'user', content: text } });
+}
+
+/** A tool result row: the text comes back from a tool, not from the user. */
+function toolResultRow(sessionId: string, timestamp: string, text: string, cwd: string): string {
+  return JSON.stringify({
+    type: 'user',
+    sessionId,
+    timestamp,
+    cwd,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: text }] },
+  });
 }
 
 function transcriptDir(root: string): string {
@@ -81,7 +109,11 @@ function fabricate(): void {
   setOffRecord({ sessionId: 'sess-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: process.env.OMC_JEV_LOG_DIR! });
 }
 
-type Report = { totalMatches: number; results: Array<{ sessionId: string; timestamp?: string; sourcePath: string; excerpt: string }> };
+type Report = {
+  totalMatches: number;
+  note?: string;
+  results: Array<{ sessionId: string; timestamp?: string; sourcePath: string; excerpt: string }>;
+};
 
 /** The report inside the untrusted-response frame that the handler puts around every reply. */
 function unframe(text: string): Report {
@@ -169,6 +201,27 @@ describe('session_search for the mem-search skill', () => {
     });
   }
 
+  for (const [field, block] of PEM_FORMS) {
+    it(`keeps a PEM block under the field name ${field} out of the reply`, async () => {
+      const id = `pem-${PEM_FORMS.findIndex((form) => form[0] === field)}`;
+      writeSession(projectRoot, id, [row(id, '2026-12-03T09:00:00.000Z', `splitpemform ${block}`, projectRoot)]);
+      const reply = await callTool('splitpemform', 5);
+      expect(reply.report.results.length).toBe(1);
+      expect(reply.text).not.toContain('BODYone');
+      expect(reply.text).not.toContain('BODYtwo');
+    });
+  }
+
+  it('keeps a PEM block that is the content of a tool result out of the reply', async () => {
+    writeSession(projectRoot, 'pem-tool', [
+      toolResultRow('pem-tool', '2026-12-03T09:00:00.000Z', `splitpemtool private_key: ${PEM_BLOCK}`, projectRoot),
+    ]);
+    const reply = await callTool('splitpemtool', 5);
+    expect(reply.report.results.length).toBe(1);
+    expect(reply.text).not.toContain('BODYone');
+    expect(reply.text).not.toContain('BODYtwo');
+  });
+
   it('masks a token before the excerpt window cuts it', async () => {
     writeSession(projectRoot, 'window', [
       row('window', '2026-12-03T09:00:00.000Z', `${'x'.repeat(30)} splitghp ${FAKE_TOKEN} ${'y'.repeat(30)}`, projectRoot),
@@ -212,7 +265,25 @@ describe('session_search for the mem-search skill', () => {
     expect(report.results.some((r) => r.sessionId === current)).toBe(false);
     expect(report.results.some((r) => r.sourcePath.includes('subagents'))).toBe(false);
     expect(report.results.map((r) => r.sessionId)).toContain('sess-03');
+    expect(report.note).toBeUndefined();
   });
+
+  it('refuses an excludeSessionId that is still the unsubstituted placeholder', async () => {
+    const reply = await sessionSearchTool.handler(
+      { query: 'cache TTL', excludeSessionId: '${CLAUDE_SESSION_ID}', workingDirectory: projectRoot },
+      undefined as never,
+    );
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toContain('placeholder');
+  });
+
+  for (const [label, excludeSessionId] of [['missing', undefined], ['empty', '']] as const) {
+    it(`says in one sentence that the current session was not excluded when excludeSessionId is ${label}`, async () => {
+      const { report } = await callTool('cache TTL', 50, undefined, excludeSessionId);
+      expect(report.note).toContain('The current session was not excluded');
+      expect(report.note!.split('. ').length).toBe(1);
+    });
+  }
 
   it('searches only the current project by default and leaves out the off-record session', async () => {
     const { report } = await callTool('cache TTL', 50);
@@ -245,5 +316,46 @@ describe('session_search for the mem-search skill', () => {
     const { text: wide } = await callTool('cache TTL', 10);
     console.log(JSON.stringify({ rows: SESSIONS * ROWS_PER_SESSION, replyChars: text.length, narrowReplyChars: wide.length, ms: Math.round(ms) }));
     expect(text.length).toBeGreaterThan(0);
+  });
+});
+
+describe('export assignments in the high-confidence masking profile', () => {
+  for (const line of ['export API_KEY=abc123fake', 'export GH_TOKEN=abc123fake', 'export DB_PASSWORD=abc123fake']) {
+    it(`masks ${line.split('=')[0]}`, () => {
+      expect(maskHighConfidenceSecrets(line)).not.toContain('abc123fake');
+    });
+  }
+
+  for (const line of ['export MAX_TOKENS=4096', 'export TOKEN_FILE=/tmp/token-path', 'export SSH_KEY_PATH=/home/u/.ssh/id', 'export KEYBOARD_LAYOUT=us', 'export MONKEY=1']) {
+    it(`keeps ${line.split('=')[0]} as it is`, () => {
+      expect(maskHighConfidenceSecrets(line)).toBe(line);
+    });
+  }
+});
+
+describe('the skill shim keeps the current session id', () => {
+  it('adds the Current session id line to a shim whose skill uses the placeholder, and only to that one', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-shim-session-'));
+    try {
+      const skill = readFileSync(join(REPO_ROOT, 'skills', 'mem-search', 'SKILL.md'), 'utf-8');
+      mkdirSync(join(root, 'skills', 'mem-search'), { recursive: true });
+      mkdirSync(join(root, 'skills', 'plain'), { recursive: true });
+      writeFileSync(join(root, 'skills', 'mem-search', 'SKILL.md'), skill);
+      writeFileSync(join(root, 'skills', 'plain', 'SKILL.md'), '---\nname: plain\ndescription: "Plain skill."\n---\n\nNo placeholder here.\n');
+
+      const payload = compactPluginSkillPayload(root);
+      expect(payload.errors).toEqual([]);
+      const shim = readFileSync(join(root, 'skills', 'mem-search', 'SKILL.md'), 'utf-8');
+      expect(shim).toContain('Current session id: ${CLAUDE_SESSION_ID}');
+      expect(readFileSync(join(root, 'skills', 'plain', 'SKILL.md'), 'utf-8')).not.toContain('Current session id');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('tells the skill to take the id from that line, or to leave excludeSessionId out', () => {
+    const skill = readFileSync(join(REPO_ROOT, 'skills', 'mem-search', 'SKILL.md'), 'utf-8');
+    expect(skill).toContain('Current session id');
+    expect(skill).toContain('excludeSessionId');
   });
 });

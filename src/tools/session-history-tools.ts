@@ -9,18 +9,20 @@ import { redactSessionText } from '../features/session-history-search/slim.js';
 import { frameUntrusted } from './tool-output.js';
 import { ToolDefinition } from './types.js';
 
-function buildToolJson(report: Awaited<ReturnType<typeof searchSessionHistory>>): string {
+const NOT_EXCLUDED_NOTE = 'The current session was not excluded: no excludeSessionId was given, so its own matches may appear.';
+
+function buildToolJson(report: object): string {
   return JSON.stringify(report, null, 2);
 }
 
 /**
- * The text a past session may show the model: its private blocks removed when OMC_PRIVATE_TAGS=1, then the session-text
- * redaction, then the high-confidence credential masking of the tool-output path. It runs on the whole text before an excerpt
- * is cut, so no window can cut a secret in two.
+ * The text a past session may show the model: its private blocks removed when OMC_PRIVATE_TAGS=1, then the high-confidence
+ * credential masking (it reads a whole PEM block, also one under a field name), then the session-text redaction. It runs on
+ * the whole text before an excerpt is cut, so no window can cut a secret in two.
  */
 function maskSessionText(text: string): string {
   const visible = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text) : text;
-  return maskHighConfidenceSecrets(redactSessionText(visible));
+  return redactSessionText(maskHighConfidenceSecrets(visible));
 }
 
 export const sessionSearchTool: ToolDefinition<{
@@ -49,15 +51,27 @@ export const sessionSearchTool: ToolDefinition<{
   },
   handler: async (args) => {
     try {
+      const excluded = args.excludeSessionId?.trim() ?? '';
+      if (excluded.includes('${')) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'excludeSessionId is the unsubstituted placeholder ${CLAUDE_SESSION_ID}; pass the real session id from the Current session id line of the skill shim, or leave it out.',
+          }],
+          isError: true,
+        };
+      }
       const report = await searchSessionHistory({
         ...(args as SessionHistorySearchOptions),
+        excludeSessionId: excluded || undefined,
         skipOffRecord: true,
         maskText: maskSessionText,
       });
+      const output = excluded ? report : { ...report, note: NOT_EXCLUDED_NOTE };
       return {
         content: [{
           type: 'text' as const,
-          text: frameUntrusted(buildToolJson(report), { tool: 'session_search', source: 'transcripts' }),
+          text: frameUntrusted(buildToolJson(output), { tool: 'session_search', source: 'transcripts' }),
         }],
       };
     } catch (error) {
