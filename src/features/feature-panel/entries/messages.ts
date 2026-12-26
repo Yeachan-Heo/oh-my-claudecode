@@ -117,7 +117,10 @@ const group: GroupFile = {
       // scripts/keyword-detector.mjs and cli/commands/adapt.ts: OMC_OPENCLAW === "1"
       switch: { kind: 'env', env: 'OMC_OPENCLAW', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Each prompt and stop event is sent to the OpenClaw gateway you configured.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Each prompt and stop event is sent to the OpenClaw gateway you configured.' },
+        { kind: 'runs-program', when: 'on', text: 'A command gateway runs its command through sh for each event.' },
+      ],
       surface: 'session',
       needs: [],
       docs: 'README.md',
@@ -431,7 +434,10 @@ const group: GroupFile = {
       // notifications/platforms/registry.ts isAdapterActivated: OMC_MATRIX === "1"
       switch: { kind: 'env', env: 'OMC_MATRIX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Matrix room you set, on its homeserver.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Matrix room you set, on its homeserver.' },
+        { kind: 'writes-files', when: 'on', text: 'The Matrix sync position is kept in a file in the OMC state directory while replies are read.' },
+      ],
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_MATRIX_HOMESERVER_URL'] },
@@ -966,13 +972,7 @@ const group: GroupFile = {
           'Set OMC_DISABLE_TOOLS to the group names to turn off, separated by commas, for example semantic. A name here wins over OMC_ENABLE_TOOLS.',
       },
       whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'on',
-          text: 'Claude sees no tools of the groups you turn off.',
-        },
-      ],
+      effects: [],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md#enabling-tool-groups',
@@ -1282,7 +1282,7 @@ const group: GroupFile = {
       // notifications/config.ts readReplySettings: unset counts as on; "false" turns it off
       switch: { kind: 'env', env: 'OMC_REPLY_INCLUDE_PREFIX', on: 'true', off: 'false' },
       whenUnset: { state: 'depends', note: 'On unless notifications.reply.includePrefix is false in the config file.' },
-      effects: [],
+      effects: [{ kind: 'less-context', when: 'on', text: 'Each injected reply starts with a [reply:<platform>] prefix, so Claude reads text that differs from the sent reply.' }],
     },
     {
       kind: 'option',
