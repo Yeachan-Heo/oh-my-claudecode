@@ -390,6 +390,7 @@ describe('workspace-only session history', () => {
     const env = {
       ...process.env,
       OMC_CLI_SKIP_PARSE: '',
+      CLAUDE_CONFIG_DIR: claude,
       OMC_STATE_DIR: join(home, 'isolated-state'),
       XDG_CONFIG_HOME: join(home, 'xdg'),
       NODE_NO_WARNINGS: '1',

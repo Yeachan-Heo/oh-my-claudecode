@@ -1,0 +1,581 @@
+/**
+ * Git and pull request group: turn commits, the pull request helpers (review, verify, publish, watch and reviewers), the
+ * integration branch, and the tools that read GitHub. Each name of the scan is placed once; a few names are settings of
+ * features that live in other group files and are named by their id here.
+ */
+
+import type { GroupFile } from '../types.js';
+
+const file: GroupFile = {
+  features: [
+    {
+      id: 'auto-commit',
+      group: 'git',
+      title: "Commit each turn's changes",
+      summary: 'Commit the files each turn changed to the current branch when the turn stops.',
+      switch: { kind: 'env', env: 'OMC_AUTO_COMMIT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Creates commits on the current branch and runs the repository git hooks.',
+        },
+      ],
+      surface: 'session',
+      needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/HOOKS.md',
+    },
+    {
+      id: 'ci-evidence',
+      group: 'git',
+      title: 'Signed CI evidence for finalize',
+      summary: 'Accept a signed CI evidence record for HEAD in omc finalize.',
+      switch: { kind: 'env', env: 'OMC_CI_EVIDENCE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'A finalize command whose name matches a job of the signed CI run is not run here; the CI result is its receipt.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'enable-review-submit',
+      group: 'git',
+      title: 'Publish reviews from omc review',
+      summary: 'Let omc review submit publish a saved review on the pull request.',
+      switch: { kind: 'env', env: 'OMC_ENABLE_REVIEW_SUBMIT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Posts the review on GitHub and can dismiss the reviews it supersedes.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'enable-verify-pr',
+      group: 'git',
+      title: 'Verify a pull request in a container',
+      summary: 'Run a pull request check in a container and publish the checked verdict.',
+      switch: { kind: 'env', env: 'OMC_ENABLE_VERIFY_PR', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Publishes the verified verdict on the pull request.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['docker', 'podman'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'integration-branch',
+      group: 'git',
+      title: 'Integration branch command',
+      summary: 'Merge chosen source branches into one integration branch with omc integration-branch.',
+      switch: { kind: 'env', env: 'OMC_INTEGRATION_BRANCH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Merges the source branches into the integration branch of the repository.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'pr-authority-gate',
+      group: 'safety',
+      title: 'Check PRs that change settings',
+      summary: 'Refuse gh pr create while the branch adds an allow rule or a hook to a settings file.',
+      switch: { kind: 'env', env: 'OMC_PR_AUTHORITY_GATE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'gh pr create is refused while the branch changes an allow rule or a hook in a settings file.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'off',
+          text: 'Pull requests that add allow rules or hooks to settings files are not checked.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+    },
+    {
+      id: 'pr-evidence-upload',
+      group: 'git',
+      title: 'Upload files to a pull request',
+      summary: 'Upload screenshots and other files to a pull request through a GitHub web session.',
+      switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The file is sent to GitHub, where people who can see the pull request can open it.',
+        },
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Changes the pull request on GitHub.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'pr-reviewers',
+      group: 'git',
+      title: 'Suggest reviewers for a pull request',
+      summary: 'Suggest reviewers for a pull request from its history; --execute also requests them.',
+      switch: { kind: 'env', env: 'OMC_PR_REVIEWERS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Reads the pull request through gh, and with --execute requests the reviewers on GitHub.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'pr-watch',
+      group: 'git',
+      title: 'Wake the session on PR comments',
+      summary: 'Watch pull requests and wake the session when a review or comment arrives.',
+      switch: { kind: 'env', env: 'OMC_PR_WATCH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Reads each watched pull request from GitHub on every cycle, once a minute by default.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps the watch records and a daemon log under the OMC state directory.',
+        },
+      ],
+      surface: 'both',
+      needs: [
+        { kind: 'program', anyOf: ['gh'] },
+        { kind: 'command', run: 'omc pr-watch daemon start' },
+      ],
+      docs: 'docs/FEATURES.md#pr-watch-omc-pr-watch-omc_pr_watch',
+    },
+    {
+      id: 'session-pr',
+      group: 'git',
+      title: 'Bind sessions to pull requests',
+      summary: 'Bind a session to a pull request with omc pr, and find sessions by pull request.',
+      switch: { kind: 'env', env: 'OMC_SESSION_PR', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'omc pr bind asks GitHub for the pull request.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      docs: 'docs/FEATURES.md#session-pull-request-binding-omc-pr-omc_session_pr',
+    },
+    {
+      id: 'publish',
+      group: 'git',
+      title: 'Publish a session as a web page',
+      summary: 'Publish a session as a static Cloudflare Pages site; --yes makes it public.',
+      switch: { kind: 'env', env: 'OMC_PUBLISH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The session is uploaded to Cloudflare, and the page is public once --yes confirms it.',
+        },
+      ],
+      surface: 'cli',
+      needs: [
+        { kind: 'env', anyOf: ['CLOUDFLARE_ACCOUNT_ID', 'CF_ACCOUNT_ID'] },
+        { kind: 'env', anyOf: ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN'] },
+      ],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'review-notify',
+      group: 'messages',
+      title: 'Notify a reviewer in Lark or Feishu',
+      summary: 'Send a Lark or Feishu mention to the reviewer that GitHub has just asked.',
+      switch: { kind: 'env', env: 'OMC_REVIEW_NOTIFY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The mention is sent to the Lark or Feishu chat of the team.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/NOTIFICATIONS.md',
+    },
+    {
+      id: 'review-rounds',
+      group: 'git',
+      title: 'Review rounds and their commands',
+      summary: 'Add review rounds to omc review, with direction and baseline fields on each finding.',
+      switch: { kind: 'env', env: 'OMC_REVIEW_ROUNDS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps the round records of each pull request in the OMC state folder.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/TOOLS.md',
+    },
+    {
+      id: 'todo-stop-reason-fields',
+      group: 'long-running',
+      title: 'Normalised stop-reason matching',
+      summary: 'Match stop reasons on the normalised fields that the todo continuation reads.',
+      switch: { kind: 'env', env: 'OMC_TODO_STOP_REASON_FIELDS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'A Stop hook lets through a stop whose newer reason fields read as a context limit, abort or sign-in error.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+    },
+    {
+      id: 'trace-events',
+      group: 'sessions',
+      title: 'Record tool events for replay',
+      summary: 'Record each failed tool call as an event in the session replay.',
+      switch: { kind: 'env', env: 'OMC_TRACE_EVENTS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the events to the session replay under the OMC state directory.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+    },
+    {
+      id: 'tracker',
+      group: 'git',
+      title: 'Find duplicate issues',
+      summary: 'Check a draft issue against the repository issues for duplicates, read with gh.',
+      switch: { kind: 'env', env: 'OMC_TRACKER', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Reads the issues of the repository from GitHub.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The calibrate command writes a fit file under .omc/tracker.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'trust-project-skills',
+      group: 'safety',
+      title: 'Use skills kept in the project',
+      summary: 'Use the skills kept in the project, so a cloned repository can add skills to matching.',
+      switch: {
+        kind: 'env',
+        env: 'OMC_TRUST_PROJECT_SKILLS',
+        on: '1',
+        off: '0',
+        offAlso: ['false', 'off', 'no'],
+      },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Skills from a cloned repository can steer the agent.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+    },
+    {
+      id: 'trust-project-tools',
+      group: 'teams',
+      title: 'Run ACP agents from the project',
+      summary: 'Let an ACP agent alias defined in the project config run the program it names.',
+      switch: { kind: 'env', env: 'OMC_TRUST_PROJECT_TOOLS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'A program that the repository names can run under an ACP alias.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'tuner',
+      group: 'cost',
+      title: 'Offline skill and preference tuners',
+      summary: 'Tune learned skills and your saved preferences from past sessions, once a day, with a call limit.',
+      switch: {
+        kind: 'manual',
+        howTo: 'Run `omc tune on`; `omc tune off` stops the scheduled run.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each tuner call is a model call; OMC_TUNER_DAILY_CALLS limits them per tuner each day.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Your messages from past sessions and the text of learned skills go to the model provider.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'At session start a detached child runs the tuners once a day, when no other session was active for 30 minutes.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Rewrites learned skills, keeping a backup of each for `omc tune revert`.',
+        },
+      ],
+      surface: 'both',
+      needs: [{ kind: 'program', anyOf: ['claude'] }],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'video-provider',
+      group: 'models',
+      title: 'Video generation provider',
+      summary: 'Use the Letta cloud provider for the video_generate tool; each job is paid and sends the prompt.',
+      switch: {
+        kind: 'manual',
+        env: 'OMC_VIDEO_PROVIDER',
+        howTo: 'Set OMC_VIDEO_PROVIDER=letta and the Letta credentials.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each video job is a paid Letta job.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The prompt and the job parameters are sent to Letta Cloud.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/TOOLS.md',
+    },
+    {
+      id: 'watch',
+      group: 'git',
+      title: 'Send AI comments to a session',
+      summary: 'Send AI!, AI? and AI comments from changed lines to a tmux pane or a channel session.',
+      switch: { kind: 'env', env: 'OMC_WATCH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps a record of the comments already sent, under the OMC state folder.',
+        },
+      ],
+      surface: 'cli',
+      needs: [
+        { kind: 'program', anyOf: ['tmux'] },
+        { kind: 'command', run: 'omc watch comments --pane <pane id>' },
+      ],
+      docs: 'docs/FEATURES.md',
+    },
+    {
+      id: 'tools-http',
+      group: 'safety',
+      title: 'Tools over HTTP with a token',
+      summary: 'Serve the agent tools over HTTP to clients that hold the bearer token.',
+      switch: {
+        kind: 'manual',
+        howTo: 'Set OMC_TOOLS_HTTP_TOKEN (at least 24 characters) and start the tools HTTP server.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: '`omc tools serve` listens on 127.0.0.1 and answers the tool calls that carry the token.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Read-only tools and tools named in OMC_TOOLS_HTTP_ALLOW run for that caller without the permission prompt.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/TOOLS.md',
+    },
+  ],
+  settings: [
+    {
+      kind: 'option',
+      name: 'OMC_AUTO_COMMIT_DIRTY',
+      feature: 'auto-commit',
+      title: 'Save uncommitted changes first',
+      summary: "Commit your own uncommitted changes in a separate commit before the agent's first write of a turn.",
+      switch: { kind: 'env', env: 'OMC_AUTO_COMMIT_DIRTY', on: 'on', off: 'off' },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'off',
+          text: 'Changes you had before a turn can then end up in the turn commit.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_PR_REVIEWERS_DEEP_HISTORY',
+      feature: 'pr-reviewers',
+      title: 'Deeper domain history',
+      summary: 'Read up to 50 earlier pull requests per domain instead of 10 when suggesting reviewers.',
+      switch: { kind: 'env', env: 'OMC_PR_REVIEWERS_DEEP_HISTORY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Reads more earlier pull requests from GitHub for each suggestion.',
+        },
+      ],
+    },
+    {
+      kind: 'value',
+      name: 'OMC_PR_WATCH_CYCLE_MS',
+      feature: 'pr-watch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_PR_WATCH_LIMIT',
+      feature: 'pr-watch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_PR_WATCH_WAKE_MAX_MS',
+      feature: 'pr-watch',
+    },
+    {
+      kind: 'option',
+      name: 'OMC_PUBLISH_CREATE_PROJECT',
+      feature: 'publish',
+      title: 'Create the Pages project',
+      summary: 'Create the Cloudflare Pages project when it does not exist yet.',
+      switch: { kind: 'env', env: 'OMC_PUBLISH_CREATE_PROJECT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Creates a project on your Cloudflare account when the name is missing.',
+        },
+      ],
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TOOLS_HTTP_ALLOW',
+      feature: 'tools-http',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TOOLS_HTTP_TOKEN',
+      feature: 'tools-http',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TRUSTED_CLI_DIRS',
+      feature: 'team-custom-providers',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TUNER_DAILY_CALLS',
+      feature: 'tuner',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_USER_TIMEZONE',
+      feature: 'time-envelope',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WEIXIN_TOKEN',
+      feature: 'notify',
+    },
+  ],
+  internal: [
+    {
+      name: 'OMC_UPDATE_PLUGIN_CACHE_SYNCED',
+      reason: 'Set by the auto-update run for its own child process to say the plugin cache is synced; the user does not set it.',
+    },
+  ],
+};
+
+export default file;

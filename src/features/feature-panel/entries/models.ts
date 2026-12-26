@@ -1,0 +1,773 @@
+/**
+ * Group "Models and providers": the model advisor, the Jev judgment points, provider accounts and proxy, external models and
+ * per-agent models.
+ */
+
+import type { Effect, FeatureEntry, GroupFile, SettingEntry, Switch, WhenUnset } from '../types.js';
+
+const OFF: WhenUnset = { state: 'off' };
+
+/** A switch that is on with "1" and off with "0". */
+const flag = (env: string): Switch => ({ kind: 'env', env, on: '1', off: '0' });
+
+/** An option of a feature that is switched with "1" and has no effect of its own unless its effects say so. */
+const opt = (name: string, feature: string, title: string, summary: string, effects: Effect[] = [], whenUnset: WhenUnset = OFF): SettingEntry => ({
+  kind: 'option',
+  name,
+  feature,
+  title,
+  summary,
+  switch: flag(name),
+  whenUnset,
+  effects,
+});
+
+/** A value the user types. Its name and feature are all the panel needs. */
+const val = (name: string, feature: string): SettingEntry => ({ kind: 'value', name, feature });
+
+const sends = (when: 'on' | 'off', text: string, mode?: string): Effect => ({ kind: 'sends-data', when, text, ...(mode ? { mode } : {}) });
+const writes = (when: 'on' | 'off', text: string): Effect => ({ kind: 'writes-files', when, text });
+const costs = (when: 'on' | 'off', text: string, mode?: string): Effect => ({ kind: 'costs-money', when, text, ...(mode ? { mode } : {}) });
+const blocks = (when: 'on' | 'off', text: string, mode?: string): Effect => ({ kind: 'blocks', when, text, ...(mode ? { mode } : {}) });
+const removes = (when: 'on' | 'off', text: string): Effect => ({ kind: 'removes-protection', when, text });
+const runs = (when: 'on' | 'off', text: string): Effect => ({ kind: 'runs-program', when, text });
+
+const JEV_FEATURE = 'jev';
+
+const features: FeatureEntry[] = [
+  {
+    id: 'advisor',
+    group: 'models',
+    title: 'Advisor model check',
+    summary: 'Ask a second model to review the work at set intervals or after a number of tool calls.',
+    switch: flag('OMC_ADVISOR'),
+    whenUnset: OFF,
+    effects: [
+      costs('on', 'Each advisor review is a model call that costs money, up to the spending limit per session.'),
+      runs('on', 'Each review runs as a detached claude process that outlives the hook.'),
+      blocks('on', 'A blocker found by the advisor holds one Stop of the session.'),
+    ],
+    surface: 'session',
+    needs: [{ kind: 'program', anyOf: ['claude'] }],
+    docs: 'docs/FEATURES.md',
+  },
+  {
+    id: 'copilot-cli',
+    group: 'models',
+    title: 'GitHub Copilot provider',
+    summary: 'Lets omc ask send questions to GitHub Copilot through its command-line tool.',
+    switch: flag('OMC_COPILOT_CLI'),
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'Questions and file contents sent with omc ask go to GitHub Copilot.'),
+      costs('on', 'Each prompt counts as one Copilot premium request on the account.'),
+    ],
+    surface: 'cli',
+    needs: [
+      { kind: 'program', anyOf: ['copilot'] },
+      { kind: 'command', run: 'copilot login' },
+    ],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'copilot-gateway',
+    group: 'models',
+    title: 'GitHub Copilot gateway',
+    summary: 'Serves GitHub Copilot models to provider sessions through a local gateway.',
+    switch: flag('OMC_COPILOT_GATEWAY'),
+    whenUnset: OFF,
+    effects: [
+      runs('on', 'The gateway runs as a detached process on 127.0.0.1 and serves the provider proxy.'),
+      sends('on', 'Each provider turn is sent to GitHub Copilot through the Copilot SDK.'),
+      costs('on', 'Each answered request is one premium request on the GitHub account.'),
+    ],
+    surface: 'cli',
+    needs: [
+      { kind: 'program', anyOf: ['python3', 'python'], minVersion: '3.11' },
+      { kind: 'command', run: 'python3 -m pip install microsoft-copilot-sdk==2.0.6' },
+      { kind: 'command', run: 'node scripts/provider/provider-copilot.mjs login --allow-plaintext' },
+    ],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'codex-discovery',
+    group: 'models',
+    title: 'Codex model discovery',
+    summary: 'Asks the Codex command for its model list when the provider check runs.',
+    switch: flag('OMC_CODEX_DISCOVERY'),
+    whenUnset: OFF,
+    effects: [
+      runs('on', 'The provider check starts codex app-server, reads its model list and stops it.'),
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'program', anyOf: ['codex'] }],
+    docs: 'docs/FEATURES.md',
+  },
+  {
+    id: 'kiro',
+    group: 'models',
+    title: 'Kiro credit reading',
+    summary: 'Reads the remaining credits of a Kiro account when a Kiro model is in use.',
+    switch: flag('OMC_KIRO'),
+    whenUnset: OFF,
+    effects: [sends('on', 'The account key is sent to the Kiro usage service to read the credit balance.')],
+    surface: 'session',
+    needs: [{ kind: 'feature', anyOf: ['provider-workers'] }],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'model-overlay',
+    group: 'models',
+    title: 'Model overlay (deprecated)',
+    summary: 'Adds model-specific instructions for some models. Deprecated and removed in the next major version.',
+    switch: flag('OMC_MODEL_OVERLAY'),
+    whenUnset: OFF,
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'on',
+        text: 'A model-specific block of up to 1000 characters is added to the session start context, so Claude reads text that is not there otherwise.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/MIGRATION.md',
+  },
+  {
+    id: 'infer',
+    group: 'models',
+    title: 'Local inference command',
+    summary: 'Turns on the omc infer command for model, image, speech and embedding calls.',
+    switch: flag('OMC_INFER'),
+    whenUnset: OFF,
+    effects: [
+      costs('on', 'Model, image, speech and embedding calls are billed by the provider that answers them.'),
+      sends('on', 'The prompt and any input files go to the provider CLI or service you choose.'),
+      writes('on', 'Speech written with infer tts convert is saved as an audio file in the project.'),
+      runs('on', 'Provider CLIs run as child processes, and video or music jobs run in a detached worker.'),
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'program', anyOf: ['claude', 'codex', 'gemini'] }],
+    docs: 'docs/FEATURES.md',
+  },
+  {
+    id: 'interop-tools-enabled',
+    group: 'models',
+    title: 'OMC tools for the OMX bridge',
+    summary: 'Makes OMC tools available to the OMX interop bridge when the bridge is enabled.',
+    switch: flag('OMC_INTEROP_TOOLS_ENABLED'),
+    whenUnset: OFF,
+    effects: [writes('on', 'Tasks and messages sent through the bridge are saved as shared files in the interop folder.')],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/FEATURES.md',
+  },
+  {
+    id: 'interop-direct',
+    group: 'models',
+    title: 'Direct interop with OMX',
+    summary: 'Lets OMX call OMC directly once the interop variables below are set.',
+    switch: {
+      kind: 'manual',
+      howTo:
+        'Set OMX_OMC_INTEROP_ENABLED=1, OMX_OMC_INTEROP_MODE=active and OMC_INTEROP_TOOLS_ENABLED=1 in the shell before starting.',
+    },
+    whenUnset: OFF,
+    effects: [writes('on', 'In active mode messages and tasks are written straight into the OMX team mailboxes.')],
+    surface: 'cli',
+    needs: [{ kind: 'feature', anyOf: ['interop-tools-enabled'] }],
+    docs: 'docs/FEATURES.md',
+  },
+  {
+    id: JEV_FEATURE,
+    group: 'models',
+    title: 'Jev judgment API',
+    summary: 'Sends parts of your session to the Jev API for a second judgment on a few decisions.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_JEV',
+      off: 'off',
+      howTo:
+        'Set OMC_JEV to a judgment point, such as model-routing, or to all, in your shell, and set TYPESAFE_API_KEY (not needed for a loopback endpoint).',
+    },
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'The masked state of each chosen judgment point is sent to the Jev API, cut to an excerpt length.'),
+    ],
+    surface: 'session',
+    needs: [{ kind: 'env', anyOf: ['TYPESAFE_API_KEY'] }],
+    docs: 'docs/JEV.md',
+  },
+  {
+    id: 'jev-onnx',
+    group: 'models',
+    title: 'Local Jev decision server',
+    summary: 'Runs a local server that answers Jev decisions on this machine.',
+    switch: flag('OMC_JEV_ONNX'),
+    whenUnset: OFF,
+    effects: [
+      runs('on', 'omc jev-onnx serve listens on a loopback address and keeps the ONNX models loaded until it is stopped.'),
+    ],
+    surface: 'cli',
+    needs: [
+      { kind: 'command', run: 'omc jev-onnx install-runtime' },
+      { kind: 'command', run: 'omc jev-onnx download <model>' },
+      { kind: 'env', anyOf: ['OMC_JEV_ENDPOINT'] },
+    ],
+    docs: 'docs/JEV.md',
+  },
+  {
+    id: 'provider-agent-roles',
+    group: 'models',
+    title: 'Agent roles on provider accounts',
+    summary: 'Records the account role of each subagent when the account pool uses roles.',
+    switch: flag('OMC_PROVIDER_AGENT_ROLES'),
+    whenUnset: OFF,
+    effects: [writes('on', 'Writes the role of each subagent into the account state directory.')],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-import',
+    group: 'models',
+    title: 'Import a provider',
+    summary: 'Lets the provider import command add a provider from its settings.',
+    switch: flag('OMC_PROVIDER_IMPORT'),
+    whenUnset: OFF,
+    effects: [writes('on', 'The import writes the new provider profile into the provider settings.')],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-model-catalog',
+    group: 'models',
+    title: 'Provider model catalog',
+    summary: 'Uses the provider model catalog to choose the context window of provider sessions.',
+    switch: flag('OMC_PROVIDER_MODEL_CATALOG'),
+    whenUnset: OFF,
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'on',
+        text: 'A session compacts at the smallest context window of its models, which can be below the profile default.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-translated-main',
+    group: 'models',
+    title: 'Translated main session',
+    summary: 'Allows the main session to run a model whose wire format is not Anthropic.',
+    switch: flag('OMC_PROVIDER_TRANSLATED_MAIN'),
+    whenUnset: OFF,
+    effects: [
+      removes('on', 'The main session may run a model with a wire format other than Anthropic, which the launcher refuses by default.'),
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-advisor-input',
+    group: 'models',
+    title: 'Provider advisor input',
+    summary: 'Lets the provider advisor read named files and the task diff, within size caps.',
+    switch: flag('OMC_PROVIDER_ADVISOR_INPUT'),
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'Named files and the task diff are sent to the advisor model, within the size caps.'),
+      {
+        kind: 'less-context',
+        when: 'on',
+        text: 'The advisor reads files and the diff only up to the size caps; the rest is left out of its answer.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-rescue',
+    group: 'models',
+    title: 'Provider rescue on repeated failures',
+    summary: 'Asks the advisor for help when a check keeps failing without progress in a provider session.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_PROVIDER_RESCUE',
+      on: 'active',
+      off: 'off',
+      modes: [
+        { value: 'shadow', label: 'Shadow: log only' },
+        { value: 'active', label: 'Active: deny and advise' },
+      ],
+    },
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'The failing command and its error line are sent to the advisor model.', 'active'),
+      blocks('on', 'Repeated failing checks are denied until the session tries another approach.', 'active'),
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-proxy',
+    group: 'models',
+    title: 'Provider proxy server',
+    summary: 'Runs a local proxy that forwards provider requests and limits how many run at once.',
+    switch: {
+      kind: 'manual',
+      howTo: 'The provider launcher starts it. By hand: node scripts/provider/provider-proxy.mjs start.',
+    },
+    whenUnset: OFF,
+    effects: [
+      runs('on', 'The proxy runs as a detached server that listens on 127.0.0.1.'),
+      sends('on', 'Conversations of provider sessions pass through the proxy to the upstream address of their profile.'),
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'provider-workers',
+    group: 'models',
+    title: 'Provider workers and sessions',
+    summary: 'Runs Claude sessions and team workers on a configured provider account.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set up a provider profile, then start it with omc team or the provider launcher.',
+    },
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'The work and code of each worker go to the base URL of its provider profile.'),
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
+    id: 'external-models',
+    group: 'models',
+    title: 'External model providers',
+    summary: 'Chooses the models and the fallback order for Codex, Gemini and Antigravity calls in omc.jsonc.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set externalModels.defaults and externalModels.rolePreferences in omc.jsonc, or the OMC_EXTERNAL_MODELS_DEFAULT_* variables.',
+    },
+    whenUnset: OFF,
+    effects: [sends('on', 'Work sent to Codex, Gemini or Antigravity is answered by those providers.')],
+    surface: 'cli',
+    needs: [{ kind: 'program', anyOf: ['codex', 'gemini', 'antigravity'] }],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'agent-models',
+    group: 'models',
+    title: 'Model per agent',
+    summary: 'Chooses a model for each named agent, such as the planner or the executor, in the config file.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set agents.<name>.model in omc.jsonc. The panel shows the value; it does not write it.',
+    },
+    whenUnset: OFF,
+    effects: [],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/GETTING-STARTED.md',
+  },
+  {
+    id: 'company-context',
+    group: 'models',
+    title: 'Company context tool',
+    summary: 'Sends a task summary to a company MCP tool, which adds context to the skills that call it.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set companyContext.tool and companyContext.onError in omc.jsonc.',
+    },
+    whenUnset: OFF,
+    effects: [
+      sends('on', 'The skills send a query that summarises the task to the configured company tool.'),
+      blocks('on', 'With companyContext.onError set to fail, a failed call stops the skill step.'),
+    ],
+    surface: 'session',
+    needs: [{ kind: 'config', file: 'omc-jsonc', path: 'companyContext.tool' }],
+    docs: 'docs/company-context-interface.md',
+  },
+];
+
+const settings: SettingEntry[] = [
+  // Advisor (feature advisor).
+  val('OMC_ADVISOR_EVERY_MIN', 'advisor'),
+  val('OMC_ADVISOR_EVERY_TOOLS', 'advisor'),
+  val('OMC_ADVISOR_MODEL', 'advisor'),
+  val('OMC_ADVISOR_MAX_USD', 'advisor'),
+  val('OMC_ADVISOR_CLAUDE_BIN', 'advisor'),
+
+  // GitHub Copilot gateway (feature copilot-gateway).
+  val('OMC_COPILOT_PYTHON', 'copilot-gateway'),
+
+  // Codex, Kiro and the local inference of models.
+  val('OMC_CODEX_DISCOVERY_TIMEOUT_MS', 'codex-discovery'),
+  val('OMC_CODEX_DEFAULT_MODEL', 'codex-discovery'),
+
+  // Jev (feature jev).
+  val('OMC_JEV_PROFILE', JEV_FEATURE),
+  val('OMC_JEV_ENDPOINT', JEV_FEATURE),
+  val('OMC_JEV_MODEL', JEV_FEATURE),
+  val('OMC_JEV_TIMEOUT_MS', JEV_FEATURE),
+  val('OMC_JEV_EXCERPT_CHARS', JEV_FEATURE),
+  val('OMC_JEV_MAX_REQUESTS', JEV_FEATURE),
+  val('OMC_JEV_MAX_RPM', JEV_FEATURE),
+  val('OMC_JEV_LOG_DIR', JEV_FEATURE),
+  val('OMC_JEV_LOG_MAX_MB', JEV_FEATURE),
+  val('OMC_JEV_BREAKER_DIR', JEV_FEATURE),
+  val('OMC_JEV_SESSION_STARTER', JEV_FEATURE),
+  val('OMC_JEV_COMPACT_PRIVATE_PATHS', JEV_FEATURE),
+  val('OMC_JEV_MASK_PROSE_WORDS', JEV_FEATURE),
+  val('OMC_JEV_MASK_PROSE_LINKS', JEV_FEATURE),
+  val('OMC_JEV_LOOP_RELEASE_TEXT', JEV_FEATURE),
+  val('OMC_JEV_LOCAL_MODEL', JEV_FEATURE),
+  val('OMC_JEV_LOCAL_BACKEND', JEV_FEATURE),
+  val('OMC_JEV_GUARD_MIN_TIMEOUT_S', JEV_FEATURE),
+  val('OMC_JEV_GUARD_PROJECT_DIRS', JEV_FEATURE),
+  val('OMC_JEV_MAX_EFFORT', JEV_FEATURE),
+  val('OMC_JEV_DENIAL_K', JEV_FEATURE),
+  val('OMC_JEV_DENIAL_WINDOW_S', JEV_FEATURE),
+  val('OMC_JEV_DENIAL_SESSION_MAX', JEV_FEATURE),
+  val('OMC_JEV_DENIAL_LOCK_MS', JEV_FEATURE),
+  val('OMC_JEV_DENIAL_LOCK_ATTEMPTS', JEV_FEATURE),
+  val('OMC_JEV_POOL_MAX_SESSIONS', JEV_FEATURE),
+  val('OMC_JEV_POOL_MAX_AGENTS', JEV_FEATURE),
+  val('OMC_JEV_POOL_SESSION_COUNTER', JEV_FEATURE),
+  val('OMC_JEV_POINTER_EXPAND_DIRS', JEV_FEATURE),
+  val('OMC_JEV_POINTER_EXPAND_SECRET_DIRS', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_THRESHOLD', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_WINDOW', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_CYCLE_REPEATS', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_STATE_DAYS', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_MCP_SUFFIXES', JEV_FEATURE),
+  val('OMC_JEV_LOOP_WARNING_STATE_DIR', JEV_FEATURE),
+  val('OMC_JEV_HANDOFF_WARN_MIB', JEV_FEATURE),
+  val('OMC_JEV_HANDOFF_STEP_MIB', JEV_FEATURE),
+  val('OMC_JEV_HANDOFF_FILE', JEV_FEATURE),
+  val('OMC_JEV_HANDOFF_MARKER', JEV_FEATURE),
+  val('OMC_JEV_HANDOFF_COMMAND', JEV_FEATURE),
+  val('OMC_JEV_FAILURE_SERIES_NUDGE', JEV_FEATURE),
+  val('OMC_JEV_FAILURE_SERIES_FINAL', JEV_FEATURE),
+  val('OMC_JEV_STOP_FAILURE_MAX_B', JEV_FEATURE),
+  val('OMC_JEV_STOP_FAILURE_DIR', JEV_FEATURE),
+  opt('OMC_JEV_QUIET', JEV_FEATURE, 'Silence Jev warnings', 'Hides the one-line Jev warnings that print to the terminal.'),
+  {
+    kind: 'option',
+    name: 'OMC_JEV_PLAN_MODE',
+    feature: JEV_FEATURE,
+    title: 'Jev in plan mode',
+    summary: 'Sets what the opted-in judgment points do while Claude Code is in plan mode.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_JEV_PLAN_MODE',
+      on: 'shadow',
+      off: 'off',
+      modes: [
+        { value: 'shadow', label: 'Shadow: asked, the default decides' },
+        { value: 'off', label: 'Off: not asked in plan mode' },
+      ],
+    },
+    whenUnset: OFF,
+    effects: [sends('on', 'In plan mode the opted-in points still send their state to Jev, in shadow.', 'shadow')],
+  },
+  opt('OMC_JEV_LOG_CONTEXT', JEV_FEATURE, 'Add call ids to Jev logs', 'Adds the ids of each hook call to the Jev log lines.'),
+  opt('OMC_JEV_STATE_OMIT_IDS', JEV_FEATURE, 'Leave session ids out of Jev state', 'Leaves the session id and the working directory out of the state sent to Jev.'),
+  opt('OMC_JEV_ROW_TELEMETRY', JEV_FEATURE, 'Add telemetry to Jev log rows', 'Adds size, model and usage fields to each Jev log row.'),
+  opt('OMC_JEV_BREAKER', JEV_FEATURE, 'Shared Jev circuit breaker', 'Shares a breaker between all processes, so failing calls stop for every hook.', [
+    writes('on', 'Writes the shared breaker state into the Jev state directory.'),
+  ]),
+  opt('OMC_JEV_BREAKER_TIMEOUT_LOW', JEV_FEATURE, 'Separate breaker for missing replies', 'Counts missing replies under their own breaker instead of the one for every point.'),
+  opt('OMC_JEV_DIAG', JEV_FEATURE, 'Jev diagnostic rows', 'Writes one diagnostic row per Jev call for troubleshooting.', [
+    writes('on', 'Writes a diagnostic row for each Jev call to diag.jsonl in the Jev log directory.'),
+  ]),
+  opt('OMC_JEV_SESSION_STRICT', JEV_FEATURE, 'Strict Jev session reading', 'Reads the Jev switch strictly in every channel: an exact off and the last entry decide.'),
+  opt('OMC_JEV_MASK_PROSE', JEV_FEATURE, 'Mask secrets written in prose', 'Hides passwords and secrets written in plain sentences before the state goes to Jev.', [
+    removes('off', 'Off, a password or PIN written in prose reaches Jev unmasked.'),
+  ]),
+  opt('OMC_JEV_APPLIED_LOG', JEV_FEATURE, 'Log what Jev changed', 'Records each decision that an active Jev answer changed.', [
+    writes('on', 'Appends each applied Jev change to applied.jsonl in the Jev log directory.'),
+  ]),
+  {
+    kind: 'option',
+    name: 'OMC_JEV_CHECKPOINT',
+    feature: JEV_FEATURE,
+    title: 'Larger current-work restore',
+    summary: 'Gives the restored checkpoint room for the current work after a compaction.',
+    switch: { kind: 'env', env: 'OMC_JEV_CHECKPOINT', on: 'active', off: 'off' },
+    whenUnset: OFF,
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'off',
+        text: 'Without active, the restored checkpoint is cut to 1200 characters, so the current-work block may not fit.',
+      },
+    ],
+  },
+  opt('OMC_JEV_LEARNER_HINT', JEV_FEATURE, 'Hint to save what was learned', 'Suggests saving a lesson when Jev judges the answer worth keeping.'),
+  opt('OMC_JEV_LOOP_RELEASE_ONLY', JEV_FEATURE, 'Release one Stop only', 'Lets a Jev "task complete" answer end only the stop it was asked about.'),
+  opt('OMC_JEV_STOP_PROGRESS', JEV_FEATURE, 'Ultragoal stop progress rule', 'Ends an ultragoal stop block on progress and on an acknowledged blocked exit.', [
+    removes('on', 'The ultragoal Stop is released on a BLOCKED declaration, on a human-blocked classification, and after blocks without progress.'),
+  ]),
+  opt('OMC_JEV_STOP_BACKGROUND_WAIT', JEV_FEATURE, 'Stop while background work runs', 'Releases a stop while the session waits on its own background work, without spending the block count.', [
+    removes('on', 'With OMC_JEV_STOP_PROGRESS, a Stop while the session waits on background work is released and not counted as a block.'),
+  ]),
+  opt('OMC_JEV_STOP_CONTEXT_OUTPUT', JEV_FEATURE, 'Ultragoal stop text as context', 'Puts the ultragoal stop text into additional context instead of the reason field.'),
+  opt('OMC_JEV_STOP_FAILURE', JEV_FEATURE, 'Record stop failures', 'Keeps a record of the stops that fail, to find the cause later.', [
+    writes('on', 'Writes stop-failure records into the Jev state directory.'),
+  ]),
+  {
+    kind: 'option',
+    name: 'OMC_JEV_FAILURE_SERIES',
+    feature: JEV_FEATURE,
+    title: 'Repeated failure nudges',
+    summary: 'Adds a nudge when the same tool call fails again and again, and escalates at the final count.',
+    switch: { kind: 'env', env: 'OMC_JEV_FAILURE_SERIES', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'off',
+        text: 'Off, the repeated-failure nudge and its final escalation are not added to the guidance Claude reads.',
+      },
+    ],
+  },
+  opt('OMC_JEV_GUARD', JEV_FEATURE, 'Jev delivery guard', 'Checks that the work asked for is delivered and tells you in a message when it is not.', [
+    runs('on', 'A detached check runs at most once a day and reads the last 24 hours of session transcripts.'),
+    writes('on', 'Keeps the delivery state under the .omc folder of the project.'),
+  ]),
+  opt('OMC_JEV_GUARD_EFFORT', JEV_FEATURE, 'Delivery guard: effort check', 'Checks that the effort set for a call matches what Jev chose.'),
+  opt('OMC_JEV_GUARD_TIMEOUTS_ALARM', JEV_FEATURE, 'Delivery guard: timeout alarm', 'Raises an alarm when Jev timeouts are frequent.'),
+  opt('OMC_JEV_GUARD_BLIND_ALARM', JEV_FEATURE, 'Delivery guard: blind alarm', 'Raises an alarm when the guard cannot see the agents it checks.'),
+  opt('OMC_JEV_GUARD_USE_MARKER', JEV_FEATURE, 'Delivery guard: skip use markers', 'Leaves out the calls that a use marker decided, when the guard checks deliveries.', [
+    writes('on', 'Each decision that a use marker makes is logged to applied.jsonl.'),
+  ]),
+  opt('OMC_JEV_MAX_EFFORT_ALWAYS', JEV_FEATURE, 'Cap effort on every call', 'Lowers the effort of every agent call to the cap, even without a Jev answer.'),
+  opt('OMC_JEV_DENIAL_COUNTER', JEV_FEATURE, 'Count repeated guard denials', 'Counts the repeated denials of each guard, so the same refusal escalates.', [
+    writes('on', 'Keeps denial counts in state files under the Jev log directory.'),
+  ]),
+  opt('OMC_JEV_DENIAL_RELEASE', JEV_FEATURE, 'Release a repeated denial', 'Lets a guard release a call after its denials repeat past the limit.', [
+    removes('on', 'After repeated denials of one guard, a call can go through without the guard holding it.'),
+  ]),
+  opt('OMC_JEV_DENIAL_TEXTS', JEV_FEATURE, 'Ending text for a refused call', 'Ends a refusal with a BLOCKED line and a way out for the agent.', [
+    {
+      kind: 'less-context',
+      when: 'on',
+      text: 'A refused agent call ends with a BLOCKED instruction in place of the plain choose-another-type sentence.',
+    },
+  ]),
+  opt('OMC_JEV_POOL', JEV_FEATURE, 'Session pool', 'Shares a limit on running sessions and agents between all Jev processes.', [
+    blocks('on', 'When the pool is at its session or agent ceiling, a new session or agent call is refused.'),
+  ]),
+  opt('OMC_JEV_MODEL_ROUTING_CONTEXT', JEV_FEATURE, 'Routing sees the last user message', 'Adds the call description and the last user message to what Jev sees for model routing.', [
+    sends('on', 'The last user message of the parent session and the call description are sent to Jev.'),
+  ]),
+  opt('OMC_JEV_MODEL_ROUTING_ALL_AGENTS', JEV_FEATURE, 'Routing asks for calls with no model', 'Asks Jev about agent calls that name no model, so Jev can set one.', [
+    sends('on', 'Agent calls that name no model are sent to Jev for a routing answer.'),
+  ]),
+  opt('OMC_JEV_MODEL_ROUTING_NAMED_MODELS', JEV_FEATURE, 'Routing asks for named models', 'Asks Jev about calls that name a model other than the three default ones.', [
+    sends('on', 'Agent calls that name a model other than haiku, sonnet or opus are sent to Jev.'),
+  ]),
+  opt('OMC_JEV_MODEL_ROUTING_HINTS', JEV_FEATURE, 'Routing hints', 'Adds routing hints to the questions Jev is asked for model routing.'),
+  opt('OMC_JEV_MODEL_ROUTING_DATA_NOTE', JEV_FEATURE, 'Routing data note', 'Adds a note to the effort question about the data it is judged on.'),
+  opt('OMC_JEV_MODEL_ROUTING_FABLE', JEV_FEATURE, 'Allow the fable model', 'Lets Jev choose the fable model for agent calls.', [
+    costs('on', 'Jev may choose fable, which the bundled price table lists above Opus: 10 and 50 USD per million input and output tokens, against 4 and 20 for Opus 5-6.'),
+  ]),
+  opt('OMC_JEV_MODEL_ROUTING_MARKER', JEV_FEATURE, 'Model marker in the prompt', 'Lets a first line such as "use fable" pin the model of one agent call.', [
+    costs('on', 'A first line "use fable" pins the fable model, which the bundled price table lists above Opus.'),
+    {
+      kind: 'less-context',
+      when: 'on',
+      text: 'The marker line is removed from the prompt the agent receives.',
+    },
+    writes('on', 'Each use of a marker is logged to overrides.jsonl in the Jev log directory.'),
+  ]),
+  opt('OMC_JEV_POINTER_EXPAND', JEV_FEATURE, 'Expand referenced Markdown files', 'Adds the text of Markdown files that a prompt points to, within the allowed folders.', [
+    sends('on', 'The head of a Markdown file named in a task prompt, up to 8000 characters, is sent to Jev when the folder is allowed.'),
+    {
+      kind: 'less-context',
+      when: 'on',
+      text: 'The same head is added to the prompt of the agent that the task starts, so the agent reads changed text.',
+    },
+  ]),
+  opt('OMC_JEV_POINTER_EXPAND_CWD', JEV_FEATURE, 'Include the working folder', 'Lets the working folder count as a folder that pointers may expand from.', [
+    sends('on', 'Markdown files under the working folder that a task names may be read and sent to Jev.'),
+  ]),
+  opt('OMC_JEV_CRITICAL_THRESHOLD_ONLY', JEV_FEATURE, 'Critical only at the critical limit', 'Treats the critical context level as reached only at the critical threshold.', [
+    {
+      kind: 'less-context',
+      when: 'on',
+      text: 'A Jev stale answer below the critical threshold stays a warning, so Claude gets the softer message instead of the compact prompt.',
+    },
+  ]),
+  opt('OMC_JEV_LOOP_WARNING', JEV_FEATURE, 'Warn on repeated tool calls', 'Warns when the same tool call repeats in a loop, and records each warning.', [
+    writes('on', 'Writes loop warnings and their state into the tool-loop state directory.'),
+  ]),
+  opt('OMC_JEV_SIMPLIFIER_APPLY', JEV_FEATURE, 'Apply the simplifier answer', 'Skips the simplify reminder when Jev says it is unlikely to help.', [
+    {
+      kind: 'less-context',
+      when: 'on',
+      text: 'When Jev judges a change unlikely to need simplifying, the simplify reminder is skipped.',
+    },
+  ]),
+  {
+    kind: 'option',
+    name: 'OMC_JEV_SESSION_MODE',
+    feature: JEV_FEATURE,
+    title: 'Mode of a launched Jev session',
+    summary: 'Sets whether a launched session asks Jev in shadow mode or lets its answer decide.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_JEV_SESSION_MODE',
+      on: 'active',
+      off: 'shadow',
+      modes: [
+        { value: 'shadow', label: 'Shadow: Jev is asked, the default decides' },
+        { value: 'active', label: 'Active: Jev decides' },
+      ],
+    },
+    whenUnset: { state: 'depends', note: 'Shadow unless the session starts with another mode.' },
+    effects: [sends('on', 'The state of each judged decision is sent to Jev, and its answer decides.', 'active')],
+  },
+  opt('OMC_JEV_SESSION_PROVIDER', JEV_FEATURE, 'Provider in Jev session logs', 'Adds the provider name to each row of the Jev session log.'),
+  opt('OMC_JEV_HANDOFF', JEV_FEATURE, 'Handoff gate', 'Checks that a handoff file exists before a session passes it on.', [
+    blocks('on', 'With a large transcript, every tool of the main session is refused after the takeover line in the handoff file.'),
+    writes('on', 'Keeps the handoff state and its warning counts in the session state directory.'),
+  ]),
+  opt('OMC_JEV_HANDOFF_STRICT', JEV_FEATURE, 'Strict handoff command reading', 'Accepts only a plain launcher command with the four known arguments in a handoff.', [
+    blocks('on', 'In handoff mode a Bash command with shell operators, globs or other arguments is refused.'),
+  ]),
+  opt('OMC_JEV_PROGRESS_SINGULAR_TESTS', JEV_FEATURE, 'Count "test" in progress lines', 'Also reads a singular "test" as a test summary in the progress check.'),
+
+  // Jev, ONNX local server (feature jev-onnx).
+  val('OMC_JEV_ONNX_THREADS', 'jev-onnx'),
+  val('OMC_JEV_ONNX_MAX_LOADED', 'jev-onnx'),
+  val('OMC_JEV_ONNX_MAX_CHARS', 'jev-onnx'),
+
+  // Provider advisor input (feature provider-advisor-input).
+  opt('OMC_PROVIDER_ADVISOR_JOURNAL', 'provider-advisor-input', 'Advisor journal with advice text', 'Keeps the advice text of each advisor call in the journal, with an event.', [
+    writes('on', 'Writes the advice text of each advisor call into the advisor journal.'),
+  ]),
+  val('OMC_PROVIDER_ADVISOR_EVENT', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_LOG_FILE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_LIMIT', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_LIMIT_FILE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_LIMIT_PER_TASK', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_TOP_SLOTS', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_PROTOCOL', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_MODEL', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CLAUDE_BIN', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_COMMAND', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_ROLE_FILE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_TIMEOUT_MS', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_DIFF_BASE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_INPUT', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_FILE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_FILE_COUNT', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_DIFF_FILE', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_MATERIAL_HEAD', 'provider-advisor-input'),
+  val('OMC_PROVIDER_ADVISOR_CAP_ADVICE', 'provider-advisor-input'),
+
+  // Provider agent roles (feature provider-agent-roles).
+  val('OMC_PROVIDER_STATE_DIR', 'provider-agent-roles'),
+  val('OMC_PROVIDER_ROLES', 'provider-agent-roles'),
+  val('OMC_PROVIDER_POOL_DIR', 'provider-agent-roles'),
+
+  // Provider model catalog (feature provider-model-catalog).
+  opt('OMC_PROVIDER_MODEL_CATALOG_REFRESH', 'provider-model-catalog', 'Refresh the model catalog', 'Downloads the newest model list in the background when the catalog is used.', [
+    runs('on', 'A detached process downloads the model list from the registry address.'),
+    writes('on', 'Stores the downloaded model list in the provider state directory.'),
+  ]),
+  opt('OMC_PROVIDER_CATALOG_AUTO_UPDATE', 'provider-model-catalog', 'Update the provider catalog', 'Refreshes the provider catalog in the background from its address.', [
+    runs('on', 'A detached process downloads the provider catalog from its address.'),
+    writes('on', 'Stores the downloaded provider catalog in the provider state directory.'),
+  ]),
+  val('OMC_PROVIDER_MODEL_CATALOG_URL', 'provider-model-catalog'),
+  val('OMC_PROVIDER_CATALOG_URL', 'provider-model-catalog'),
+  val('OMC_PROVIDER_MODEL_PREFIXES', 'provider-model-catalog'),
+
+  // Provider proxy (feature provider-proxy).
+  val('OMC_PROVIDER_PROXY_PROFILE', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_API_KEY_COMMAND', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_PORT', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_MAX_CONCURRENCY', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_IDLE_TIMEOUT', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_RETRY_MAX_ATTEMPTS', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_MAX_BODY_BYTES', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_CONNECT_TIMEOUT_MS', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_LOG_MAX_BYTES', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_CLIENT_TOKEN', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_NON_RETRYABLE_PATTERNS', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_DIR', 'provider-proxy'),
+  val('OMC_PROVIDER_PROXY_UPSTREAM', 'provider-proxy'),
+
+  // Provider workers and sessions (feature provider-workers).
+  val('OMC_PROVIDER_PROFILE', 'provider-workers'),
+  val('OMC_PROVIDER_PROFILES_FILE', 'provider-workers'),
+  val('OMC_PROVIDER_MANAGED_SETTINGS_FILE', 'provider-workers'),
+  val('OMC_PROVIDER_FILE_ROOT', 'provider-workers'),
+  val('OMC_PROVIDER_SHIM_DIR', 'provider-workers'),
+  val('OMC_PROVIDER_BASE_URL', 'provider-workers'),
+  val('OMC_PROVIDER_CLAUDE_BIN', 'provider-workers'),
+  val('OMC_PROVIDER_QUOTA_URL', 'provider-workers'),
+  val('OMC_PROVIDER_ROUTER', 'provider-workers'),
+  val('OMC_PROVIDER_VISION', 'provider-workers'),
+  val('OMC_PROVIDER_TOOL_SHIM', 'provider-workers'),
+  val('OMC_PROVIDER_WORKER_MODEL', 'provider-workers'),
+  val('OMC_PROVIDER_TASK_MODEL', 'provider-workers'),
+  val('OMC_PROVIDER_MAX_SESSIONS', 'provider-workers'),
+  val('OMC_PROVIDER_MAX_TOOL_CALLS', 'provider-workers'),
+  val('OMC_PROVIDER_STOP_KILL_MS', 'provider-workers'),
+  val('OMC_PROVIDER_TASK_LOG', 'provider-workers'),
+  val('OMC_PROVIDER_TASK_LOG_ROTATE_BYTES', 'provider-workers'),
+
+  // Per-agent models and company context (config keys, features agent-models and company-context).
+  val('omc-jsonc:agents.executor.model', 'agent-models'),
+  val('omc-jsonc:agents.explore.model', 'agent-models'),
+  val('omc-jsonc:agents.gitMaster.model', 'agent-models'),
+  val('omc-jsonc:agents.omc.model', 'agent-models'),
+  val('omc-jsonc:agents.planner.model', 'agent-models'),
+  val('omc-jsonc:agents.qaTester.model', 'agent-models'),
+  val('omc-jsonc:agents.scientist.model', 'agent-models'),
+  val('omc-jsonc:agents.securityReviewer.model', 'agent-models'),
+  val('omc-jsonc:agents.testEngineer.model', 'agent-models'),
+  val('omc-jsonc:agents.tracer.model', 'agent-models'),
+  val('omc-jsonc:agents.verifier.model', 'agent-models'),
+  val('omc-jsonc:agents.writer.model', 'agent-models'),
+  val('omc-jsonc:companyContext.tool', 'company-context'),
+  val('omc-jsonc:companyContext.onError', 'company-context'),
+];
+
+const group: GroupFile = {
+  features,
+  settings,
+  internal: [
+    { name: 'OMC_JEV_HOOK_DEADLINE', reason: 'Set by the hook script (jev-shadow.mjs) for each resolver it starts, to the time the hook kills it; not a setting.' },
+    { name: 'OMC_JEV_INTENT_APPLY', reason: 'The intent point is retired; the variable only prints a warning and has no effect.' },
+    { name: 'OMC_JEV_TESTING_FORCE_LATE_ERROR', reason: 'Test-only switch that forces an error after Jev routing, for the error path test.' },
+    { name: 'OMC_PROVIDER', reason: 'Marks a provider process; the provider launcher sets it for its sessions.' },
+    { name: 'OMC_PROVIDER_SETTINGS_FILE', reason: 'Set by the provider launcher for a nested claude process; the user does not set it.' },
+    { name: 'OMC_PROVIDER_GUARD', reason: 'JSON the launcher writes for the guard, built from the profile; not a setting.' },
+    { name: 'OMC_PROVIDER_TASK_ID', reason: 'Set per task by the provider runner to key the rescue state of that task.' },
+    { name: 'OMC_PROVIDER_TASK_NOW', reason: 'Test-only clock for the grace period of a provider task (provider-task.cjs); the code says it lets tests skip waiting.' },
+    { name: 'OMC_PROVIDER_TASK_OMC_BIN', reason: 'Test-only fake omc binary for the provider task runner (provider-task.cjs).' },
+    { name: 'OMC_PROVIDER_TASK_RESULT_MODULE', reason: 'Test-only injected result module for the provider task runner (provider-task.cjs).' },
+    { name: 'OMC_PROVIDER_TASK_LOCK_LIMIT_MS', reason: 'Test-only lock limit for the provider task runner (provider-task.cjs).' },
+    { name: 'OMC_PROVIDER_FILE_ROOT_REAL', reason: 'Canonical task root that settings.cjs pins for the bash guard; the launcher writes it, the user does not set it.' },
+    { name: 'OMC_PROVIDER_API_KEY_FILE', reason: 'Test-only key file, read only together with a loopback base URL.' },
+    { name: 'OMC_PROVIDER_PROXY_TEST_UPSTREAM', reason: 'Test-only upstream address for the proxy tests.' },
+  ],
+};
+
+export default group;

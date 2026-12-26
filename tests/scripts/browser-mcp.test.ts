@@ -67,6 +67,7 @@ function makeSandbox(options: { chrome: boolean }): Sandbox {
   const state = join(root, 'state');
   mkdirSync(bin, { recursive: true });
   mkdirSync(home, { recursive: true });
+  mkdirSync(join(root, 'claude'), { recursive: true });
 
   if (options.chrome) {
     // Fake Chrome: records its argv and start count, serves /json/version on the requested port.
@@ -181,30 +182,40 @@ if (mode) {
 }
 `);
 
-  // Fake claude: records every call and keeps the registry of MCP names. Like the real CLI, `mcp add` refuses a name
-  // that is already registered, and `mcp remove` refuses a name that is not.
+  // Fake claude: records every call and keeps the user-scope servers in .claude.json of CLAUDE_CONFIG_DIR, as the real CLI
+  // does. Like the real CLI, `mcp add` refuses a name that is already registered, and `mcp remove` refuses a name that is not.
+  // FAKE_CLAUDE_FAIL_ADD: "first" refuses the first add, "all" refuses every add; a refused add stores nothing.
   writeExecutable(join(bin, 'claude'), `
 const fs = require('fs');
 const path = require('path');
 const args = process.argv.slice(2);
 const root = process.env.FAKE_ROOT;
-fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\\n');
-const registry = path.join(root, 'claude-registry.json');
-const names = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')) : [];
+const calls = path.join(root, 'claude-calls.log');
+fs.appendFileSync(calls, JSON.stringify(args) + '\\n');
+const file = path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json');
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+const servers = config.mcpServers ?? {};
 if (args[0] === 'mcp' && args[1] === 'add') {
-  if (names.includes('omc-browser')) {
+  const adds = fs.readFileSync(calls, 'utf8').split('\\n').filter((line) => line.includes('"mcp","add"')).length;
+  const failing = process.env.FAKE_CLAUDE_FAIL_ADD;
+  if (failing === 'all' || (failing === 'first' && adds === 1)) {
+    console.error('fake claude: add refused');
+    process.exit(1);
+  }
+  if (servers['omc-browser']) {
     console.error('MCP server omc-browser already exists in user config');
     process.exit(1);
   }
-  names.push('omc-browser');
+  const dash = args.indexOf('--');
+  servers['omc-browser'] = { type: 'stdio', command: args[dash + 1], args: args.slice(dash + 2), env: {} };
 } else if (args[0] === 'mcp' && args[1] === 'remove') {
-  if (!names.includes('omc-browser')) {
+  if (!servers['omc-browser']) {
     console.error('No MCP server found with name: omc-browser');
     process.exit(1);
   }
-  names.splice(names.indexOf('omc-browser'), 1);
+  delete servers['omc-browser'];
 }
-fs.writeFileSync(registry, JSON.stringify(names));
+fs.writeFileSync(file, JSON.stringify({ ...config, mcpServers: servers }));
 `);
 
   return { root, home, bin, state };
@@ -217,6 +228,8 @@ function sandboxEnv(sb: Sandbox, extra: Record<string, string> = {}): Record<str
     FAKE_ROOT: sb.root,
     OMC_STATE_DIR: sb.state,
     CHROME_PATH: join(sb.bin, 'chrome'),
+    // claude's own config (.claude.json) lives here: the fake claude and the launcher read the user-scope entry from it.
+    CLAUDE_CONFIG_DIR: join(sb.root, 'claude'),
     // The user config lives under the sandbox home on every platform (XDG on POSIX, APPDATA on Windows).
     XDG_CONFIG_HOME: join(sb.home, '.config'),
     APPDATA: join(sb.home, '.config'),
@@ -287,6 +300,17 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> 
 function readLines(path: string): string[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8').split('\n').filter((line) => line.length > 0);
+}
+
+// The user-scope entry of omc-browser in the sandbox's claude config, as the fake claude and the launcher see it.
+function seedEntry(sb: Sandbox, entry: Record<string, unknown>): void {
+  writeFileSync(join(sb.root, 'claude', '.claude.json'), JSON.stringify({ mcpServers: { 'omc-browser': entry } }));
+}
+
+function userEntry(sb: Sandbox): Record<string, unknown> | undefined {
+  const file = join(sb.root, 'claude', '.claude.json');
+  if (!existsSync(file)) return undefined;
+  return JSON.parse(readFileSync(file, 'utf8')).mcpServers?.['omc-browser'];
 }
 
 // Linux: a zombie still answers kill -0, so its state is read from /proc.
@@ -653,11 +677,12 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
   it('enable registers the launcher as user-scope MCP server omc-browser; disable removes it', () => {
     const sb = makeSandbox({ chrome: true });
     expect(launcher(sb, ['enable']).status).toBe(0);
+    expect(userEntry(sb)).toMatchObject({ command: 'node', args: [SCRIPT, 'run'] });
     expect(launcher(sb, ['disable']).status).toBe(0);
+    expect(userEntry(sb)).toBeUndefined();
     const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls).toEqual([
-      // enable first drops any entry an earlier enable left; here there is none, so the removal finds nothing.
-      ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
+      // enable reads the entry first; there is none, so it adds without a removal.
       ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', SCRIPT, 'run'],
       ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
     ]);
@@ -2279,10 +2304,120 @@ describe('browser launcher on Node.js below 22', () => {
 
   it('disable still runs, so a server registered before the upgrade can be removed', async () => {
     const sb = makeSandbox({ chrome: true });
-    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    seedEntry(sb, { type: 'stdio', command: 'node', args: ['/old-plugin/scripts/browser-mcp.mjs', 'run'], env: {} });
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+});
+
+// enable reads the entry claude keeps and replaces it. These run in process with Node.js 22 declared, so they hold on any runner.
+describe('enable replaces the registered entry safely', () => {
+  const OLD_SCRIPT = '/old-plugin/scripts/browser-mcp.mjs';
+  const REMOVE = ['mcp', 'remove', '--scope', 'user', 'omc-browser'];
+  const addOf = (script: string, run: string[]) => ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', script, ...run];
+
+  function enableIn(sb: Sandbox, args: string[], extra: Record<string, string> = {}): Promise<number> {
+    return launcherMain(args, { env: sandboxEnv(sb, extra), cwd: sb.root, nodeVersion: '22.0.0', platform: 'linux', out: () => {} });
+  }
+
+  function callsOf(sb: Sandbox): string[][] {
+    return readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
+  }
+
+  // Runs `body` with console.error captured: the launcher reports a failed enable there.
+  async function captureErrors<T>(body: () => Promise<T>): Promise<{ result: T; errors: string }> {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    });
+    try {
+      return { result: await body(), errors: lines.join('\n') };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('a repeated enable keeps the profile the user named', async () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(await enableIn(sb, ['enable', '--profile', 'work'])).toBe(0);
+    expect(await enableIn(sb, ['enable'])).toBe(0);
+    expect(userEntry(sb)).toMatchObject({ args: [SCRIPT, 'run', '--profile', 'work'] });
+    expect(callsOf(sb)).toEqual([
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+      REMOVE,
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+    ]);
+  });
+
+  it('a failing add brings the previous entry back with its command and args', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const previous = { type: 'stdio', command: 'node', args: [OLD_SCRIPT, 'run', '--profile', 'work'], env: {} };
+    seedEntry(sb, previous);
+    const { result, errors } = await captureErrors(() => enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'first' }));
+    expect(result).toBe(1);
+    expect(errors).toContain('registered again');
+    expect(userEntry(sb)).toEqual(previous);
+    expect(callsOf(sb)).toEqual([
+      REMOVE,
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+      addOf(OLD_SCRIPT, ['run', '--profile', 'work']),
+    ]);
+  });
+
+  it('when the add and the restore both fail, the message gives the command that restores the entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const previousScript = '/old plugin/scripts/browser-mcp.mjs';
+    seedEntry(sb, { type: 'stdio', command: 'node', args: [previousScript, 'run'], env: {} });
+    const { result, errors } = await captureErrors(() => enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'all' }));
+    expect(result).toBe(1);
+    expect(errors).toContain(`claude mcp add --scope user omc-browser -- node '${previousScript}' run`);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+
+  it('a failing add with no earlier entry reports the failure and adds nothing', async () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(await enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'all' })).toBe(1);
+    expect(userEntry(sb)).toBeUndefined();
+    expect(callsOf(sb)).toEqual([addOf(SCRIPT, ['run'])]);
+  });
+
+  it('an entry with environment variables is refused, and nothing is removed or printed', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: { OMC_TEST_TOKEN: 'value-not-printed' } };
+    seedEntry(sb, earlier);
+    const error = await enableIn(sb, ['enable']).catch((caught: Error) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/environment variables/);
+    expect((error as Error).message).not.toContain('value-not-printed');
+    expect(callsOf(sb)).toEqual([]);
+    expect(userEntry(sb)).toEqual(earlier);
+  });
+
+  it('with no claude on PATH enable refuses and changes nothing, with or without an earlier entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const noClaude = join(sb.root, 'no-claude');
+    mkdirSync(noClaude);
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
+    await expect(enableIn(sb, ['enable'], { PATH: noClaude })).rejects.toThrow(/cannot run claude/);
+    expect(userEntry(sb)).toEqual(earlier);
+    rmSync(join(sb.root, 'claude', '.claude.json'));
+    await expect(enableIn(sb, ['enable'], { PATH: noClaude })).rejects.toThrow(/cannot run claude/);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+
+  it('below Node.js 22 enable refuses before it reads or changes the entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
+    const { result } = await captureErrors(() => launcherMain(['enable'], {
+      env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0', out: () => {},
+    }));
+    expect(result).toBe(1);
+    expect(userEntry(sb)).toEqual(earlier);
+    expect(callsOf(sb)).toEqual([]);
   });
 });
 
@@ -2318,22 +2453,25 @@ describe('claude CLI invocation', () => {
 
   it('enable refuses an argument cmd.exe cannot pass before it removes the registered entry', async () => {
     const sb = makeSandbox({ chrome: true });
-    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
     await expect(launcherMain(['enable', '--profile', 'a%b'], {
       env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
     })).rejects.toThrow(/cmd\.exe/);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([]);
-    expect(JSON.parse(readFileSync(join(sb.root, 'claude-registry.json'), 'utf8'))).toEqual(['omc-browser']);
+    expect(userEntry(sb)).toEqual(earlier);
   });
 
   it('enable runs remove and add through the shell on Windows and registers the server', async () => {
     const sb = makeSandbox({ chrome: true });
+    seedEntry(sb, { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} });
     const status = await launcherMain(['enable'], {
       env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
     });
     expect(status).toBe(0);
     const calls: string[][] = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls.map((call) => call.slice(0, 2))).toEqual([['mcp', 'remove'], ['mcp', 'add']]);
+    expect(userEntry(sb)).toMatchObject({ command: 'node', args: [SCRIPT, 'run'] });
   });
 });
 
