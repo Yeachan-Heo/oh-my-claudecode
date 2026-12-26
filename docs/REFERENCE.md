@@ -2413,7 +2413,7 @@ stopomc
 
 | Tool       | Status                          | Description                                                                                          |
 | ---------- | ------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `ssh_exec` | ✅ Implemented (off by default) | Runs one command on a named host from the ssh host registry with strict host-key checking. Deprecated: removed in the next major, see [MIGRATION](MIGRATION.md) |
+| `ssh_exec` | ✅ Implemented (off by default) | Runs one command on a named host from the ssh host registry with strict host-key checking. |
 
 > **Note**: `ssh_exec` is registered only when the `ssh` group is enabled with `OMC_ENABLE_TOOLS=ssh` (default off). See [MCP Tools — SSH](./TOOLS.md#ssh) for the host registry format, probes, cwd quoting and output limits; `OMC_DISABLE_TOOLS=ssh` hides the tool again.
 

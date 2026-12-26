@@ -1498,8 +1498,6 @@ omc ssh remove prod
 
 #### `ssh_exec`
 
-Deprecated: removed in the next major. Move the host to `~/.ssh/config` (with `StrictHostKeyChecking yes`) and use `Bash` with `ssh`; see [MIGRATION](MIGRATION.md).
-
 Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
 
 ```

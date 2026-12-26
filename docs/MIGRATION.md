@@ -33,7 +33,6 @@ These names are deprecated and keep working until the next major release. Export
 
 | Deprecated | Replacement | PR |
 | --- | --- | --- |
-| MCP tool `ssh_exec` (`ssh` tool group) | move the host to `~/.ssh/config` with `StrictHostKeyChecking yes`, then use `Bash` with `ssh`; Claude Code permission rules apply. The host registry (`omc ssh`) stays for the ssh file tools and remote tools | #6221 |
 | Export `processSetupInit` | `processSetup({ trigger: 'init', ... })`, which calls the same function | #6221 |
 | Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | #6221 |
 | Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
