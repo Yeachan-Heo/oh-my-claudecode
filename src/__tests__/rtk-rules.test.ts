@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 import { commandFilters, filterFor, runCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 import { applyChain, applyCompressRules, compileChain, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../../scripts/lib/tool-output-cut.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, isErrorOrSummary } from '../../scripts/lib/tool-output-cut.mjs';
 import { loadRtkRules } from '../../scripts/lib/command-filters/rtk-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
@@ -62,13 +62,32 @@ describe('rtk rule files', () => {
     }
   });
 
-  // The runtime gate of the hook: the sample must save the generic minimum on the real path, not only be cut by the filter.
-  it.each(rules.map((rule) => [rule.id, rule] as const))('%s cuts its sample output through the runtime gate', (id, rule) => {
-    const sample = readFileSync(new URL(rule.savings.file, FIXTURES), 'utf8');
-    const cut = runCommandFilter(rule.savings.command, sample);
+  // The runtime gate of the hook: the sample must save the generic minimum on the real path, not only be cut by the filter,
+  // and keep every error and summary line. The sample output of these rules loses such lines when cut, so it stays whole.
+  const KEPT_WHOLE = ['basedpyright', 'biome', 'gcc', 'hadolint', 'oxlint', 'ty', 'yamllint'];
+  const expectCut = (id: string, command: string, sample: string) => {
+    const cut = runCommandFilter(command, sample);
     expect(cut?.id, id).toBe(id);
     expect(bytes(sample) - bytes(cut.text), id).toBeGreaterThanOrEqual(COMPRESS_MIN_SAVED_BYTES);
     expect(bytes(cut.text), id).toBeLessThanOrEqual(bytes(sample) * (1 - COMPRESS_MIN_SAVED_RATIO));
+    for (const line of sample.split('\n').filter((candidate) => isErrorOrSummary(candidate))) expect(cut.text, id).toContain(line.trim());
+  };
+
+  it.each(rules.filter((rule) => !KEPT_WHOLE.includes(rule.id)).map((rule) => [rule.id, rule] as const))('%s cuts its sample output through the runtime gate', (id, rule) => {
+    expectCut(id, rule.savings.command, readFileSync(new URL(rule.savings.file, FIXTURES), 'utf8'));
+  });
+
+  it.each(rules.filter((rule) => KEPT_WHOLE.includes(rule.id)).map((rule) => [rule.id, rule] as const))('%s keeps its sample output whole, because the cut would lose error or summary lines', (_id, rule) => {
+    const sample = readFileSync(new URL(rule.savings.file, FIXTURES), 'utf8');
+    const cut = filterFor(rule.savings.command).apply(sample);
+    expect(sample.split('\n').some((line) => isErrorOrSummary(line) && !cut.includes(line.trim()))).toBe(true);
+    expect(runCommandFilter(rule.savings.command, sample)).toBeNull();
+  });
+
+  // basedpyright, oxlint and yamllint have no such case: see docs/HOOKS.md.
+  it.each(['biome', 'gcc', 'hadolint', 'ty'])('%s cuts a sample whose error and summary lines are all within its line limit', (id) => {
+    const rule = rules.find((candidate) => candidate.id === id) as RtkRuleFile;
+    expectCut(id, rule.savings.command, readFileSync(new URL(`rtk-${id}-clean.txt`, FIXTURES), 'utf8'));
   });
 
   it('du keeps the total line of its listing at the end of the cut', () => {
