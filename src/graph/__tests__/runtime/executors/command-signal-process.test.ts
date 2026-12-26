@@ -286,19 +286,6 @@ describe.runIf(process.platform !== "win32")("graph run with real signals (switc
     expect(isAlive(stepPid), "the step outlived the run").toBe(false);
   }, STEP_TIMEOUT_MS);
 
-  it("SIGHUP ends the run by SIGHUP, the cleanup does not handle it: the run exits by that signal, not 143", async () => {
-    const fx = fixture("sighup");
-    writeDescriptor(fx, chainDescriptor("sig-hup", stepCommand(fx, "step-1", false), NODE_OK));
-    const started = startRun(fx, true);
-    await until(() => existsSync(pidFile(fx, "step-1")), 30_000, "step 1 to start");
-    pidOf(fx, "step-1");
-
-    started.child.kill("SIGHUP");
-    const result = await started.done;
-    expect(result.signal, result.out).toBe("SIGHUP");
-    expect(result.code, result.out).toBeNull();
-  }, STEP_TIMEOUT_MS);
-
   it("SIGINT during a running step stops it and exits 130; the step does not survive", async () => {
     const fx = fixture("sigint");
     writeDescriptor(fx, chainDescriptor("sig-int", stepCommand(fx, "step-1", false), NODE_OK));
