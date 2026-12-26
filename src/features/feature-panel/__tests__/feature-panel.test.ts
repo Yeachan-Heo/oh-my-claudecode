@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { FEATURE_REGISTRY } from '../registry.js';
+import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
 import { featureStatuses, listFeatures, setFeature } from '../panel.js';
+import type { FeatureEntry, GroupFile } from '../types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 
@@ -19,21 +20,59 @@ function productionFiles(dir: string): string[] {
   });
 }
 
+function sampleFeature(id: string, env: string | undefined): FeatureEntry {
+  return {
+    id,
+    group: 'code',
+    title: id,
+    summary: id,
+    switch: env === undefined ? { kind: 'manual', howTo: 'set it by hand' } : { kind: 'env', env, on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  };
+}
+
+const sampleFiles = (features: FeatureEntry[]): GroupFile[] => [{ features, settings: [], internal: [] }];
+
 describe('feature registry', () => {
   it('names only switches that production code reads as literals in src/ or scripts/', () => {
     const sources = ['src', 'scripts']
       .flatMap((dir) => productionFiles(join(REPO_ROOT, dir)))
       .map((file) => readFileSync(file, 'utf8'));
     for (const feature of FEATURE_REGISTRY) {
-      const literal = new RegExp(`\\b${feature.env}\\b`);
-      expect(sources.some((text) => literal.test(text)), feature.env).toBe(true);
+      const env = variableOf(feature.switch);
+      // An entry without a variable fails here: it must not pass as a literal search for "undefined".
+      if (env === undefined) throw new Error(`${feature.id}: the switch names no variable`);
+      const literal = new RegExp(`\\b${env}\\b`);
+      expect(sources.some((text) => literal.test(text)), env).toBe(true);
     }
   }, 120_000);
 
-  it('has unique ids and switches, and distinct on and off values', () => {
+  it('has unique ids, and distinct on and off values for each env switch', () => {
     expect(new Set(FEATURE_REGISTRY.map((feature) => feature.id)).size).toBe(FEATURE_REGISTRY.length);
-    expect(new Set(FEATURE_REGISTRY.map((feature) => feature.env)).size).toBe(FEATURE_REGISTRY.length);
-    for (const feature of FEATURE_REGISTRY) expect(feature.on).not.toBe(feature.off);
+    for (const feature of FEATURE_REGISTRY) {
+      if (feature.switch.kind === 'env') expect(feature.switch.on).not.toBe(feature.switch.off);
+    }
+  });
+
+  it('refuses a duplicate feature id, naming it', () => {
+    expect(() => buildRegistry(sampleFiles([sampleFeature('a', 'OMC_A'), sampleFeature('a', 'OMC_B')]))).toThrow(
+      'duplicate feature id: a',
+    );
+  });
+
+  it('refuses a duplicate variable, naming both owners, but allows list items that share one', () => {
+    expect(() => buildRegistry(sampleFiles([sampleFeature('a', 'OMC_A'), sampleFeature('b', 'OMC_A')]))).toThrow(
+      'duplicate variable OMC_A: feature a and feature b both use it',
+    );
+    const list = (id: string, item: string): FeatureEntry => ({
+      ...sampleFeature(id, undefined),
+      switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item },
+    });
+    expect(buildRegistry(sampleFiles([list('t-a', 'a'), list('t-b', 'b')])).features).toHaveLength(2);
   });
 });
 

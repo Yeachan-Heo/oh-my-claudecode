@@ -8,7 +8,16 @@ import { join } from 'node:path';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readUserSettingsEnv, writeUserSettingsEnv } from '../whats-new/index.js';
-import { FEATURE_REGISTRY, type FeatureSwitch } from './registry.js';
+import { FEATURE_REGISTRY } from './registry.js';
+import type { FeatureEntry, Switch } from './types.js';
+
+type EnvSwitch = Extract<Switch, { kind: 'env' }>;
+
+/** The env switch of a feature. The CLI switches only `env` switches for now; any other kind throws. */
+function envSwitchOf(feature: FeatureEntry): EnvSwitch {
+  if (feature.switch.kind !== 'env') throw new Error(`${feature.id}: switch kind ${feature.switch.kind} is not supported yet`);
+  return feature.switch;
+}
 
 export interface FeatureCommandResult {
   exitCode: number;
@@ -27,13 +36,14 @@ export interface FeatureStatus {
   value: unknown;
 }
 
-function statusOf(feature: FeatureSwitch, value: unknown): FeatureStatus {
+function statusOf(feature: FeatureEntry, value: unknown): FeatureStatus {
+  const sw = envSwitchOf(feature);
   let state: FeatureState;
   if (value === undefined) state = 'not set';
-  else if (value === feature.on) state = 'on';
-  else if (value === feature.off) state = 'off';
+  else if (value === sw.on) state = 'on';
+  else if (value === sw.off) state = 'off';
   else state = 'other';
-  return { id: feature.id, env: feature.env, summary: feature.summary, state, value };
+  return { id: feature.id, env: sw.env, summary: feature.summary, state, value };
 }
 
 function errorMessage(error: unknown): string {
@@ -42,7 +52,7 @@ function errorMessage(error: unknown): string {
 
 /** The state of every registry feature. Throws when settings.json cannot be read. */
 export function featureStatuses(): FeatureStatus[] {
-  return FEATURE_REGISTRY.map((feature) => statusOf(feature, readUserSettingsEnv(feature.env)));
+  return FEATURE_REGISTRY.map((feature) => statusOf(feature, readUserSettingsEnv(envSwitchOf(feature).env)));
 }
 
 export function listFeatures(options: { json?: boolean } = {}): FeatureCommandResult {
@@ -72,22 +82,23 @@ export function listFeatures(options: { json?: boolean } = {}): FeatureCommandRe
 export function setFeature(id: string, enabled: boolean, options: { force?: boolean } = {}): FeatureCommandResult {
   const feature = FEATURE_REGISTRY.find((candidate) => candidate.id === id);
   if (!feature) return { exitCode: 2, output: `unknown feature: ${id}; list them with: omc features list` };
-  const target = enabled ? feature.on : feature.off;
   const word = enabled ? 'on' : 'off';
   try {
+    const sw = envSwitchOf(feature);
+    const target = enabled ? sw.on : sw.off;
     return withFileLockSync(
       lockPathFor(join(getClaudeConfigDir(), 'settings.json')),
       (): FeatureCommandResult => {
-        const current = readUserSettingsEnv(feature.env);
+        const current = readUserSettingsEnv(sw.env);
         if (current === target) return { exitCode: 0, output: `${id}: already ${word}` };
-        const known = current === undefined || current === feature.on || current === feature.off;
+        const known = current === undefined || current === sw.on || current === sw.off;
         if (!known && options.force !== true) {
           return {
             exitCode: 2,
-            output: `${feature.env} is ${JSON.stringify(current)} in settings.json; it was not changed. Run again with --force to replace it.`,
+            output: `${sw.env} is ${JSON.stringify(current)} in settings.json; it was not changed. Run again with --force to replace it.`,
           };
         }
-        writeUserSettingsEnv(feature.env, target);
+        writeUserSettingsEnv(sw.env, target);
         return { exitCode: 0, output: `${id}: ${word}. A change applies to the next Claude Code session.` };
       },
       { timeoutMs: 5000 },
