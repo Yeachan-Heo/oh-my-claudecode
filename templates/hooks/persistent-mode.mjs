@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
 import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
@@ -227,20 +228,23 @@ async function resolveToolErrorStatePath(directory, sessionId) {
 
 /**
  * Read last tool error from the given state file.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 function readLastToolError(errorPath) {
   const toolError = readJsonFile(errorPath);
 
   if (!toolError || !toolError.timestamp) return null;
 
-  // Check staleness - errors older than 60 seconds are ignored
+  // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
   const parsedTime = new Date(toolError.timestamp).getTime();
   if (!Number.isFinite(parsedTime)) {
     return null; // Invalid timestamp = stale
   }
   const age = Date.now() - parsedTime;
-  if (age > 60000) return null;
+  const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= nudgeThreshold();
+  const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+  if (age > maxAgeMs) return null;
 
   return toolError;
 }

@@ -78,6 +78,8 @@ import type { AutopilotState } from '../autopilot/types.js';
 import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 
 export interface ToolErrorState {
+  /** 2 for a repeated-failure series state (post-tool-use-failure hook); absent for the plain error. */
+  version?: number;
   tool_name: string;
   tool_input_preview?: string;
   error: string;
@@ -570,9 +572,20 @@ function resolveToolErrorStatePath(directory: string, sessionId?: string): strin
     : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
 }
 
+// Failure-series window and nudge threshold: the same rule as scripts/lib/jev-failure-signature.mjs (SERIES_WINDOW_MS,
+// nudgeThreshold). Keep the two in step.
+const SERIES_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_SERIES_NUDGE_THRESHOLD = 3;
+
+function seriesNudgeThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(String(env.OMC_JEV_FAILURE_SERIES_NUDGE ?? ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SERIES_NUDGE_THRESHOLD;
+}
+
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null {
   try {
@@ -588,13 +601,15 @@ export function readLastToolError(directory: string, sessionId?: string): ToolEr
       return null;
     }
 
-    // Check staleness - errors older than 60 seconds are ignored
+    // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
     const parsedTime = new Date(toolError.timestamp).getTime();
     if (!Number.isFinite(parsedTime)) {
       return null;
     }
     const age = Date.now() - parsedTime;
-    if (age > 60000) {
+    const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= seriesNudgeThreshold();
+    const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+    if (age > maxAgeMs) {
       return null;
     }
 
