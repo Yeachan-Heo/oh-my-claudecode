@@ -137,7 +137,8 @@ export function shouldPipePromptViaStdin(provider, prompt) {
       return false;
     }
 
-    return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
+    // On Windows claude.cmd starts through cmd.exe, which reads the prompt text, so the prompt always goes over stdin there.
+    return SHOULD_USE_WINDOWS_SHELL || prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
   // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
