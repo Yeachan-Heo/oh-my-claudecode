@@ -1049,6 +1049,9 @@ async function loadPlanTurnGuard() {
 async function saveBranchNote(input, message) {
   if (process.env.OMC_HANDOFF !== '1') return;
   try {
+    const { isTopLevelSession } = await import('./lib/top-level-session.mjs');
+    // Only the user's own session writes the note: a team worker, a claude -p run, a session summary or a subagent does not.
+    if (!isTopLevelSession(input)) return;
     const { recordBranchNote } = await import('./lib/branch-note.mjs');
     const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
     const directory = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : process.cwd();

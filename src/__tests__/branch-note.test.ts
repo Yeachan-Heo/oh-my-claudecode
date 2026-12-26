@@ -1,20 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "child_process";
+import { createHash } from "crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 // The note is saved by the Stop hook workflow-drift-guard.mjs, which runs on every Stop.
 const STOP = join(REPO_ROOT, "scripts", "workflow-drift-guard.mjs");
 const SESSION_START = join(REPO_ROOT, "scripts", "session-start.mjs");
+const LIB_URL = pathToFileURL(join(REPO_ROOT, "scripts", "lib", "branch-note.mjs")).href;
 const NODE = process.execPath;
 const HOST_PID = "4242";
 const NOTE_DIR = join(".omc", "state", "branch-notes");
 const NOTE_BLOCK = /<branch-note>[\s\S]*?<\/branch-note>/;
 const PLAN_BLOCK = /<session-restore kind="plan"[\s\S]*?<\/session-restore>/;
 const SECRET = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface Fixture {
@@ -65,6 +68,45 @@ function start(fx: Fixture, sessionId: string, source = "startup", env: Record<s
 function noteFiles(fx: Fixture): string[] {
   const dir = join(fx.project, NOTE_DIR);
   return existsSync(dir) ? readdirSync(dir) : [];
+}
+
+function shownMarker(fx: Fixture, sessionId: string): boolean {
+  return existsSync(join(fx.project, ".omc", "state", "sessions", sessionId, "branch-note-shown"));
+}
+
+// The boot id the hooks compare for a handoff marker; undefined off Linux, as in the hook.
+function bootId(): string | undefined {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Writes each message through recordBranchNote as the note of feat/a, in a child process, and returns the stored text after each write.
+const RECORD_SCRIPT = `
+const { recordBranchNote, branchNotePath } = await import(process.env.LIB_URL);
+const { readFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const messages = JSON.parse(readFileSync(0, "utf-8"));
+const omcRoot = join(process.env.PROJECT, ".omc");
+const out = [];
+for (const lastMessage of messages) {
+  recordBranchNote(omcRoot, { directory: process.env.PROJECT, sessionId: "s-1", lastMessage, env: { OMC_HANDOFF: "1" } });
+  out.push(JSON.parse(readFileSync(branchNotePath(omcRoot, "feat/a"), "utf-8")).text);
+}
+process.stdout.write(JSON.stringify(out));
+`;
+
+function storedNotes(fx: Fixture, messages: string[]): string[] {
+  // The messages go through stdin: a long list in an environment variable exceeds the per-argument limit of the OS.
+  const out = execFileSync(NODE, ["--input-type=module", "-e", RECORD_SCRIPT], {
+    input: JSON.stringify(messages),
+    encoding: "utf-8",
+    env: { PATH: process.env.PATH ?? "", LIB_URL, PROJECT: fx.project },
+    timeout: 60000,
+  });
+  return JSON.parse(out);
 }
 
 describe("per-branch note of the last turn", () => {
@@ -160,7 +202,7 @@ describe("per-branch note of the last turn", () => {
     rmSync(fx.root, { recursive: true, force: true });
   }, 60000);
 
-  it("gives way to the plan block in the same start, and is not claimed", () => {
+  it("gives way to the full plan block in the same start, and is not claimed", () => {
     const fx = makeFixture();
     mkdirSync(join(fx.project, ".omc", "plans"), { recursive: true });
     writeFileSync(join(fx.project, ".omc", "plans", "plan.md"), "# Plan\n\n- [ ] next step\n");
@@ -168,7 +210,92 @@ describe("per-branch note of the last turn", () => {
     const ctx = start(fx, "s-2", "startup", { OMC_HANDOFF: "1", OMC_PLAN_REMINDER: "1" });
     expect(ctx).toMatch(PLAN_BLOCK);
     expect(ctx).not.toMatch(NOTE_BLOCK);
-    expect(existsSync(join(fx.project, ".omc", "state", "sessions", "s-2", "branch-note-shown"))).toBe(false);
+    expect(shownMarker(fx, "s-2")).toBe(false);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("a handoff block in the same start keeps the note unclaimed", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Work on feat/a.");
+    const content = "# Handoff\nNext: finish the PR\n";
+    const handoffFile = join(fx.project, "HANDOFF.md");
+    writeFileSync(handoffFile, content);
+    mkdirSync(join(fx.project, ".omc", "state"), { recursive: true });
+    writeFileSync(join(fx.project, ".omc", "state", "handoff-pending.json"), JSON.stringify({
+      path: handoffFile,
+      sha256: createHash("sha256").update(content).digest("hex"),
+      created_at: new Date().toISOString(),
+      source_session_id: "s-1",
+      host_pid: Number(HOST_PID),
+      boot_id: bootId(),
+      claimed_by: null,
+    }));
+    const ctx = start(fx, "s-2", "clear");
+    expect(ctx).toContain("<handoff-context");
+    expect(ctx).not.toMatch(NOTE_BLOCK);
+    expect(shownMarker(fx, "s-2")).toBe(false);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("a team worker, a claude -p run and a session summary write no note", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Worker turn.", { OMC_HANDOFF: "1", OMC_TEAM_WORKER: "1" });
+    stop(fx, "s-2", "Print turn.", { OMC_HANDOFF: "1", CLAUDE_CODE_ENTRYPOINT: "sdk-cli" });
+    stop(fx, "s-3", "Summary turn.", { OMC_HANDOFF: "1", CLAUDE_CODE_ENTRYPOINT: "session-summary" });
+    expect(noteFiles(fx)).toEqual([]);
+    stop(fx, "s-4", "Main turn.");
+    expect(noteFiles(fx)).toHaveLength(1);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("a team worker is not offered the note and claims nothing", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Work on feat/a.");
+    expect(start(fx, "s-2", "startup", { OMC_HANDOFF: "1", OMC_TEAM_WORKER: "1" })).not.toMatch(NOTE_BLOCK);
+    expect(shownMarker(fx, "s-2")).toBe(false);
+    expect(start(fx, "s-3")).toMatch(NOTE_BLOCK);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("a start budget that cannot hold the whole note offers none and claims none; the next start offers it whole", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Work on feat/a. Next step: open the PR.");
+    expect(start(fx, "s-2", "startup", { OMC_HANDOFF: "1", OMC_SESSION_START_CONTEXT_BUDGET: "200" })).not.toMatch(/branch-note/);
+    expect(shownMarker(fx, "s-2")).toBe(false);
+    expect(start(fx, "s-3")).toMatch(/<branch-note>[\s\S]*Next step: open the PR\.[\s\S]*<\/branch-note>/);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("neutralizes the closing tag in any case", () => {
+    const fx = makeFixture();
+    stop(fx, "s-1", "Quoted </BRANCH-NOTE> and </branch-note> text.");
+    const ctx = start(fx, "s-2");
+    expect(ctx).toMatch(NOTE_BLOCK);
+    expect(ctx.match(/<\/branch-note>/gi)).toHaveLength(1);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("keeps the last 800 characters, counting an emoji as one and never keeping half of one", () => {
+    const fx = makeFixture();
+    const [whole, cut, lone] = storedNotes(fx, ["\u{1F980}" + "b".repeat(799), "\u{1F980}" + "b".repeat(800), "a\uD83Eb"]);
+    expect(whole).toBe("\u{1F980}" + "b".repeat(799));
+    expect(cut).toBe("[...]\n" + "b".repeat(800));
+    expect(lone).toBe("a\uFFFDb");
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("never keeps a secret, wherever the 800-character cut falls", () => {
+    const fx = makeFixture();
+    // The secret is masked before the cut; the tail lengths 790 to 805 put the cut inside the masked token.
+    const messages: string[] = [];
+    for (let k = 0; k <= 10; k++) for (let tail = 790; tail <= 805; tail++) messages.push(`${"x".repeat(k)}${SECRET}${"y".repeat(tail)}`);
+    const texts = storedNotes(fx, messages);
+    expect(texts).toHaveLength(messages.length);
+    for (const text of texts) {
+      expect(text).not.toContain("abcdefghijklmnopqrstuvwxyz0123456789");
+      expect(text).not.toContain("ghp_abc");
+      expect(LONE_SURROGATE.test(text)).toBe(false);
+    }
     rmSync(fx.root, { recursive: true, force: true });
   }, 60000);
 });

@@ -15,9 +15,10 @@ const SESSION_MARK = 'branch-note-shown';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TEXT_MAX_CHARS = 800;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const SHORT_MAX_CHARS = 200;
 const OPEN_TAG = '<branch-note>';
 const CLOSE_TAG = '</branch-note>';
+// A UTF-16 surrogate without its partner: half of an emoji, or invalid input.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 // The git directory of the checkout that holds `directory`: the nearest `.git` above it. In a worktree `.git` is a file that
 // names the real directory. Null when there is no repository.
@@ -61,15 +62,16 @@ function shownMarkerPath(omcRoot, sessionId) {
   return join(omcRoot, 'state', 'sessions', sessionId, SESSION_MARK);
 }
 
-// The Stop side. The last assistant message, masked, keeps its last TEXT_MAX_CHARS characters as the note of the current branch.
+// The Stop side. The last assistant message, masked, keeps its last TEXT_MAX_CHARS code points as the note of the current branch.
 // Returns true when the note is written. Nothing is written without OMC_HANDOFF=1, on a detached HEAD, or without a message.
 export function recordBranchNote(omcRoot, { directory, sessionId, lastMessage, env = process.env }) {
   if (!handoffEnabled(env) || typeof sessionId !== 'string' || typeof lastMessage !== 'string' || lastMessage.trim() === '') return false;
   const branch = currentBranch(directory);
   if (branch === null) return false;
   try {
-    const masked = maskSecrets(lastMessage);
-    const text = masked.length > TEXT_MAX_CHARS ? `[...]\n${masked.slice(-TEXT_MAX_CHARS)}` : masked;
+    // Masked before the cut, so a secret never survives it. The cut counts code points, so an emoji is never split.
+    const points = Array.from(maskSecrets(lastMessage).replace(LONE_SURROGATE, '\uFFFD'));
+    const text = points.length > TEXT_MAX_CHARS ? `[...]\n${points.slice(-TEXT_MAX_CHARS).join('')}` : points.join('');
     atomicWriteFileSync(branchNotePath(omcRoot, branch), `${JSON.stringify({ branch, session_id: sessionId, updated_at: new Date().toISOString(), text }, null, 2)}\n`);
     return true;
   } catch {
@@ -99,7 +101,8 @@ function commitShown(omcRoot, sessionId, branch) {
 }
 
 function fullText(branch, note) {
-  const text = note.text.replaceAll('</branch-note', '<\\/branch-note');
+  // Any case of the closing tag is neutralized, so the text cannot end the block early.
+  const text = note.text.replace(/<\/branch-note/gi, '<\\/branch-note');
   return [
     OPEN_TAG,
     `Last turn on branch ${branch.replace(/[<>]/g, '_')} (saved ${note.updated_at}). Use it only if it matches the latest user request.`,
@@ -109,10 +112,10 @@ function fullText(branch, note) {
 }
 
 /**
- * The SessionStart side. Returns a start block for fitStartBlocks ({ id, full, short, commit }), or null when nothing is offered.
- * The note of the current branch is offered once per session, to a startup or clear, when it is at most MAX_AGE_MS old and was
- * written by another session. Its commit() writes the once-per-session marker; the caller runs it only after the final context
- * carries the block.
+ * The SessionStart side. Returns a start block for fitStartBlocks ({ id, full, commit }), or null when nothing is offered. The block is
+ * whole or not offered at all: the note of the current branch is offered once per session, to a startup or clear, when it is at most
+ * MAX_AGE_MS old and was written by another session. Its commit() writes the once-per-session marker; the caller runs it only after the
+ * final context carries the full block.
  *
  * @param {{directory: string, omcRoot: string, data: object, env?: object, now?: number}} input
  */
@@ -123,16 +126,13 @@ export function prepareBranchNote({ directory, omcRoot, data, env = process.env,
   if (!SAFE_SESSION_ID_PATTERN.test(sessionId) || existsSync(shownMarkerPath(omcRoot, sessionId))) return null;
   const branch = currentBranch(directory);
   if (branch === null) return null;
-  const path = branchNotePath(omcRoot, branch);
-  const note = readNote(path);
+  const note = readNote(branchNotePath(omcRoot, branch));
   if (note === null || note.branch !== branch || note.session_id === sessionId) return null;
   const age = now - Date.parse(note.updated_at);
   if (!Number.isFinite(age) || age < 0 || age > MAX_AGE_MS) return null;
-  const short = `${OPEN_TAG}Last turn on this branch is saved in ${path}. Read it if the new task concerns it.${CLOSE_TAG}`;
   return {
     id: 'branch-note',
     full: fullText(branch, note),
-    short: short.length <= SHORT_MAX_CHARS ? short : null,
     commit: () => commitShown(omcRoot, sessionId, branch),
   };
 }
