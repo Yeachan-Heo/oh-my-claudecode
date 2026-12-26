@@ -595,4 +595,16 @@ describe('Team drain Git helper writers', () => {
     }
     for (const lock of locks) expect(existsSync(lock), lock).toBe(false);
   }, 10000);
+
+  it.skipIf(process.platform === 'win32').each([
+    ['exec 9>file', 'exec 9>"$0.fd9"\n' + 'WRITE'],
+    ['flock 9', '( flock 9 && WRITE ) 9>"$0.lock" || exit 1'],
+  ])('writes refs from stdin while the hook holds fd 9 via %s', async (_mode, template) => {
+    const handle = await start(); await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const write = `printf 'create refs/hook/%s/1 ${sha}\\n' "$$" | git update-ref --stdin || exit 1`;
+    installGitHook('pre-merge-commit', template.replace('WRITE', () => write));
+    expect((await drain(handle)).unmerged).toEqual([]);
+    expect(git(config.repoRoot, 'for-each-ref', '--format=%(objectname)', 'refs/hook').trim()).toBe(sha);
+  });
 });

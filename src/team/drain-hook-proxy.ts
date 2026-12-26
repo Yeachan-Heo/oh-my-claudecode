@@ -82,17 +82,12 @@ esac`;
               fi
               if mkfifo "$capture_pipe" 2>/dev/null; then
                 # dash and bash give a background job /dev/null as stdin before its
-                # redirections run, so copy the caller's stdin to a free descriptor first.
-                # The copy is closed here and in tee, so git never inherits it.
-                capture_fd=9
-                while [ -e "/dev/fd/$capture_fd" ] && [ "$capture_fd" -lt 63 ]; do
-                  capture_fd=$((capture_fd + 1))
-                done
-                if [ -e /dev/fd/0 ] && [ ! -e "/dev/fd/$capture_fd" ]; then
-                  eval "exec $capture_fd<&0"
-                  eval "tee \\"\\$capture_intent\\" <&$capture_fd $capture_fd<&- > \\"\\$capture_pipe\\" &"
+                # redirections run, so borrow fd 9 for the caller's stdin only for this group.
+                # The shell restores the hook's own fd 9 afterwards, and tee closes the
+                # borrowed copy, so git never inherits it.
+                if [ -e /dev/fd/0 ]; then
+                  { tee "$capture_intent" <&9 9<&- > "$capture_pipe" & } 9<&0
                   capture_tee=$!
-                  eval "exec $capture_fd<&-"
                   git "$@" < "$capture_pipe"
                   capture_status=$?
                   kill "$capture_tee" 2>/dev/null || :
