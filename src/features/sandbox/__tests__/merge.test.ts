@@ -275,6 +275,40 @@ describe('omc sandbox merge', () => {
     expect(readFileSync(join(repo, 'zal.txt'))).toEqual(bytes);
   });
 
+  it.skipIf(process.platform !== 'linux')('refuses a path that is not valid UTF-8 below a link, writing nothing', () => {
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-merge-out-')));
+    created.push(outside);
+    const repo = repoWithIgnore('');
+    // The directory name ends in the byte 0xff, which no UTF-8 string holds, so every path here is built from bytes.
+    const name = Buffer.concat([Buffer.from('vend'), Buffer.from([0xff])]);
+    const sandbox = sandboxWith(repo, (loc) => {
+      const dir = Buffer.concat([Buffer.from(`${loc}/`), name]);
+      mkdirSync(dir);
+      writeFileSync(Buffer.concat([dir, Buffer.from('/new.txt')]), 'N\n');
+    });
+    symlinkSync(outside, Buffer.concat([Buffer.from(`${repo}/`), name]));
+    const statusBefore = git(repo, ['status', '--porcelain', '--ignored']);
+    const snapshotsBefore = createLocalWorktreeProvider(repo).list().snapshots.length;
+
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_unsupported_change');
+    expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('vend\\xff');
+    expect(readdirSync(outside)).toEqual([]);
+    expect(git(repo, ['status', '--porcelain', '--ignored'])).toBe(statusBefore);
+    expect(existsSync(resolve(repo, commonGitDir(repo), 'omc-merge-undo.txt'))).toBe(false);
+    expect(createLocalWorktreeProvider(repo).list().snapshots.length).toBe(snapshotsBefore);
+  });
+
+  it('merges paths with valid non-ASCII names, and a name that holds U+FFFD written as UTF-8', () => {
+    const repo = repoWithIgnore('');
+    const sandbox = sandboxWith(repo, (loc) => {
+      put(loc, 'łódź/zażółć.txt', 'Ł\n');
+      put(loc, 'replacement-\uFFFD.txt', 'R\n');
+    });
+    expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
+    expect(readFileSync(join(repo, 'łódź', 'zażółć.txt'), 'utf8')).toBe('Ł\n');
+    expect(readFileSync(join(repo, 'replacement-\uFFFD.txt'), 'utf8')).toBe('R\n');
+  });
+
   it('merges the same paths under diff.noprefix=true (BLOCKER)', () => {
     const repo = repoWithIgnore('', { 'src/a.txt': 'x\n' });
     git(repo, ['config', 'diff.noprefix', 'true']);
