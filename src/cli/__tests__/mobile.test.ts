@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runMobileDisable, runMobileDoctor, runMobileEnable } from '../commands/mobile.js';
@@ -22,6 +23,7 @@ function runnerWith(exitCodes: Record<string, number>): { runner: IntakeRunner; 
 
 describe('omc mobile', () => {
   let root: string;
+  let bin: string;
   let callLog: string;
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -29,6 +31,17 @@ describe('omc mobile', () => {
   const registryPath = (): string => join(root, 'omc', 'mcp-registry.json');
   const claudeConfigPath = (): string => join(root, '.claude.json');
   const projectConfigPath = (): string => join(root, 'project', '.mcp.json');
+
+  function fakeTool(name: string): void {
+    writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, name), 0o755);
+  }
+
+  function fakeAdbUnder(sdkRoot: string): void {
+    mkdirSync(join(sdkRoot, 'platform-tools'), { recursive: true });
+    writeFileSync(join(sdkRoot, 'platform-tools', 'adb'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(sdkRoot, 'platform-tools', 'adb'), 0o755);
+  }
 
   function claudeCalls(): string[][] {
     if (!existsSync(callLog)) return [];
@@ -45,13 +58,21 @@ describe('omc mobile', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-mobile-'));
     callLog = join(root, 'claude-calls.log');
-    const bin = join(root, 'bin');
+    bin = join(root, 'bin');
     mkdirSync(bin);
     mkdirSync(join(root, 'project'));
     writeFileSync(join(bin, 'claude'), `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
     chmodSync(join(bin, 'claude'), 0o755);
+    fakeTool('adb');
+    // `which` is the lookup the enable check runs. PATH holds only the fake bin, so a real adb or xcrun on the host cannot count.
+    symlinkSync(execFileSync('which', ['which'], { encoding: 'utf8' }).trim(), join(bin, 'which'));
 
-    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    vi.stubEnv('PATH', bin);
+    vi.stubEnv('ANDROID_HOME', '');
+    vi.stubEnv('ANDROID_SDK_ROOT', '');
+    // Empty folders: the default SDK locations the server checks must not exist on the developer's machine.
+    vi.stubEnv('HOME', join(root, 'home'));
+    vi.stubEnv('LOCALAPPDATA', join(root, 'localappdata'));
     vi.stubEnv('OMC_MCP_REGISTRY_PATH', registryPath());
     vi.stubEnv('CLAUDE_MCP_CONFIG_PATH', claudeConfigPath());
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, '.claude'));
@@ -69,6 +90,129 @@ describe('omc mobile', () => {
   });
 
   describe('enable', () => {
+    it('refuses when neither adb nor xcrun is on PATH, names the install, and writes nothing', async () => {
+      rmSync(join(bin, 'adb'));
+
+      const code = await runMobileEnable({});
+
+      expect(code).toBe(1);
+      expect(printed()).toContain('adb was not found on PATH');
+      expect(printed()).toContain('Nothing was changed.');
+      expect(claudeCalls()).toEqual([]);
+      expect(existsSync(registryPath())).toBe(false);
+    });
+
+    it('on macOS refuses when neither adb nor xcrun is on PATH', async () => {
+      rmSync(join(bin, 'adb'));
+
+      const code = await runMobileEnable({}, 'darwin');
+
+      expect(code).toBe(1);
+      expect(printed()).toContain('Neither adb nor xcrun was found on PATH');
+      expect(claudeCalls()).toEqual([]);
+    });
+
+    it('accepts adb on PATH alone', async () => {
+      const code = await runMobileEnable({});
+
+      expect(code).toBe(0);
+      expect(claudeCalls()).toHaveLength(1);
+    });
+
+    it('on macOS accepts xcrun alone', async () => {
+      rmSync(join(bin, 'adb'));
+      fakeTool('xcrun');
+
+      expect(await runMobileEnable({}, 'darwin')).toBe(0);
+    });
+
+    it('on Linux does not consider xcrun, so xcrun alone is refused', async () => {
+      rmSync(join(bin, 'adb'));
+      fakeTool('xcrun');
+
+      expect(await runMobileEnable({}, 'linux')).toBe(1);
+      expect(claudeCalls()).toEqual([]);
+    });
+
+    it('accepts adb only under ANDROID_HOME/platform-tools, the folder the server reads', async () => {
+      rmSync(join(bin, 'adb'));
+      const sdk = join(root, 'sdk');
+      fakeAdbUnder(sdk);
+      vi.stubEnv('ANDROID_HOME', sdk);
+
+      expect(await runMobileEnable({})).toBe(0);
+      expect(claudeCalls()).toHaveLength(1);
+    });
+
+    it('on macOS accepts adb only under ~/Library/Android/sdk/platform-tools, the default SDK folder the server checks', async () => {
+      rmSync(join(bin, 'adb'));
+      const home = join(root, 'home');
+      fakeAdbUnder(join(home, 'Library', 'Android', 'sdk'));
+      vi.stubEnv('HOME', home);
+
+      expect(await runMobileEnable({}, 'darwin')).toBe(0);
+      expect(claudeCalls()).toHaveLength(1);
+    });
+
+    it('on Windows accepts adb.exe only under %LOCALAPPDATA%\\Android\\Sdk\\platform-tools, the default SDK folder the server checks', async () => {
+      rmSync(join(bin, 'adb'));
+      const localAppData = join(root, 'localappdata');
+      const platformTools = join(localAppData, 'Android', 'Sdk', 'platform-tools');
+      mkdirSync(platformTools, { recursive: true });
+      writeFileSync(join(platformTools, 'adb.exe'), '');
+      vi.stubEnv('LOCALAPPDATA', localAppData);
+
+      expect(await runMobileEnable({}, 'win32')).toBe(0);
+      expect(claudeCalls()).toHaveLength(1);
+    });
+
+    it('refuses adb only under ANDROID_SDK_ROOT and says that folder must be on PATH', async () => {
+      rmSync(join(bin, 'adb'));
+      const sdk = join(root, 'sdk-root');
+      fakeAdbUnder(sdk);
+      vi.stubEnv('ANDROID_SDK_ROOT', sdk);
+
+      const code = await runMobileEnable({});
+
+      expect(code).toBe(1);
+      expect(printed()).toContain(`put ${join(sdk, 'platform-tools')} on PATH`);
+      expect(claudeCalls()).toEqual([]);
+    });
+
+    it('refuses when ANDROID_HOME lacks adb, even with adb on PATH, because the server ignores PATH then', async () => {
+      vi.stubEnv('ANDROID_HOME', join(root, 'empty-sdk'));
+
+      const code = await runMobileEnable({});
+
+      expect(code).toBe(1);
+      expect(printed()).toContain('ANDROID_HOME is set to');
+      expect(claudeCalls()).toEqual([]);
+    });
+
+    it('keeps an existing project entry when the refusal is for a missing tool', async () => {
+      const before = JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } });
+      writeFileSync(projectConfigPath(), before);
+      rmSync(join(bin, 'adb'));
+
+      const code = await runMobileEnable({ force: true });
+
+      expect(code).toBe(1);
+      expect(readFileSync(projectConfigPath(), 'utf8')).toBe(before);
+      expect(claudeCalls()).toEqual([]);
+    });
+
+    it('keeps an existing user registry entry when the refusal is for a missing tool', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      const before = JSON.stringify({ mobile: { command: 'custom' } });
+      writeFileSync(registryPath(), before);
+      rmSync(join(bin, 'adb'));
+
+      const code = await runMobileEnable({ scope: 'user', force: true });
+
+      expect(code).toBe(1);
+      expect(readFileSync(registryPath(), 'utf8')).toBe(before);
+    });
+
     it('writes one claude add-json call in project scope by default, with the pinned npx entry', async () => {
       const code = await runMobileEnable({});
 
