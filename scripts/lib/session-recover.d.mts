@@ -27,6 +27,7 @@ export function bootTimeNow(): number;
 export const BOOT_CHANGE_TOLERANCE_SECONDS: number;
 export function hostnameNow(): string;
 export function machineIdNow(): string;
+export function pidNamespaceNow(): string | null;
 export function isSafeSessionId(sid: unknown): sid is string;
 export function sessionDir(omcRoot: string, sid: string): string;
 export function recoverIndexPath(globalRoot?: string): string;
