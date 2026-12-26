@@ -8,9 +8,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { stripLeadingUtf8Bom } from '../../../../scripts/lib/utf8-bom.mjs';
 import { isOmcStatusLine } from '../../../../scripts/lib/hud-statusline.mjs';
+import { getRuntimePackageRoot } from '../../../installer/index.js';
 import { withFileLockSync, lockPathFor } from '../../../lib/file-lock.js';
 import { userFileWriteTarget } from '../../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../../utils/config-dir.js';
@@ -22,8 +22,15 @@ import { defaultSite, failureText, runProgram, type SiteOf } from './command.js'
 type Reading = ReturnType<FeatureAdapter['read']>;
 type Result = { ok: boolean; message: string };
 
-const HUD_SETUP = fileURLToPath(new URL('../../../../scripts/hud-setup.mjs', import.meta.url));
-const SETTINGS_MERGE = fileURLToPath(new URL('../../../../scripts/settings-merge.mjs', import.meta.url));
+/** Resolved on use, because importing the installer module reads its package.json. */
+export function hudSetupPath(): string {
+  return join(getRuntimePackageRoot(), 'scripts', 'hud-setup.mjs');
+}
+
+export function settingsMergePath(): string {
+  return join(getRuntimePackageRoot(), 'scripts', 'settings-merge.mjs');
+}
+
 const LOCK_TIMEOUT_MS = 5000;
 
 // ---- telemetry: the key telemetry.enabled in the OMC config file of the Claude config directory (src/features/auto-update.ts).
@@ -95,7 +102,7 @@ async function enableHud(env: NodeJS.ProcessEnv): Promise<Result> {
   if (foreignStatusLine(readSettings(settingsPath()))) {
     return { ok: false, message: 'Another tool sets the statusLine. It was left unchanged; edit settings.json to use the HUD.' };
   }
-  const outcome = await runProgram([process.execPath, HUD_SETUP], { env });
+  const outcome = await runProgram([process.execPath, hudSetupPath()], { env });
   if (outcome.status !== 'ok') return { ok: false, message: failureText(outcome, 'node scripts/hud-setup.mjs') };
   return readHud().state === 'on'
     ? { ok: true, message: 'HUD installed. Restart Claude Code to load it.' }
@@ -120,7 +127,7 @@ function removeOwnStatusLine(): Result {
         try {
           const patch = join(dir, 'patch.json');
           writeFileSync(patch, '{"statusLine":null}\n', { mode: 0o600 });
-          execFileSync(process.execPath, [SETTINGS_MERGE, '--settings', target, '--output', target, '--patch', patch], {
+          execFileSync(process.execPath, [settingsMergePath(), '--settings', target, '--output', target, '--patch', patch], {
             stdio: 'ignore',
             windowsHide: true,
           });

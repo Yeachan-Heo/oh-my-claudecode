@@ -6,11 +6,11 @@
 
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { getRuntimePackageRoot } from '../../../installer/index.js';
 
 const execFileAsync = promisify(execFile);
-const OMC_BIN = fileURLToPath(new URL('../../../../bin/oh-my-claudecode.js', import.meta.url));
 const RUN_TIMEOUT_MS = 120_000;
 const RUN_MAX_OUTPUT_BYTES = 1024 * 1024;
 
@@ -28,7 +28,12 @@ export interface Site {
 /** The site at the moment of the call, because the project directory can change while the panel runs. */
 export type SiteOf = () => Site;
 
-export const defaultSite: SiteOf = () => ({ cwd: process.cwd(), home: homedir(), omc: [process.execPath, OMC_BIN] });
+/** The package's bin file. Resolved on use, because importing the installer module reads its package.json. */
+export function omcBinPath(): string {
+  return join(getRuntimePackageRoot(), 'bin', 'oh-my-claudecode.js');
+}
+
+export const defaultSite: SiteOf = () => ({ cwd: process.cwd(), home: homedir(), omc: [process.execPath, omcBinPath()] });
 
 export type RunOutcome =
   | { status: 'ok' }

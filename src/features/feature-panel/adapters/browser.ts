@@ -8,12 +8,11 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { getRuntimePackageRoot } from '../../../installer/index.js';
 import type { FeatureAdapter, ViewState } from '../types.js';
 
 const execFileAsync = promisify(execFile);
-const LAUNCHER = fileURLToPath(new URL('../../../../scripts/browser-mcp.mjs', import.meta.url));
 const SERVER_NAME = 'omc-browser';
 const APPLY_TIMEOUT_MS = 120_000;
 const APPLY_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -39,6 +38,11 @@ interface ConfigEntry {
 interface Reading {
   state: ViewState;
   note?: string;
+}
+
+/** The launcher of this install. Resolved on use, because importing the installer module reads its package.json. */
+export function browserLauncherPath(): string {
+  return join(getRuntimePackageRoot(), 'scripts', 'browser-mcp.mjs');
 }
 
 /**
@@ -71,7 +75,7 @@ function classify(entry: ConfigEntry): Reading {
   const words = args as string[];
   const shape = words.length === 2 || (words.length === 4 && words[2] === '--profile');
   if (words[1] !== 'run' || !shape) return { state: 'custom', note: NOTE.args };
-  if (resolve(words[0]) !== resolve(LAUNCHER)) return { state: 'custom', note: NOTE.otherScript };
+  if (resolve(words[0]) !== resolve(browserLauncherPath())) return { state: 'custom', note: NOTE.otherScript };
   return { state: 'on' };
 }
 
@@ -90,7 +94,7 @@ export const browserAdapter: FeatureAdapter = {
     const command = to === 'on' ? 'enable' : 'disable';
     const args = to === 'on' && opts.item ? [command, '--profile', opts.item] : [command];
     try {
-      await execFileAsync(process.execPath, [LAUNCHER, ...args], {
+      await execFileAsync(process.execPath, [browserLauncherPath(), ...args], {
         env: opts.env,
         windowsHide: true,
         timeout: APPLY_TIMEOUT_MS,
