@@ -176,6 +176,19 @@ describe('realtime voice bridge', () => {
     expect(JSON.parse(result.item.output)).toEqual({ error: 'agent_consult is refused: the call policy is none' });
   });
 
+  it('keeps the session silent when the policy is none: no turn is asked for and no audio goes either way', async () => {
+    rig = await startRig(root, async () => 'nie powinno się pojawić');
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
+    await rig.start(record);
+    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'session.start') ?? false);
+
+    rig.twilioSend({ event: 'media', media: { payload: Buffer.alloc(160, 0xff).toString('base64') } });
+    rig.modelSend({ type: 'session.output_audio.delta', delta: Buffer.alloc(480 * 2).toString('base64') });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(rig.modelMessages.map((event) => event.type)).toEqual(['session.start']);
+    expect(rig.twilioMessages.filter((event) => event.event === 'media')).toEqual([]);
+  });
+
   it('closes the media socket for a path with no open realtime call', async () => {
     rig = await startRig(root, async () => 'x');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'classic' });
