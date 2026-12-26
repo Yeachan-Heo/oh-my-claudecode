@@ -422,6 +422,25 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Session Pull Request Binding (`omc pr`, `OMC_SESSION_PR`)
+
+Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.
+
+- A binding is identified by repository (`host/owner/repo`, lower-cased, from the URL gh returns) and number. The same number in two repositories is two bindings.
+- Every bind calls gh. An already bound pull request returns `already-bound` and the file does not change. A failed gh call writes nothing.
+- `omc pr unbind <number|#N|url>` removes a binding. A bare number bound in more than one repository is refused; pass the URL.
+- `omc pr list [--session id] [--pr n]` lists bindings. `omc session search <query> --pr <number>` keeps sessions bound to that number in any bound repository.
+- API (`src/features/session-pr/`): `bindPullRequest`, `unbindPullRequest`, `listPullRequestBindings`, `repositoryOf(url)`.
+- A `pr.json` written before the `repository` field existed is malformed: delete it and bind again.
+
+## PR Watch (`omc pr-watch`, `OMC_PR_WATCH`)
+
+Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` watches a pull request for the current directory; `list` prints the records as JSON; `rm <pr>` stops watching; `daemon start|stop|status` runs the detached watcher. Records live under `pr-watch/` in the global OMC state root, one file per pull request.
+
+- Each cycle (`OMC_PR_WATCH_CYCLE_MS`, default 60000) reads every open watched PR, at most `OMC_PR_WATCH_LIMIT` (default 30) of them. Issue and review comments are read on every page; the cursor moves only after all of them are read.
+- One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself (recorded from gh output) are skipped.
+- Pending events reach the session through the PostToolUse hook (all of them) and the Stop-hook wake `scripts/pr-watch-wake.mjs`. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered. A wake waits at most `OMC_PR_WATCH_WAKE_MAX_MS` (default 55 minutes).
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at

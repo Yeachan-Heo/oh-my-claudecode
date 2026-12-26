@@ -2667,6 +2667,30 @@ Off unless `OMC_ADVISOR=1`. With it on, each counted main-session tool call may 
 
 `omc advisor status [--json]` prints the switch, the review counters, their cost, the last error and the last notes. `omc advisor dump` prints every note of the inbox, one JSON object per line. Both only read that folder.
 
+## Session pull request binding (`omc pr`)
+
+Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.
+
+- A binding is identified by repository (`host/owner/repo`, lower-cased, from the URL gh returns) and number. The same number in two repositories is two bindings.
+- Every bind calls gh. An already bound pull request returns `already-bound` and the file does not change. A failed gh call writes nothing.
+- `omc pr unbind <number|#N|url>` removes a binding. A bare number bound in more than one repository is refused; pass the URL.
+- `omc pr list [--session id] [--pr n]` lists bindings. `omc session search <query> --pr <number>` keeps sessions bound to that number in any bound repository.
+- A `pr.json` written before the `repository` field existed is malformed: delete it and bind again.
+
+## PR watch (`omc pr-watch`)
+
+Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` watches a pull request for the current directory; `list` prints the records as JSON; `rm <pr>` stops watching; `daemon start|stop|status` runs the detached watcher.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_PR_WATCH_CYCLE_MS` | `60000` | Time between cycles (50 to 3600000 ms). |
+| `OMC_PR_WATCH_LIMIT` | `30` | Open watched PRs read per cycle (1 to 500). |
+| `OMC_PR_WATCH_WAKE_MAX_MS` | `3300000` | Time a Stop-hook wake waits before it exits 0 (1000 to 3600000 ms). |
+
+- Issue and review comments are read on every page; the cursor moves only after all of them are read.
+- One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself are skipped.
+- Pending events reach the session through the PostToolUse hook (all of them) and the Stop-hook wake `scripts/pr-watch-wake.mjs`. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered.
+
 ## Troubleshooting
 
 ### Diagnose Installation Issues
