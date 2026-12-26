@@ -1354,6 +1354,10 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
     delete env.OMC_TEAM_WORKER;
     delete env.CLAUDE_CODE_ENTRYPOINT;
     if (media) env.OMC_ENABLE_TOOLS = 'media';
+    // No registry fetch and no detached children: the update refresh would write its cache after the test removed HOME,
+    // and so recreate the directory in the checkout.
+    env.OMC_UPDATE_REGISTRY_BASE = 'http://127.0.0.1:9';
+    env.OMC_HOOK_BACKGROUND_CHILD = '1';
     Object.assign(env, extraEnv);
     const result = spawnSync(process.execPath, [SESSION_START], {
       cwd,
