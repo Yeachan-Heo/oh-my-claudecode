@@ -1,5 +1,5 @@
 import type { Command } from 'commander';
-import { decideBudgetPlanOf, readBudgetPlanOf, writeBudgetPlanOf } from '../../features/usage-ledger/index.js';
+import { decideBudgetPlanOf, readBudgetPlanOf, spendCeilingStatusOf, writeBudgetPlanOf, type SpendCeilingStatus } from '../../features/usage-ledger/index.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 
 function parseGoalShare(value: string, previous: Record<string, number>): Record<string, number> {
@@ -12,6 +12,17 @@ function parseGoalShare(value: string, previous: Record<string, number>): Record
 
 function printJson(value: unknown): void {
   console.log(JSON.stringify(value, null, 2));
+}
+
+function printSpendCeiling(status: SpendCeilingStatus | null): void {
+  if (!status) return;
+  if (!('unit' in status)) {
+    console.log(`spend ceiling: ${status.error} (${status.name}): the ceiling is not counted until it is fixed`);
+    return;
+  }
+  const head = `spend ceiling: ${status.ceiling} ${status.unit} per ${status.window} (${status.mode})`;
+  if (status.error) console.log(`${head}: ${status.error}`);
+  else console.log(`${head}; observed ${status.observed}, reserved ${status.reserved}, headroom ${status.headroom}`);
 }
 
 function fail(error: unknown): void {
@@ -64,25 +75,30 @@ export function budgetCommand(program: Command): void {
 
   budget
     .command('status')
-    .description('Print the plan and the decision for the running goal')
-    .option('--json', 'machine-readable output')
+    .description('Print the plan, the decision for the running goal and the spend ceiling')
+    .option('--json', 'machine-readable output (plan, decision, spend_ceiling: null without OMC_SPEND_CEILING_*)')
     .action(async (options: { json?: boolean }) => {
       try {
         const stateRoot = projectOmcRoot(process.cwd());
+        const spendCeiling = await spendCeilingStatusOf(stateRoot);
         const plan = await readBudgetPlanOf(stateRoot);
         if (!plan) {
-          if (options.json) printJson({ plan: null });
-          else console.log('omc budget: no plan (run omc budget plan --total <tokens> --goal <goalId>=<share>)');
+          if (options.json) printJson({ plan: null, spend_ceiling: spendCeiling });
+          else {
+            console.log('omc budget: no plan (run omc budget plan --total <tokens> --goal <goalId>=<share>)');
+            printSpendCeiling(spendCeiling);
+          }
           return;
         }
         const decision = await decideBudgetPlanOf(stateRoot);
         if (options.json) {
-          printJson({ plan, decision });
+          printJson({ plan, decision, spend_ceiling: spendCeiling });
           return;
         }
         console.log(`plan: total ${plan.total} tokens${plan.window ? `, window ${plan.window}` : ''}${plan.paused ? ', paused' : ''}`);
         for (const [goal, share] of Object.entries(plan.goals)) console.log(`  ${goal}: ${share * 100}% (${Math.round(plan.total * share)} tokens)`);
         console.log(`decision: ${decision.decision} (${decision.reason})${decision.remaining === null ? '' : `, remaining ${decision.remaining}`}`);
+        printSpendCeiling(spendCeiling);
       } catch (error) {
         fail(error);
       }

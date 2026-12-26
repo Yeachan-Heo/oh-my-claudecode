@@ -4,9 +4,9 @@
  * that holds the value. Each opt-in switch that writes call text gets its own case, so a sink that loses its masking fails its case.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 
@@ -14,6 +14,8 @@ import * as store from '../../../scripts/lib/secret-store.mjs';
 const VALUE = 'SEKRET-PROCES-5d1c0b7e';
 const POST = join(import.meta.dirname, '../../../scripts/post-tool-verifier.mjs');
 const FAILURE = join(import.meta.dirname, '../../../scripts/post-tool-use-failure.mjs');
+const OBSERVATION = join(import.meta.dirname, '../../../scripts/observation-capture.mjs');
+const IS_WINDOWS = process.platform === 'win32';
 
 let home: string;
 
@@ -25,6 +27,20 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
+
+// A fake `op` on PATH that fails every read, and the service token that the 1Password reads need (mode 0600), set up as in
+// secret-op.test.ts. Returns the PATH that finds the fake first.
+function failingOpPath(): string {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const op = join(bin, 'op');
+  writeFileSync(op, `#!${process.execPath}\nprocess.exit(2);\n`);
+  chmodSync(op, 0o755);
+  const tokenFile = join(home, 'omc', 'secrets', 'op-token');
+  writeFileSync(tokenFile, 'ops_test_service_token\n');
+  chmodSync(tokenFile, 0o600);
+  return `${bin}${delimiter}${process.env.PATH ?? ''}`;
+}
 
 // Every file under a directory, at any depth.
 function filesUnder(dir: string): string[] {
@@ -101,6 +117,25 @@ describe('the hooks as processes with a stored secret', () => {
     expect(out).toContain('the secret store cannot be read');
   });
 
+  it('OMC_COMPACT_STATE: the session journal keeps the masked command and error of both hooks', () => {
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `git commit -m ${VALUE}` },
+      tool_response: { stdout: 'committed', stderr: '', interrupted: false, isImage: false },
+    }, { OMC_COMPACT_STATE: '1' });
+    runHook(FAILURE, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: `curl -H "X-Key: ${VALUE}" https://x.test` },
+      error: `auth failed for ${VALUE}`,
+    }, { OMC_COMPACT_STATE: '1' });
+    const journal = textOfFiles((file) => file.includes('session-journal') && file.endsWith('.jsonl'));
+    expect(journal).toContain('git commit -m [REDACTED]');
+    expect(journal).toContain('auth failed for [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
   it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the result of a shell call carries it', () => {
     runHook(POST, {
       hook_event_name: 'PostToolUse',
@@ -110,6 +145,19 @@ describe('the hooks as processes with a stored secret', () => {
     }, { OMC_SHELL_CHECKS: '1' });
     expect(textOfFiles((file) => file.endsWith('errors.jsonl'))).toContain('spawn ENAMETOOLONG [REDACTED]');
     expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_SHELL_CHECKS: masks a stored literal inside a credential field name without leaking the value', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo ok' },
+      tool_response: { stdout: 'foo.py:1: SyntaxWarning: invalid escape sequence curl --password=private-alphabetic-value\n', stderr: '', interrupted: false, isImage: false },
+    }, { OMC_SHELL_CHECKS: '1' });
+    const errors = textOfFiles((file) => file.endsWith('errors.jsonl'));
+    expect(errors).not.toContain('private-alphabetic-value');
+    expect(errors).toContain('[REDACTED]word=***');
   });
 
   it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the error of a shell call carries it', () => {
@@ -167,5 +215,55 @@ describe('the hooks as processes with a stored secret', () => {
     }, { OMC_PLAN_REMINDER: '1' });
     expect(textOfFiles((file) => file.endsWith('plan-pointer.jsonl'))).toContain('plan-[REDACTED].md');
     expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it.skipIf(IS_WINDOWS)('withholds the output of a command whose 1Password value cannot be read, and keeps the env value of the command out of every file', () => {
+    const binPath = failingOpPath();
+    store.setOpItem(join(home, 'omc', 'secrets'), { name: 'OTHER', ref: 'op://V/I/missing', policy: 'auto' });
+    const out = runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `omc secret get OTHER --nonce abc; echo ${VALUE}` },
+      tool_response: { stdout: `out ${VALUE}`, stderr: '' },
+    }, { PATH: binPath });
+    expect(out).not.toContain(VALUE);
+    expect(JSON.parse(out).hookSpecificOutput.additionalContext).toMatch(/OTHER \(\w+\) could not be read to mask it/);
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it.skipIf(IS_WINDOWS)('tells the model in the guidance of a failed call that its error could not be masked, and keeps the env value of the command out of every file', () => {
+    const binPath = failingOpPath();
+    store.setOpItem(join(home, 'omc', 'secrets'), { name: 'OTHER', ref: 'op://V/I/missing', policy: 'auto' });
+    const out = runHook(FAILURE, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: `omc secret get OTHER --nonce abc; echo ${VALUE}` },
+      error: `auth failed for ${VALUE}`,
+    }, { PATH: binPath });
+    expect(out).not.toContain(VALUE);
+    expect(JSON.parse(out).hookSpecificOutput.additionalContext).toContain('could not be masked: do not repeat its text');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_OBSERVATIONS: keeps the value out of the observation queue when a command and its output carry it', () => {
+    runHook(OBSERVATION, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      tool_response: { stdout: `printed ${VALUE}`, stderr: '', interrupted: false, isImage: false },
+    }, { OMC_OBSERVATIONS: '1' });
+    expect(filesUnder(home).some((file) => !file.startsWith(join(home, 'omc', 'secrets')))).toBe(true);
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_OBSERVATIONS: queues nothing when the secret store cannot be read', () => {
+    writeFileSync(join(home, 'omc', 'secrets', 'store.json'), '{');
+    runHook(OBSERVATION, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      tool_response: { stdout: `printed ${VALUE}`, stderr: '', interrupted: false, isImage: false },
+    }, { OMC_OBSERVATIONS: '1' });
+    expect(filesUnder(home).filter((file) => !file.startsWith(join(home, 'omc', 'secrets')))).toEqual([]);
   });
 });

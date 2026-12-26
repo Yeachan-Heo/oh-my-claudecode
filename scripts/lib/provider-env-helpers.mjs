@@ -15,3 +15,33 @@ export function isTruthyProviderFlag(value) {
   const normalized = String(value ?? '').trim().toLowerCase();
   return normalized === '1' || normalized === 'true';
 }
+
+const CLOUD_METADATA_PATHS = ['/metadata', '/meta-data', '/latest/meta-data', '/computeMetadata'];
+
+/**
+ * True for the loopback proxy that `omc --headroom` sets up: OMC_PROXY_TRANSPARENT=1 and a base URL
+ * that is exactly http://127.0.0.1:<port> or http://localhost:<port>, with the port of
+ * OMC_ALLOW_LOOPBACK_PROXY_PORT, no credentials and no cloud metadata path. Mirrors
+ * isTransparentLoopbackProxy in src/config/models.ts and isAllowedLoopbackProxyUrl in
+ * src/utils/ssrf-guard.ts: change them together.
+ */
+export function isTransparentLoopbackProxyUrl(baseUrl, env = process.env) {
+  if (env.OMC_PROXY_TRANSPARENT !== '1') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(baseUrl));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+  if (parsed.port !== String(port)) return false;
+  if (parsed.username || parsed.password) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  return !CLOUD_METADATA_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
+}

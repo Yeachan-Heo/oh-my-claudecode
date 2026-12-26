@@ -21,6 +21,7 @@ import {
   runChannelServer,
   sendChannelEvent,
 } from './channel-server.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import {
   type ChannelSourceContext,
   channelSourceNames,
@@ -64,7 +65,7 @@ export function planChannelSources(
       continue;
     }
     if (source.singleton) {
-      const path = join(options.omcRoot, 'state', 'channel', `${name}.lease`);
+      const path = join(source.stateDir?.() ?? join(options.omcRoot, 'state', 'channel'), `${name}.lease`);
       if (!acquireLease(path, owner)) {
         heldElsewhere.push(name);
         continue;
@@ -94,7 +95,7 @@ export function sourceInstructions(plan: ChannelSourcePlan): string[] {
   );
   if (plan.started.some((source) => source.durable)) {
     lines.push(
-      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id.',
+      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id. When the meta has parts, call channel_ack only after all parts of the event have arrived.',
     );
   }
   return lines;
@@ -123,7 +124,7 @@ export function startChannelSources(
     const controller = new AbortController();
     controllers.set(source.name, controller);
     const store = source.durable
-      ? new PendingChannelStore(join(plan.omcRoot, 'state', 'channel', source.name))
+      ? new PendingChannelStore(source.stateDir?.() ?? join(plan.omcRoot, 'state', 'channel', source.name))
       : undefined;
     if (store) stores.push(store);
     const ctx: ChannelSourceContext = {
@@ -136,6 +137,8 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
+        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
+        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
@@ -148,6 +151,7 @@ export function startChannelSources(
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
+      admits: (sender) => gate.admit(source.name, source.trusted, sender),
       registerTool: (tool) => registerChannelTool(server, tool),
     };
     running.push(
@@ -156,6 +160,8 @@ export function startChannelSources(
           // Unacknowledged events from earlier runs go out before this run's events.
           for (const row of store?.takeForRedelivery() ?? []) {
             try {
+              // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
+              if (row.meta.chat_id !== undefined) rememberEmittedChat(source.name, String(row.meta.chat_id));
               await sendChannelEvent(server, {
                 source: source.name,
                 content: row.content,

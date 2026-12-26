@@ -19,9 +19,9 @@ vi.mock('../../scripts/lib/jev-mask.mjs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    maskHighConfidenceSecrets: (text) => {
+    maskHighConfidenceSecrets: (text, options) => {
       if (String(text).includes('MASK-FAILS')) throw new RangeError('Maximum call stack size exceeded');
-      return actual.maskHighConfidenceSecrets(text);
+      return actual.maskHighConfidenceSecrets(text, options);
     },
   };
 });
@@ -113,6 +113,15 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
     expect(out.message).toBe('note\nAWS_SECRET_ACCESS_KEY=***');
   });
 
+  it('masks the union of a stored literal and a credential pattern in the message when redaction is on', () => {
+    const out = withSwitch('1', () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: bashResult('ok') },
+      'note: run curl --password=private-alphabetic-value',
+      { literals: ['pass'] },
+    ));
+    expect(out.message).not.toContain('private-alphabetic-value');
+  });
+
   it('leaves the message as it is when the switch is off', () => {
     const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
     const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
@@ -194,6 +203,12 @@ describe('composeToolOutput: a masking failure of a Grep or an Agent result keep
 });
 
 describe('redactToolResponse', () => {
+  it('masks the union of a stored literal and a credential pattern on the original text', () => {
+    const out = redactToolResponse('Bash', bashResult('curl --password=private-alphabetic-value'), { literals: ['pass'] });
+    expect(out.value.stdout).toBe('curl --[REDACTED]word=***');
+    expect(out.value.stdout).not.toContain('private-alphabetic-value');
+  });
+
   it('withholds every string when the budget is already spent, and counts the characters', () => {
     const text = 'line one\nline two\n';
     const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 0 });

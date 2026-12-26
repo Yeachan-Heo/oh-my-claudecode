@@ -38,7 +38,8 @@ export const PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
 const PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 // The owner of the rules: a write to it is refused under the lock, as a write to the rules files is.
-export const PUBLIC_SAFE_TEXT_PATH = fileURLToPath(new URL('./public-safe-text.mjs', import.meta.url));
+// Built with join, not a new URL(...) literal, which the shipping-surface scanner would read as a file the bundle needs beside it.
+export const PUBLIC_SAFE_TEXT_PATH = join(dirname(fileURLToPath(import.meta.url)), 'public-safe-text.mjs');
 // The owner of the rules as a project-relative path: a command that names it is refused, whether it reads or writes it.
 const PUBLIC_SAFE_TEXT_NAME = 'scripts/lib/public-safe-text.mjs';
 export const PUBLIC_BOUNDARY_RULES_STATE = 'public-boundary-rules';
@@ -138,6 +139,8 @@ const PUSH_LONG_VALUE = new Set(['--push-option', '--repo', '--receive-pack', '-
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
+// The OMC server's github_publish writes to GitHub as the githubIdentity profile, in every action but inspect_pr, which only reads; the name holds no `github` before its last `__`.
+const OMC_GITHUB_PUBLISH = /^mcp__(?:plugin_oh-my-claudecode_)?t__github_publish$/;
 
 function listOf(section, key, label = 'publicBoundary') {
   const value = section[key];
@@ -1312,27 +1315,30 @@ const UNNAMED_ADDRESS_DENIAL =
 
 // The parts of a tool call that send text outside the machine, or null when it sends none: a GitHub MCP write, or the gh
 // writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
-function boundaryCall(toolName, toolInput, cwd) {
+function boundaryCall(toolName, toolInput, cwd, commands) {
   const powershell = toolName === 'PowerShell';
-  const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
-  if (isMcpWrite) return { isMcpWrite, sends: [], powershell, heredocs: [] };
+  const isMcpWrite = (OMC_GITHUB_PUBLISH.test(toolName) && toolInput?.action !== 'inspect_pr') || (MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]));
+  if (isMcpWrite) return { isMcpWrite, sends: [], powershell };
   if (toolName !== 'Bash' && !powershell) return null;
-  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const texts = commands ?? [typeof toolInput?.command === 'string' ? toolInput.command : ''];
+  const state = { changed: false, branched: false };
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const heredocs = powershell ? [] : heredocsOf(command);
-  const sends = shellSends(command, cwd, powershell, heredocs);
-  return sends.length === 0 ? null : { isMcpWrite, sends, powershell, heredocs };
+  const sends = texts.flatMap((command) => shellSends(command, cwd, powershell, powershell ? [] : heredocsOf(command), state));
+  return sends.length === 0 ? null : { isMcpWrite, sends, powershell };
 }
 
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
+ * A shell call reads `toolInput.command`; `commands` (the bash commands of a sandbox_batch, in order) takes its place. Each command is
+ * read from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env = process.env }) {
+export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath, env = process.env }) {
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
-  const call = boundaryCall(toolName, toolInput, cwd);
+  const call = boundaryCall(toolName, toolInput, cwd, commands);
   if (call === null) return null;
   const { isMcpWrite, sends, powershell } = call;
   let settings;

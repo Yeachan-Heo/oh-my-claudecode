@@ -5,15 +5,15 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { originalPath } from '../../scripts/lib/tool-output-compress.mjs';
 import { secretsDir, setSecret } from '../../scripts/lib/secret-store.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
+import { createCompressTools } from '../tools/compress-tools.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
@@ -85,6 +85,7 @@ const withEnv = async <T>(env: Record<string, string>, fn: () => Promise<T>): Pr
   }
 };
 
+const [ctxCompressTool, ctxStatsTool] = createCompressTools();
 const compress = (args: Record<string, unknown>): Promise<Reply> => ctxCompressTool.handler(args) as Promise<Reply>;
 const stats = (args: Record<string, unknown> = {}): Promise<Reply> => ctxStatsTool.handler(args) as Promise<Reply>;
 const fetchOutput = (args: Record<string, unknown>): Promise<Reply> => {
@@ -149,6 +150,15 @@ describe('ctx_compress: a project file', () => {
     const text = replyText(reply);
     expect(reply.isError).toBeUndefined();
     expect(text).toContain('not compressed');
+    expect(text).toContain('the time limit ran out, or the original could not be stored');
+    expect(text).not.toContain('hash=');
+  });
+
+  it('says that a text that already carries the compression marker is a compressed output', async () => {
+    const reply = await compress({ content: `${'ERROR one\n'.repeat(1000)}[omc-compressed: 3 of 9 items]` });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('already a compressed output');
     expect(text).not.toContain('hash=');
   });
 
@@ -278,6 +288,17 @@ describe('ctx_compress and the stored secrets', () => {
       expect(fetched).not.toContain(secret);
     });
   });
+
+  it('masks a stored literal inside a credential field name without leaking the value', async () => {
+    await withEnv({ OMC_HOME: join(base, 'omc-home'), OMC_ENABLE_TOOLS: 'compress,secrets' }, async () => {
+      setSecret(secretsDir(), { name: 'PASS_KEY', kind: 'env', value: 'pass' });
+      const original = logWithErrors().replace('ERROR disk full at step 4000', 'ERROR login curl --password=private-alphabetic-value failed');
+      const text = replyText(await compress({ content: original }));
+      expect(text).not.toContain('private-alphabetic-value');
+      const fetched = fetchedText(await fetchOutput({ sha: hashOf(text), pattern: 'login' }));
+      expect(fetched).not.toContain('private-alphabetic-value');
+    });
+  });
 });
 
 describe('ctx_compress writes a savings row', () => {
@@ -317,6 +338,16 @@ describe('ctx_stats: sums of ctx_compress', () => {
 
   it('reports zero compressions when nothing was compressed in the session', async () => {
     const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-empty' }, () => stats({})));
+    expect(text).toContain('scope=session: compressions=0');
+  });
+
+  it('leaves out rows older than the retention, also when nothing has pruned the log', async () => {
+    const file = savingsLogPath(getOmcRoot(sandbox.root));
+    const old = { ts: new Date(Date.now() - 31 * 86_400_000).toISOString(), session: 'sess-old', tool: 'ctx_compress', before: 9000, after: 100 };
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(old)}\n`);
+
+    const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-old' }, () => stats({})));
     expect(text).toContain('scope=session: compressions=0');
   });
 

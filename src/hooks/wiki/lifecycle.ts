@@ -49,9 +49,9 @@ import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.j
 export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
+export const MAX_SUPERSEDED_PAGES = 25;
 /** The frontmatter fields that hold the lifecycle state of a page. */
 export const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
-export const MAX_SUPERSEDED_PAGES = 25;
 /** The shape of a request id; a receipt is stored under it. */
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -560,8 +560,9 @@ function merge(
 
 /**
  * The claims an undo of a merge writes back: each claim the merge moved, and each claim that replaced one of them. A link
- * that still names the survivor goes back to the page it named; a link that names another page was changed by someone
- * else, and the undo refuses. The rest of each record stays as it is.
+ * that still names the survivor goes back to the page it named; a link already at that page was put back by an undo that
+ * stopped after this step, so it is left as it is. A link that names another page was changed by someone else, and the
+ * undo refuses. The rest of each record stays as it is.
  */
 function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: string): Claim[] {
   const moved = new Map<string, Extract<WikiLifecycleEffect, { kind: 'claim' }>>();

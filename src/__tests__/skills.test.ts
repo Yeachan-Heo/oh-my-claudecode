@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (194 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (206 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 196 entries: 194 canonical skills (annotate, effort-estimate, issue-create, mem-search, contribute-fix, knowledge-agent + 88 + brainstorm + content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot + native-first + design-extract + migrate-config + tune + graph-design + streamdeck-cmux + api-debug + attach-debugger + visual-qa + discipline + manager + one-three-one) + 2 aliases (cancel-ralph, psm) + tool-policy-draft + merge-gate
-      expect(skills).toHaveLength(196);
+      // 208 entries: 206 canonical skills (memory-palace, contribute-fix, memory-review, dream, media-gen, annotate, effort-estimate, issue-create, mem-search + 88 + brainstorm + content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot + native-first + design-extract + migrate-config + tune + graph-design + streamdeck-cmux + api-debug + attach-debugger + visual-qa + discipline + manager + one-three-one) + 2 aliases (cancel-ralph, psm) + tool-policy-draft + merge-gate
+      expect(skills).toHaveLength(208);
       expect(skills.map((skill) => skill.name)).toContain('webchat');
     });
 
@@ -129,6 +129,7 @@ describe('Builtin Skills', () => {
         'actions-audit',
         'adversarial-qa',
         'agent-doc-discipline',
+        'agent-mailbox',
         'agent-quality',
         'agent-reproduce-align',
         'agent-reproduce-feature',
@@ -148,6 +149,7 @@ describe('Builtin Skills', () => {
         'autopilot',
         'autoresearch',
         'babysit',
+        'bash-stats',
         'beads',
         'benchmark-checklist',
         'blast-radius',
@@ -167,7 +169,6 @@ describe('Builtin Skills', () => {
         'configure-notifications',
         'connectors',
         'content-anatomy',
-        'contribute-fix',
         'correct',
         'council',
         'create-formal-verification-skill',
@@ -182,11 +183,13 @@ describe('Builtin Skills', () => {
         'design-extract',
         'design-lineage',
         'design-audit',
+        'delegate',
         'discipline',
         'diagram',
         'doc-delivery',
         'doc-sync',
         'docs-audit',
+        'dream',
         'drydock',
         'eval-integrity',
         'execute',
@@ -195,6 +198,7 @@ describe('Builtin Skills', () => {
         'figma',
         'figure-it-out',
         'find-simplifications',
+        'follow-through',
         'fix-ci',
         'fix-merge-conflicts',
         'get-pr-comments',
@@ -230,12 +234,15 @@ describe('Builtin Skills', () => {
         'manager',
         'map',
         'mcp-setup',
+        'memory-palace',
+        'memory-review',
         'merge-gate',
         'merge-readiness',
         'migrate-config',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'mobile-qa',
+        'media-gen',
         'mem-search',
         'models',
         'moonshot',
@@ -255,6 +262,7 @@ describe('Builtin Skills', () => {
         'pr-program',
         'pr-reviewers',
         'issue-create',
+        'contribute-fix',
         'personal-mode',
         'plan-clusters',
         'principles',
@@ -304,6 +312,7 @@ describe('Builtin Skills', () => {
         'technical-writing',
         'test-failures',
         'trace',
+        'tracker-triage',
         'tune',
         'typescript-best-practices',
         'tool-policy-draft',
@@ -311,10 +320,13 @@ describe('Builtin Skills', () => {
         'ultragoal',
         'ultraqa',
         'ultrawork',
+        'ux-adversary',
         'verify',
+        'verify-pr',
         'video-pipeline',
         'visual-qa',
         'visual-verdict',
+        'web-dogfood',
         'webchat',
         'what-did-i-get-done',
         'whats-new',
@@ -1103,8 +1115,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 194 canonical skills: annotate, effort-estimate, issue-create, mem-search, contribute-fix, knowledge-agent + 88 + content-anatomy + owner-goals + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck (manual skill) + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot. + native-first. + design-extract. + migrate-config. + tune. + graph-design. + streamdeck-cmux. + api-debug + attach-debugger + visual-qa. + discipline + manager + one-three-one. + docs-audit + figma + tool-policy-draft + merge-gate
-      expect(names).toHaveLength(194);
+      // 206 canonical skills: memory-palace, contribute-fix, memory-review, dream, media-gen, annotate, effort-estimate, issue-create, mem-search + 88 + content-anatomy + owner-goals + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck (manual skill) + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot. + native-first. + design-extract. + migrate-config. + tune. + graph-design. + streamdeck-cmux. + api-debug + attach-debugger + visual-qa. + discipline + manager + one-three-one. + docs-audit + figma + tool-policy-draft + merge-gate
+      expect(names).toHaveLength(206);
       expect(names).toContain('webchat');
       expect(names).toContain('tune');
       expect(names).toContain('ai-slop-cleaner');
@@ -1113,6 +1125,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('loft');
       expect(names).toContain('harbor');
       expect(names).toContain('drydock');
+      expect(names).toContain('dream');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
       expect(names).toContain('aside');
@@ -1123,6 +1136,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
       expect(names).toContain('session-audit');
+      expect(names).toContain('bash-stats');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
@@ -1150,7 +1164,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe and code-wiki added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, council, extragoal, computer-use, repo-recap, semantic-grep-install, stuck, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, instructions-promote, mcp-call, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, mobile-qa, team-report, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory, eval-integrity and moonshot and native-first and design-extract and migrate-config, manager, one-three-one and tune and streamdeck-cmux and api-debug, attach-debugger and visual-qa and discipline added as real skill directories (content-anatomy and owner-goals added; 186 canonical + 2 aliases) Also annotate, effort-estimate, issue-create, mem-search. + tool-policy-draft + merge-gate
-      expect(names).toHaveLength(196); // 194 canonical + 2 aliases
+      expect(names).toHaveLength(208); // 206 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

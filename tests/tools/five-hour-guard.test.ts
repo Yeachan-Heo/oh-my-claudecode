@@ -1760,6 +1760,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('a hook that a settings rewrite during an active pause made the state file is not replaced by a renewal: every write of the state and of the pause file refuses a registered program', async () => {
     const f = fixture('program-is-state-renewal', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
     const state = join(f.dir, 'five-hour-guard-hook.py.state');
+    const feed = join(f.dir, 'fed-cache.json');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
     const entry = (hook: string) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, hook, PYBIN), timeout: 21600 }] }] } });
     writeFileSync(f.settings, entry(HOOK), 'utf8');
@@ -1767,11 +1768,34 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = startGuard(f, ['--warn-every', '1']);
     try {
       await waitFor(() => existsSync(f.pause), 20000, 'the pause');
+      // the cache is a named pipe now: the next tick waits in its read, before it writes the state or the pause file, so the hook is
+      // installed while no tick is in flight (where two paths cannot be exchanged (macOS), a plain replace after a look replaces a file
+      // that comes in between the look and the replace: README, "Requirements and platforms")
+      rmSync(f.cache);
+      expect(spawnSync('mkfifo', [f.cache]).status, 'mkfifo').toBe(0);
+      let beat = -1;
+      let since = Date.now();
+      await waitFor(() => {
+        const seen = readJson(f.pause).valid_until;
+        if (seen !== beat) { beat = seen; since = Date.now(); return false; }
+        return Date.now() - since > 1500;
+      }, 20000, 'the guard waiting in the read of the cache (its heartbeat stands still)');
       writeFileSync(f.settings, entry(state), 'utf8');   // the registered hook is now the state path
       writeFileSync(state, hookText, 'utf8');            // and a real hook is installed there
-      await waitFor(() => /ERROR: tick failed.*the file named by the hook entry .*five-hour-guard-hook\.py\.state is .*five-hour-guard-hook\.py\.state, a file this guard writes/.test(readText(f.log)) || readText(state) !== hookText, 20000, 'the refusal');
-      await sleep(600);   // a few more renewals
-    } finally { await stopGuard(g); }
+      const refusals = () => (readText(f.log).match(/ERROR: tick failed.*the file named by the hook entry .*five-hour-guard-hook\.py\.state is .*five-hour-guard-hook\.py\.state, a file this guard writes/g) ?? []).length;
+      for (let i = 1; i <= 3; i++) {   // each tick the pipe feeds goes on to a renewal, which is refused
+        writeCache({ ...f, cache: feed }, { pct: 98, resetMs: Date.now() + HOUR_MS });
+        let fd = -1;
+        await waitFor(() => {
+          try { fd = openSync(f.cache, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK); return true; } catch { return false; }
+        }, 20000, 'the guard waiting for the write to the cache pipe');
+        try { writeFileSync(fd, readFileSync(feed, 'utf8')); } finally { closeSync(fd); }
+        await waitFor(() => refusals() >= i || readText(state) !== hookText, 20000, `the refusal of renewal ${i}`);
+      }
+    } finally {
+      try { closeSync(openSync(f.cache, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)); } catch { /* nobody waits in the open of the pipe */ }
+      await stopGuard(g);
+    }
     expect(readText(f.log), 'the renewal was refused').toMatch(/ERROR: tick failed.*a file this guard writes/);
     expect(readText(state), 'the hook is intact').toBe(hookText);
   });

@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { offRecordEverSync } from './lib/off-record-gate.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -96,7 +97,8 @@ function visibleText(text, open) {
 }
 
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
-export function condense(entries) {
+// The stored secret literals are masked before a text is cut, so a cut does not leave part of a value.
+export function condense(entries, literals = []) {
   const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
   let open = 0;
   // With OMC_PRIVATE_TAGS=1 each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
@@ -109,7 +111,8 @@ export function condense(entries) {
     return visible.text;
   };
   const lines = [];
-  for (const entry of entries) {
+  for (const raw of entries) {
+    const entry = { ...raw, text: maskStoredSecretsIn(raw.text, literals), target: maskStoredSecretsIn(raw.target, literals) };
     const tag = entry.agent ? `[${entry.agent}] ` : '';
     if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(shown(entry.text), 2000)}`);
     else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(shown(entry.text), 1500)}`);
@@ -423,7 +426,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
-    queue.push({ session, condensed: condense(entries), retry: jobs[session.sid]?.state === 'pending' });
+    queue.push({ session, condensed: condense(entries, loadSecretLiterals().literals), retry: jobs[session.sid]?.state === 'pending' });
   }
   // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it; among the
   // pending ones the session asked longest ago (the `at` of its record) comes first.
