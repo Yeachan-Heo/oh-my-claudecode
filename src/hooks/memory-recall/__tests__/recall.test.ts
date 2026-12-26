@@ -168,6 +168,44 @@ describe('gate and query', () => {
     expect(query).not.toContain('tail');
   });
 
+  it('masks the credential patterns that the query sends out, and keeps the words of the question', () => {
+    const curl = sanitizeQuery('Dlaczego curl -u admin:Zmyslone123 http://localhost zwraca 401?');
+    expect(curl).not.toContain('Zmyslone123');
+    expect(curl).toContain('Dlaczego curl');
+    expect(curl).toContain('zwraca 401?');
+
+    const cookie = sanitizeQuery('Dlaczego serwer odrzuca żądanie z nagłówkiem Cookie: session=zmyslona-sesja');
+    expect(cookie).not.toContain('zmyslona-sesja');
+    expect(cookie).toContain('Dlaczego serwer odrzuca żądanie');
+
+    const mysql = sanitizeQuery('Dlaczego mysql -pZmyslone1 nie łączy się z bazą?');
+    expect(mysql).not.toContain('Zmyslone1');
+    expect(mysql).toContain('nie łączy się z bazą?');
+
+    const key = sanitizeQuery('Dlaczego ten klucz nie działa?\n-----BEGIN RSA PRIVATE KEY-----\nMIIEzmyslonaTrescKlucza\n-----END RSA PRIVATE KEY-----');
+    expect(key).not.toContain('MIIEzmyslona');
+    expect(key).toContain('Dlaczego ten klucz nie działa?');
+  });
+
+  it('masks a credential value cut open by the scan window', () => {
+    const base = ' curl -u admin:Zmyslone123 http://localhost';
+    const query = sanitizeQuery('a'.repeat(4096 - 3 - base.indexOf('Zmy')) + base);
+    expect(query).not.toContain('Zmy');
+    expect(query).toBe('[redacted] curl -u admin:***');
+  });
+
+  it('keeps a stored secret value next to PASSWORD= masked in full', async () => {
+    await storeSecrets([['DB_PASS', 'Zmyslone-haslo-42']]);
+    expect(sanitizeQuery('Dlaczego PASSWORD=Zmyslone-haslo-42 nie działa w skrypcie?')).toBe('Dlaczego [REDACTED] nie działa w skrypcie?');
+  });
+
+  it('leaves an ordinary question in Polish or English unchanged', () => {
+    const polish = 'Jak działa ranking wyników w pamięci projektu po ostatniej zmianie?';
+    const english = 'How does the memory search rank results after the last change in the wiki?';
+    expect(sanitizeQuery(polish)).toBe(polish);
+    expect(sanitizeQuery(english)).toBe(english);
+  });
+
   it('leaves ordinary prompts with apostrophes and quotes near credential words unchanged', () => {
     const ordinary = [
       "the key's value is not in this prompt, it's only a note",

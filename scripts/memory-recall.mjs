@@ -79,8 +79,8 @@ async function promptTurn(bridge, data) {
     return console.log(SILENT);
   }
   // The query may leave the process (judge, reranker, embedding endpoint, external source): sanitizeQuery in the bridge
-  // masks the credential patterns and the stored secret values in one pass before truncation. With OMC_PRIVATE_TAGS=1
-  // its private blocks are removed first.
+  // masks the stored secret values, the credential patterns and the private key blocks before truncation. With
+  // OMC_PRIVATE_TAGS=1 its private tag blocks are removed first.
   const promptText = typeof data.prompt === 'string' ? data.prompt : '';
   const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(promptText) : promptText;
   if (!prompt.trim()) return console.log(SILENT);
