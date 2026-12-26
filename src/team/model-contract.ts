@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
+import { realpathSync, statSync } from 'fs';
 import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
@@ -23,6 +23,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
@@ -671,6 +672,8 @@ function buildContainerWorkerLaunchDescriptor(
   assertContainerImageAvailable(binary, containerConfig.image);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
   const args = buildContainerRunArgv({
     name,
     runtime,
@@ -680,6 +683,7 @@ function buildContainerWorkerLaunchDescriptor(
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
     markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
@@ -689,7 +693,7 @@ function buildContainerWorkerLaunchDescriptor(
     tty: !isPromptModeAgent(agentType),
     providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
   });
-  return validateWorkerLaunchDescriptor({
+  const descriptor = validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
@@ -697,11 +701,15 @@ function buildContainerWorkerLaunchDescriptor(
     args,
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
 }
 
 /**
  * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
  * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
  */
 export function removeWorkerContainer(
   descriptor: WorkerLaunchDescriptor,
@@ -710,8 +718,9 @@ export function removeWorkerContainer(
   leaderCwd: string,
 ): void {
   const name = containerNameFor(teamName, workerName, leaderCwd);
-  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
-  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
     encoding: 'utf8',
     timeout: 30_000,
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -1,6 +1,5 @@
 {
   "description": "OMC orchestration hooks with async capabilities",
-  "modules": ["./jev-compaction.mjs"],
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -32,6 +31,15 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
               "prompt"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 8,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
             ]
           }
         ]
@@ -190,10 +198,33 @@
           {
             "type": "command",
             "command": "node",
+            "timeout": 20,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
             "timeout": 600,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob|Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-bridge-pretool.mjs"
             ]
           }
         ]
@@ -275,6 +306,16 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-verifier.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/observation-capture.mjs"
+            ]
           }
         ]
       },
@@ -303,6 +344,21 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-grep-context.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|.*wiki_read|.*wiki_query|.*wiki_claims",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-utility-posttool.mjs"
             ]
           }
         ]
@@ -379,6 +435,21 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-utility-posttool.mjs"
+            ]
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -426,6 +497,31 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/pre-compact.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 8,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
+            ]
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
             ]
           }
         ]
@@ -501,6 +597,15 @@
           {
             "type": "command",
             "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
             "timeout": 130,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -525,6 +630,16 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
               "stop"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3600,
+            "asyncRewake": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/pr-watch-wake.mjs"
             ]
           }
         ]

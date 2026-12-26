@@ -652,6 +652,17 @@ export function listSources(store, { session = null, limit = DEFAULT_SEARCH_LIMI
 }
 
 /**
+ * Whether the store holds a source of this kind for this session (a null `session` matches the sources stored without one).
+ * False when the index is off.
+ */
+export function hasSource(store, { session = null, kind }) {
+  if (!store) return false;
+  return run(store, false, (db) => db.prepare(
+    'SELECT 1 FROM sources WHERE session IS ? AND kind = ? LIMIT 1',
+  ).get(session, kind) !== undefined);
+}
+
+/**
  * Reads a stored source by its sha prefix (the newest one when two share it). Without `pattern`, `offset` and `limit` are a
  * character slice (UTF-16 code units) and `next_offset` is the offset of the rest. With `pattern` (a JavaScript regular
  * expression, invalid ones throw), the matching lines are returned with their 1-based numbers and `context_lines` around

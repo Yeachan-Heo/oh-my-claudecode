@@ -7,9 +7,9 @@
 // tdd-guard (MIT); the text here is written for this guard.
 import { createRequire } from 'node:module';
 import { DEFAULT_TDD_INSTRUCTIONS, readTddInstructions } from './tdd-guard.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const MODEL_TIMEOUT_MS = 20000;
 const MAX_CHANGE_CHARS = 6000;

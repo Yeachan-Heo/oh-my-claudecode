@@ -347,6 +347,8 @@ export interface MaterializedWorkerLaunchTransport {
   wrapperPath: string;
   bootstrapDescriptorPath: string;
   wrapperRelativePath: string;
+  /** Digest of the descriptor as the host wrote it; the pane command carries it, out of reach of the state root. */
+  authorityDigest: string;
 }
 
 type JsonReadResult = { kind: 'absent' } | { kind: 'malformed' } | { kind: 'value'; value: unknown };
@@ -1059,6 +1061,7 @@ export async function materializeWorkerLaunchTransport(input: {
     wrapperPath: attempt.wrapperPath,
     bootstrapDescriptorPath: attempt.bootstrapDescriptorPath,
     wrapperRelativePath,
+    authorityDigest: spec.authority_digest,
   };
 }
 

@@ -76,7 +76,7 @@ Auto-merge (v2-only):
   --auto-merge          Enable per-commit auto-merge to leader and auto-rebase fanout.
                         Each worker runs in a dedicated git worktree on omc-team/{team}/{worker}.
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
-                        Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
+                        Leader branch must not be 'main' or 'master'.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
 
 Startup preview:
@@ -188,24 +188,6 @@ const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+(.+)$/;
 const BULLETED_LINE_RE = /^\s*[-*•]\s+(.+)$/;
 // Conjunction split: "fix auth AND fix login AND fix logout" or "fix auth, fix login, and fix logout"
 const CONJUNCTION_SPLIT_RE = /\s+(?:and|,\s*and|,)\s+/i;
-
-/** Signals that a task is atomic (contains file refs, code symbols, or parallel keywords) */
-const PARALLELIZATION_KEYWORDS_RE =
-  /\b(?:parallel|concurrently|simultaneously|at the same time|independently)\b/i;
-const FILE_REF_RE = /\b\S+\.\w{1,6}\b/g;
-const CODE_SYMBOL_RE = /`[^`]+`/g;
-
-/**
- * Count atomic parallelization signals in a task string.
- * Returns true when the task should NOT be decomposed (it's already atomic or tightly coupled).
- */
-export function hasAtomicParallelizationSignals(task: string, _size: string): boolean {
-  const fileRefs = (task.match(FILE_REF_RE) || []).length;
-  const codeSymbols = (task.match(CODE_SYMBOL_RE) || []).length;
-  const parallelKw = PARALLELIZATION_KEYWORDS_RE.test(task);
-  // Treat as atomic when many specific file/symbol refs present (tightly coupled)
-  return fileRefs >= 3 || codeSymbols >= 3 || parallelKw;
-}
 
 /**
  * Resolve the effective worker count fanout limit for decomposed tasks.
@@ -560,22 +542,6 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
 
   const teamName = slugifyTask(task);
   return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun };
-}
-
-export function buildStartupTasks(parsed: ParsedTeamArgs): Array<{ subject: string; description: string; owner?: string; delegation?: TeamTaskDelegationPlan }> {
-  return Array.from({ length: parsed.workerCount }, (_, index) => {
-    const workerSpec = parsed.workerSpecs[index];
-    const roleLabel = workerSpec?.role ? ` (${workerSpec.role})` : '';
-    const delegation = inferDelegationPlanForTeamTask(parsed.task);
-    return {
-      subject: parsed.workerCount === 1
-        ? parsed.task.slice(0, 80)
-        : `Worker ${index + 1}${roleLabel}: ${parsed.task}`.slice(0, 80),
-      description: parsed.task,
-      ...(workerSpec?.role ? { owner: `worker-${index + 1}` } : {}),
-      ...(delegation ? { delegation } : {}),
-    };
-  });
 }
 
 export interface TeamLaunchTask {

@@ -133,6 +133,10 @@ import {
   containerRuntimeOfDescriptor,
   isContainerLaunch,
 } from "./container-launch.js";
+import {
+  assertHostRecordedLaunch,
+  forgetContainerLaunches,
+} from "./container-launch-record.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   assertWorkerBinaryAttested,
@@ -5479,6 +5483,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
       if (worker.worker_cli !== launchDescriptor.provider)
         throw new Error("provider mismatch");
+      assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, input.cwd);
     } catch {
       return finalizeBoundRecoveryOwnerTerminal(
         input,
@@ -8614,6 +8619,9 @@ export async function startTeamV2(
       }
     >();
     try {
+      // A container launch record of an earlier team with this name must not bind the workers of this one.
+      forgetContainerLaunches(leaderCwd, sanitized);
+
       // Create state directories
       await mkdir(absPath(leaderCwd, TeamPaths.tasks(sanitized)), {
         recursive: true,
@@ -11950,6 +11958,7 @@ export async function shutdownTeamV2(
       detail: containerFailures.join("; "),
     };
   }
+  forgetContainerLaunches(cwd, sanitized);
 
   // 5. Ralph completion logging
   if (ralph) {

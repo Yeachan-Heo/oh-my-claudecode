@@ -7,6 +7,8 @@
  * @see https://github.com/Yeachan-Heo/oh-my-claudecode/issues/1162
  */
 
+type TokenRule = readonly [pattern: RegExp, replacement: string];
+
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
 const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];

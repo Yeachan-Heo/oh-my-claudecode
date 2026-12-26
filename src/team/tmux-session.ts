@@ -2280,12 +2280,21 @@ const CLI_HOME_VARIABLES = new Set<string>(
   Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
 );
 
-export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
+export function buildWorkerStartCommand(
+  config: WorkerPaneConfig,
+  authorityDigest?: string,
+): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
   const providerLaunchWords = getLaunchWords(config);
   const launchWords = config.launchAttempt
-    ? [process.execPath, config.launchAttempt.runtimeCliPath, "--worker-launch"]
+    ? [
+        process.execPath,
+        config.launchAttempt.runtimeCliPath,
+        "--worker-launch",
+        // A container worker can rewrite the descriptor file; this command line it cannot.
+        ...(authorityDigest ? [authorityDigest] : []),
+      ]
     : providerLaunchWords;
   const envVars = config.launchAttempt
     ? {
@@ -3851,7 +3860,7 @@ export async function spawnWorkerInPane(
       });
       startCmd = nativeAttemptTransport
         ? materializedTransport.wrapperRelativePath
-        : buildWorkerStartCommand(config);
+        : buildWorkerStartCommand(config, materializedTransport.authorityDigest);
     } else {
       startCmd = buildWorkerStartCommand(config);
     }
@@ -4526,25 +4535,6 @@ export async function terminatePaneProcessTree(
   } catch {
     /* terminating the tree must not block the pane kill */
   }
-}
-
-/**
- * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`): before a tmux pane is killed, terminate
- * every descendant process of the pane's root process (see
- * `capturePaneProcessTree` and `terminatePaneProcessTree`). Callers that end
- * the pane's provider first take the capture before that step and terminate
- * after it, because a descendant that left the provider's process group is no
- * longer below the pane's root once the provider is gone.
- */
-export async function killWorkerPaneProcessTree(
-  identity: TmuxServerIdentity,
-  paneId: string,
-  dependencies: PaneProcessTreeDependencies = {},
-): Promise<void> {
-  await terminatePaneProcessTree(
-    await capturePaneProcessTree(identity, paneId, dependencies),
-    dependencies,
-  );
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {

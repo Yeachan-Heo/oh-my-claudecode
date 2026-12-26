@@ -63,10 +63,10 @@ export interface ChannelStreamConfig {
 export interface ChannelStreamOptions {
   flags: ReadonlySet<string>;
   destinations: readonly ChannelDestination[];
-  /** Called once per draft that was sent, with the id the chat gave it. */
-  onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
-  /** Called once per text block that was sent, with the id the chat gave it. */
-  onBlockSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
+  /** Called once per draft that was sent, with the id the chat gave it and the project path of its turn. */
+  onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null, projectPath: string) => void;
+  /** Called once per text block that was sent, with the id the chat gave it and the project path of its turn. */
+  onBlockSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null, projectPath: string) => void;
   /** Directory of the pointers; default: the channel-stream directory under the global OMC state root. */
   pointerDir?: string;
   /** Repeat interval of the typing action; default TYPING_INTERVAL_MS. */
@@ -429,7 +429,7 @@ export class ChannelStream {
           draft.messageId = await destination.sendText(text, true);
           draft.text = text;
           draft.editedAt = now;
-          this.options.onDraftSent?.(destination.platform, draft.messageId, turn.sessionId, turn.pointer.tmuxPaneId);
+          this.options.onDraftSent?.(destination.platform, draft.messageId, turn.sessionId, turn.pointer.tmuxPaneId, turn.pointer.projectPath);
         } catch (error) {
           draft.retryAt = now + RETRY_MS;
           this.log(`channel draft ${destination.platform}: ${reasonOf(error)}`);
@@ -544,7 +544,7 @@ export class ChannelStream {
       for (const [index, chunk] of chunks.entries()) {
         try {
           const messageId = await destination.sendText(chunk, false);
-          this.options.onBlockSent?.(destination.platform, messageId, turn.sessionId, turn.pointer.tmuxPaneId);
+          this.options.onBlockSent?.(destination.platform, messageId, turn.sessionId, turn.pointer.tmuxPaneId, turn.pointer.projectPath);
         } catch (error) {
           const unsent = chunks.slice(index).join('').length;
           this.log(`channel block ${destination.platform}: ${reasonOf(error)}; ${unsent} characters not sent`);
@@ -588,9 +588,9 @@ export class ChannelStream {
   }
 }
 
-/** Registers a message the stream sent, so a chat reply to it reaches the pane of its turn. */
+/** Registers a message the stream sent, so a chat reply to it reaches the pane and the project inbox of its turn. */
 function registerChannelMessage(event: 'channel-draft' | 'channel-block') {
-  return (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null): void => {
+  return (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null, projectPath: string): void => {
     // Only a message shown in a pane can take replies; without a pane there is nowhere to route them.
     if (!tmuxPaneId) return;
     registerMessage({
@@ -601,6 +601,7 @@ function registerChannelMessage(event: 'channel-draft' | 'channel-block') {
       tmuxSessionName: '',
       event,
       createdAt: new Date().toISOString(),
+      projectPath,
     });
   };
 }

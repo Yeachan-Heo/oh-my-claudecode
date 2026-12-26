@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { offRecordEverSync } from './lib/off-record-gate.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -39,6 +40,8 @@ import {
   renewLease,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
+import { OBSERVER_LINE } from './lib/observation-store.mjs';
+import { explicitMode, languageLine, resolveMode } from './lib/memory-modes.mjs';
 
 hardenWindowsExeSearch();
 
@@ -62,6 +65,9 @@ const SKILL_HEADING = /^## ([a-z0-9][a-z0-9-]{1,60})\s*$/;
 const SKILL_NAME = /^[a-z0-9][a-z0-9-]{1,60}$/;
 // A line that starts the extract of one session in a batched request. The header is also the session's id in the answer.
 const SESSION_HEADER = /^\[\[SESSION ([A-Za-z0-9_-]+)\]\]$/;
+
+// The role of a phase with the chosen memory mode (see explicitMode): the mode's role, then its output language.
+const phaseRole = (role, mode) => (mode ? [role, mode.role, languageLine(mode)].filter(Boolean).join(' ') : role);
 
 // The text masked, then cut to max characters with "..." after the cut. The mask runs before the cut: a secret that the cut would
 // split is already replaced whole, so no prefix of it that the patterns cannot match reaches the prompt.
@@ -91,7 +97,8 @@ function visibleText(text, open) {
 }
 
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
-export function condense(entries) {
+// The stored secret literals are masked before a text is cut, so a cut does not leave part of a value.
+export function condense(entries, literals = []) {
   const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
   let open = 0;
   // With OMC_PRIVATE_TAGS=1 each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
@@ -104,7 +111,8 @@ export function condense(entries) {
     return visible.text;
   };
   const lines = [];
-  for (const entry of entries) {
+  for (const raw of entries) {
+    const entry = { ...raw, text: maskStoredSecretsIn(raw.text, literals), target: maskStoredSecretsIn(raw.target, literals) };
     const tag = entry.agent ? `[${entry.agent}] ` : '';
     if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(shown(entry.text), 2000)}`);
     else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(shown(entry.text), 1500)}`);
@@ -237,7 +245,7 @@ export function skillDraft({ name, body }) {
 
 // Phase 2: one call over all extracts. Writes the summary (cut to SUMMARY_CHARS at a line boundary), the index MEMORY.md and the
 // skill drafts into skills/ of the store. Drafts are never written into the project: they stay inert until promoted.
-async function summarize(env, dir, report, holdFile) {
+async function summarize(env, dir, report, holdFile, mode) {
   const rawDir = join(dir, 'raw');
   const extracts = readdirSync(rawDir)
     .filter((name) => name.endsWith('.md'))
@@ -248,14 +256,14 @@ async function summarize(env, dir, report, holdFile) {
     .map(({ name }) => ({ name: name.slice(0, -'.md'.length), text: readFileSync(join(rawDir, name), 'utf8') }));
   let answer;
   try {
-    answer = await ask(env, SUMMARY_ROLE, summaryPrompt(extracts), holdFile);
+    answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(extracts), holdFile);
   } catch {
     report.summaryFailed = true; // the summary is tried again by the next rebuild while it is missing or older than an extract
     return;
   }
   report.costUsd += answer.costUsd;
   const { summary, skills } = parseSummaryAnswer(answer.text);
-  if (summary) atomicWriteFileSync(join(dir, 'memory_summary.md'), `${cutAtLine(mask(summary))}\n`);
+  if (summary) atomicWriteFileSync(join(dir, 'memory_summary.md'), `${cutAtLine(mask(mode ? `Mode: ${mode.id}\n${summary}` : summary))}\n`);
   const index = extracts.map((extract) => `- ${extract.name}: ${mask(firstLine(extract.text)).slice(0, 120)}`).join('\n');
   atomicWriteFileSync(join(dir, 'MEMORY.md'), `${index}\n`);
   if (skills.length > 0) mkdirSync(join(dir, 'skills'), { recursive: true });
@@ -282,11 +290,11 @@ function isSessionVerdict(error) {
 // fails with a retriable error is charged to its session when the endpoint answered and no single request of the pass failed just before it. A failed shared request is not counted.
 // Otherwise the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
 // Throws for every other failure; the answers written before stay in `answers`.
-async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
+async function extractAnswers(env, batch, holdFile, answers, failures, pass, mode) {
   if (batch.length > 1) {
     let shared = null;
     try {
-      shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
+      shared = await ask(env, phaseRole(EXTRACT_ROLE, mode), batchExtractPrompt(batch), holdFile);
       pass.answered = true;
       pass.errorsInRow = 0;
     } catch (error) {
@@ -306,7 +314,7 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
   for (const { session, condensed } of batch) {
     if (answers.has(session.sid) || offRecordEverSync(session.sid, env)) continue;
     try {
-      const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
+      const single = await ask(env, phaseRole(EXTRACT_ROLE, mode), extractPrompt(condensed), holdFile);
       pass.answered = true;
       pass.errorsInRow = 0;
       // A 200 without text is the endpoint's verdict on this session, as a 2xx without content is (see isSessionVerdict).
@@ -367,7 +375,8 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   const owner = newLeaseOwner();
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
   try {
-    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json') });
+    const mode = explicitMode(await resolveMode({ cwd: project, env }));
+    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode });
   } finally {
     releaseLease(dir, owner);
   }
@@ -384,7 +393,7 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
-async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile }) {
+async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile, mode }) {
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
@@ -409,14 +418,15 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       writeJobs(dir, jobs);
       continue;
     }
-    if (firstUserText(entries).trimStart().startsWith(EXTRACTION_LINE)) {
-      // A transcript of this pipeline's own prompt is never extracted (the defence against reading its own answers).
+    const opening = firstUserText(entries).trimStart();
+    if (opening.startsWith(EXTRACTION_LINE) || opening.startsWith(OBSERVER_LINE)) {
+      // A transcript of this pipeline's own prompt, or of the observer's, is never extracted (the defence against reading its own answers).
       jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'skipped', at: now };
       writeJobs(dir, jobs);
       report.skipped += 1;
       continue;
     }
-    queue.push({ session, condensed: condense(entries), retry: jobs[session.sid]?.state === 'pending' });
+    queue.push({ session, condensed: condense(entries, loadSecretLiterals().literals), retry: jobs[session.sid]?.state === 'pending' });
   }
   // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it; among the
   // pending ones the session asked longest ago (the `at` of its record) comes first.
@@ -436,7 +446,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     // A lease lost to another process stops the run: nothing more is read or written for this store.
     if (!renewLease(dir, owner)) return report;
     try {
-      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass);
+      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass, mode);
     } catch (error) {
       failure = error;
     }
@@ -510,7 +520,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
     if (!renewLease(dir, owner)) return report;
-    await summarize(env, dir, report, holdFile);
+    await summarize(env, dir, report, holdFile, mode);
   }
   return report;
 }

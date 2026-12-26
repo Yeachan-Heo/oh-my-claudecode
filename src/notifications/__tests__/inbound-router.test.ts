@@ -8,6 +8,7 @@ import {
   InboundBatcher,
   parseReplyRoutes,
   resolveRoute,
+  type Consideration,
   type InboundMessage,
 } from "../inbound-router.js";
 import { registerMessage, lookupBySessionId } from "../session-registry.js";
@@ -45,6 +46,9 @@ function message(overrides: Partial<InboundMessage> = {}): InboundMessage {
     ...overrides,
   };
 }
+
+/** The texts a consideration types into the pane. */
+const texts = (considered: Consideration): string[] => considered.injections.map((injection) => injection.text);
 
 describe("resolveRoute with a session target", () => {
   it("takes a session whose registry entry has an empty pane id as no pane", () => {
@@ -184,6 +188,17 @@ describe("InboundBatcher", () => {
     expect(batches[0].match.paneId).toBe("%7");
   });
 
+  it("keeps the messages of a joined batch, so each keeps its queue row", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+
+    batcher.push(message({ messageId: "1", text: "a", row: 11 }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "b", row: 12 }), ROUTE_MATCH);
+    clock.now = 1000;
+
+    expect(batcher.flush()[0].messages.map((item) => item.row)).toEqual([11, 12]);
+  });
+
   it("sends a slash command at once and leaves the sender's pending texts in their debounce", () => {
     const clock = { now: 0 };
     const batcher = batcherAt(clock);
@@ -207,6 +222,17 @@ describe("InboundBatcher", () => {
     expect(batcher.push(repeated, ROUTE_MATCH)).toBe(false);
     clock.now = 21 * 60 * 1000;
     expect(batcher.push(repeated, ROUTE_MATCH)).toBe(true);
+  });
+
+  it("accepts a forgotten message id again at once, so a message whose injection failed is retried", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+    const retried = message({ messageId: "78", text: "hi" });
+
+    expect(batcher.push(retried, ROUTE_MATCH)).toBe(true);
+    expect(batcher.push(retried, ROUTE_MATCH)).toBe(false);
+    batcher.forget(retried);
+    expect(batcher.push(retried, ROUTE_MATCH)).toBe(true);
   });
 
   it("sends the texts of a thread route and a chat route of one chat to their own panes", () => {
@@ -269,20 +295,20 @@ describe("ChatActivation", () => {
   it("injects only a mention and keeps the other messages as context", () => {
     const activation = new ChatActivation();
 
-    expect(activation.consider(MATCH, [from("alice", "43", "hi")])).toEqual([]);
-    expect(activation.consider(MATCH, [from("bob", "44", "deploy?")])).toEqual([]);
-    expect(activation.consider(MATCH, [from("carol", "45", "@omc_bot status")])).toEqual([
+    expect(texts(activation.consider(MATCH, [from("alice", "43", "hi")]))).toEqual([]);
+    expect(texts(activation.consider(MATCH, [from("bob", "44", "deploy?")]))).toEqual([]);
+    expect(texts(activation.consider(MATCH, [from("carol", "45", "@omc_bot status")]))).toEqual([
       "[Chat messages since your last reply - for context] alice: hi | bob: deploy? " +
         "[Current message - respond to this] carol: @omc_bot status",
     ]);
-    expect(activation.consider(MATCH, [from("dave", "46", "thanks")])).toEqual([]);
+    expect(texts(activation.consider(MATCH, [from("dave", "46", "thanks")]))).toEqual([]);
   });
 
   it("treats a reply to a message of the bot as a mention", () => {
     const activation = new ChatActivation();
     const reply = { ...from("erin", "47", "yes"), replyToBot: true };
 
-    expect(activation.consider(MATCH, [reply])).toEqual(["[Current message - respond to this] erin: yes"]);
+    expect(texts(activation.consider(MATCH, [reply]))).toEqual(["[Current message - respond to this] erin: yes"]);
   });
 
   it("drops the oldest context so the injection fits maxInjectChars and keeps the current message", () => {
@@ -302,7 +328,7 @@ describe("ChatActivation", () => {
       activation.consider(matchWide, [from(`u${index}`, `${100 + index}`, "x".repeat(100))]);
     }
 
-    const [text] = activation.consider(matchWide, [from("carol", "45", "@omc_bot status")]);
+    const [text] = texts(activation.consider(matchWide, [from("carol", "45", "@omc_bot status")]));
 
     expect(text.length).toBeLessThanOrEqual(4000);
     expect(text.endsWith("[Current message - respond to this] carol: @omc_bot status")).toBe(true);
@@ -314,11 +340,11 @@ describe("ChatActivation", () => {
     const activation = new ChatActivation();
     const mentionOnly = { ...MATCH, route: { ...ROUTE, activation: "mention" as const } };
 
-    expect(activation.consider(mentionOnly, [from("bob", "43", "/activation always")])).toEqual([]);
-    expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual([]);
+    expect(texts(activation.consider(mentionOnly, [from("bob", "43", "/activation always")]))).toEqual([]);
+    expect(texts(activation.consider(mentionOnly, [from("bob", "43", "hi")]))).toEqual([]);
 
-    expect(activation.consider(mentionOnly, [from("alice", "42", "/activation always")])).toEqual([]);
-    expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual(["hi"]);
+    expect(texts(activation.consider(mentionOnly, [from("alice", "42", "/activation always")]))).toEqual([]);
+    expect(texts(activation.consider(mentionOnly, [from("bob", "43", "hi")]))).toEqual(["hi"]);
   });
 
   it("clears the context after an injection, so the next mention carries only what came after it", () => {
@@ -327,7 +353,7 @@ describe("ChatActivation", () => {
     activation.consider(MATCH, [from("alice", "43", "hi")]);
     activation.consider(MATCH, [from("carol", "45", "@omc_bot first")]);
 
-    expect(activation.consider(MATCH, [from("carol", "45", "@omc_bot second")])).toEqual([
+    expect(texts(activation.consider(MATCH, [from("carol", "45", "@omc_bot second")]))).toEqual([
       "[Current message - respond to this] carol: @omc_bot second",
     ]);
   });
@@ -343,14 +369,14 @@ describe("ChatActivation", () => {
     const generalMatch = resolveRoute(outside("", "0"), routes, () => undefined)!;
     const activation = new ChatActivation();
 
-    expect(activation.consider(topicMatch, [inTopic("context in topic", "1")])).toEqual([]);
-    expect(activation.consider(topicMatch, [inTopic("/activation always", "2")])).toEqual([]);
-    expect(activation.consider(generalMatch, [outside("no mention", "3")])).toEqual([]);
-    expect(activation.consider(generalMatch, [outside("@omc_bot status", "4")])).toEqual([
+    expect(texts(activation.consider(topicMatch, [inTopic("context in topic", "1")]))).toEqual([]);
+    expect(texts(activation.consider(topicMatch, [inTopic("/activation always", "2")]))).toEqual([]);
+    expect(texts(activation.consider(generalMatch, [outside("no mention", "3")]))).toEqual([]);
+    expect(texts(activation.consider(generalMatch, [outside("@omc_bot status", "4")]))).toEqual([
       "[Chat messages since your last reply - for context] alice: no mention " +
         "[Current message - respond to this] alice: @omc_bot status",
     ]);
-    expect(activation.consider(topicMatch, [inTopic("plain", "5")])).toEqual(["plain"]);
+    expect(texts(activation.consider(topicMatch, [inTopic("plain", "5")]))).toEqual(["plain"]);
   });
 
   it("fits a long always-mode batch to maxInjectChars with a few encode calls", () => {
@@ -358,7 +384,7 @@ describe("ChatActivation", () => {
     const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, chat: "-100" }]);
     const encode = vi.fn((text: string) => text);
 
-    const [text] = activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", "a".repeat(200_000))], encode);
+    const [text] = texts(activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", "a".repeat(200_000))], encode));
 
     expect(text).toBe("a".repeat(4000));
     expect(encode.mock.calls.length).toBeLessThanOrEqual(20);
@@ -368,7 +394,7 @@ describe("ChatActivation", () => {
     const activation = new ChatActivation();
     const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, chat: "-100", maxInjectChars: 4000 }]);
 
-    const [text] = activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", `${"a".repeat(3999)}\u{1F600} tail`)]);
+    const [text] = texts(activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", `${"a".repeat(3999)}\u{1F600} tail`)]));
 
     expect(text).toBe("a".repeat(3999));
   });
@@ -389,10 +415,50 @@ describe("ChatActivation", () => {
     const encode = (text: string) => `[reply:telegram] ${text}`;
 
     activation.consider(narrow, [from("alice", "43", "hi")], encode);
-    const [text] = activation.consider(narrow, [from("carol", "45", `@omc_bot ${"m".repeat(80)} END`)], encode);
+    const [text] = texts(activation.consider(narrow, [from("carol", "45", `@omc_bot ${"m".repeat(80)} END`)], encode));
 
     expect(encode(text).length).toBeLessThanOrEqual(200);
     expect(text.endsWith(" END")).toBe(true);
+  });
+
+  it("carries the rows of the context and the mention in the injection that types them", () => {
+    const activation = new ChatActivation();
+    const context = { ...from("alice", "43", "hi"), row: 21 };
+    const mention = { ...from("carol", "45", "@omc_bot status"), row: 22 };
+
+    expect(activation.consider(MATCH, [context])).toEqual({ injections: [], released: [] });
+    const considered = activation.consider(MATCH, [mention]);
+
+    expect(considered.released).toEqual([]);
+    expect(considered.injections).toHaveLength(1);
+    expect(considered.injections[0].messages.map((item) => item.row)).toEqual([21, 22]);
+  });
+
+  it("releases the context the history limit drops, so its row is not held forever", () => {
+    const activation = new ChatActivation();
+    const [route] = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, chat: "-100", activation: "mention", mentionPatterns: ["@omc_bot"], historyLimit: 2 },
+    ]);
+    const limited = { route, key: "telegram:-100", paneId: "%7" };
+    const row = (id: number) => ({ ...from(`u${id}`, `${id}`, "x"), row: id });
+
+    expect(activation.consider(limited, [row(1), row(2)]).released).toEqual([]);
+    expect(activation.consider(limited, [row(3)]).released.map((item) => item.row)).toEqual([1]);
+  });
+
+  it("releases a command at once, with its row", () => {
+    const activation = new ChatActivation();
+    const command = { ...from("alice", "42", "/activation always"), row: 31 };
+
+    expect(activation.consider(MATCH, [command])).toEqual({ injections: [], released: [command] });
+  });
+
+  it("releases every message of an always-mode batch that types no text", () => {
+    const activation = new ChatActivation();
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, chat: "-100", maxInjectChars: 4000 }]);
+    const empty = [{ ...from("alice", "42", ""), row: 41 }];
+
+    expect(activation.consider({ route, key: "telegram:-100", paneId: "%7" }, empty)).toEqual({ injections: [], released: empty });
   });
 });
 

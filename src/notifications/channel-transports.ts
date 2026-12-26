@@ -10,10 +10,12 @@ import { telegramApiRequestOptions } from './dispatcher.js';
 import { redactTokens } from './redact.js';
 
 export interface HttpRequest {
-  method: 'POST' | 'PATCH' | 'DELETE' | 'PUT';
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
   url: string;
   headers: Record<string, string>;
   body?: string;
+  /** Raw bytes of a file upload. Sent in place of body. */
+  bytes?: Uint8Array;
 }
 
 export interface HttpResponse {
@@ -75,7 +77,7 @@ async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
   const response = await fetch(request.url, {
     method: request.method,
     headers: request.headers,
-    body: request.body,
+    body: request.bytes ?? request.body,
     signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
   });
   return { status: response.status, body: await response.text() };

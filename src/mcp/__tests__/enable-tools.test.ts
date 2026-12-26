@@ -16,9 +16,9 @@ const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
-// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
+// OMC_VOICE_CALL for voice, OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_VOICE_CALL: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -104,6 +104,9 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  channels: 1500,
+  homeassistant: 2400,
+  voice: 2600,
   jq: 2400,
   offload: 900,
   info: 650,
@@ -116,6 +119,7 @@ const BUDGET_BYTES: Record<string, number> = {
   code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
+  compress: 1200,
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
@@ -266,7 +270,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, homeassistant, voice, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 
@@ -347,6 +351,16 @@ describe('OMC_ENABLE_TOOLS budget', () => {
       expect(index, group).toContain(group);
     }
   });
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+      const tools = buildAllTools(ALL_GATES);
+      const hasOptInTool = tools.some(
+        (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+      );
+      const instructions = optInInstructions(tools);
+      expect(instructions === undefined).toBe(!hasOptInTool);
+      expect(instructions).toBeDefined();
+      expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+    });
 });
 
 describe('hindsight group', () => {

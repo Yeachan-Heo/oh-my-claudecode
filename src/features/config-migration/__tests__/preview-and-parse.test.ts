@@ -155,4 +155,46 @@ describe('parseCodexMcpRegistryEntries', () => {
     expect(parsed.droppedFields.get('fs')).toEqual(['[[mcp_servers.fs.tools]]', '[[mcp_servers."fs".tools]]']);
     expect(parsed.unsupportedNames.has('fs')).toBe(true);
   });
+
+  it('merges non-adjacent .env and .headers subtables separated by other tables', () => {
+    const parsed = parseCodexMcpRegistryEntries([
+      '[mcp_servers.api.headers]',
+      'Authorization = "Bearer tok"',
+      '',
+      '[projects."/work"]',
+      'trust_level = "trusted"',
+      '',
+      '[mcp_servers.api]',
+      'url = "https://example.com/mcp"',
+      '',
+      '[mcp_servers.github]',
+      'command = "npx"',
+      'args = ["-y", "@modelcontextprotocol/server-github"]',
+      '',
+      '[mcp_servers.filesystem]',
+      'command = "npx"',
+      'args = ["-y", "@modelcontextprotocol/server-filesystem", "/work"]',
+      '',
+      '[mcp_servers.github.env]',
+      'GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_secret"',
+      '',
+      '[mcp_servers.orphan.env]',
+      'FOO = "bar"',
+      '',
+    ].join('\n'));
+    expect(parsed.entries.api).toMatchObject({
+      url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer tok' },
+    });
+    expect(parsed.entries.github).toMatchObject({
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-github'],
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'ghp_secret' },
+    });
+    expect(parsed.entries.filesystem).toMatchObject({
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem', '/work'],
+    });
+    expect(parsed.entries.orphan).toBeUndefined();
+  });
 });

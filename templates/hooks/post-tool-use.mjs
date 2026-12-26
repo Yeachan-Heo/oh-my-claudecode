@@ -196,7 +196,8 @@ function setPriorityContext(notepadPath, content) {
       const newPriority = '## Priority Context\n' +
         '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->\n' +
         content.trim() + '\n\n';
-      notepad = notepad.replace(priorityMatch[0], newPriority);
+      // A function, so `$'` or `$&` in the note is not read as a replacement pattern.
+      notepad = notepad.replace(priorityMatch[0], () => newPriority);
       atomicWriteFileSync(notepadPath, notepad);
     }
   } catch {}

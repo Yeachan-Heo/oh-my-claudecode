@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
-import { maskSecretLiterals, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { SECRET_MASK, maskSecretLiterals, secretLiteralParts, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { maskStoredSecretsJson } from '../../../scripts/lib/secret-literals.mjs';
 import { YIELD_RECORD_SCHEMA, yieldRecordFile } from '../../../scripts/lib/agent-yield.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -49,6 +50,28 @@ describe('the masking literals', () => {
     expect(maskSecretLiterals('REDA CTED', ['REDA', 'CTED'])).toBe('[REDACTED] [REDACTED]');
   });
 
+  it('masks the union of a stored value and a credential pattern on the original text', async () => {
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
+    expect(maskStoredSecretsWith('curl --password=private-alphabetic-value', ['pass'], maskHighConfidenceSecrets)).toBe('curl --[REDACTED]word=***');
+  });
+
+  it('labels a stored value that covers a whole credential span with its own replacement', async () => {
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
+    const address = 'postgres://app:pa55word@db.example.test/main';
+    expect(maskStoredSecretsWith(`connect ${address} ok`, [address], maskHighConfidenceSecrets)).toBe('connect [REDACTED] ok');
+  });
+
+  it('widens a stored part that overlaps the password to the marker and leaves no part of the password', async () => {
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
+    const out = maskStoredSecretsWith('connect postgres://app:pa55word@db.example.test/main ok', ['app:pa55'], maskHighConfidenceSecrets);
+    expect(out).toBe('connect postgres://***@db.example.test/main ok');
+    expect(out).not.toContain('pa55');
+    expect(out).not.toContain('word');
+  });
+
   it('takes the longest literal at a position, whatever the order of the list', () => {
     expect(maskSecretLiterals('x SECRETLONG y', ['SECRET', 'SECRETLONG'])).toBe('x [REDACTED] y');
   });
@@ -56,6 +79,59 @@ describe('the masking literals', () => {
   it('skips a value shorter than four characters, which would mask ordinary text', () => {
     const short = { name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' };
     expect(secretMaskLiterals([short])).toEqual([]);
+  });
+
+  it('coalesces overlapping and adjacent literal matches into one span per covered run', () => {
+    expect(secretLiteralParts('aaaaaa', ['aa'])).toEqual([[0, 6, SECRET_MASK]]);
+    expect(secretLiteralParts('x abcabc y', ['abc'])).toEqual([[2, 8, SECRET_MASK]]);
+    expect(secretLiteralParts('abcd', ['abc', 'bcd'])).toEqual([[0, 4, SECRET_MASK]]);
+  });
+
+  it('returns one span for a long self-overlapping literal instead of one part per position', () => {
+    const text = 'a'.repeat(50_000);
+    expect(secretLiteralParts(text, ['a'.repeat(1000)])).toEqual([[0, text.length, SECRET_MASK]]);
+  });
+
+  it('keeps the longest-literal-at-a-position one-pass replacement of a self-overlapping literal', () => {
+    expect(maskSecretLiterals('aaaa', ['aa'])).toBe('[REDACTED][REDACTED]');
+    expect(maskSecretLiterals('abcabc', ['abc'])).toBe('[REDACTED][REDACTED]');
+    expect(maskSecretLiterals('ababa', ['aba', 'ba'])).toBe('[REDACTED][REDACTED]');
+  });
+
+  it('builds the automaton once per function: a second call with the same array does not read the array again', () => {
+    // Each function gets its own array; a read through the iterator is counted, and a cached automaton reads nothing.
+    const counted = (values: string[]) => {
+      const base = [...values];
+      let reads = 0;
+      const literals = Object.assign(base, {
+        [Symbol.iterator]: () => {
+          reads++;
+          return Array.prototype.values.call(base);
+        },
+      });
+      return { literals, reads: () => reads };
+    };
+
+    const masked = counted(['sk-count-value']);
+    expect(maskSecretLiterals('a sk-count-value b', masked.literals)).toBe('a [REDACTED] b');
+    const afterFirstMask = masked.reads();
+    expect(afterFirstMask).toBeGreaterThan(0);
+    expect(maskSecretLiterals('c sk-count-value d', masked.literals)).toBe('c [REDACTED] d');
+    expect(masked.reads()).toBe(afterFirstMask);
+
+    const parts = counted(['sk-count-value']);
+    expect(secretLiteralParts('a sk-count-value b', parts.literals)).toEqual([[2, 16, SECRET_MASK]]);
+    const afterFirstParts = parts.reads();
+    expect(afterFirstParts).toBeGreaterThan(0);
+    expect(secretLiteralParts('c sk-count-value d', parts.literals)).toEqual([[2, 16, SECRET_MASK]]);
+    expect(parts.reads()).toBe(afterFirstParts);
+  });
+
+  it('gives the same spans for the same literal content in two different arrays', () => {
+    const text = 'x abcabc y abcd';
+    expect(secretLiteralParts(text, ['abc', 'bcd'])).toEqual([[2, 8, SECRET_MASK], [11, 15, SECRET_MASK]]);
+    expect(secretLiteralParts(text, ['abc', 'bcd'])).toEqual(secretLiteralParts(text, ['abc', 'bcd']));
+    expect(secretLiteralParts(text, ['zzzz'])).toEqual([]);
   });
 });
 
@@ -137,6 +213,54 @@ describe('PostToolUse with secrets stored', () => {
     expect(JSON.stringify(out)).not.toContain('ss-value');
   });
 
+  it('masks the union of a stored literal and a credential pattern in the structured result when redaction is on', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-union', 'agent-yield-union', { note: 'curl --password=private-alphabetic-value' });
+    const out = postHook({ agentId: 'agent-yield-union' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-union' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('private-alphabetic-value');
+  });
+
+  it('masks a stored value with a quote in a nested JSON string in the structured result when redaction is on', async () => {
+    const nested = 'violet"harbor lantern';
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'NESTED_KEY', kind: 'env', value: nested, allowedHosts: [] });
+    await writeYieldRecord('sess-yield-nested', 'agent-yield-nested', { a: JSON.stringify({ b: `see ${nested} end` }) });
+    const out = postHook({ agentId: 'agent-yield-nested' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-nested' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-nested');
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(context).not.toContain(fragment);
+  });
+
+  it('masks a stored value with a quote in a nested JSON object response in the TaskOutput summary when redaction is on', () => {
+    const nested = 'violet"harbor lantern';
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'NESTED_RESPONSE_KEY', kind: 'env', value: nested, allowedHosts: [] });
+    const out = postHook({ stdout: JSON.stringify({ b: `see ${nested} end` }), stderr: '', interrupted: false }, true, { tool_name: 'TaskOutput', tool_input: { task_id: 't-nested' } }, { OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(context).not.toContain(fragment);
+  });
+
+  it('masks a credential named by a JSON key/value field in the structured result when redaction is on', async () => {
+    await writeYieldRecord('sess-yield-field', 'agent-yield-field', { authorization: 'Basic ZmFrZS1iYXNpYy12YWx1ZQ==' });
+    const out = postHook({ agentId: 'agent-yield-field' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-field' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('ZmFrZS1iYXNpYy12YWx1ZQ');
+  });
+
+  it('leaves no fragment when a stored literal shares a credential field with a credential pattern', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'AUTH_SCHEME_KEY', kind: 'env', value: 'Basic', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-auth-fragment', 'agent-yield-auth-fragment', { authorization: 'Basic ZmFrZS1iYXNpYy12YWx1ZQ==' });
+    const out = postHook({ agentId: 'agent-yield-auth-fragment' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-auth-fragment' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('ZmFrZS1iYXNpYy12YWx1ZQ');
+  });
+
+  it('masks a stored literal inside a credential field name in a TaskOutput summary when redaction is on', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    const out = postHook('curl --password=private-alphabetic-value', true, { tool_name: 'TaskOutput', tool_input: { task_id: 't-union' } }, { OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('private-alphabetic-value');
+  });
+
   it('masks a stored value in the structured result of an agent, and keeps the rest of the result', async () => {
     await writeYieldRecord('sess-yield', 'agent-yield-1', { token: VALUE, note: 'kept' });
     const out = postHook({ agentId: 'agent-yield-1' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield' }, { OMC_AGENT_YIELD: '1' });
@@ -156,6 +280,22 @@ describe('PostToolUse with secrets stored', () => {
     expect(context).toContain('Structured result of agent agent-yield-cut');
     expect(context).not.toContain('sk-mas');
     expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('masks a stored value that is a bare number in the structured result when redaction is on, and keeps the header and the next field', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PIN_KEY', kind: 'env', value: '83920174', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-pin', 'agent-yield-pin', { pin: 83920174, note: 'kept' });
+    const out = postHook({ agentId: 'agent-yield-pin' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-pin' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-pin');
+    expect(context).toContain('kept');
+    expect(context).not.toContain('83920174');
+  });
+
+  it('masks a stored value with a quote in the middle of it whole in a JSON string', () => {
+    const out = maskStoredSecretsJson({ a: 'x pa"ss-value y' }, ['pa"ss-value']);
+    expect(out).not.toContain('ss-value');
+    expect(out).not.toContain('pa');
   });
 
   it('masks a stored value in the text of a task, and keeps the status of the task', () => {

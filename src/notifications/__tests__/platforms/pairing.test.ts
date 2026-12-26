@@ -6,10 +6,12 @@ import {
   approvePairing,
   issuePairingCode,
   PAIRING_CODE_LENGTH,
+  PAIRING_MAX_PENDING,
   requestPairing,
   type PairingPaths,
 } from "../../platforms/pairing.js";
 import { senderAllowed } from "../../platforms/inbound.js";
+import { ntfyAdapter } from "../../platforms/ntfy.js";
 import type { PlatformAdapter } from "../../platforms/registry.js";
 import type { NotificationPayload, NotificationResult } from "../../types.js";
 
@@ -138,5 +140,49 @@ describe("pairing", () => {
     const result = approvePairing("fake-chat", code, paths, T0);
     expect(result.ok).toBe(false);
     expect(readFileSync(paths.allowFile, "utf-8")).toBe('{"senders": ["amy",]}');
+  });
+});
+
+describe("pairing limits and adapters", () => {
+  let dir: string;
+  let paths: PairingPaths;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-pairing-limits-"));
+    paths = { pendingFile: join(dir, "pending.json"), allowFile: join(dir, "allow.json") };
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("refuses a code older than one hour and writes no allow file", () => {
+    const issued = issuePairingCode("fake-chat", "alice", paths, 0)!;
+
+    expect(approvePairing("fake-chat", issued.code, paths, 60 * 60 * 1000 + 1).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("keeps at most PAIRING_MAX_PENDING pending codes", () => {
+    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);
+  });
+
+  it("refuses a pending entry without a sender id and writes no allow file", () => {
+    writeFileSync(paths.pendingFile, JSON.stringify({ codes: { ABCDEF: { createdAt: 0 } } }));
+
+    expect(approvePairing("fake-chat", "ABCDEF", paths, 0).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("requests no pairing code for an adapter that disallows pairing", async () => {
+    const send = vi.fn(async () => ({ platform: "ntfy" as const, success: true }));
+
+    const result = await requestPairing({ ...ntfyAdapter, send }, "alice", paths);
+
+    expect(result).toBeNull();
+    expect(send).not.toHaveBeenCalled();
   });
 });

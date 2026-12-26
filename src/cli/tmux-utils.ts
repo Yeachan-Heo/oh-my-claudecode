@@ -374,8 +374,11 @@ export function buildTmuxShellCommandWithEnv(
  * tmux new-session / split-window run commands via a non-login, non-interactive
  * shell, so tools installed via nvm, pyenv, conda, etc. are invisible.
  * This wrapper starts a login shell (`-lc`) and explicitly sources the RC file.
+ *
+ * `unsetNames` are removed from the inherited environment before the shell starts,
+ * so values the RC files set under the same names survive. Windows callers pass none.
  */
-export function wrapWithLoginShell(command: string): string {
+export function wrapWithLoginShell(command: string, unsetNames: string[] = []): string {
   if (isNativeWindowsShell()) {
     const comspec = process.env.COMSPEC || 'cmd.exe';
     return `${quoteForCmd(comspec)} /d /s /c ${quoteForCmd(command)}`;
@@ -387,7 +390,9 @@ export function wrapWithLoginShell(command: string): string {
   const sourcePrefix = rcFile
     ? `[ -f ${quoteShellArg(rcFile)} ] && . ${quoteShellArg(rcFile)}; `
     : '';
-  return `exec ${quoteShellArg(shell)} -lc ${quoteShellArg(`${sourcePrefix}${command}`)}`;
+  const unsetPrefix = unsetNames.map((name) => `-u ${quoteShellArg(name)} `).join('');
+  const envPrefix = unsetPrefix ? `env ${unsetPrefix}` : '';
+  return `exec ${envPrefix}${quoteShellArg(shell)} -lc ${quoteShellArg(`${sourcePrefix}${command}`)}`;
 }
 
 /**
