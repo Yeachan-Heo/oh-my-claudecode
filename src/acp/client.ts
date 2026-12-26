@@ -6,6 +6,9 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { win32 } from 'node:path';
+import { quoteForCmd } from '../cli/tmux-utils.js';
 import type { AcpAgentSpec } from './config.js';
 import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
 import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
@@ -42,10 +45,108 @@ export function adapterEnv(
   return out;
 }
 
+export interface AdapterInvocation {
+  command: string;
+  args: string[];
+  /** Passed to spawn on Windows so cmd.exe receives the already quoted command line unchanged. */
+  windowsVerbatimArguments?: boolean;
+}
+
+const WINDOWS_PATHEXT = '.COM;.EXE;.BAT;.CMD';
+const BATCH_FILE = /\.(cmd|bat)$/i;
+// cmd.exe reads these even inside double quotes: % expands a variable, ! does when delayed expansion is on, and " ends the
+// argument. A line break or NUL ends the command line. A Windows file name cannot hold a double quote.
+const UNSAFE_FOR_CMD = /[\r\n\0"%!]/;
+
+/** Windows environment names are not case-sensitive, and the process env may hold `Path` instead of `PATH`. */
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
 /**
- * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and the adapter
- * is started through cmd.exe (shell: true): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
- * tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
+ * Strips the old workaround's outer quotes from a Windows command or argument, so it is quoted exactly once. A value with an
+ * embedded quote is left as it is, so the cmd.exe value check can refuse it instead of silently changing it.
+ */
+function unquoteForCmd(value: string): string {
+  if (value.length < 2 || !value.startsWith('"') || !value.endsWith('"')) return value;
+  const inner = value.slice(1, -1);
+  return inner.includes('"') ? value : inner;
+}
+
+/**
+ * The file cmd.exe would run for name: PATH directories in order, each tried with the PATHEXT extensions in order. The current
+ * directory is not searched. A name that already ends in a PATHEXT extension is tried as it is.
+ */
+function windowsCommandFile(
+  name: string,
+  env: NodeJS.ProcessEnv,
+  exists: (file: string) => boolean,
+): string | undefined {
+  const extensions = (envValue(env, 'PATHEXT') ?? WINDOWS_PATHEXT).split(';').map((ext) => ext.trim()).filter(Boolean);
+  const ext = win32.extname(name).toUpperCase();
+  const suffixes = extensions.some((candidate) => candidate.toUpperCase() === ext) ? [''] : extensions;
+  const dirs = /[\\/:]/.test(name)
+    ? ['']
+    : (envValue(env, 'PATH') ?? '').split(';').map((dir) => dir.replace(/"/g, '').trim()).filter(Boolean);
+  for (const dir of dirs) {
+    for (const suffix of suffixes) {
+      const file = dir === '' ? `${name}${suffix}` : win32.join(dir, `${name}${suffix}`);
+      if (exists(file)) return file;
+    }
+  }
+  return undefined;
+}
+
+/** One cmd.exe value: refused when cmd.exe would read a character in it, otherwise quoted with quoteForCmd. */
+function quoteForCmdValue(value: string): string {
+  if (UNSAFE_FOR_CMD.test(value)) {
+    throw new Error(`an ACP adapter value cannot pass through cmd.exe: ${JSON.stringify(value)}`);
+  }
+  const quoted = quoteForCmd(value);
+  if (!quoted.startsWith('"')) return quoted;
+  // The Windows argument parser reads a backslash before a closing quote as escaping that quote.
+  const trailing = /\\+$/.exec(value);
+  return trailing ? `"${value}${trailing[0]}"` : quoted;
+}
+
+/**
+ * The process to spawn for an adapter. Off Windows the command and args go straight to spawn. On Windows a .cmd or .bat shim
+ * (including a bare command such as npx, found through PATH and PATHEXT) runs through COMSPEC with every value quoted for it;
+ * any other adapter is spawned directly with no shell (issue #6093).
+ */
+export function resolveAdapterInvocation(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (file: string) => boolean = existsSync,
+): AdapterInvocation {
+  if (platform !== 'win32') return { command, args: [...args] };
+  const configured = unquoteForCmd(command);
+  const values = args.map(unquoteForCmd);
+  const resolved = windowsCommandFile(configured, env, exists);
+  const file = resolved ?? configured;
+  // A bare extensionless command that PATH did not find may still be a PATHEXT shim such as npx, so keep cmd.exe for it.
+  const unresolvedBare = resolved === undefined && !/[\\/:]/.test(file) && win32.extname(file) === '';
+  if (!BATCH_FILE.test(file) && !unresolvedBare) return { command: file, args: values };
+  const commandLine = [file, ...values].map(quoteForCmdValue).join(' ');
+  // /d disables AutoRun, /v:off disables delayed expansion, and /s strips one outer pair of quotes from the whole line.
+  return {
+    command: envValue(env, 'COMSPEC') || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', `"${commandLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/**
+ * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and a
+ * batch shim is started through cmd.exe: a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends
+ * the tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
  */
 export function signalAdapter(
   child: ChildProcess,
@@ -144,14 +245,22 @@ export class AcpConnection {
     const env = options.env ?? process.env;
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
-    const child = spawn(options.spec.command, options.spec.args, {
+    let invocation: AdapterInvocation;
+    try {
+      invocation = resolveAdapterInvocation(options.spec.command, options.spec.args, process.platform, env);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${reason}`);
+    }
+    const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: adapterEnv(options.spec.envAllow, env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and
-      // its args come from the local config, never from the task: the task travels over the JSON-RPC stream.
-      ...(process.platform === 'win32' ? { shell: true } : {}),
+      // Windows starts a .cmd shim such as npx through cmd.exe; resolveAdapterInvocation quotes every value for it. Any other
+      // command starts directly. The command and its args come from the local config, never from the task: the task travels over
+      // the JSON-RPC stream.
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       // Own process group, so close() can reach the adapter's children too.
       ...(process.platform === 'win32' ? {} : { detached: true }),
     });
