@@ -14,26 +14,31 @@ import {
   type ScanResult,
   type SourceFile,
 } from './coverage-scan.js';
+import { FEATURE_REGISTRY } from '../registry.js';
+// registry.ts must load before builtin.ts: the other order fails at start.
+import { platformSwitchName } from '../../../notifications/platforms/registry.js';
+import { BUILTIN_PLATFORM_ADAPTERS } from '../../../notifications/platforms/builtin.js';
 
 const FEATURE_DIR = resolve(import.meta.dirname, '..');
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 
-// FEATURE_FILE=<name> checks one entries file; without it every file is checked. A file that does not exist yet is skipped.
+// FEATURE_FILE=<name> checks one entries file; without it every file is checked. A missing file fails the run.
 const requested = process.env.FEATURE_FILE;
 if (requested !== undefined && !(ENTRY_FILES as readonly string[]).includes(requested)) {
   throw new Error(`FEATURE_FILE=${requested} is not an entries file; use one of ${ENTRY_FILES.join(', ')}`);
 }
 const scope: readonly EntryFile[] = requested === undefined ? ENTRY_FILES : [requested as EntryFile];
-const present = scope.filter((file) => existsSync(join(FEATURE_DIR, 'entries', `${file}.ts`)));
+const missing = scope.filter((file) => !existsSync(join(FEATURE_DIR, 'entries', `${file}.ts`)));
 // A `needs` target can sit in a file that is not loaded, so targets are checked only when every file is loaded.
-const complete = requested === undefined && present.length === ENTRY_FILES.length;
+const complete = requested === undefined;
 
 let scan: ScanResult = { names: [], unsourced: [] };
 const loaded = new Map<EntryFile, GroupFile>();
 
 beforeAll(async () => {
   scan = scanNames(await readInputs(REPO_ROOT));
-  for (const file of present) {
+  for (const file of scope) {
+    if (missing.includes(file)) continue;
     const module = (await import(`../entries/${file}.js`)) as { default: GroupFile };
     loaded.set(file, module.default);
   }
@@ -48,12 +53,24 @@ describe('feature coverage', () => {
     expect([...new Set(scan.names.map((name) => name.kind))].sort()).toEqual([...NAME_KINDS].sort());
   });
 
-  it.skipIf(present.length === 0)('places every name of the checked files in its file, exactly once', () => {
+  it('has every entries file of the scope', () => {
+    expect(missing).toEqual([]);
+  });
+
+  it('places every name of the checked files in its file, exactly once', () => {
     expect(coverageProblems(scan.names, loaded)).toEqual([]);
   });
 
-  it.skipIf(present.length === 0)('keeps the entries well formed: ids, effects, lengths, docs and needs', () => {
+  it('keeps the entries well formed: ids, effects, lengths, docs and needs', () => {
     expect(entryProblems(loaded, { complete, docExists: (doc) => existsSync(join(REPO_ROOT, doc)) })).toEqual([]);
+  });
+});
+
+describe('the built-in platform adapters', () => {
+  it('has a feature for each, whose env switch is its platform switch', () => {
+    const switches = new Set(FEATURE_REGISTRY.flatMap((feature) => (feature.switch.kind === 'env' ? [feature.switch.env] : [])));
+    const unlisted = BUILTIN_PLATFORM_ADAPTERS.map((adapter) => adapter.id).filter((id) => !switches.has(platformSwitchName(id)));
+    expect(unlisted).toEqual([]);
   });
 });
 

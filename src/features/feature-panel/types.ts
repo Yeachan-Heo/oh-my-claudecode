@@ -28,10 +28,10 @@ export interface Group {
   description: string;
 }
 
-/** Checks that `needs` and the diagnosis name. Later steps add more names. */
-export type CheckName = 'telegram-token';
+/** Checks that `needs` and the diagnosis name. */
+export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider';
 
-/** Names of the readers that give a second source for a switch (see `FeatureEntry.reader`). Later steps add more names. */
+/** Names of the readers that give a second source for a switch (see `FeatureEntry.reader`). */
 export type ReaderName =
   | 'DISCIPLINE'
   | 'AUTO_MEMORY'
@@ -178,9 +178,9 @@ export interface GroupFile {
 
 /** The joined result of all group files. */
 export interface Registry {
-  features: FeatureEntry[];
-  settings: SettingEntry[];
-  internal: GroupFile['internal'];
+  readonly features: readonly FeatureEntry[];
+  readonly settings: readonly SettingEntry[];
+  readonly internal: readonly GroupFile['internal'][number][];
 }
 
 export type ViewState = 'on' | 'off' | 'depends' | 'custom';
