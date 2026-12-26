@@ -1,9 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { stateWriteTool } from '../state-tools.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+
+// The temporary directory is outside the trusted worktree root, so trust it as the workingDirectory, as src/__tests__/ralph-state-merge.test.ts does.
+vi.mock('../../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/worktree-paths.js')>('../../lib/worktree-paths.js');
+  return {
+    ...actual,
+    resolveStateWorkingDirectory: (workingDirectory?: string) => workingDirectory || process.cwd(),
+  };
+});
 
 const SESSION_ID = 'phase-guard-session-01';
 const ENV_KEYS = [
