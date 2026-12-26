@@ -99,6 +99,18 @@ fi
 
 **Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
 
+## Step 2.4a: Contained-Filesystem Addon (macOS)
+
+A plugin installed from git on macOS has no `native/contained-fs-darwin-*.node`, and `omc graph run` refuses to start without it. On macOS run the package's postinstall script with `--repair`. It returns at once when the addon exists. A failed build prints the repair command and setup goes on:
+
+```bash
+if [ "$(node -p process.platform)" = "darwin" ]; then
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/postinstall-contained-fs.mjs" --repair
+fi
+```
+
+Show the script's output to the user. On other platforms this step does nothing and asks nothing.
+
 ## Step 2.5: OMC CLI Hint
 
 The OMC CLI (`omc` command) provides standalone helper commands such as `omc hud`, `omc teleport`, and `omc team ...`.

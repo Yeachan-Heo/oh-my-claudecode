@@ -34,12 +34,14 @@ import {
   type OMCConfig,
 } from '../features/auto-update.js';
 import {
+  getPackageDir,
   install as installOmc,
   isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
   getInstallInfo
 } from '../installer/index.js';
+import { ensureContainedFsAddon } from '../installer/contained-fs-addon.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
@@ -3572,6 +3574,8 @@ Examples:
       }
       process.exit(1);
     }
+
+    ensureContainedFsAddon(getPackageDir(), (message) => console.log(chalk.yellow(message)));
 
     // Step 2: Show summary
     if (!options.quiet) {
