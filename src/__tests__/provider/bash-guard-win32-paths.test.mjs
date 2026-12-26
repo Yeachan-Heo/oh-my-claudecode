@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process */
 // Reproduces the Windows path defect of scripts/provider/provider-bash-guard.cjs (fileReason): the task-directory and .git
 // checks compare "/"-separated strings, so Windows paths written with "\" are judged wrongly
 //. Windows only.
