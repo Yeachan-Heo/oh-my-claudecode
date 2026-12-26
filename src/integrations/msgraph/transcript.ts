@@ -68,8 +68,14 @@ export interface TranscriptDeps extends RetryDeps {
  */
 export const TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 600_000];
 
-/** Resources whose job runs in this process. A repeat of one of them is skipped, not run again. */
-const inFlight = new Set<string>();
+/** Resources whose job runs in this process, with the signal that owns the run. A repeat of a live one is skipped. */
+const inFlight = new Map<string, AbortSignal | null>();
+
+/** True while a run of this resource is live here: a run whose signal has aborted no longer counts. */
+function isRunning(resource: string): boolean {
+  const owner = inFlight.get(resource);
+  return owner !== undefined && !owner?.aborted;
+}
 
 const TRANSCRIPT_RESOURCE =
   /^users\/([^/]+)\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
@@ -120,14 +126,31 @@ export async function handleTranscriptNotification(
 ): Promise<JobOutcome> {
   const ref = parseTranscriptResource(notification.resource);
   if (!ref) throw new Error(`not a transcript resource: ${notification.resource}`);
-  if (inFlight.has(notification.resource) || hasSettledJob(deps.omcRoot, notification.resource)) return 'skipped';
-  inFlight.add(notification.resource);
+  if (isRunning(notification.resource) || hasSettledJob(deps.omcRoot, notification.resource)) return 'skipped';
+  const owner = deps.signal ?? null;
+  inFlight.set(notification.resource, owner);
   try {
     const job: JobRef = { id: notification.id, resource: notification.resource, meetingId: ref.meetingId, kind: 'transcript' };
     return await runWithRetries(job, deps, (stored) => runJob(job, ref, deps, stored));
   } finally {
-    inFlight.delete(notification.resource);
+    // An aborted earlier run may already have been replaced by a resumed one; only the owner clears the entry.
+    if (inFlight.get(notification.resource) === owner) inFlight.delete(notification.resource);
   }
+}
+
+/**
+ * Records a transcript notification as pending in jobs.json, before the receiver answers Graph, so a restart can resume
+ * it. Returns false when the resource is not a transcript, or its job runs or is settled.
+ */
+export function enqueueTranscriptNotification(notification: { id: string; resource: string }, omcRoot: string): boolean {
+  const ref = parseTranscriptResource(notification.resource);
+  if (!ref || isRunning(notification.resource) || hasSettledJob(omcRoot, notification.resource)) return false;
+  const previous = readJobs(omcRoot)[notification.id];
+  if (previous?.state === 'delivered') return false;
+  if (previous === undefined) {
+    saveJob(omcRoot, notification.id, { state: 'pending', resource: notification.resource, meetingId: ref.meetingId });
+  }
+  return true;
 }
 
 /** True when a job of this resource has delivered its event or was skipped: a repeat notification of it is then skipped. */
@@ -160,19 +183,25 @@ export async function runWithRetries(
   const delays = deps.retryDelaysMs ?? [];
   let stored: StoredTranscript | undefined;
   for (let retry = 0; ; retry += 1) {
+    // The server is stopping: the job stays pending, so the next start runs it again.
+    if (deps.signal?.aborted) return 'skipped';
     const result = await attempt(stored);
     stored = result.stored;
     if (result.outcome !== 'failed') return result.outcome;
+    const aborted = deps.signal?.aborted === true;
+    const again = !aborted && result.retryable && retry < delays.length;
     const reason = result.reason ?? 'unknown error';
-    if (!result.retryable || retry >= delays.length) {
-      saveJob(deps.omcRoot, job.id, { state: 'failed', resource: job.resource, meetingId: job.meetingId, reason });
-      await reportFailure(job, deps, reason);
-      return 'failed';
+    saveJob(deps.omcRoot, job.id, {
+      state: again || aborted ? 'pending' : 'failed',
+      resource: job.resource,
+      meetingId: job.meetingId,
+      reason,
+    });
+    if (!again) {
+      if (!aborted) await reportFailure(job, deps, reason);
+      return aborted ? 'skipped' : 'failed';
     }
-    saveJob(deps.omcRoot, job.id, { state: 'pending', resource: job.resource, meetingId: job.meetingId });
     await wait(delays[retry], deps.signal);
-    // The server is stopping: the job stays pending, so the next start runs it again.
-    if (deps.signal?.aborted) return 'skipped';
   }
 }
 
@@ -217,6 +246,9 @@ async function fetchTranscript(job: JobRef, ref: TranscriptResource, deps: Trans
  * delivered the event; a refused event is retried with the same transcript.
  */
 export async function deliverTranscript(job: JobRef, deps: RetryDeps, transcript: StoredTranscript): Promise<Attempt> {
+  // The server is stopping: a transcript is not emitted, its job stays pending and is fetched again. A recording is emitted,
+  // because its transcription would have to run again.
+  if (job.kind === 'transcript' && deps.signal?.aborted) return { outcome: 'failed', retryable: false, stored: transcript, reason: 'the source is stopping' };
   let delivered: boolean;
   try {
     delivered = await deps.emit(job.id, {

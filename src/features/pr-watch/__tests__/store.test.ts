@@ -103,40 +103,38 @@ describe('pr-watch store', () => {
     expect(readRecord(pr(), root)?.delivered).toHaveLength(1);
   });
 
-  it('takes only whole events that fit the byte budget and leaves the rest pending', () => {
+  it('takes events while they fit the byte limit, and leaves the rest pending in order', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
-    mutateRecord(pr(), (rec) => { rec.pending.push(event('aaaa'), event('bbbbbbbb'), event('cc')); }, root);
-    expect(claimPending('/w/app', 's1', root, 6).map((e) => e.summary)).toEqual(['aaaa']);
-    expect(readRecord(pr(), root)?.pending.map((e) => e.summary)).toEqual(['bbbbbbbb', 'cc']);
-    expect(claimPending('/w/app', 's1', root, 100).map((e) => e.summary)).toEqual(['bbbbbbbb', 'cc']);
+    const summaries = ['a'.repeat(250), 'b'.repeat(250), 'c'.repeat(250)];
+    mutateRecord(pr(), (rec) => { rec.pending.push(...summaries.map((summary) => event(summary))); }, root);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(summaries.slice(0, 2));
+    expect(readRecord(pr(), root)?.pending.map((e) => e.summary)).toEqual([summaries[2]]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual([summaries[2]]);
   });
 
-  it('shortens an event that alone exceeds the budget, with a marker, so the queue moves on', () => {
+  it('takes the first event even when it is longer than the limit, so the queue moves on', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
-    mutateRecord(pr(), (rec) => { rec.pending.push(event('x'.repeat(500)), event('next')); }, root);
-    const [first] = claimPending('/w/app', 's1', root, 200);
-    expect(Buffer.byteLength(first.summary)).toBeLessThanOrEqual(200);
-    expect(first.summary).toContain('event shortened to fit the delivery limit');
-    expect(claimPending('/w/app', 's1', root, 200).map((e) => e.summary)).toEqual(['next']);
+    const long = 'd'.repeat(1000);
+    mutateRecord(pr(), (rec) => { rec.pending.push(event(long), event('next')); }, root);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual([long]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(['next']);
   });
 
-  it('shortens only when nothing else was taken: a second PR with a small event keeps it pending', () => {
+  it('keeps the event of a second PR pending when it does not fit after the first', () => {
     addWatch({ ...pr(12), url: url(12), cwd: '/w/app', nowMs: 1 }, root);
     addWatch({ ...pr(13), url: url(13), cwd: '/w/app', nowMs: 2 }, root);
     mutateRecord(pr(12), (rec) => { rec.pending.push(event('a'.repeat(560))); }, root);
     mutateRecord(pr(13), (rec) => { rec.pending.push(event('b'.repeat(70))); }, root);
-    expect(claimPending('/w/app', 's1', root, 600).map((e) => e.summary)).toEqual(['a'.repeat(560)]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(['a'.repeat(560)]);
     expect(readRecord(pr(13), root)?.pending.map((e) => e.summary)).toEqual(['b'.repeat(70)]);
-    expect(claimPending('/w/app', 's1', root, 600).map((e) => e.summary)).toEqual(['b'.repeat(70)]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(['b'.repeat(70)]);
   });
 
-  it('peeks the same events a claim would take, shortening an oversized first event', () => {
+  it('peeks the same events a claim would take, without taking them', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
-    mutateRecord(pr(), (rec) => { rec.pending.push(event('x'.repeat(500))); }, root);
-    const [item] = peekPending('/w/app', 's1', root, 200);
-    expect(Buffer.byteLength(item.event.summary)).toBeLessThanOrEqual(200);
-    expect(item.event.summary).toContain('event shortened to fit the delivery limit');
-    expect(readRecord(pr(), root)?.pending).toHaveLength(1);
+    mutateRecord(pr(), (rec) => { rec.pending.push(event('x'.repeat(500)), event('next')); }, root);
+    expect(peekPending('/w/app', 's1', root, { maxBytes: 200 }).map((item) => item.event.summary)).toEqual(['x'.repeat(500)]);
+    expect(readRecord(pr(), root)?.pending).toHaveLength(2);
   });
 
   it('peeks without taking and confirms the peeked events by id', () => {

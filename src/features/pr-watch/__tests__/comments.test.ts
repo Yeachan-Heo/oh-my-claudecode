@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { commentsEvents, isGapExceeded, type PrComment } from '../comments.js';
+import { commentsEvents, fetchPrComments, isGapExceeded, type PrComment } from '../comments.js';
+import type { GhRunner } from '../gh.js';
 
 function comment(id: number, login: string, body = `note ${id}`): PrComment {
   return { key: `issuecomment-${id}`, login, body, updatedAt: new Date(Date.UTC(2026, 11, 19, 10) + id * 1000).toISOString() };
@@ -66,5 +67,41 @@ describe('isGapExceeded', () => {
     expect(isGapExceeded(now - 30 * 60_000, now, 60_000)).toBe(true);
     expect(isGapExceeded(now - 60_000, now, 60_000)).toBe(false);
     expect(isGapExceeded(undefined, now, 60_000)).toBe(false);
+  });
+});
+
+function iso(second: number): string {
+  return new Date(Date.UTC(2026, 11, 19, 10) + second * 1000).toISOString();
+}
+
+/** A gh stand-in for the comment lists: serves each list page by page, as GitHub does for per_page and page. */
+function pagedRunner(lists: Record<string, Array<Record<string, unknown>>>): GhRunner {
+  return async (args) => {
+    const [pathname, query = ''] = args[3].split('?');
+    const params = new URLSearchParams(query);
+    const page = Number(params.get('page') ?? '1');
+    const perPage = Number(params.get('per_page') ?? '30');
+    const rows = (lists[pathname] ?? []).slice((page - 1) * perPage, page * perPage);
+    return { code: 0, stdout: JSON.stringify(rows), stderr: '' };
+  };
+}
+
+describe('fetchPrComments', () => {
+  it('reads every page of both lists, and takes each cursor from its own list', async () => {
+    const issues = Array.from({ length: 150 }, (_, index) => ({
+      id: index + 1,
+      body: `issue ${index + 1}`,
+      updated_at: iso(index + 1),
+      user: { login: 'alice' },
+      html_url: `https://github.com/acme/app/pull/12#issuecomment-${index + 1}`,
+    }));
+    const reviews = [{ id: 9001, body: 'review', updated_at: iso(500), user: { login: 'bob' }, html_url: 'https://github.com/acme/app/pull/12#discussion_r9001' }];
+    const runner = pagedRunner({ 'repos/acme/app/issues/12/comments': issues, 'repos/acme/app/pulls/12/comments': reviews });
+
+    const read = await fetchPrComments({ host: 'github.com', owner: 'acme', repo: 'app', number: 12 }, {}, runner, '/w/app');
+
+    expect(read.comments).toHaveLength(151);
+    expect(read.comments.filter((c) => c.key.startsWith('issuecomment-'))).toHaveLength(150);
+    expect(read.cursors).toEqual({ issues: iso(90), pulls: iso(440) });
   });
 });

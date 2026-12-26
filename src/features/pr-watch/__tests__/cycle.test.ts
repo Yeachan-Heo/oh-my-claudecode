@@ -247,4 +247,21 @@ describe('runPrWatchCycle', () => {
     expect(gh.calls).toContain('api --hostname ghe.example.com repos/acme/app/issues/7/comments?per_page=100&page=1');
     expect(gh.calls).toContain('api --hostname github.com repos/acme/app/issues/12/comments?per_page=100&page=1');
   });
+
+  it('keeps the comment cursor between cycles so a comment is reported once', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'alice', 'first', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    const summaries: string[] = [];
+    const cursors: Array<string | undefined> = [];
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      if (cycle === 3) script.comments.push(commentRow(2, 'alice', 'second', stamp(2)));
+      await runPrWatchCycle(context(gh.run), state);
+      summaries.push(...claimPending('/w/app', 's1', root).map((event) => event.summary));
+      cursors.push(readRecord(GITHUB_12, root)?.commentCursors.issues);
+    }
+    expect(summaries.filter((summary) => summary.includes('first'))).toHaveLength(1);
+    expect(summaries.filter((summary) => summary.includes('second'))).toHaveLength(1);
+    expect(cursors).toEqual([stamp(-59), stamp(-59), stamp(-58), stamp(-58)]);
+  });
 });

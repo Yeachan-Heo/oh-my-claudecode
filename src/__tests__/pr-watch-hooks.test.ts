@@ -226,17 +226,26 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(record()?.delivered).toHaveLength(1);
   }, 40_000);
 
-  it('the wake hook claims and writes only the events that fit its budget', async () => {
-    setPending([
-      { key: 'ci_failure:first', summary: `PR #12 first-event ${'x'.repeat(380)}` },
-      { key: 'ci_failure:second', summary: `PR #12 second-event ${'y'.repeat(380)}` },
-    ]);
+  it('the wake hook writes the events that fit in 600 bytes and leaves the rest pending in order', async () => {
+    const summaries = ['A', 'B', 'C'].map((tag) => `${tag}: ${'x'.repeat(250)}`);
+    setPending(summaries.map((summary, index) => ({ key: `comments:${index}`, summary })));
     const result = await run(hook('pr-watch-wake.mjs'), { ...env, OMC_PR_WATCH_WAKE_MAX_MS: '20000' }, wakePayload, 30_000);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain('first-event');
-    expect(result.stderr).not.toContain('second-event');
-    expect(record()?.pending.map((event) => event.key)).toEqual(['ci_failure:second']);
-    expect(record()?.delivered.map((event) => event.key)).toEqual(['ci_failure:first']);
+    expect(result.stderr).toContain(summaries[1]);
+    expect(result.stderr).not.toContain('C: ');
+    expect(record()?.delivered.map((event) => event.summary)).toEqual(summaries.slice(0, 2));
+    expect(record()?.pending.map((event) => event.summary)).toEqual([summaries[2]]);
+  }, 40_000);
+
+  it('the wake hook cuts one event longer than 600 bytes and delivers it, so the queue moves on', async () => {
+    setPending([{ key: 'comments:long', summary: `L: ${'y'.repeat(900)}` }]);
+    const result = await run(hook('pr-watch-wake.mjs'), { ...env, OMC_PR_WATCH_WAKE_MAX_MS: '20000' }, wakePayload, 30_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('L: ');
+    expect(result.stderr).not.toContain('y'.repeat(900));
+    expect(result.stderr).toContain('event shortened to fit the delivery limit');
+    expect(record()?.pending).toEqual([]);
+    expect(record()?.delivered).toHaveLength(1);
   }, 40_000);
 
   it('the wake hook exits 0 at once without the switch, and at its limit with nothing pending', async () => {

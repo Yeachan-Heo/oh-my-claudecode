@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ChatActivation, parseReplyRoutes, resolveRoute, type InboundMessage } from "../inbound-router.js";
+import { ChatActivation, parseReplyRoutes, resolveRoute, type Consideration, type InboundMessage } from "../inbound-router.js";
 
 const FEISHU_ROUTE = {
   platform: "feishu",
@@ -23,6 +23,9 @@ function lark(overrides: Partial<InboundMessage>): InboundMessage {
     ...overrides,
   };
 }
+
+/** The texts that a consideration injects. */
+const texts = (considered: Consideration): string[] => considered.injections.map((injection) => injection.text);
 
 describe("Lark chat routes", () => {
   it("refuses a Lark route that names a thread, because the Lark reply path has no thread id", () => {
@@ -56,7 +59,7 @@ describe("Lark chat routes", () => {
     const [route] = parseReplyRoutes([FEISHU_ROUTE]);
     const match = { route, key: CHAT, paneId: "%5" };
     const reply = lark({ text: "thanks", replyToBot: false, mentionsBot: false });
-    expect(new ChatActivation().consider(match, [reply])).toEqual([]);
+    expect(texts(new ChatActivation().consider(match, [reply]))).toEqual([]);
   });
 
   it("injects at most 8 context messages and 4000 characters after 12 long messages and a mention", () => {
@@ -65,11 +68,11 @@ describe("Lark chat routes", () => {
     const activation = new ChatActivation();
     const long = "x".repeat(600);
     for (let i = 0; i < 12; i++) {
-      expect(activation.consider(match, [lark({ sender: `m${i}`, messageId: `m-${i}`, text: long })])).toEqual([]);
+      expect(texts(activation.consider(match, [lark({ sender: `m${i}`, messageId: `m-${i}`, text: long })]))).toEqual([]);
     }
-    const [injected] = activation.consider(match, [
+    const [injected] = texts(activation.consider(match, [
       lark({ sender: "m12", messageId: "m-12", text: "@bot status", mentionsBot: true }),
-    ]);
+    ]));
 
     expect(injected.length).toBeLessThanOrEqual(4000);
     expect(injected).toContain("m12: @bot status");

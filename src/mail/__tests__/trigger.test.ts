@@ -7,8 +7,28 @@ import { startIngress, type IngressServer } from '../../ingress/http.js';
 import { acquireLease, holdsLease, LEASE_TTL_MS, type LeaseOwner, processLeaseOwner, refreshLease } from '../../mcp/channel-lease.js';
 import { pollMailbox, releaseAccountLease, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
-import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
-import { cursorFile, handledFile, leaseFile, readCursor, readHandled, writeCursor } from '../cursor.js';
+import {
+  acceptPush,
+  mailJobsPending,
+  mailStateDir,
+  mailWebhookRoute,
+  readTriggerConfig,
+  runTriggerPoll,
+  splitReply,
+  type MailTrigger,
+} from '../trigger.js';
+import {
+  cursorFile,
+  handledFile,
+  leaseFile,
+  pendingFile,
+  readCursor,
+  readHandled,
+  readPending,
+  recordHandled,
+  writeCursor,
+  writePending,
+} from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
@@ -746,6 +766,216 @@ describe('mail trigger', () => {
     expect(attempts).toEqual(['telegram', 'discord-bot', 'discord-bot']);
     expect(notified).toEqual(['telegram:reply from the stub', 'discord-bot:reply from the stub']);
     expect(runsOf(root)).toHaveLength(1);
+  });
+
+  describe('waiting mail', () => {
+    const pendingOf = () => readPending(pendingFile(trigger.stateDir, ACCOUNT));
+    const eventIds = () => emitted.map((mail) => mail.eventId);
+    const pushBody = (id: string, messageId: string) => ({
+      messages: [{ id, from: 'szef@firma.pl', subject: 's', body: 'x', raw: mail(['From: szef@firma.pl', `Message-ID: ${messageId}`, fresh()], 'Zrób kopię.') }],
+    });
+
+    it('a refused inject mail is delivered on a later poll once the gate accepts it, and later mail is not held back', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      let gateOpen = false;
+      trigger.session = async (mail) => {
+        emitted.push({ content: mail.content(undefined), eventId: mail.eventId, sender: mail.sender });
+        return gateOpen || mail.messageId === '<ok@firma.pl>';
+      };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <gate@firma.pl>', fresh()], 'Najpierw.');
+      writeMessage(3, ['From: szef@firma.pl', 'Message-ID: <ok@firma.pl>', fresh()], 'Później.');
+      await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+      await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 3);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(eventIds()).toEqual([`mail:${ACCOUNT}:uid:2`, `mail:${ACCOUNT}:uid:3`]);
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['uid:2']);
+
+      gateOpen = true;
+      await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+      await waitFor(() => pendingOf().length === 0);
+      expect(eventIds()).toEqual([`mail:${ACCOUNT}:uid:2`, `mail:${ACCOUNT}:uid:3`, `mail:${ACCOUNT}:uid:2`]);
+      expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 3 });
+    });
+
+    it('a refused mail older than maxAgeMinutes is dropped, not delivered, when the gate accepts it later', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      emitAccepts = false;
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      writeMessage(2, ['From: szef@firma.pl', fresh()], 'Czeka długo.');
+      await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+      await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['uid:2']);
+
+      // The mail was accepted an hour and one minute ago, past the 60 minutes of maxAgeMinutes.
+      writePending(
+        pendingFile(trigger.stateDir, ACCOUNT),
+        pendingOf().map((entry) => ({ ...entry, acceptedMs: Date.now() - 61 * 60_000 })),
+      );
+      emitAccepts = true;
+      await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(logged.some((line) => line.includes('uid:2 dropped: waiting longer than 60 minutes'))).toBe(true);
+      expect(pendingOf()).toEqual([]);
+      expect(eventIds().filter((id) => id === `mail:${ACCOUNT}:uid:2`)).toHaveLength(1);
+    });
+
+    it('a push accepted and not yet run is delivered after a restart, by the session that takes the lease over', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      const dying: MailTrigger = { ...trigger, lease: session(4001) };
+      const heir: MailTrigger = { ...trigger, lease: session(4002, (pid) => pid !== 4001) };
+      emitAccepts = false;
+      await mailboxPoll(root, dying, [{ id: 1 }]);
+      expect((await acceptPush(dying, pushBody('r-1', '<restart@firma.pl>'))).status).toBe(202);
+      await waitFor(() => !mailJobsPending(dying));
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['mid:<restart@firma.pl>']);
+
+      // The session that held the lease is gone: the heir starts with an empty queue and finds the push in the list.
+      emitAccepts = true;
+      await mailboxPoll(root, heir, [{ id: 1 }]);
+      await waitFor(() => pendingOf().length === 0);
+      expect(eventIds()).toEqual([`mail:${ACCOUNT}:push:r-1`, `mail:${ACCOUNT}:push:r-1`]);
+      expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<restart@firma.pl>']);
+    });
+
+    it('a push whose attempts are used up stays in the list, and a later poll delivers it', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      let failures = 3;
+      trigger.session = async (mail) => {
+        emitted.push({ content: mail.content(undefined), eventId: mail.eventId, sender: mail.sender });
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error('session down');
+        }
+        return true;
+      };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      expect((await acceptPush(trigger, pushBody('t-1', '<tries@firma.pl>'))).status).toBe(202);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(logged.some((line) => line.includes('given up after 3 failed attempts'))).toBe(true);
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['mid:<tries@firma.pl>']);
+
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      await waitFor(() => pendingOf().length === 0);
+      expect(eventIds()).toHaveLength(4);
+      expect(eventIds()[3]).toBe(`mail:${ACCOUNT}:push:t-1`);
+      expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<tries@firma.pl>']);
+    });
+
+    it('a push whose reply reached one owner platform is taken off the list once its attempts are used up, and is not run again', async () => {
+      verified();
+      trigger.config = { ...trigger.config, deliver: true };
+      trigger.platforms = () => ['telegram', 'discord-bot'];
+      trigger.notify = async (text, platform) => {
+        if (platform === 'discord-bot') throw new Error('discord down');
+        notified.push(`${platform}:${text}`);
+      };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      expect((await acceptPush(trigger, pushBody('k-1', '<odpowiedz@firma.pl>'))).status).toBe(202);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(logged.some((line) => line.includes('given up after 3 failed attempts'))).toBe(true);
+      expect(pendingOf()).toEqual([]);
+
+      // Two more polls: the mail is not queued again, so claude does not run and telegram gets no second copy.
+      for (let i = 0; i < 2; i += 1) {
+        await mailboxPoll(root, trigger, [{ id: 1 }]);
+        await waitFor(() => !mailJobsPending(trigger));
+      }
+      expect(notified).toEqual(['telegram:reply from the stub']);
+      expect(runsOf(root)).toHaveLength(1);
+      expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<odpowiedz@firma.pl>']);
+    });
+
+    it('a queued push whose entry another session has removed is not delivered once the lease comes back', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      // The first delivery waits until the test releases it; later deliveries go through at once.
+      let release: (accepted: boolean) => void = () => undefined;
+      let blocked = true;
+      trigger.session = (mail) => {
+        emitted.push({ content: mail.content(undefined), eventId: mail.eventId, sender: mail.sender });
+        if (!blocked) return Promise.resolve(true);
+        blocked = false;
+        return new Promise<boolean>((resolve) => {
+          release = resolve;
+        });
+      };
+      const holder: MailTrigger = { ...trigger, lease: session(4001) };
+      const bKey = `mail:${ACCOUNT}:push:b-1`;
+      await mailboxPoll(root, holder, [{ id: 1 }]);
+      expect((await acceptPush(holder, pushBody('a-1', '<a@firma.pl>'))).status).toBe(202);
+      await waitFor(() => emitted.length === 1);
+      // The second push waits in the queue behind the blocked delivery. It has no Message-ID, so only its entry guards it.
+      const second = { messages: [{ id: 'b-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw: mail(['From: szef@firma.pl', fresh()], 'Druga.') }] };
+      expect((await acceptPush(holder, second)).status).toBe(202);
+
+      // Another session takes the lease, delivers the second push and takes its entry off the list.
+      writeFileSync(leaseFile(trigger.stateDir, ACCOUNT), JSON.stringify({ pid: 4002, refreshedAt: Date.now() }));
+      recordHandled(handledFile(trigger.stateDir, ACCOUNT), bKey);
+      writePending(
+        pendingFile(trigger.stateDir, ACCOUNT),
+        pendingOf().filter((entry) => entry.id !== bKey),
+      );
+      release(true);
+      await waitFor(() => logged.some((line) => line.includes('push kept')));
+      expect(mailJobsPending(holder)).toBe(true);
+
+      // The lease comes back to the holder: its poll starts the queue again.
+      rmSync(leaseFile(trigger.stateDir, ACCOUNT), { force: true });
+      await mailboxPoll(root, holder, [{ id: 1 }]);
+      await waitFor(() => !mailJobsPending(holder));
+      expect(logged.some((line) => line.includes(`${bKey} dropped: no longer in the pending list`))).toBe(true);
+      expect(eventIds()).not.toContain(bKey);
+      expect(pendingOf()).toEqual([]);
+    });
+
+    it('a pushed mail is in the list before the 202 answer, leaves it once delivered, and a repeat answers 200', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      let release: (accepted: boolean) => void = () => undefined;
+      trigger.session = (mail) => {
+        emitted.push({ content: mail.content(undefined), eventId: mail.eventId, sender: mail.sender });
+        return new Promise<boolean>((resolve) => {
+          release = resolve;
+        });
+      };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      const body = pushBody('d-1', '<deliv@firma.pl>');
+      expect((await acceptPush(trigger, body)).status).toBe(202);
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['mid:<deliv@firma.pl>']);
+
+      await waitFor(() => emitted.length === 1);
+      release(true);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(pendingOf()).toEqual([]);
+      expect((await acceptPush(trigger, body)).status).toBe(200);
+      expect(emitted).toHaveLength(1);
+    });
+
+    it('a renumbered mailbox drops the waiting polled mail and keeps the pushed one', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      emitAccepts = false;
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      writeMessage(5, ['From: szef@firma.pl', 'Message-ID: <piec@firma.pl>', fresh()], 'Piąty.');
+      await mailboxPoll(root, trigger, [{ id: 1 }, { id: 5 }]);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 5 });
+      expect((await acceptPush(trigger, pushBody('n-1', '<push-n@firma.pl>'))).status).toBe(202);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['uid:5', 'mid:<push-n@firma.pl>']);
+
+      // The mailbox now numbers from 1 again: UID 5 names other mail, so the polled entry goes; the push stays.
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      await waitFor(() => !mailJobsPending(trigger));
+      expect(logged.some((line) => line.includes('uid:5 dropped: the mailbox was renumbered'))).toBe(true);
+      expect(pendingOf().map((entry) => entry.id)).toEqual(['mid:<push-n@firma.pl>']);
+      expect(eventIds().filter((id) => id === `mail:${ACCOUNT}:uid:5`)).toHaveLength(1);
+    });
   });
 
   describe('webhook route', () => {

@@ -29,12 +29,19 @@ vi.mock("../lark-consume.js", async (importOriginal) => ({
     return { child: {} as never, closed, stop: () => exit(0) };
   }),
 }));
-vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
-  capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
-  sendToPane: vi.fn(() => true),
-}));
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => {
+  const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
+  return {
+    ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+    providerRunningInPane: vi.fn(() => true),
+    capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
+    sendToPane,
+    // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+    sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter?: boolean) =>
+      sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
+    ),
+  };
+});
 // The real decision writer runs; the spy only records the calls
 vi.mock("../../graph/runtime/remote-approval.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../graph/runtime/remote-approval.js")>();

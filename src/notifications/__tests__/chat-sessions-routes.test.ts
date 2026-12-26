@@ -60,14 +60,21 @@ vi.mock("../../utils/paths.js", async (importOriginal) => ({
   getGlobalOmcStateRoot: () => sandbox.root,
 }));
 
-vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: vi.fn(() => "pane content"),
-  sendToPane: vi.fn(() => true),
-  // The gate of c00277cc04 sends only to a pane whose provider runs; the sandbox has no process table.
-  providerRunningInPane: vi.fn(() => true),
-  listTmuxPanesStrict: vi.fn(() => tmux.panes),
-}));
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => {
+  const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
+  return {
+    ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+    capturePaneContent: vi.fn(() => "pane content"),
+    sendToPane,
+    // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+    sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter?: boolean) =>
+      sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
+    ),
+    // The gate of c00277cc04 sends only to a pane whose provider runs; the sandbox has no process table.
+    providerRunningInPane: vi.fn(() => true),
+    listTmuxPanesStrict: vi.fn(() => tmux.panes),
+  };
+});
 
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),

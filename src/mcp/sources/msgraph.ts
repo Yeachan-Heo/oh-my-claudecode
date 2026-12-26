@@ -11,6 +11,7 @@ import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
 import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } from '../../integrations/msgraph/recording.js';
 import {
+  enqueueTranscriptNotification,
   handleTranscriptNotification,
   interruptedJobs,
   isTransient,
@@ -267,7 +268,9 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
           return;
         }
         if (parseTranscriptResource(notification.resource) || (sttTemplate !== undefined && parseRecordingResource(notification.resource))) {
-          // A job can wait minutes between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
+          // The pending transcript job is written before Graph gets 202, so a restart can resume it. A job can wait minutes
+          // between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
+          enqueueTranscriptNotification(notification, ctx.omcRoot);
           runJob(notification).catch((error: unknown) => {
             console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
           });

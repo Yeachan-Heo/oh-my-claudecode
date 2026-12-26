@@ -5,6 +5,8 @@
  *   anything, so an old mailbox is never replayed. An empty list changes nothing.
  * - `handled/<account>.json` holds the keys of the mail already handled, shared by the poll and the push route: the
  *   Message-ID (`mid:<id>`), or the push key for a push without one. Newest last, at most SEEN_LIMIT keys.
+ * - `pending/<account>.json` holds the mail that waits for its delivery: a polled mail that the channel gate refused, and
+ *   a pushed mail from its acceptance until it is delivered or dropped. Only the holder of the lease writes it.
  * - `<account>.lease` is the poll lease of the account (channel-lease.ts). Only its holder lists the mailbox and moves
  *   the cursor, so two sessions on one account never hand over the same mail.
  * The files are written through a staged file, mode 0600.
@@ -65,6 +67,31 @@ export function handledFile(stateDir: string, account: string): string {
   return join(stateDir, 'handled', `${account}.json`);
 }
 
+export function pendingFile(stateDir: string, account: string): string {
+  return join(stateDir, 'pending', `${account}.json`);
+}
+
+/** A pushed message as the relay posted it. Without `raw` the mail is built from the other fields. */
+export interface PendingPush {
+  id: string;
+  from: string;
+  subject: string | undefined;
+  body: string | undefined;
+  raw: string | undefined;
+}
+
+/** A mail that waits for its delivery: the job id, the time it was accepted, and the mail itself. */
+export interface PendingMail {
+  /** The job id: `uid:<n>` for a polled mail, the dedupe key for a pushed mail. */
+  id: string;
+  /** Epoch ms when the mail was accepted. Its admission is judged at this time. */
+  acceptedMs: number;
+  /** A polled mail: its UID, and whether the listing showed an attachment. */
+  poll?: { uid: number; hasAttachment: boolean };
+  /** A pushed mail. */
+  push?: PendingPush;
+}
+
 export function leaseFile(stateDir: string, account: string): string {
   return join(stateDir, `${account}.lease`);
 }
@@ -118,6 +145,57 @@ export function readHandled(file: string): string[] {
   }
   const parsed = JSON.parse(text) as { seen?: unknown };
   return Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
+}
+
+/** Reads `pending/<account>.json`. A missing or malformed file gives no entry, and an entry that is not well formed is skipped. */
+export function readPending(file: string): PendingMail[] {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const entries = (parsed as { pending?: unknown } | null)?.pending;
+  if (!Array.isArray(entries)) return [];
+  return entries.flatMap((entry: unknown) => {
+    const mail = pendingMailOf(entry);
+    return mail === undefined ? [] : [mail];
+  });
+}
+
+export function writePending(file: string, entries: readonly PendingMail[]): void {
+  writeJsonFile(file, { pending: entries });
+}
+
+function pendingMailOf(value: unknown): PendingMail | undefined {
+  const record = value as Record<string, unknown> | null;
+  if (typeof record !== 'object' || record === null) return undefined;
+  const { id, acceptedMs, poll, push } = record;
+  if (typeof id !== 'string' || id === '' || typeof acceptedMs !== 'number' || !Number.isSafeInteger(acceptedMs)) return undefined;
+  if (push !== undefined) {
+    const pushed = pendingPushOf(push);
+    return pushed === undefined ? undefined : { id, acceptedMs, push: pushed };
+  }
+  const polled = poll as { uid?: unknown; hasAttachment?: unknown } | null | undefined;
+  if (typeof polled !== 'object' || polled === null) return undefined;
+  if (!Number.isSafeInteger(polled.uid) || (polled.uid as number) < 1 || typeof polled.hasAttachment !== 'boolean') return undefined;
+  return { id, acceptedMs, poll: { uid: polled.uid as number, hasAttachment: polled.hasAttachment } };
+}
+
+function pendingPushOf(value: unknown): PendingPush | undefined {
+  const record = value as Record<string, unknown> | null;
+  if (typeof record !== 'object' || record === null) return undefined;
+  const { id, from, subject, body, raw } = record;
+  if (typeof id !== 'string' || typeof from !== 'string') return undefined;
+  if ([subject, body, raw].some((field) => field !== undefined && typeof field !== 'string')) return undefined;
+  return { id, from, subject: subject as string | undefined, body: body as string | undefined, raw: raw as string | undefined };
 }
 
 /** The handled keys with `key` moved to the newest end and the list cut to SEEN_LIMIT. */

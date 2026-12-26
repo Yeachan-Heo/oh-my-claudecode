@@ -80,6 +80,7 @@ import {
 import { appendRoomEvent, roomsDir } from "./room-events.js";
 import { pollXMentions } from "./x-poll.js";
 import {
+  type AdapterMessageOutcome,
   adapterMessageKey,
   bindMessageToAdapter,
   decideAdapterMessage,
@@ -843,33 +844,40 @@ function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } 
 }
 
 /**
+ * What routeMessage did with a message. `unrouted`: no route covers it, so the reply path takes it. `consumed`: the route
+ * settled it at once (cut-off, no pane, a repeat, a room message). `queued`: it waits in the chat batcher until its text is
+ * injected or released.
+ */
+export type RouteResult = "unrouted" | "consumed" | "queued";
+
+function routeMessage(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): RouteResult {
+  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
+  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return "consumed";
+  if (!routesEnabled(config)) return "unrouted";
+  if (message.text === "") return "unrouted";
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return "unrouted";
+  if (match.paneId === null) {
+    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
+    return "consumed";
+  }
+  const routing = chatRouting();
+  if (!routing.batcher.accept(message)) return "consumed";
+  if (match.route.visibleReplies === "message_tool") {
+    recordRoomMessage(match.route, message);
+    return "consumed";
+  }
+  routing.batcher.enqueue(message, match);
+  return "queued";
+}
+
+/**
  * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
  * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
  * whose session has no pane drops the message with a warning (without its text) and returns true.
  */
-export function routeInbound(
-  message: InboundMessage,
-  config: ReplyListenerDaemonConfig,
-  cutoff: number | null,
-): boolean {
-  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
-  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
-  if (!routesEnabled(config)) return false;
-  if (message.text === "") return false;
-  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
-  if (!match) return false;
-  if (match.paneId === null) {
-    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
-    return true;
-  }
-  const routing = chatRouting();
-  if (!routing.batcher.accept(message)) return true;
-  if (match.route.visibleReplies === "message_tool") {
-    recordRoomMessage(match.route, message);
-    return true;
-  }
-  routing.batcher.enqueue(message, match);
-  return true;
+export function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): boolean {
+  return routeMessage(message, config, cutoff) !== "unrouted";
 }
 
 /**
@@ -926,7 +934,8 @@ export function startAdapterInbound(
     config: ReplyListenerDaemonConfig,
     state: ReplyListenerState,
     rateLimiter: RateLimiter,
-  ) => Promise<InboundDisposition> = handleAdapterMessage,
+  ) => Promise<InboundDisposition> = async (message, config, state, rateLimiter) =>
+    (await handleAdapterMessage(message, config, state, rateLimiter)).disposition,
   store: InboundHandler = durableInbound(ingress),
 ): void {
   for (const adapter of platformAdapters()) {
@@ -952,17 +961,7 @@ export function startAdapterInbound(
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
-async function handleAdapterMessage(
-  message: InboundMessage,
-  config: ReplyListenerDaemonConfig,
-  state: ReplyListenerState,
-  rateLimiter: RateLimiter,
-): Promise<InboundDisposition> {
-  return (await processAdapterMessage(message, config, state, rateLimiter)).disposition;
-}
-
-/** handleAdapterMessage with the result the durable queue acts on next to the disposition the adapter gets back. */
-export async function processAdapterMessage(
+export async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
@@ -975,7 +974,9 @@ export async function processAdapterMessage(
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
-  if (decision.action === "drop" && decision.reason === "duplicate") return { prompt: "dropped", disposition: { accepted: false } };
+  if (decision.action === "drop" && decision.reason === "duplicate") {
+    return { outcome: "handled", disposition: { accepted: false }, held: false };
+  }
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
   if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
   let result: AdapterActionResult;
@@ -985,18 +986,19 @@ export async function processAdapterMessage(
     recordAdapterMessage(adapterDeduper, message, "failed");
     throw error;
   }
-  recordAdapterMessage(adapterDeduper, message, result.prompt === "failed" ? "failed" : "handled");
+  recordAdapterMessage(adapterDeduper, message, result.outcome);
   return result;
 }
 
-/** What the action of a decided adapter message ended with: the prompt result that settles the message, and its disposition. */
+/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
 interface AdapterActionResult {
-  /** "failed" releases the message: the durable queue retries it, and a redelivery is not a duplicate. */
-  prompt: PromptOutcome | "failed";
+  outcome: AdapterMessageOutcome;
   disposition: InboundDisposition;
+  /** The message waits in the chat batcher: its queue row settles when the batcher injects or releases it. */
+  held: boolean;
 }
 
-/** Perform the action of a decided adapter message. A failed action reports the result that releases the message. */
+/** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
 async function actOnAdapterDecision(
   message: InboundMessage,
   decision: ReturnType<typeof decideAdapterMessage>,
@@ -1004,8 +1006,9 @@ async function actOnAdapterDecision(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<AdapterActionResult> {
-  let prompt: PromptOutcome | "failed" = "dropped";
+  let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
+  let held = false;
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -1023,15 +1026,17 @@ async function actOnAdapterDecision(
       break;
     case "route": {
       const { match } = decision;
-      if (!routeInbound(message, config, null)) {
+      const routed = routeMessage(message, config, null);
+      if (routed === "unrouted") {
         log(`WARN: ${message.platform} route ${match.key} was not queued`);
-        prompt = "failed";
+        outcome = "failed";
         break;
       }
-      // routeInbound logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
-      // A room message is only recorded: it is never injected or answered, so it makes no waiting entry.
-      if (!hasPane(match) || match.route.visibleReplies === "message_tool") break;
-      prompt = "delivered";
+      held = routed === "queued";
+      // routeMessage logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
+      if (!hasPane(match)) break;
+      // A room message is only recorded for room_events, never injected, so no waiting entry is made for it.
+      if (match.route.visibleReplies === "message_tool") break;
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
       if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
       break;
@@ -1042,31 +1047,28 @@ async function actOnAdapterDecision(
         disposition = { accepted: true, sessionId: mapping.sessionId };
         if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
           log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
-        } else {
-          prompt = "delivered";
         }
         break;
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        prompt = "failed";
+        outcome = "failed";
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
       if (success) {
         state.messagesInjected++;
-        prompt = "delivered";
         disposition = { accepted: true, sessionId: mapping.sessionId };
       } else {
         state.errors++;
-        prompt = "failed";
+        outcome = "failed";
       }
       writeDaemonState(state);
       break;
     }
   }
-  return { prompt, disposition };
+  return { outcome, disposition, held };
 }
 
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
@@ -1154,11 +1156,13 @@ export async function deliverRoutedMessages(
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping chat command ${first.messageId}`);
+        log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
         state.errors++;
+        retryRouted(batch.messages, "rate limit");
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
+      await settleRouted(batch.messages, "delivered");
       continue;
     }
 
@@ -1171,39 +1175,60 @@ export async function deliverRoutedMessages(
       const refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
       if (refusal !== null) {
         await sendChatCommandReply(config, first, refusal);
+        await settleRouted(batch.messages, "dropped");
         continue;
       }
       paneId = task?.paneId ?? batch.match.paneId;
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
+      retryRouted(batch.messages, "chat tasks unreadable");
       continue;
     }
-    // routeInbound batches only matches that have a pane; the check narrows the type.
-    if (paneId === null) continue;
+    // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
+    if (paneId === null) {
+      await settleRouted(batch.messages, "dropped");
+      continue;
+    }
     const label = ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform;
     const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
-    const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
+    const { injections, released } = routing.activation.consider(batch.match, batch.messages, (text) =>
       sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
     );
-    for (const text of texts) {
+    await settleRouted(released, "dropped");
+    for (const [index, injection] of injections.entries()) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping routed message ${first.messageId}`);
+        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a later injection`);
         state.errors++;
+        for (const waiting of injections.slice(index)) retryRouted(waiting.messages, "rate limit");
         break;
       }
-      const success = await injectReply(paneId, composeInboundText(text, []), label, injectionConfig);
-      if (success) {
+      const outcome = await injectReplyOutcome(
+        paneId,
+        composeInboundText(injection.text, []),
+        label,
+        injectionConfig,
+        undefined,
+        (pane, value) => sendToPaneOutcome(pane, value, true),
+      );
+      if (outcome === "delivered") {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
           void markLarkProcessing(config, route.appId, route.chat, batch.messages);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
+        await settleRouted(injection.messages, "delivered");
+      } else if (outcome === "unconfirmed") {
+        // The text is typed and only its Enter failed: a retry would type the text again and could submit it twice.
+        state.errors++;
+        log(`WARN: Routed reply for pane ${paneId} may have reached the pane, not retried`);
+        markDeadRouted(injection.messages, "typed, Enter unconfirmed, not retried");
       } else {
         state.errors++;
+        retryRouted(injection.messages, "pane injection failed");
       }
     }
   }
@@ -1341,6 +1366,55 @@ async function replyThroughAdapter(message: InboundMessage, text: string): Promi
     if (!result.success) log(`WARN: ${message.platform} chat command reply not sent: ${result.error ?? "unknown error"}`);
   } catch (error) {
     log(`WARN: ${message.platform} chat command reply failed: ${errorText(error)}`);
+  }
+}
+
+/**
+ * Ends the queue rows of messages that left the chat batcher for good: injected (delivered) or released (dropped).
+ * A process killed between the typing of a text and the markDone below injects that text again after the restart. This
+ * duplicate is accepted: a row marked done before the typing would instead lose the message whenever the process dies
+ * between the two, and that loss is the worse failure.
+ */
+async function settleRouted(messages: readonly InboundMessage[], outcome: PromptOutcome): Promise<void> {
+  for (const message of messages) {
+    if (message.row === undefined) continue;
+    ingress().markDone(message.row);
+    await runPromptHook(message, outcome);
+  }
+}
+
+/**
+ * Returns the queue rows of messages whose injection did not happen to the queue, which retries them by its own limits.
+ * The message ids are forgotten first, so the retried copy is not taken for a duplicate.
+ */
+function retryRouted(messages: readonly InboundMessage[], error: string): void {
+  for (const message of messages) {
+    if (message.row === undefined) continue;
+    routing?.batcher.forget(message);
+    adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
+    ingress().markFailed(message.row, error, Date.now());
+  }
+}
+
+/**
+ * Ends the queue rows of messages whose text was typed while its Enter is unconfirmed. They are not retried, so the text is
+ * not typed again. The message ids stay known to the deduper and the batcher, so a redelivery is not taken as new.
+ */
+function markDeadRouted(messages: readonly InboundMessage[], error: string): void {
+  for (const message of messages) {
+    if (message.row === undefined) continue;
+    ingress().markDead(message.row, error);
+  }
+}
+
+/** Runs the prompt hook of the message's adapter once the message is settled. A failing hook is logged. */
+async function runPromptHook(message: InboundMessage, outcome: PromptOutcome): Promise<void> {
+  const adapter = platformAdapter(message.platform);
+  if (!adapter?.onPromptSettled) return;
+  try {
+    await adapter.onPromptSettled(message, outcome);
+  } catch (error) {
+    log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
   }
 }
 
@@ -2233,26 +2307,22 @@ function sessionStillOnPane(payload: IngressPayload): boolean {
 
 /**
  * Hands one durable inbound message to the reply path. beforePrompt may drop it. A failed reply is returned to the queue
- * for retry, and onPromptSettled runs only once the message is delivered or dropped for good. A failing hook is logged.
+ * for retry. A message the chat batcher holds stays held until its text is injected or released, and onPromptSettled
+ * runs only once the message is delivered or dropped for good. A failing hook is logged.
  */
 async function drainAdapterInbound(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
-): Promise<boolean> {
+): Promise<DeliveryOutcome> {
   const adapter = platformAdapter(message.platform);
-  if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
-  const { prompt: outcome } = await processAdapterMessage(message, config, state, rateLimiter);
-  if (outcome === "failed") return false;
-  if (adapter?.onPromptSettled) {
-    try {
-      await adapter.onPromptSettled(message, outcome);
-    } catch (error) {
-      log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
-    }
-  }
-  return true;
+  if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return "delivered";
+  const result = await handleAdapterMessage(message, config, state, rateLimiter);
+  if (result.outcome === "failed") return "retry";
+  if (result.held) return "held";
+  await runPromptHook(message, result.disposition.accepted ? "delivered" : "dropped");
+  return "delivered";
 }
 
 /** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
@@ -2263,7 +2333,7 @@ export async function drainIngressQueue(
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row): Promise<DeliveryOutcome> => {
     if (isAdapterInboundPayload(row.payload)) {
-      return (await drainAdapterInbound(row.payload.message, config, state, rateLimiter)) ? "delivered" : "retry";
+      return drainAdapterInbound({ ...row.payload.message, row: row.id }, config, state, rateLimiter);
     }
     const payload = row.payload as IngressPayload;
     if (!sessionStillOnPane(payload)) {
@@ -4392,6 +4462,11 @@ async function pollLoop(): Promise<void> {
   const durableInboundActive = platformAdapters().some(
     (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
   );
+  if (durableInboundActive) {
+    // A message held in memory by the previous daemon was never injected: its row is due again.
+    const requeued = ingress().releaseHeld();
+    if (requeued > 0) log(`${requeued} inbound message(s) held by the previous run are queued again`);
+  }
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();

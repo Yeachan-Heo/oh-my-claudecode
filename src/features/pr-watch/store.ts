@@ -63,7 +63,6 @@ const LOCK_ATTEMPTS = 2_000;
 const LOCK_WAIT_MS = 5;
 const NAME_PART = /^[A-Za-z0-9._-]+$/;
 const POSTED_LINK = /https:\/\/([A-Za-z0-9.-]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)#(issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)/g;
-const SHORTENED_MARK = '\n[omc pr-watch: event shortened to fit the delivery limit]';
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 /** The directory of the watch records: pr-watch/ under the global OMC state root. */
@@ -214,6 +213,11 @@ export function mutateRecord(
   });
 }
 
+/** A byte budget for one claim: the summaries of the taken events, joined by newlines, stay within maxBytes. */
+export interface ClaimLimit {
+  readonly maxBytes: number;
+}
+
 /** Identifies one pending event across records: the PR plus the event key. */
 function pendingId(record: PrKey, event: PrWatchEvent): string {
   return `${record.host}/${record.owner}/${record.repo}#${record.number}:${event.key}`;
@@ -227,47 +231,40 @@ function boundRecords(cwd: string, sessionId: string, root: string): PrWatchReco
 }
 
 /**
- * Takes pending events in order while they fit in `budget` bytes. An event that alone does not fit is taken shortened,
- * with an explicit marker, so one long event cannot block the queue; this happens only when `mayShorten` (nothing was taken
- * from this claim before it). Otherwise the event stays pending for the next claim, and a shortened event is never sent
- * ahead of a whole one.
+ * The events one claim takes from a record's pending list: whole events, in order, while their summaries, joined by
+ * newlines, fit in the limit. `count` and `bytes` are what the claim took from earlier records. The first event of a claim
+ * is always taken, so an event longer than the limit is not held back forever (the caller shortens it).
  */
-function takeWithin(pending: readonly PrWatchEvent[], budget: number, mayShorten: boolean): { taken: PrWatchEvent[]; left: PrWatchEvent[]; used: number } {
-  const taken: PrWatchEvent[] = [];
-  let used = 0;
-  while (taken.length < pending.length) {
-    const event = pending[taken.length];
-    const size = Buffer.byteLength(event.summary);
-    if (used + size > budget) break;
-    taken.push(event);
-    used += size;
+function takeWithin(
+  pending: readonly PrWatchEvent[],
+  count: number,
+  bytes: number,
+  limit: ClaimLimit | undefined,
+): { batch: PrWatchEvent[]; bytes: number; full: boolean } {
+  const batch: PrWatchEvent[] = [];
+  let used = bytes;
+  for (const event of pending) {
+    const first = count + batch.length === 0;
+    const cost = Buffer.byteLength(event.summary, 'utf8') + (first ? 0 : 1);
+    if (limit !== undefined && !first && used + cost > limit.maxBytes) return { batch, bytes: used, full: true };
+    used += cost;
+    batch.push(event);
   }
-  if (mayShorten && taken.length === 0 && pending.length > 0) {
-    const first = pending[0];
-    const keep = Math.max(0, budget - Buffer.byteLength(SHORTENED_MARK));
-    const summary = Buffer.from(first.summary).subarray(0, keep).toString('utf8') + SHORTENED_MARK;
-    return { taken: [{ ...first, summary }], left: pending.slice(1), used: Buffer.byteLength(summary) };
-  }
-  return { taken, left: pending.slice(taken.length), used };
+  return { batch, bytes: used, full: false };
 }
 
 /**
- * The pending events for this directory and session, without taking them: what a claim with the same `maxBytes` would take,
- * in the same order and with the same shortening rule. Confirm their ids once they are shown.
+ * The pending events for this directory and session, without taking them: what a claim with the same limit would take,
+ * in the same order. Confirm their ids once they are shown.
  */
-export function peekPending(
-  cwd: string,
-  sessionId: string,
-  root: string = prWatchRoot(),
-  maxBytes: number = Number.POSITIVE_INFINITY,
-): PendingItem[] {
+export function peekPending(cwd: string, sessionId: string, root: string = prWatchRoot(), limit?: ClaimLimit): PendingItem[] {
   const items: PendingItem[] = [];
-  let budget = maxBytes;
+  let bytes = 0;
   for (const record of boundRecords(cwd, sessionId, root)) {
-    if (budget <= 0) break;
-    const part = takeWithin(record.pending, budget, items.length === 0);
-    for (const event of part.taken) items.push({ id: pendingId(record, event), event });
-    budget -= part.used;
+    const part = takeWithin(record.pending, items.length, bytes, limit);
+    for (const event of part.batch) items.push({ id: pendingId(record, event), event });
+    bytes = part.bytes;
+    if (part.full) break;
   }
   return items;
 }
@@ -288,25 +285,25 @@ export function confirmPending(ids: readonly string[], root: string = prWatchRoo
 
 /**
  * Moves the pending events of every PR bound to this directory (and to this session, when bound to one) into delivered,
- * and returns them. At most `maxBytes` of summary text is taken; the rest stays pending for the next claim.
- * A second call, or a call from a second process, returns only what was not yet taken.
+ * and returns them, oldest first. A second call, or a call from a second process, returns only what was not yet taken.
+ * With a limit, events are taken while their summaries fit in maxBytes. The first event is always taken, so an event longer
+ * than the limit is not held back forever (the caller shortens it). An event that does not fit stays pending, and so does
+ * every event after it, for the next claim.
  */
-export function claimPending(
-  cwd: string,
-  sessionId: string,
-  root: string = prWatchRoot(),
-  maxBytes: number = Number.POSITIVE_INFINITY,
-): PrWatchEvent[] {
+export function claimPending(cwd: string, sessionId: string, root: string = prWatchRoot(), limit?: ClaimLimit): PrWatchEvent[] {
   const taken: PrWatchEvent[] = [];
-  let budget = maxBytes;
+  let bytes = 0;
+  let full = false;
   for (const record of boundRecords(cwd, sessionId, root)) {
-    if (budget <= 0) break;
+    if (full) break;
     mutateRecord(record, (locked) => {
-      const part = takeWithin(locked.pending, budget, taken.length === 0);
-      taken.push(...part.taken);
-      locked.delivered = [...locked.delivered, ...part.taken].slice(-DELIVERED_KEEP);
-      locked.pending = part.left;
-      budget -= part.used;
+      const part = takeWithin(locked.pending, taken.length, bytes, limit);
+      bytes = part.bytes;
+      full = part.full;
+      if (part.batch.length === 0) return;
+      taken.push(...part.batch);
+      locked.delivered = [...locked.delivered, ...part.batch].slice(-DELIVERED_KEEP);
+      locked.pending = locked.pending.slice(part.batch.length);
     }, root);
   }
   return taken;

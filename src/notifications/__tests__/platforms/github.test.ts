@@ -398,6 +398,20 @@ describe("GitHub channel: inbound", () => {
     expect(decisions).toContainEqual(expect.objectContaining({ key: `${ROUTE}:comment:102`, outcome: "answered" }));
     expect(fx.posts()).toHaveLength(1);
   });
+
+  it("reads every comment page of a mention before the thread is marked read", async () => {
+    const filler = Array.from({ length: 120 }, (_, index) => githubComment(200 + index, "mallory", "User", `note ${index}`));
+    filler[119] = githubComment(319, "alice", "User", "@omcbot the last one");
+    fx.setFixture(COMMENTS, filler);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toHaveLength(120);
+    expect(decisions.filter((decision) => decision.outcome === "answered")).toHaveLength(1);
+    expect(fx.claudeCalls().at(-1)?.at(-1)).toContain("@ omcbot the last one");
+    expect(fx.ghCalls().some((call) => call.includes("issues/12/comments") && call.includes("page=2"))).toBe(true);
+    expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/1");
+  });
 });
 
 describe("GitHub channel: replies and failures", () => {

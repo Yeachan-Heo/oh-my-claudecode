@@ -45,6 +45,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/policy/session-drift.js',
   'dist/tools/oc-path/oc-path.js',
   'dist/tools/wiki-root.js',
+  'dist/voice/reply.js',
 ]);
 
 function fail(message) {
