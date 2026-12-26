@@ -31,7 +31,7 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import { isActivePage, pageFileExists, renderIndex } from '../hooks/wiki/storage.js';
 import {
   runWikiLifecycle,
   type WikiLifecycleInput,
@@ -526,7 +526,7 @@ export const wikiAddTool: ToolDefinition<{
       const slug = resolvePageFilename(root, args.title);
 
       // Guard: reject if page already exists — use wiki_ingest to merge
-      if (readPage(root, slug)) {
+      if (pageFileExists(root, slug)) {
         return {
           content: [{
             type: 'text' as const,
