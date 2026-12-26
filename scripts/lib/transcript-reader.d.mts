@@ -16,7 +16,6 @@ export interface TranscriptEntry {
   targetKey: string | null;
   /** Set on tool_result entries: the is_error flag of the block. */
   isError?: boolean;
-  input: string | null;
   text: string | null;
   chars: number;
   usage: Record<string, unknown> | null;
@@ -34,7 +33,6 @@ export interface TranscriptEntry {
 export interface TranscriptRead {
   entries: TranscriptEntry[];
   skipped: number;
-  duplicates: number;
   records: number;
   /** User entries left out by `dedupeUserPrompts`. */
   duplicates: number;

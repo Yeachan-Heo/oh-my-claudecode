@@ -9,7 +9,11 @@
 
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
+import { channelFingerprint, ensureChannelKeys, knockUntilDecided, readChannel } from './channel.js';
+import { KnockRefusedError, sendKnock, visibleControls } from './client.js';
+import { guardEnabled } from './guard.js';
 import { requireSecureEndpoint, runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
 import { verifyAgentCardSignature } from './signature.js';
@@ -20,23 +24,42 @@ import {
   userAgentsFile,
   type A2aAgentEntry,
 } from './registry.js';
+import {
+  addPendingPeer,
+  cardOf,
+  createIdentity,
+  decodeCard,
+  encodeCard,
+  readIdentity,
+  readTrust,
+  setPeerStatus,
+  writeTrust,
+  type PeerStatus,
+} from './trust.js';
 
 export interface A2aCommandContext {
   cwd: string;
   /** Directory holding the user file; defaults to the OMC config dir. */
   userConfigDir?: string;
+  /** Directory holding identity.json and trust.json; defaults to the global OMC state dir's a2a folder. */
+  stateDir?: string;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
   err: (line: string) => void;
 }
 
 export const A2A_SWITCH_MESSAGE = 'omc a2a is off. Set OMC_A2A=1 to use it.';
+export const A2A_PEERS_SWITCH_MESSAGE = 'omc a2a peers is off. Set OMC_A2A=1 and OMC_A2A_PEERS=1 to use it.';
 
 const AGENT_NAME = /^[a-z0-9_-]+$/;
 const DISCOVER_TIMEOUT_MS = 30_000;
 
 export function a2aSwitchOn(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_A2A === '1';
+}
+
+export function a2aPeersSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  return a2aSwitchOn(env) && env.OMC_A2A_PEERS === '1';
 }
 
 function describeAuth(agent: A2aAgentEntry): string {
@@ -231,12 +254,12 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
     verifyAgentCardSignature(card, ctx.env);
     methods = rpcMethods(card);
   } catch (error) {
-    ctx.err(`discover failed: ${error instanceof Error ? error.message : String(error)}`);
+    ctx.err(`discover failed: ${visibleControls(error instanceof Error ? error.message : String(error), { singleLine: true })}`);
     return 1;
   }
 
-  ctx.out(`card name: ${JSON.stringify(card.name ?? null)}`);
-  ctx.out(`protocolVersion: ${JSON.stringify(card.protocolVersion ?? null)}`);
+  ctx.out(`card name: ${visibleControls(JSON.stringify(card.name ?? null), { singleLine: true })}`);
+  ctx.out(`protocolVersion: ${visibleControls(JSON.stringify(card.protocolVersion ?? null), { singleLine: true })}`);
   ctx.out(`methods: ${methods.send}, ${methods.get}, ${methods.cancel}`);
 
   if (addName === undefined) return 0;
@@ -260,4 +283,152 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
   writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`, 'utf8');
   ctx.out(`added ${addName} to ${file}`);
   return 0;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Reports the peers switch; returns the state dir, or undefined when the switch is off. */
+function peersStateDirOrRefuse(ctx: A2aCommandContext): string | undefined {
+  if (!a2aPeersSwitchOn(ctx.env)) {
+    ctx.err(A2A_PEERS_SWITCH_MESSAGE);
+    return undefined;
+  }
+  return ctx.stateDir ?? getGlobalOmcStatePath('a2a');
+}
+
+/** Prints this instance's card. The identity is created on first use; its name and address are fixed after that. */
+export async function identityCommand(
+  ctx: A2aCommandContext,
+  options: { name?: string; address?: string },
+): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const existing = readIdentity(stateDir);
+    if (existing && (options.name !== undefined || options.address !== undefined)) {
+      ctx.err('the identity already exists; its name and address are fixed after the first run');
+      return 1;
+    }
+    const identity = existing ?? createIdentity(stateDir, { name: options.name ?? 'omc', address: options.address });
+    const channelKey = guardEnabled(ctx.env) ? ensureChannelKeys(stateDir).publicKey : undefined;
+    ctx.out(encodeCard(cardOf(identity, channelKey)));
+    return 0;
+  } catch (error) {
+    ctx.err(`identity failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/** Adds a peer from its card. The peer stays pending until `peers accept`. */
+export async function addPeerCommand(ctx: A2aCommandContext, cardText: string): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const identity = readIdentity(stateDir);
+    if (!identity) {
+      ctx.err('no identity in this state dir; run omc a2a id first');
+      return 1;
+    }
+    const card = decodeCard(cardText);
+    writeTrust(stateDir, addPendingPeer(readTrust(stateDir), card, identity));
+    ctx.out(`added ${card.name} as pending`);
+    return 0;
+  } catch (error) {
+    ctx.err(`peers add failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/** Sets a peer to accepted or revoked. */
+export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string, status: PeerStatus): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    writeTrust(stateDir, setPeerStatus(readTrust(stateDir), name, status));
+    ctx.out(`${name} ${status}`);
+    // Accepting a peer prints the fingerprint of both instances' keys: the two sides compare it outside the channel.
+    const identity = readIdentity(stateDir);
+    const own = readChannel(stateDir);
+    const peer = readTrust(stateDir).peers.find((entry) => entry.name === name);
+    if (status === 'accepted' && identity && own && peer?.channelKey) {
+      const fingerprint = channelFingerprint(
+        { publicKey: identity.publicKey, channelKey: own.publicKey },
+        { publicKey: peer.publicKey, channelKey: peer.channelKey },
+      );
+      ctx.out(`fingerprint ${fingerprint}`);
+    }
+    return 0;
+  } catch (error) {
+    ctx.err(`peers failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/**
+ * Knocks at the address of another instance until its owner accepts or revokes this one. Each answer is printed: the first knock
+ * goes now, and the next one every 30 seconds while the answer is pending. Exits 0 when accepted; 1 when revoked, when the peer
+ * refuses the knock (the reason is printed), or when no decision comes within 30 minutes.
+ */
+export async function knockCommand(ctx: A2aCommandContext, address: string): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(address);
+  } catch {
+    ctx.err(`not a URL: ${address}`);
+    return 1;
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    ctx.err('the address must be http or https');
+    return 1;
+  }
+  if (!readIdentity(stateDir)) {
+    ctx.err('no identity in this state dir; run omc a2a id first');
+    return 1;
+  }
+  const answer: { status?: string } = {};
+  let outcome: 'decided' | 'timeout';
+  try {
+    outcome = await knockUntilDecided({
+      send: async () => {
+        try {
+          answer.status = await sendKnock({ stateDir, address, env: ctx.env });
+        } catch (error) {
+          if (error instanceof KnockRefusedError) throw error;
+          ctx.err(`knock failed, trying again: ${visibleControls(messageOf(error), { singleLine: true })}`);
+          return;
+        }
+        ctx.out(`${address} answered ${visibleControls(answer.status ?? '', { singleLine: true })}`);
+      },
+      isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
+    });
+  } catch (error) {
+    ctx.err(`knock refused: ${visibleControls(messageOf(error), { singleLine: true })}`);
+    return 1;
+  }
+  if (outcome === 'timeout') {
+    ctx.err('no decision on this knock within 30 minutes');
+    return 1;
+  }
+  return answer.status === 'accepted' ? 0 : 1;
+}
+
+/** Lists peers as name, status and address. */
+export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const { peers } = readTrust(stateDir);
+    if (peers.length === 0) ctx.out('no peers');
+    for (const peer of peers) {
+      ctx.out(`${peer.name}\t${peer.status}\t${visibleControls(peer.address ?? '-', { singleLine: true })}`);
+    }
+    return 0;
+  } catch (error) {
+    ctx.err(`peers failed: ${messageOf(error)}`);
+    return 1;
+  }
 }

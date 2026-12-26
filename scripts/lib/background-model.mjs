@@ -10,8 +10,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
-import { resolveOmcStateRoot } from './state-root.mjs';
 import { providerLib } from './provider-lib.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
 
 const { mask } = providerLib('redact.cjs');
 const { runClaudeChild } = providerLib('claude-child.cjs');

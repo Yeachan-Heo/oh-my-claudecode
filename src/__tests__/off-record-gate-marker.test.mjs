@@ -15,7 +15,6 @@ function fakeStat(implementation) {
   lstatSync.mockImplementation(implementation);
   statSync.mockImplementation(implementation);
 }
-
 const LOG = join('state', 'jev');
 const MARKER = join(LOG, 'off-record', 's1');
 const env = { OMC_JEV_LOG_DIR: LOG };

@@ -1065,6 +1065,51 @@ omc session discover --no-rtk
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
 
+### `omc memory export|lint|import|sync`
+
+A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills` and `.agents/skills`, at any depth: the bundle id is the location without `.md`, the leading dot dropped and `/` made `--`: `.omc/skills/review/SKILL.md` is `omc--skills--review--SKILL`, so two folders never share an id (a name whose characters were replaced for the file name, such as non-ASCII ones, gets a 12-digit digest of its location appended); a symbolic link is not followed and its content is not read: it is printed with a note, and the skills an earlier bundle sent from it are kept (see below); this covers a skill folder that is a link, a `.md` file that is a link, and a link whose target is not a regular file, a broken or looping one included), the notepad, and the observations and summaries of the events database.
+
+```bash
+omc memory export --out ./bundle              # or --json-file memory.json
+omc memory lint ./bundle [--strict] [--json]  # exit 0 clean, 1 warnings, 2 critical (or any issue with --strict)
+omc memory import ./bundle [--dry-run] [--prune]
+omc memory sync --dir ~/Syncthing/omc-memory [--push|--pull]
+```
+
+- Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
+- A skill under a symbolic link is not read from the disk: an export over an earlier bundle, or a sync push, carries it from that bundle while the link's target still holds its file. A skill whose file is gone from the target (a missing file, or a folder on the way that is missing) leaves the bundle; a file whose status cannot be read for another reason keeps its copy. With a broken or looping link all of them stay. For a link to a skill file, the links are followed to the first target that is not a link, and the link is broken only when the folder of that target is gone or when the chain loops. A sync push reads the device folder as an earlier bundle only while a skill folder holds a link; an export reads its folder for the bundle id either way. An entry of the earlier bundle that cannot be read (a broken link, a file without read permission) is skipped with a warning that names its path, and the export or push goes on; when the new bundle does not hold its path (a concept file, an index or the log), the entry is removed from the bundle and the warning says so. A skill in it that cannot be parsed is skipped and removed from the bundle, with a warning that names its path. A bundle file whose frontmatter line ends with CRLF (a file checked out with CRLF line endings) is read as its LF text, so its digest matches the export; a file whose frontmatter ends with LF keeps its bytes, so a CRLF body from its source comes back unchanged. Under git `autocrlf` a body that had CRLF in its source is stored with LF and reads back as LF; an import then rewrites that skill or note.
+- Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ. A wiki page that is already there keeps its lifecycle state (`lifecycle`, `superseded_by`, `supersedes`, `valid_from`, `valid_until`, `lifecycle_at`, `lifecycle_reason`) unless the bundle has a newer `lifecycle_at`, so a bundle made before a supersede or a withdraw does not bring the page back. Every lifecycle operation, undo too, gives each page whose state it changes a newer `lifecycle_at`, so a newer state also removes the fields it no longer has; a state field edited by hand without a new `lifecycle_at` does not reach a page that is already there. The page `revision` (`OMC_WIKI_HISTORY=1`) counts the writes of one device and is not compared, by the import or by `sync`. An imported skill or notepad file takes the bundle's `updated` as its modification time.
+- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files.
+- `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. The sync remembers, for each device folder, the version that folder held at its last pull. For each element it compares that remembered version, the local version now and the folder's version: a folder version equal to the local one or to the remembered one changes nothing; a local version equal to the remembered one takes the folder's version, unless the folder's version is older than the local one (the local version then stays and the folder's version goes to `conflicts/`); otherwise both sides changed, the strictly newer `updated` time wins (an equal time takes the folder's version), and the other version is kept in `state/memory-sync/conflicts/`; an equal time with a local version that equals the remembered one keeps the local text there too. A skill whose location goes through a symbolic link on this device (the skill folder, a folder above it, or the skill file) keeps the folder's text once in `conflicts/`, unless the local element already has that text. When a device's version replaces local text that the masking changed (a private block or a secret), the local text is kept there too. A skill is matched by its location, not its id. A local edit that was never pushed stays a local change through a pull-only sync. A skill whose folder is a symbolic link on the pulling device is skipped with a warning, and the rest of the bundle imports. A push leaves out a skill folder that is a symbolic link, with a warning, and keeps the skills it pushed from that folder before. Deletions are not propagated.
+
+### `omc memory import --from`
+
+```bash
+omc memory import --from claude-auto [--source <dir>|--all] [--dry-run]
+omc memory import --from watch                 # folders in OMC_MEMORY_WATCH_ROOTS
+omc memory import --from mem0 --source-account <label> --user <id> [--max-records N] [--timeout-ms N]
+omc memory import --from supermemory --source-account <label> --namespace <name> [--documents]
+omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
+```
+
+- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused; with `--all` such a directory is skipped and reported as refused.
+- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by commas). At session start the same import runs only with `OMC_MEMORY_WATCH_IMPORT=1`. Hidden names, links and files over 64 KiB are skipped; sources are never written.
+- `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done. `--dry-run` writes nothing and calls no model; `--cancel` stops a running job before its next pack.
+- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new. Codex pages imported before the Codex section keys changed must be deleted before importing again. A page written by another source is never replaced: the title gets a number, as `title (2)`. With `OMC_PRIVATE_TAGS=1` private blocks are removed from every import before it is stored or sent to a model.
+
+### `omc memory backup|restore`
+
+```bash
+omc memory backup run | list | status
+omc memory restore <snapshot>
+```
+
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
+- Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
+- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move copy the snapshot into `backups/memory/` of the new state folder first, then restore it with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -1120,27 +1165,6 @@ omc rollback-packet show --commit abcdef1
 - `link` records a commit against a goal in `rollback-packets/linkage.jsonl` of the same state root (`--relation compensates|supersedes|validates`); a packet of that goal then passes `no_link`
 - `show --commit <sha>` prints the goal that the commit compensates, supersedes or validates
 
-
-### `omc finalize`
-
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook blocks with that message, up to its block limit).
-
-```bash
-omc finalize init            # propose commands from package.json
-omc finalize init --yes      # save the proposal (after you confirm it)
-omc finalize run             # run every command and write its receipt
-omc finalize check [--lanes unit,types-lint] [--json]
-omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
-omc finalize require --session <id>
-```
-
-- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
-- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit). The lanes are `unit`, `types-lint`, `qa`, `code-review` and `architect-review`; `--lanes` with an empty or unknown list is BLOCKED (exit 1, and with `--json` a verdict). The ultragoal checkpoint refuses lanes that no command covers: add a command without a `lane` or with one of those lanes.
-- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
-- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked; without the marker this applies only to the plugin hook, the standalone template checks an ultragoal stop only in an armed session). It names the missing commands. It blocks at most 3 times per session and commit; a block that an ultragoal Stop already carries does not count. A stop_hook_active re-entry never blocks: it releases the stop with a message. A question sentence is not a claim when it opens with an auxiliary, or with a wh-word (what, which, how, why, when, where, who), unless a statement with a subject comes before a comma and a separate question with an auxiliary or "want" follows it; a wh-question whose second word is an auxiliary ("How should we ...") is always a question, or with want; a leading and, so, but, ok, okay, also or now is skipped first. A claim before the question still counts, and `Done, want me to push?` and `When all tests passed I marked it done, shall I push?` are claims. It blocks at most 3 times per session and commit, and an unreadable config blocks the same way with its parse error. The soft releases (an acknowledged BLOCKED exit, a human_blocked blocker, a background wait) do not block: they only inform, and the finalize text goes into their system message.
-- The provider advisor's final GO records an approval for HEAD only with `OMC_FINALIZE=1`, a task diff (`OMC_TEAM_WORKTREE_PATH` or `OMC_PROVIDER_FILE_ROOT`), a clean working tree, and at least one commit between `OMC_PROVIDER_ADVISOR_DIFF_BASE` and HEAD. The default base is HEAD, which never gives an approval, so set `OMC_PROVIDER_ADVISOR_DIFF_BASE` to the base commit. With `OMC_FINALIZE=1` the advisor prints on stderr why the GO is not recorded.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
-- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
 
 ### `omc operate`
 
@@ -1249,6 +1273,28 @@ OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 - `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/sandboxes/<registry key>/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/sandboxes/<registry key>/`, which `omc checkpoint list` and rollback do not show
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
+
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook blocks with that message, up to its block limit).
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit). The lanes are `unit`, `types-lint`, `qa`, `code-review` and `architect-review`; `--lanes` with an empty or unknown list is BLOCKED (exit 1, and with `--json` a verdict). The ultragoal checkpoint refuses lanes that no command covers: add a command without a `lane` or with one of those lanes.
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked; without the marker this applies only to the plugin hook, the standalone template checks an ultragoal stop only in an armed session). It names the missing commands. It blocks at most 3 times per session and commit; a block that an ultragoal Stop already carries does not count. A stop_hook_active re-entry never blocks: it releases the stop with a message. A question sentence is not a claim when it opens with an auxiliary, or with a wh-word (what, which, how, why, when, where, who), unless a statement with a subject comes before a comma and a separate question with an auxiliary or "want" follows it; a wh-question whose second word is an auxiliary ("How should we ...") is always a question, or with want; a leading and, so, but, ok, okay, also or now is skipped first. A claim before the question still counts, and `Done, want me to push?` and `When all tests passed I marked it done, shall I push?` are claims. It blocks at most 3 times per session and commit, and an unreadable config blocks the same way with its parse error. The soft releases (an acknowledged BLOCKED exit, a human_blocked blocker, a background wait) do not block: they only inform, and the finalize text goes into their system message.
+- The provider advisor's final GO records an approval for HEAD only with `OMC_FINALIZE=1`, a task diff (`OMC_TEAM_WORKTREE_PATH` or `OMC_PROVIDER_FILE_ROOT`), a clean working tree, and at least one commit between `OMC_PROVIDER_ADVISOR_DIFF_BASE` and HEAD. The default base is HEAD, which never gives an approval, so set `OMC_PROVIDER_ADVISOR_DIFF_BASE` to the base commit. With `OMC_FINALIZE=1` the advisor prints on stderr why the GO is not recorded.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. The public key is the one the caller names: the check shows that the bundle was signed by that key, not who holds it, so name a key you control; OMC does not pin it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
 
 ### `omc ci-evidence`
 
@@ -2602,6 +2648,27 @@ Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agent
 
 Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
 
+#### Peers (`OMC_A2A_PEERS=1`)
+
+Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an ed25519 identity in `a2a/identity.json` under the OMC state directory (mode 0600). Its card (`omc-a2a://...`) holds the name, the optional address and the public key, never the private key.
+
+```bash
+omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
+omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
+omc a2a peers accept beta
+omc a2a peers revoke beta                                # takes effect for the next request
+omc a2a peers list
+omc a2a knock https://10.0.0.2:8080                       # ask beta to accept this instance; waits for beta's owner
+```
+
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key.
+
+`omc a2a knock <address>` sends this instance's card to the other instance, signed with its identity key, and asks it to accept this one. The other instance keeps the card as pending; at most 20 pending peers wait at once, and a knock beyond that is refused. The command prints each answer and knocks again every 30 seconds while the answer is pending. It exits 0 when the owner accepts (`accepted`) and 1 when the owner revokes (`revoked`). It also exits 1, with the reason printed, when the peer refuses the knock for good (a name held by another key, this instance's own card, the pending limit), and when no decision comes within 30 minutes; a peer that is down or fails is knocked again. The answer is not checked against a key, because the other instance's key is not known before the first knock. Compare the fingerprint that `omc a2a peers accept` prints on both sides before the channel is used.
+
+Every request to a peer carries `X-A2A-Peer` (the sender's name), `X-A2A-To` (the recipient's public key; empty for a knock), `X-A2A-Time` (milliseconds) and `X-A2A-Sig`, an ed25519 signature over the path, the body, the recipient and the time. The server accepts a request only from an accepted peer, addressed to this instance, and with a time within five minutes of its clock. The server signs each reply with its own key over the request signature and the SHA-256 of the reply body (`X-A2A-Reply-Sig`), and the client checks that signature against the peer's key before it reads the reply.
+
+`omc a2a tasks list` shows the tasks of remote peers. A message that the guard held (`OMC_A2A_GUARD=1`) waits there with its text until `omc a2a tasks approve <taskId>` runs it or `omc a2a tasks reject <taskId>` cancels it. A run that fails keeps the text, so approve can run it again, and the approve command exits with code 1 while the task is failed. The reply of an approved message passes the guard before it leaves, whatever `OMC_A2A_GUARD` is set to in the owner's shell. With `OMC_A2A_GUARD=1` the messages travel sealed (X25519 and AES-256-GCM) and pass the guard in both directions. The guard and the reply core run `claude -p` on the login of `claude`; ANTHROPIC_* variables are removed from their environment, CLAUDE_CODE_OAUTH_TOKEN is kept.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:
@@ -2632,7 +2699,7 @@ Permission requests (`session/request_permission`) follow `acp.permissions` in `
 - `deny`: refuses every request. `approve-all`: allows every request.
 - `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
 
-The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`. A name in `envAllow` that ends in `_API_KEY`, `_AUTH_TOKEN` or `_OAUTH_TOKEN`, or is `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` or `AWS_BEARER_TOKEN_BEDROCK`, is not passed: a credential reaches an adapter only from the secrets store. A built-in adapter starts in the home directory (npx reads the working directory's `node_modules/.bin` and `.npmrc`); a project command starts in the project directory. Either way the session directory goes over the protocol.
 
 Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs (on Windows, a named pipe `\\.\pipe\omc-acp-<id>-<random>` instead of a file; the endpoint is saved in the record as `controlEndpoint` while the turn runs, and `steer`, `cancel` and `close` read it there).
 
@@ -2644,6 +2711,37 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 - `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
 
 MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
+
+## Headroom proxy and event ledger
+
+### Headroom proxy (`omc --headroom`)
+
+`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, Bedrock and Vertex are not selected (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`), the `env` block of the user settings file and of the project's `.claude/settings.json` and `.claude/settings.local.json` does not set `ANTHROPIC_BASE_URL` or select Bedrock or Vertex, and the proxy is running and answers its health check. A settings file that cannot be read or parsed also refuses the launch. Remote Control is unavailable in such a session. On Windows the proxy's process is verified by the command line that `Win32_Process` reports through PowerShell, the same check as on Linux and macOS. When that command line cannot be read (PowerShell fails or takes over 5 s), the pid is unverified: `start` and `stop` exit 1 with the reason, `status` prints it and exits 1, and the pidfile `headroom/proxy.json` under the OMC global state directory and the process are left as they are. The message names that file: if the pid is not the Headroom proxy, delete the file.
+
+```bash
+omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
+omc headroom status                 # running 127.0.0.1:<port>, stopped (exit 1), or unverified (exit 1; Windows, command line unreadable)
+omc headroom stop                  # stop the proxy; a pid that is not the proxy is never signalled
+omc headroom setup-mcp [--write]   # print, or with --write register, the Headroom MCP server
+omc doctor headroom                # warn about settings that collide with the proxy
+```
+
+Variables:
+
+- `OMC_HEADROOM` (`1` enables `--headroom`; default off).
+- `OMC_HEADROOM_MODE` (`cache` by default, or `token`): the proxy mode. `token` and `OMC_JEV_COMPACT_BLOCKS=active` both rewrite the context; `omc doctor headroom` warns when both are set.
+- `OMC_HEADROOM_BEACON` (`on` keeps the proxy's own beacon; by default the proxy runs with `HEADROOM_BEACON=off`).
+- `OMC_PROXY_TRANSPARENT` is set by `omc --headroom` together with `ANTHROPIC_BASE_URL` and `OMC_ALLOW_LOOPBACK_PROXY_PORT`. It marks the loopback proxy as transparent: the model gates and the SessionStart override treat the session as Anthropic's. Do not set it by hand.
+
+### Notification event ledger (`omc ledger`)
+
+With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Only sequential retries are suppressed: two concurrent sends of the same event can both go out. The record key comes from the `eventId` or the `timestamp` the caller passes; today only the session-end notification passes one, so other events are recorded but not deduplicated. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
+
+```bash
+omc ledger status                  # segment and record counts, no record content
+omc ledger query [--event <name>] [--session-id <id>] [--project <name>]
+omc ledger verify                  # check the raw segments; exit 1 on any failure
+```
 
 ## Session advisor (`omc advisor`)
 

@@ -208,7 +208,6 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : []), ...editPaths(toolName, input)]) {
       if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
     }
-    for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
   }
   return targets;
 }

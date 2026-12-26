@@ -120,6 +120,7 @@ const BUDGET_BYTES: Record<string, number> = {
   compress: 1200,
   review: 3000,
   secrets: 1100,
+  a2a: 1000,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
   meetings: 1600,
   testreport: 1900,
@@ -268,8 +269,19 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts',
     );
+  });
+
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
+    expect(instructions).toBeDefined();
+    expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {

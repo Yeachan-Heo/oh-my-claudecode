@@ -43,7 +43,7 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
   markStarReminderShown,
@@ -64,6 +64,7 @@ import {
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
@@ -1143,7 +1144,7 @@ function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
 
   return false;
 }
@@ -2440,6 +2441,9 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });

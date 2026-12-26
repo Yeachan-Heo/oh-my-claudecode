@@ -159,6 +159,17 @@ describe('omc toolprune', () => {
     }
   });
 
+  it('apply outside a Claude session, from a subdirectory, writes the rules to the project root and prints that file', () => {
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    const sub = join(project, 'sub');
+    mkdirSync(sub, { recursive: true });
+    expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
+    expect(existsSync(join(sub, '.claude'))).toBe(false);
+    expect(logs.join('\n')).toContain(settingsPath);
+  });
   it('restore without a record names the candidate rules that settings deny, and removes none', async () => {
     mkdirSync(join(project, '.claude'), { recursive: true });
     const settingsPath = join(project, '.claude', 'settings.local.json');

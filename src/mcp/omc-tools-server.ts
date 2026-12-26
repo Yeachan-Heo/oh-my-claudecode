@@ -67,7 +67,7 @@ function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   );
   if (sshTool) return { ...t, ...(sshTool as unknown as ToolDef) };
   const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
-  return memTool ? (memTool as unknown as ToolDef) : t;
+  return memTool ? { ...t, ...(memTool as unknown as ToolDef) } : t;
 }
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */
@@ -165,10 +165,10 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
-  includeReportMetric?: boolean;
   includeOutput?: boolean;
   includeRecall?: boolean;
   includeDesktop?: boolean;
+  includeReportMetric?: boolean;
   includeWish?: boolean;
 }
 
@@ -188,10 +188,10 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
-    includeReportMetric = true,
     includeOutput = true,
     includeRecall = true,
     includeDesktop = true,
+    includeReportMetric = true,
     includeWish = true,
   } = options || {};
 
@@ -210,7 +210,6 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
-  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   if (!includeRecall) excludedCategories.add(TOOL_CATEGORIES.RECALL);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);

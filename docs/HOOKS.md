@@ -1664,9 +1664,9 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 
 ## Private tags (`OMC_PRIVATE_TAGS`)
 
-Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable nothing changes.
+Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable these captures keep the text, with one exception: the project memory learner skips environment hints from any Bash result that contains an opening private tag, with or without the variable.
 
-The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes. The standalone install (`~/.claude/hooks`) applies the same filter: its copy of keyword-detector removes private text from the prompt before the mode state files are written, and the installer copies the `private-tags.mjs` helper it needs.
+The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle, the autonomous memory extraction and every memory import (claude-auto, watch, codex, mem0, supermemory). `skills/screenpipe/scripts/screenpipe.mjs` prints its records inside private tags, so these captures skip the screen text. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes. The standalone install (`~/.claude/hooks`) applies the same filter: its copy of keyword-detector removes private text from the prompt before the mode state files are written, and the installer copies the `private-tags.mjs` helper it needs.
 
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
@@ -1692,9 +1692,23 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 |----------|---------|-------------|
 | `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
 | `OMC_OBSERVER_MAX_CALLS` | `10` | Successful model calls the observer may make for one session; failed calls are not counted. Events beyond the limit are dropped from the queue when the session has ended, since no call would process them; a live session keeps them until then. |
-| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. The same folders feed `omc memory import --from watch`. |
+| `OMC_MEMORY_WATCH_IMPORT` | (unset, off) | `1` imports the Markdown files of `OMC_MEMORY_WATCH_ROOTS` into the project wiki at each session start. Any other value leaves that import off; the roots still feed the observation index. |
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
+
+### Observation timeline in the read gate (`read-gate-history.mjs`)
+
+Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file's realpath. The timeline lists up to 15 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
+
+- A full `Read` of an oversized file (no `offset` or `limit`) gets the timeline in its warning and in its denial, at most 2000 bytes. With `OMC_READ_SKELETON=1` the skeleton redirect carries it instead.
+- A full `Read` of a file of 8 KB or more, below the budget, gets the timeline once per file and session as context, at most 1400 bytes. Reads with `offset` or `limit` and subagent reads get nothing.
+- The timeline is left out when the file changed after its newest observation, when the observation store is missing, or when the lookup takes more than 300 ms.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_GATE_HISTORY` | (unset, off) | `1` adds the observation timeline to the read gate, as described above; it needs `OMC_OBSERVATIONS=1`. Any other value leaves the gate as before. |
+
 
 ## Magic Keywords
 

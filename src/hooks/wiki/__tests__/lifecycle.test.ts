@@ -87,6 +87,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
     expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
     expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.supersedes).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.lifecycle_at).toBeDefined();
   });
 
   it('refuses an expected revision that is not the current one, and changes nothing', () => {
@@ -1537,6 +1538,30 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'older.md')?.frontmatter.lifecycle).toBeUndefined();
     expect(readPage(tempDir, 'older.md')?.frontmatter.superseded_by).toBeUndefined();
     expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toBeUndefined();
+  });
+
+  it('gives each page whose state changes a later lifecycle_at, also in one millisecond and after the clock went back', () => {
+    seed('current.md', 'Current', 'current text');
+    seed('older.md', 'Older', 'older text');
+    const stamps = () => ['current.md', 'older.md'].map(name => readPage(tempDir, name)?.frontmatter.lifecycle_at);
+    const supersede = (requestId: string, expectedRevision: number) => runWikiLifecycle(tempDir, {
+      action: 'supersede', page: 'current.md', replaces: ['older.md'], expectedRevision, requestId, reason: 'newer source',
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-02-01T00:00:00.000Z'));
+      supersede('req-stamp-1', 1);
+      expect(stamps()).toEqual(['2026-02-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z']);
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-stamp-1', requestId: 'req-stamp-undo', reason: 'not needed' });
+      expect(stamps()).toEqual(['2026-02-01T00:00:00.001Z', '2026-02-01T00:00:00.001Z']);
+
+      vi.setSystemTime(new Date('2026-01-31T00:00:00.000Z'));
+      supersede('req-stamp-2', 3);
+      expect(stamps()).toEqual(['2026-02-01T00:00:00.002Z', '2026-02-01T00:00:00.002Z']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses an undo whose restored text is blacklisted before any page is restored', () => {

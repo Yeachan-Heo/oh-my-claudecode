@@ -42,6 +42,7 @@ import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
+
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';

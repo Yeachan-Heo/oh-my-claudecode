@@ -51,6 +51,11 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import {
+  ledgerQueryCommand,
+  ledgerStatusCommand,
+  ledgerVerifyCommand,
+} from './commands/ledger.js';
 import { budgetCommand } from './commands/budget.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
@@ -109,6 +114,10 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
@@ -132,8 +141,6 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
-import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
-import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { runTuneCommand } from './commands/tune.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
@@ -236,6 +243,9 @@ import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
+import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
+import { eventWatchCommand } from './commands/event-watch.js';
+import { relayCommand } from './commands/relay.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
@@ -362,6 +372,8 @@ Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --headroom        Route this session through the local Headroom proxy (omc headroom start).
+                    Needs OMC_HEADROOM=1 and ANTHROPIC_API_KEY; disables Remote Control.
   --profile <name>, -P <name>
                     Use the omc profile's config directory for this launch. Without it,
                     the sticky profile from omc profile use applies; without that, the
@@ -432,6 +444,7 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
+
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
  */
@@ -2040,6 +2053,8 @@ memorySkillsCmd
 
 registerMemoryCorpusCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 /**
  * Offline tuners (off by default): switch, run, review of the corrections and revert.
@@ -2142,7 +2157,6 @@ sessionCmd
     const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
     if (code !== 0) process.exit(code);
   });
-
 /**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
@@ -2688,6 +2702,41 @@ ciEvidenceCmd
   });
 
 /**
+ * Ledger command - notification event ledger (records only when OMC_EVENT_LEDGER=1)
+ */
+const ledgerCmd = program
+  .command('ledger')
+  .description('Notification event ledger: status, query, verify');
+
+ledgerCmd
+  .command('status')
+  .description('Show ledger segment and record counts')
+  .action(() => {
+    process.exitCode = ledgerStatusCommand();
+  });
+
+ledgerCmd
+  .command('query')
+  .description('Query ledger records (at most 200)')
+  .option('--project <name>', 'Project name')
+  .option('--session-id <id>', 'Session identifier')
+  .option('--event <event>', 'Notification event name')
+  .option('--since <iso>', 'Earliest timestamp, inclusive')
+  .option('--until <iso>', 'Latest timestamp, inclusive')
+  .option('--keywords <list>', 'Comma-separated keywords; all must match')
+  .option('--limit <n>', 'Maximum rows (default 50, cap 200)')
+  .action((options) => {
+    process.exitCode = ledgerQueryCommand(options);
+  });
+
+ledgerCmd
+  .command('verify')
+  .description('Check ledger segments; exit 1 on any failure')
+  .action(() => {
+    process.exitCode = ledgerVerifyCommand();
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -2809,6 +2858,16 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('headroom')
+  .description('Warn about settings that collide with the Headroom proxy (omc --headroom)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor headroom                         Check the Headroom mode and its collisions`)
+  .action(() => {
+    process.exit(doctorHeadroomCommand());
   });
 
 doctorCmd
@@ -3943,12 +4002,15 @@ if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());
 program.addCommand(buildPolicyCommand());
+program.addCommand(headroomCommand());
+program.addCommand(relayCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 program.addCommand(notifyCommand());
 program.addCommand(advisorCommand());
 program.addCommand(verifyTreeCommand());
+program.addCommand(eventWatchCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 

@@ -97,6 +97,7 @@ describe('tool pruning: one project key, the rules in the session directory', ()
       expect(notice).not.toBeNull();
       expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       expect(existsSync(join(workspace, '.claude'))).toBe(false);
+      expect(existsSync(join(workspace, '.omc'))).toBe(false);
       expect(existsSync(toolPruneRecordPath(repo))).toBe(true);
     });
   });
@@ -782,6 +783,16 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('changes no settings when the ownership record cannot be written', () => {
+    withTempDir((repo) => {
+      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
   function writeSettings(repo, deny) {
     mkdirSync(join(repo, '.claude'), { recursive: true });
     writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny } }));
@@ -883,17 +894,6 @@ describe('applyTools and restoreTools', () => {
       writeSettings(repo, ['WebFetch', LSP_RENAME]);
       expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
-    });
-  });
-
-  it('changes no settings when the ownership record cannot be written', () => {
-    withTempDir((repo) => {
-      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
-      mkdirSync(join(repo, '.omc'), { recursive: true });
-      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
-      const result = applyTools(repo, ['NotebookEdit']);
-      expect(result.ok).toBe(false);
-      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
 });

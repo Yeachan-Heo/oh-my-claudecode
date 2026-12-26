@@ -230,6 +230,7 @@ describe('Builtin Skills', () => {
         'manager',
         'map',
         'mcp-setup',
+        'mem-search',
         'merge-gate',
         'merge-readiness',
         'migrate-config',

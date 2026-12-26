@@ -1,5 +1,6 @@
 /** Types of state-root.mjs (the TypeScript sources import the state root resolvers). */
 
+
 /** The paths of a session-scoped state file, as resolved for a hook. */
 export interface SessionStatePaths {
   readPath: string;

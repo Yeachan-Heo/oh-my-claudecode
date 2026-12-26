@@ -201,6 +201,15 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     expect(planTurnFiles(stateDir)).toEqual([]);
   });
 
+  it('writes no state and gives the same Stop output while the switch is off', () => {
+    resetState();
+    promptHook('turn-10', 'add caching to the API', 'plan', false);
+    toolHook('turn-10', 'Read', {}, false);
+    expect(planTurnFiles(stateDir)).toEqual([]);
+    expect(stopHook('turn-10', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    expect(planTurnFiles(stateDir)).toEqual([]);
+  });
+
   it('leaves a state from a switch-on run untouched and gives no block while the switch is off', () => {
     resetState();
     promptHook('turn-10', 'add caching to the API');

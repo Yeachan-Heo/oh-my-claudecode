@@ -91,6 +91,7 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     expect(hookOutput(ON, OFF, "mcp__plugin_omc_t__x_read")).not.toContain('"permissionDecision":"deny"');
   });
 
+
   it("does not refuse a tool outside the egress list in the off-record session", () => {
     expect(hookOutput(OFF, OFF, "mcp__plugin_omc_t__state_read")).not.toContain('"permissionDecision":"deny"');
   });

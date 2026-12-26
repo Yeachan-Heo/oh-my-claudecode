@@ -613,7 +613,6 @@ export interface ModelProfileConfig {
 
 /** Permission modes a profile can set. bypassPermissions is not offered to a profile. */
 export type ProfilePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk';
-
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
 export interface CliHome {
   account: string;

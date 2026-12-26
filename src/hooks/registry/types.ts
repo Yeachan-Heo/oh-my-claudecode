@@ -18,7 +18,6 @@ export const HOOK_EVENTS = [
   'UserPromptSubmit',
   'UserPromptExpansion',
   'SessionStart',
-  'ConfigChange',
   'PreToolUse',
   'PermissionRequest',
   'Notification',
@@ -46,7 +45,7 @@ export interface HookRegistryEntry {
   event: HookEvent;
   /** hooks.json matcher ('*', 'init', 'maintenance', 'Bash', ...). */
   matcher: string;
-  /** Position among the hooks sharing this event+matcher, in array order (0-based). */
+  /** Execution order for the same event+matcher, across groups (0-based). */
   order: number;
   /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
   groupIndex?: number;

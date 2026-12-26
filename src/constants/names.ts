@@ -68,6 +68,7 @@ export const TOOL_CATEGORIES = {
   COMPRESS: 'compress',
   REVIEW: 'review',
   SECRETS: 'secrets',
+  A2A: 'a2a',
   TEST_REPORT: 'testreport',
   WEB: 'web',
   OFFLOAD: 'offload',

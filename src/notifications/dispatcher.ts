@@ -6,6 +6,7 @@
  * blocking hooks.
  */
 
+import { randomUUID } from "node:crypto";
 import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
@@ -42,6 +43,14 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import {
+  drainAfterSuccess,
+  isAcceptedWebhookUrl,
+  outboxEnabled,
+  postDelivery,
+  queueDelivery,
+  resolveSecret,
+} from "./outbox.js";
 import { handoffAllows } from "./platforms/handoff.js";
 import { channelMediaEnabled } from "./inbound-media.js";
 import { chunkBlock } from "./progress-draft.js";
@@ -394,15 +403,11 @@ function validateSlackUrl(webhookUrl: string): boolean {
 }
 
 /**
- * Validate generic webhook URL. Must be HTTPS.
+ * Validate generic webhook URL. Must be HTTPS, or plain http to a loopback
+ * literal when OMC_NOTIFY_OUTBOX=1.
  */
 function validateWebhookUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return isAcceptedWebhookUrl(url);
 }
 
 /**
@@ -1131,37 +1136,58 @@ export async function sendWebhook(
     };
   }
 
-  try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...config.headers,
-    };
+  const outbox = outboxEnabled();
+  let secret: string | undefined;
+  if (outbox && config.secretEnv) {
+    secret = resolveSecret(config.secretEnv);
+    if (secret === undefined) {
+      return { platform: "webhook", success: false, error: "Signing secret is not set" };
+    }
+  }
+  const requestId = randomUUID();
+  const createdAt = new Date().toISOString();
+  const body = {
+    event: payload.event,
+    session_id: payload.sessionId,
+    message: payload.message,
+    timestamp: payload.timestamp,
+    tmux_session: payload.tmuxSession,
+    project_name: payload.projectName,
+    project_path: payload.projectPath,
+    modes_used: payload.modesUsed,
+    duration_ms: payload.durationMs,
+    reason: payload.reason,
+    active_mode: payload.activeMode,
+    question: payload.question,
+    ask_user_question_prompts: payload.askUserQuestionPrompts,
+    ...(payload.replyChannel && { channel: payload.replyChannel }),
+    ...(payload.replyTarget && { to: payload.replyTarget }),
+    ...(payload.replyThread && { thread_id: payload.replyThread }),
+  };
 
-    const response = await fetch(config.url, {
-      method: config.method || "POST",
-      headers,
-      body: JSON.stringify({
-        event: payload.event,
-        session_id: payload.sessionId,
-        message: payload.message,
-        timestamp: payload.timestamp,
-        tmux_session: payload.tmuxSession,
-        project_name: payload.projectName,
-        project_path: payload.projectPath,
-        modes_used: payload.modesUsed,
-        duration_ms: payload.durationMs,
-        reason: payload.reason,
-        active_mode: payload.activeMode,
-        question: payload.question,
-        ask_user_question_prompts: payload.askUserQuestionPrompts,
-        ...(payload.replyChannel && { channel: payload.replyChannel }),
-        ...(payload.replyTarget && { to: payload.replyTarget }),
-        ...(payload.replyThread && { thread_id: payload.replyThread }),
-      }),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-    });
+  try {
+    const method = config.method || "POST";
+    const response = outbox
+      ? await postDelivery({
+          id: requestId,
+          url: config.url,
+          method,
+          headers: { ...config.headers },
+          body,
+          createdAt,
+          secret,
+        })
+      : await fetch(config.url, {
+          method,
+          headers: { "Content-Type": "application/json", ...config.headers },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        });
 
     if (!response.ok) {
+      if (outbox && shouldQueueWebhookStatus(response.status)) {
+        queueWebhook(requestId, config, body, createdAt);
+      }
       return {
         platform: "webhook",
         success: false,
@@ -1169,14 +1195,41 @@ export async function sendWebhook(
       };
     }
 
+    if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
+    if (outbox) queueWebhook(requestId, config, body, createdAt);
     return {
       platform: "webhook",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
     };
   }
+}
+
+/** Failures worth a later retry: 401, 403, 408, 429 and 5xx. Other 4xx answers would fail again. */
+function shouldQueueWebhookStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
+}
+
+function queueWebhook(
+  requestId: string,
+  config: WebhookNotificationConfig,
+  body: Record<string, unknown>,
+  createdAt: string,
+): void {
+  if (config.retry === false) return;
+  // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
+  // delivery queued without them would be refused on every try and expire silently.
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
+  queueDelivery(requestId, {
+    kind: "notify",
+    url: config.url,
+    method: config.method === "PUT" ? "PUT" : "POST",
+    secretEnv: config.secretEnv ?? null,
+    createdAt,
+    body,
+  });
 }
 
 /**

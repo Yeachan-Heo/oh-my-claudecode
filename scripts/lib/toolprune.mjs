@@ -158,8 +158,9 @@ export function toolPruneProjectKey(directory, env = process.env) {
 }
 
 /**
- * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
- * rule written to a workspace or repository root above it would not reach the session.
+ * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its
+ * project root. Claude Code reads the project settings of the directory it started in, so a rule written to a workspace or
+ * repository root above it would not reach the session. The record of those rules lies under the state root (toolPruneRecordPath).
  */
 export function toolPruneSettingsDir(directory, env = process.env) {
   return realpathOr(resolve(sessionStartDir(directory, env)));

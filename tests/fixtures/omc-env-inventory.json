@@ -6,6 +6,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_A2A_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_A2A_PEERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_A2A_REQUIRE_CARD_SIGNATURE",
       "class": "public"
     },
@@ -490,6 +498,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EVENT_LEDGER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EVENT_WATCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL",
       "class": "internal"
     },
@@ -674,6 +690,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_HEADROOM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HEADROOM_BEACON",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HEADROOM_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_HERDR_BRIDGE",
       "class": "public"
     },
@@ -819,6 +847,10 @@
     },
     {
       "name": "OMC_JEV_CHECKPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_COMPACT_BLOCKS",
       "class": "public"
     },
     {
@@ -1034,6 +1066,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_BACKUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_INTERVAL_HOURS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_RETAIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_CONFLICT_POLICY",
       "class": "public"
     },
@@ -1055,6 +1099,10 @@
     },
     {
       "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WATCH_ROOTS",
       "class": "public"
     },
     {
@@ -1142,6 +1190,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTIFY_OUTBOX",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -1182,6 +1234,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
       "name": "OMC_OBSERVER",
       "class": "public"
     },
@@ -1204,6 +1260,18 @@
     {
       "name": "OMC_OBSERVER_SLACK_TOKEN",
       "class": "public"
+    },
+    {
+      "name": "OMC_OBS_REMOTE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_SECRET_ENV",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_URL",
+      "class": "internal"
     },
     {
       "name": "OMC_OPENCLAW",
@@ -1371,6 +1439,10 @@
     },
     {
       "name": "OMC_PROVIDER_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROXY_TRANSPARENT",
       "class": "public"
     },
     {

@@ -212,7 +212,6 @@ describe('install() standalone hook reconciliation', () => {
     );
     expect(loaded.status, loaded.stderr).toBe(0);
   });
-
   it('keeps a private block out of the state files of the installed keyword detector with OMC_PRIVATE_TAGS=1', async () => {
     const { install } = await loadInstaller();
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
@@ -311,7 +310,6 @@ describe('install() standalone hook reconciliation', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   }, 60_000);
-
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
     const { install } = await loadInstaller();
     const result = install({ force: true, skipClaudeCheck: true, skipHud: true });

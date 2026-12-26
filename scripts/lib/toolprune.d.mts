@@ -1,13 +1,10 @@
-/** Types of toolprune.mjs (the TypeScript command imports it). */
+/** Types of toolprune.mjs (the TypeScript sources import the proposal, apply and restore helpers). */
 
 export type ToolPruneMode = 'off' | 'propose' | 'apply';
 
 export interface ToolPruneThresholds {
-  /** Sessions of the project looked back over. */
   sessions: number;
-  /** Calls a session needs to count. */
   minCalls: number;
-  /** Minutes without an active session of the project before SessionStart writes. */
   quietMinutes: number;
 }
 
@@ -66,10 +63,10 @@ export function quietCheck(
 
 export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
-export function restoreTools(projectDirs: string | readonly string[]): ToolPruneRestore;
-
 /** The file that records the deny rules applied for one project (under the state root, one file per project). */
 export function toolPruneRecordPath(projectDir: string): string;
+
+export function restoreTools(projectDirs: string | readonly string[]): ToolPruneRestore;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(

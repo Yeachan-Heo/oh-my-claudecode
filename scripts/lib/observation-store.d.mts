@@ -51,8 +51,14 @@ export function openEventsFile(file: string, options?: { create?: boolean }): Ev
 
 export function closeEvents(db: EventsDb | null): void;
 
+/** Writes a consistent copy of the events database at `file` to `target` (VACUUM INTO, read-only). The target must not exist. */
+export function vacuumEventsInto(file: string, target: string): void;
+
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
+
+/** Observations whose `files` list has `file` as one entry, newest first. */
+export function observationRowsForFile(db: EventsDb, file: string, limit?: number): ObservationRow[];
 
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
@@ -89,3 +95,25 @@ export function insertObservation(
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
+
+/** Stores one summary (its text is cleaned first) and returns its row id. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
+): number;
+
+/** One captured tool event, as stored in the events table. */
+export interface ObservationEvent {
+  session: string;
+  ts: number;
+  tool: string;
+  paths: string | null;
+  command: string | null;
+  exit_code: number | null;
+  result_tail: string;
+}
+
+/** Stores one captured tool event (no dedupe: the caller decides). */
+export function appendEvent(db: EventsDb, event: ObservationEvent): void;
