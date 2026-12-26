@@ -91,11 +91,11 @@ Replace `MODE` with the specific mode (for example `ralplan`, `ralph`,
 # Emergency fallback: direct file removal for one identified session only.
 SESSION_ID="${OMC_SESSION_ID:-${CLAUDE_SESSION_ID:-${CLAUDECODE_SESSION_ID:-}}}"
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || { d="$PWD"; while [ "$d" != "/" ] && [ ! -d "$d/.omc" ]; do d="$(dirname "$d")"; done; echo "$d"; })"
-sha256portable() { printf '%s' "$1" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16; }
+sha256portable() { (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16; }
 
 if [ -n "${OMC_STATE_DIR:-}" ]; then
   SOURCE="$(git remote get-url origin 2>/dev/null || echo "$REPO_ROOT")"
-  HASH="$(sha256portable "$SOURCE")"
+  HASH="$(printf '%s' "$SOURCE" | sha256portable)"
   DIR_NAME="$(basename "$REPO_ROOT" | sed 's/[^a-zA-Z0-9_-]/_/g')"
   OMC_STATE="$OMC_STATE_DIR/${DIR_NAME}-${HASH}/state"
 elif [ "$REPO_ROOT" != "/" ] && [ -d "$REPO_ROOT/.omc" ]; then

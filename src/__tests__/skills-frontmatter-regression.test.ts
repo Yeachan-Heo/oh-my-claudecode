@@ -145,6 +145,23 @@ describe('shipped skill frontmatter', () => {
     expect(description).toContain('Skip it when prose already answers the question');
   });
 
+  it('keeps shell positional parameters out of skill code blocks', () => {
+    // Claude Code substitutes $0-$9 in skill content with the invocation arguments before the shell runs a block,
+    // so a positional parameter in a code block loses its meaning. Use stdin, a for loop over "$@", or another name.
+    const offenders: string[] = [];
+    for (const skillName of shippedSkillNames()) {
+      let inFence = false;
+      readFileSync(join(SKILLS_DIR, skillName, 'SKILL.md'), 'utf-8').split('\n').forEach((line, index) => {
+        if (/^\s*(```|~~~)/.test(line)) {
+          inFence = !inFence;
+          return;
+        }
+        if (inFence && /\$(\d|\{\d)/.test(line)) offenders.push(`${skillName}:${index + 1}`);
+      });
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it('ratchets the always-on listing size of skills, commands and agents', () => {
     const skillAndCommandChars = skillAndCommandListingChars(SKILLS_DIR, COMMANDS_DIR);
     expect(skillAndCommandChars, 'skill and command listing characters').toBeLessThanOrEqual(ALWAYS_ON_SKILL_AND_COMMAND_CHARS);
