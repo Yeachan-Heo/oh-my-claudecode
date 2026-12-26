@@ -68,7 +68,13 @@ const runShell = (w: World, script: string, configured: string) => {
 
 describe('omc-doctor: every command computes the config directory with one expression', { timeout: 120_000 }, () => {
   test('the script carries the expansion text once and reads the variable nowhere else', () => {
-    const code = flatCode(codeOf(scriptText));
+    // The one write of the variable is the isolated child env (isolatedEnv), which sets it for the child and reads nothing.
+    // It is taken out as literal text, after it is shown to be there exactly once. flatCode may change spacing and drop
+    // comments, so the literal is matched on the flattened code.
+    const ISOLATED_WRITE = "CLAUDE_CONFIG_DIR: path.join(home, 'config')";
+    const flat = flatCode(codeOf(scriptText));
+    expect(flat.split(ISOLATED_WRITE)).toHaveLength(2);
+    const code = flat.replace(ISOLATED_WRITE, '');
     expect(flatCode(scriptSection('config dir'))).toContain(EXPAND);
     expect(code.split(EXPAND)).toHaveLength(2);
     expect(code.split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
