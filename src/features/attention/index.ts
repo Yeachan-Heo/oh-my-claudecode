@@ -17,7 +17,7 @@ import {
 } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
-import { openWishes, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
+import { openAsks, openWishes, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { type RecoverCandidate, scanRecoverableSessions } from '../session-recovery/scan.js';
 import {
@@ -58,11 +58,14 @@ export interface AttentionItem {
 
 /** An open wish (OMC_WISHLIST=1). Shown in its own section: it is not in the queue and notifies nothing. */
 export type AttentionWish = WishRecord;
+/** An open question of an agent (ask_later), listed under `asks`; it does not touch the queue. */
+export type AttentionAsk = AskRecord;
 
 export interface AttentionResult {
   host: AttentionHostStatus;
   items: AttentionItem[];
   wishes: AttentionWish[];
+  asks: AttentionAsk[];
 }
 
 /** The HUD's copy of the last result, with the time it was written and the directory it was read for. */
@@ -401,8 +404,8 @@ function compareItems(a: AttentionItem, b: AttentionItem): number {
  * Collects the attention queue: one host read, one read of each OMC source and of the recovery records, sorted by severity
  * and then by start time.
  * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
- * items are listed either way. The open wishes of the project come in `wishes` when OMC_WISHLIST=1; they do not touch
- * the queue.
+ * items are listed either way. The open wishes and the open questions of the agents (`asks`) of the project come when
+ * OMC_WISHLIST=1; they do not touch the queue.
  */
 export async function collectAttention(options: CollectAttentionOptions): Promise<AttentionResult> {
   const cwd = resolve(options.cwd);
@@ -429,16 +432,18 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];
+  let asks: AttentionAsk[] = [];
   if (env.OMC_WISHLIST === '1') {
     try {
       // the omc root of the project, not of the subdirectory `cwd` (same root as `omc wish`)
       const worktreeRoot = (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
       wishes = openWishes(getOmcRoot(worktreeRoot, env));
+      asks = openAsks(getOmcRoot(worktreeRoot, env));
     } catch {
-      // an unreadable wish file adds no wishes; the queue stays as collected
+      // an unreadable wish or ask file adds nothing; the queue stays as collected
     }
   }
-  return { host: host.host, items, wishes };
+  return { host: host.host, items, wishes, asks };
 }
 
 /** One cache per directory (keyed by its realpath), so the HUD of a directory never shows the items of another one. */
@@ -484,6 +489,7 @@ export function writeAttentionCache(result: AttentionResult, cwd: string, now: D
     host: result.host,
     items: result.items,
     wishes: result.wishes,
+    asks: result.asks,
   };
   const path = attentionCachePath(cwd);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -498,7 +504,9 @@ export function readAttentionCache(cwd: string): AttentionCache | null {
     const parsed = JSON.parse(readFileSync(attentionCachePath(cwd), 'utf8')) as Partial<AttentionCache>;
     const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items);
     // a cache written before the wish section has no `wishes`: it reads as none
-    return valid ? { ...(parsed as AttentionCache), wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [] } : null;
+    return valid
+      ? { ...(parsed as AttentionCache), wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [], asks: Array.isArray(parsed.asks) ? parsed.asks : [] }
+      : null;
   } catch {
     return null;
   }

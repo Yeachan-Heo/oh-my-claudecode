@@ -579,8 +579,8 @@ describe('omc attention switch and HUD cache', () => {
     const other = join(root, 'other');
     mkdirSync(other);
     execFileSync('git', ['init', '-q', other]);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })], wishes: [] }, repo);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })], wishes: [] }, other);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })], wishes: [], asks: [] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })], wishes: [], asks: [] }, other);
 
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
@@ -628,10 +628,10 @@ describe('omc attention switch and HUD cache', () => {
   });
 
   it('gives the HUD no cache once the cache is older than a minute', () => {
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })], wishes: [] }, repo, new Date(Date.now() - 120_000));
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })], wishes: [], asks: [] }, repo, new Date(Date.now() - 120_000));
     expect(readAttentionForHud(env, repo)).toBeNull();
 
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })], wishes: [] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })], wishes: [], asks: [] }, repo);
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['NEW']);
   });
 });
@@ -670,6 +670,7 @@ describe('HUD attention element', () => {
       host: 'ok',
       items: [item({ session_id: 's1', kind: 'permission' }), item({ session_id: 's2', kind: 'blocked', severity: 'medium' })],
       wishes: [],
+      asks: [],
     });
 
     expect(line).toContain('ATTN 2');
@@ -678,6 +679,6 @@ describe('HUD attention element', () => {
 
   it('renders nothing without items', () => {
     expect(renderAttention(null)).toBeNull();
-    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [] })).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [], asks: [] })).toBeNull();
   });
 });

@@ -72,6 +72,10 @@ export function renderAttentionText(result: AttentionResult): string {
     lines.push(`wishes (${result.wishes.length} open)`);
     for (const wish of result.wishes) lines.push(`  ${wish.kind} ${wish.wish_key}: ${wish.text}`);
   }
+  if (result.asks.length > 0) {
+    lines.push(`questions for you (${result.asks.length} open, answer with \`omc answer <ask_id> <text>\`)`);
+    for (const ask of result.asks) lines.push(`  ${ask.ask_id}: ${ask.question}`);
+  }
   return lines.join('\n');
 }
 
