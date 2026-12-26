@@ -362,8 +362,9 @@ describe('omc memory sync', () => {
     writePage(b, page('priv.md', 'public\nB line\n', '2026-12-02T10:00:00.000Z'));
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect(await pageText(a, 'priv.md')).toBe('public\nB line\n');
-    expect(conflictTexts(a)).toContain('<private>draft</private>');
+    expect(await pageText(a, 'priv.md')).toBe('public\n<private>draft</private>\n');
+    expect(conflictTexts(a)).toContain('B line');
+    expect(errored.join('\n')).toContain('wiki page priv.md was not replaced');
   });
 
   it('keeps the private text of a skill in conflicts when the other device changes the skill and its version is taken', async () => {
@@ -378,8 +379,9 @@ describe('omc memory sync', () => {
     writeText(join(b, ...skill), 'Deploy to the new host\n');
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect(readFileSync(join(a, ...skill), 'utf8')).toBe('Deploy to the new host\n');
-    expect(conflictTexts(a)).toContain('host1');
+    expect(readFileSync(join(a, ...skill), 'utf8')).toBe('Deploy to <private>host1</private>\n');
+    expect(conflictTexts(a)).toContain('Deploy to the new host');
+    expect(errored.join('\n')).toContain('skill .omc/skills/deploy/SKILL.md was not replaced');
   });
 
   it('keeps the private text of the notepad in conflicts when the other device changes the notepad and its version is taken', async () => {
@@ -393,8 +395,9 @@ describe('omc memory sync', () => {
     writeText(getWorktreeNotepadPath(b), 'Scratch new\n');
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect(readFileSync(getWorktreeNotepadPath(a), 'utf8')).toBe('Scratch new\n');
-    expect(conflictTexts(a)).toContain('key ideas');
+    expect(readFileSync(getWorktreeNotepadPath(a), 'utf8')).toBe('Scratch <private>key ideas</private>\n');
+    expect(conflictTexts(a)).toContain('Scratch new');
+    expect(errored.join('\n')).toContain('notepad was not replaced');
   });
 
   it('keeps the private context of a directive in conflicts when the other device changes the directive and its version is taken', async () => {
@@ -409,8 +412,9 @@ describe('omc memory sync', () => {
     await writeProjectMemory(b, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket 42', source: 'explicit', priority: 'normal' }]);
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket 42']);
-    expect(conflictTexts(a)).toContain('internal');
+    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket <private>internal</private>']);
+    expect(conflictTexts(a)).toContain('Ticket 42');
+    expect(errored.join('\n')).toMatch(/directive dir-\S+ was not replaced/);
   });
 
   it('does not replace a directive whose context holds a private block when the bundle has the same directive masked', async () => {

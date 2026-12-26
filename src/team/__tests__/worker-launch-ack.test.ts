@@ -2155,6 +2155,7 @@ describe('worker launch acknowledgement', () => {
     let bootstrap: ReturnType<typeof runWorkerLaunchBootstrap> | undefined;
     const launchAttempt = await attempt();
     const descendantPidPath = join(cwd, 'timer-transition-descendant.pid');
+    const providerExitPath = join(cwd, 'timer-transition-provider-exit');
     let providerGroupId: number | undefined;
     try {
       const workerLaunch = await import('../worker-launch-ack.js');
@@ -2162,10 +2163,11 @@ describe('worker launch acknowledgement', () => {
         launchAttempt,
         [process.execPath, '-e', [
           "const fs=require('node:fs'),cp=require('node:child_process')",
+          `const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(providerExitPath)}))return;clearInterval(timer)`,
           "const descendant=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'})",
           'descendant.unref()',
           `fs.writeFileSync(${JSON.stringify(descendantPidPath)},String(descendant.pid))`,
-          'process.exit(0)',
+          'process.exit(0)},5)',
         ].join(';')],
         cwd,
         { releaseAfterSpawn: true },
@@ -2182,6 +2184,9 @@ describe('worker launch acknowledgement', () => {
         process_group_id: number;
       };
       providerGroupId = started.process_group_id;
+      // The provider exits only after start was observed, so the timer terminal
+      // transition cannot race the bootstrap's start publication.
+      await writeFile(providerExitPath, 'exit', 'utf8');
       await vi.waitFor(async () => {
         const terminal = JSON.parse(await readFile(`${launchAttempt.startedPath}.terminal`, 'utf8'));
         expect(terminal).toMatchObject({
@@ -2207,6 +2212,7 @@ describe('worker launch acknowledgement', () => {
     } finally {
       try {
         if (providerGroupId) process.kill(-providerGroupId, 'SIGKILL');
+        else if (supervisor?.pid) process.kill(-supervisor.pid, 'SIGKILL');
       } catch { /* group already absent */ }
       supervisor?.kill('SIGKILL');
       await bootstrap?.catch(() => undefined);
