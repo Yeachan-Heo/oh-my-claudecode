@@ -30,11 +30,12 @@ function sessionIdsOf(stateRoot) {
   return existsSync(dir) ? readdirSync(dir) : [];
 }
 
+// A state with no timestamp cannot be shown stale, so it stays live: a missing timestamp must never switch a run limit off.
 function isStale(state, now) {
   const times = [state.last_checked_at, state.updated_at, state.started_at]
     .map((value) => (typeof value === 'string' && value ? Date.parse(value) : NaN))
     .filter(Number.isFinite);
-  if (times.length === 0) return true;
+  if (times.length === 0) return false;
   return now - Math.max(...times) > STALE_STATE_THRESHOLD_MS;
 }
 
