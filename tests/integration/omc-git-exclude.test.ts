@@ -69,7 +69,10 @@ describe('keepOmcOutOfGitOnCreate', () => {
 
     mkdirSync(join(repo, '.omc', 'skills'), { recursive: true });
     writeFileSync(join(repo, '.omc', 'skills', 'deploy.md'), '# skill');
-    expect(git(repo, ['status', '--porcelain'])).toContain('?? .omc/skills/');
+    writeState(repo);
+    const status = git(repo, ['status', '--porcelain', '--untracked-files=all']);
+    expect(status).toContain('?? .omc/skills/deploy.md');
+    expect(status).not.toContain('.omc/state');
   });
 
   it('writes nothing when the user already ignores .omc in info/exclude', () => {
@@ -138,10 +141,11 @@ describe('keepOmcOutOfGitOnCreate', () => {
 
     keepOmcOutOfGitOnCreate(join(repo, '.omc'));
     writeState(repo);
+    mkdirSync(join(repo, '.omc', 'skills'), { recursive: true });
     writeFileSync(join(repo, '.omc', 'skills', 'deploy.md'), '# v2');
     writeFileSync(join(repo, '.omc', 'skills', 'new.md'), '# new');
 
-    const status = git(repo, ['status', '--porcelain']);
+    const status = git(repo, ['status', '--porcelain', '--untracked-files=all']);
     expect(status).toContain(' M .omc/skills/deploy.md');
     expect(status).toContain('?? .omc/skills/new.md');
     expect(status).not.toContain('.omc/state');
