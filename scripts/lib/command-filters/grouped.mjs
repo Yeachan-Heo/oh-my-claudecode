@@ -1,9 +1,10 @@
 /**
- * Grouping for the command filters: a listing is grouped by directory, the `find` and `ls -l` listings use it. A path is
- * split at its last slash; a name with no directory is in `./`.
+ * Shared helpers of the command filters. `groupByDirectory` and `formatDirectoryGroups` group a listing by directory (`find`):
+ * a path is split at its last slash, and a name with no directory is in `./`. `dropProgressLines` drops the progress and
+ * header lines of a test or install run, and only where no program output follows them.
  */
 
-const LS_LONG = /^([-dlcbps])[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+((?:[A-Za-z]{3}\s+\d+\s+\S+)|(?:\d{4}-\d{2}-\d{2}\s+\S+))\s+(.+)$/;
+import { isErrorOrSummary } from '../tool-output-cut.mjs';
 
 /** Splits a path into its directory (`.` for none) and its name. */
 export function splitPath(path) {
@@ -27,6 +28,29 @@ export function formatDirectoryGroups(groups) {
   return [...groups].map(([dir, names]) => `${dir === '.' ? './' : `${dir}/`}: ${names.join(' ')}`);
 }
 
+/**
+ * Drops the lines that match `noise`: progress lines and the header of a passing file or package. A line is dropped only when
+ * the next non-blank line is the end of the text, or matches `noise` or `structure` (the next line of the run's own structure).
+ * A line followed by anything else starts program output and stays, and so does a line for which `isProtected(index)` is true.
+ * An error or summary line always stays.
+ */
+export function dropProgressLines(text, noise, structure = null, isProtected = () => false) {
+  const lines = text.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!isProtected(i) && !isErrorOrSummary(line) && noise.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === '') j++;
+      const next = lines[j];
+      if (next === undefined || noise.test(next) || (structure !== null && structure.test(next))) continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+// A name with a space cannot be told apart in a grouped line (`dir/: a b`), so such a listing passes unchanged.
 function findList(text) {
   const other = [];
   const paths = [];
@@ -35,25 +59,8 @@ function findList(text) {
     if (line.startsWith('find:')) other.push(line);
     else paths.push(line);
   }
-  if (paths.length === 0) return text;
+  if (paths.length === 0 || paths.some((path) => /\s/.test(path))) return text;
   return [...other, ...formatDirectoryGroups(groupByDirectory(paths))].join('\n');
-}
-
-// Owner, group, links and permissions go; the type letter, the size, the date and the name stay.
-function lsLong(text) {
-  const out = [];
-  let entries = 0;
-  for (const line of text.split('\n')) {
-    if (/^total \d+$/.test(line)) continue;
-    const match = LS_LONG.exec(line);
-    if (match) {
-      out.push(`${match[1]} ${match[2]} ${match[3]} ${match[4]}`);
-      entries++;
-    } else {
-      out.push(line);
-    }
-  }
-  return entries === 0 ? text : out.join('\n');
 }
 
 export const GROUPED_FILTERS = [
@@ -63,11 +70,5 @@ export const GROUPED_FILTERS = [
     refuse: /\s-(exec|execdir|ls|printf|fprintf|print0)(\s|$)/,
     apply: findList,
     fixtures: [{ file: 'find.txt', command: 'find src -name "*.ts"' }],
-  },
-  {
-    id: 'ls-l',
-    match: /^ls(\s+-[A-Za-z]*l[A-Za-z]*)+(\s|$)/,
-    apply: lsLong,
-    fixtures: [{ file: 'ls-l.txt', command: 'ls -la src' }],
   },
 ];

@@ -2679,7 +2679,7 @@ The hook answers with the handle `media:<8 hex>` and the session it belongs to. 
 
 ## Tool-Result Compression Rules
 
-Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run with `OMC_COMPRESS_OUTPUT=1` or `shadow`, which are both off by default.
+Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run with `OMC_COMPRESS_OUTPUT` unset (`go test` only), with `OMC_COMPRESS_OUTPUT=1` (every known filter), or in `shadow` mode.
 
 Two files hold rules:
 

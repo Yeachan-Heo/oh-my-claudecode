@@ -15,6 +15,14 @@ import { cutToolOutput } from './tool-output-cut.mjs';
 /** The index of the originals (output_search, output_fetch) and its retention in days. */
 export const OUTPUT_INDEX_NAME = 'output';
 export const OUTPUT_RETENTION_DAYS = 7;
+/**
+ * Largest body of a cut, in characters, without its marker. Claude Code cuts a successful Bash result past about 30,000
+ * characters (docs: tools-reference, Bash output limits), and the PostToolUse hook sees only successful calls. A body with its
+ * marker under this size is not cut again by Claude Code, and the marker with the path of the original is never lost.
+ */
+export const INLINE_BODY_MAX_CHARS = 28000;
+/** Largest original stored in full, in bytes. A larger text is not stored, so its result stays whole. */
+export const ORIGINAL_MAX_BYTES = 4 * 1024 * 1024;
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -50,6 +58,16 @@ export function compressSessionDir(stateRoot, session) {
   return join(stateRoot, 'state', 'compress', safeSegment(session));
 }
 
+// The directory of the originals ignores its own files, so `git add -A` in a project does not take them.
+function writeGitignore(root) {
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(join(root, '.gitignore'), '*\n', { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
+
 /** The path that storeOriginal gives a text, computed without writing it. */
 export function originalPath(stateRoot, session, text) {
   return join(compressSessionDir(stateRoot, session), `${sha256(text).slice(0, 12)}.txt`);
@@ -60,8 +78,10 @@ export function originalPath(stateRoot, session, text) {
  * and returns the path and the 12-character sha prefix. The session name is reduced to letters, digits, `_` and `-`.
  */
 export function storeOriginal(stateRoot, session, text) {
+  if (Buffer.byteLength(text, 'utf8') > ORIGINAL_MAX_BYTES) throw new Error('the original is over the stored size limit');
   const sha12 = sha256(text).slice(0, 12);
   const dir = compressSessionDir(stateRoot, session);
+  writeGitignore(join(stateRoot, 'state', 'compress'));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${sha12}.txt`);
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;

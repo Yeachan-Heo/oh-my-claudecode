@@ -31,6 +31,8 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-r
 const SPINNER_ONLY = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*$/;
 const ERROR_LINE = /error|fail|warn|panic|exception|Traceback/i;
 const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
+/** An error or summary line. A command filter keeps it, with its text, in the result. */
+export const isErrorOrSummary = (line) => ERROR_LINE.test(line) || SUMMARY_LINE.test(line);
 // A hit is `path:line:` whose path has no space and looks like a path: a slash, an extension, or a bare name such as
 // `Makefile`. A time stamp (`2026-12-22 10:23:45`, `Dec 22 10:23:45`, `[10:23:45]`, `12:34:56`) is not a path.
 const HIT_LINE = /^([^\s:]+):\d+:/;
@@ -57,9 +59,10 @@ const utf8Bytes = (text) => encoder.encode(text).length;
  * The marker that ends a compressed result, with the sizes and the path of the stored original. With `sha12` (the original is
  * in the output index) it also names the call that reads the original back.
  */
-export function compressedMarker({ originalBytes, compressedBytes, kind, path, sha12 = null }) {
+export function compressedMarker({ originalBytes, compressedBytes, kind, path, sha12 = null, removedLines = null }) {
   const hint = sha12 === null ? '' : `, output_fetch {sha: ${sha12}}`;
-  return `${MARKER_PREFIX}${originalBytes}→${compressedBytes} B, kind=${kind}, original: ${path}${hint}]`;
+  const removed = removedLines === null ? '' : `, removed ${removedLines} lines`;
+  return `${MARKER_PREFIX}${originalBytes}→${compressedBytes} B, kind=${kind}${removed}, original: ${path}${hint}]`;
 }
 
 /** True when the text already carries the marker, so it is never cut a second time. */

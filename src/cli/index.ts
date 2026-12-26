@@ -3323,7 +3323,7 @@ Examples:
   $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
   $ omc compress simulate page.html --tool WebFetch --json
 
-Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+Command filters (git, cargo, go test, ...) run before the generic cut in the hook; simulate does not run them.`)
   .action((file, options) => {
     process.exit(compressSimulateCommand(file, options));
   });

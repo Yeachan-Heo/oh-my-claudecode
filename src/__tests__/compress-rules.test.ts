@@ -457,10 +457,18 @@ describe('compress rules: PostToolUse path', () => {
       ? { id: i, name: `item ${i}`, detail: 'x'.repeat(200) }
       : { code: i, label: `other ${i}`, note: 'y'.repeat(200) }));
     const json = JSON.stringify(items);
-    const composed = composeToolOutput(bashData('s-json-index', json), '', { stateRoot });
+    // Only a tool named in OMC_COMPRESS_TOOLS takes the generic compressor; Bash cuts by its filters and rules.
+    const composed = (() => {
+      process.env.OMC_COMPRESS_TOOLS = 'mcp__srv__search';
+      try {
+        return composeToolOutput({ tool_name: 'mcp__srv__search', session_id: 's-json-index', tool_response: json }, '', { stateRoot });
+      } finally {
+        delete process.env.OMC_COMPRESS_TOOLS;
+      }
+    })();
     const sha12 = hashText(json).slice(0, 12);
-    expect(composed.updatedToolOutput.stdout).toContain('[omc-compressed: ');
-    expect(composed.updatedToolOutput.stdout).toContain(`output_fetch {sha: ${sha12}}`);
+    expect(composed.updatedToolOutput).toEqual(expect.stringContaining('[omc-compressed: '));
+    expect(composed.updatedToolOutput).toEqual(expect.stringContaining(`output_fetch {sha: ${sha12}}`));
     expect(composed.savings[0]).toMatchObject({ shadow: false });
   });
 });
