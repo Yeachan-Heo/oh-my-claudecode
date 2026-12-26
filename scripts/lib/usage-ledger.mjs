@@ -30,7 +30,7 @@ import { basename, dirname, join } from 'node:path';
 import { ANTHROPIC_PRICING } from './pricing-anthropic.mjs';
 
 export const BUCKETS = ['input', 'output', 'cacheCreation', 'cacheRead'];
-const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheRead'];
+const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheWrite5m', 'cacheRead'];
 
 const SESSION_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CHUNK_BYTES = 1024 * 1024;
@@ -90,6 +90,7 @@ function rowOf(record, agent, offset) {
     output: tokens(usage.output_tokens),
     cacheCreation: tokens(usage.cache_creation_input_tokens),
     cacheRead: tokens(usage.cache_read_input_tokens),
+    cacheCreation5m: tokens(usage.cache_creation?.ephemeral_5m_input_tokens),
   };
 }
 
@@ -338,7 +339,9 @@ function ownPrice(prices, model) {
  */
 export function priceOf(model, prices) {
   if (typeof model !== 'string' || prices == null) return null;
-  return ownPrice(prices, model) ?? ownPrice(prices, model.replace(/-\d{8}$/, ''));
+  // Same model under another spelling: drop a context tag ("[1m]") and a Vertex "@YYYYMMDD" suffix first.
+  const id = model.replace(/\[[^\]]*\]$/, '').replace(/@\d{8}$/, '');
+  return ownPrice(prices, id) ?? ownPrice(prices, id.replace(/-\d{8}$/, ''));
 }
 
 /** Price table in force: the OMC_PRICING_FILE map when a file is given, else the bundled Anthropic table. */
@@ -357,12 +360,18 @@ export function costOf(row, prices) {
   if (!price) return null;
   const prompt = tokens(row.input) + tokens(row.cacheCreation) + tokens(row.cacheRead);
   const rates = price.over && prompt > price.over.threshold ? price.over : price;
-  const buckets = [['input', 'input'], ['output', 'output'], ['cacheCreation', 'cacheWrite'], ['cacheRead', 'cacheRead']];
+  // Cache writes split by TTL when the transcript carries it; the rest of the write is priced at the 1-hour rate.
+  const write5m = Math.min(tokens(row.cacheCreation5m), tokens(row.cacheCreation));
+  const buckets = [
+    [tokens(row.input), rates.input],
+    [tokens(row.output), rates.output],
+    [tokens(row.cacheCreation) - write5m, rates.cacheWrite],
+    [write5m, rates.cacheWrite5m ?? rates.cacheWrite],
+    [tokens(row.cacheRead), rates.cacheRead],
+  ];
   let usd = 0;
-  for (const [bucket, field] of buckets) {
-    const amount = tokens(row[bucket]);
+  for (const [amount, rate] of buckets) {
     if (amount === 0) continue;
-    const rate = rates[field];
     if (typeof rate !== 'number' || !(rate >= 0)) return null;
     usd += (amount * rate) / 1_000_000;
   }
