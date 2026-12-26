@@ -4,6 +4,7 @@
  */
 
 import { userWords } from '../memory-capture/transcript.js';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 /** off: the hook does nothing. shadow: the same path, recorded instead of injected. on: injected. */
 export type RecallMode = 'off' | 'shadow' | 'on';
@@ -67,41 +68,159 @@ const QUERY_CHARS = 512;
 /** Only the start of a prompt is scanned, so the regexes below stay fast on very long input. */
 const SCAN_CHARS = 4096;
 const FENCED_CODE = /```[\s\S]*?```/g;
+// A quoted secret value handles backslash escapes and ends at its closing quote or at the end of the scanned text; an
+// unquoted one runs to whitespace. Both assignment and option patterns share it, so they cannot drift.
+const QUOTED_SECRET_VALUE = String.raw`"(?:[^"\\]|\\[\s\S]?)*(?:"|$)|'(?:[^'\\]|\\[\s\S]?)*(?:'|$)`;
+const SECRET_VALUE = `(?:${QUOTED_SECRET_VALUE}|\\S+)`;
 // `name=value`, `name: value` and `"name": "value"` where the name says it holds a secret. The name part is short and bounded.
-// A quoted value runs to its closing quote, so commas, braces and spaces inside it are part of the secret. An unquoted
-// value runs to whitespace.
-const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
-// `--password x`, `--password "a b"`, `--token=x` as a command-line option. A quoted value runs to its closing quote.
-const SECRET_OPTION = /(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|\S+)/gi;
-// The password of a URL: `scheme://user:password@host`.
-const URL_PASSWORD = /(:\/\/[^\s:/@]+:)[^\s@/]+(@)/g;
+const SECRET_ASSIGNMENT = new RegExp(`[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)["']?\\s*[=:]\\s*${SECRET_VALUE}`, 'gi');
+// `--password x`, `--password "a b"`, `--token=x` as a command-line option.
+const SECRET_OPTION = new RegExp(`(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:\\s*=\\s*|\\s+)(${SECRET_VALUE})`, 'gi');
+// The password of a URL: `scheme://user:password@host`, or at the end of the scanned text when the `@` is past the cut.
+const URL_PASSWORD = /(:\/\/[^\s:/@]+:)([^\s@/]+)(?=@)/g;
+const URL_PASSWORD_CUT = /(:\/\/[^\s:/@]+:)([^\s@/]+)(?=@|$)/g;
 const BEARER = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const BASIC_AUTH = /Basic\s+[A-Za-z0-9+/]+=*/g;
+// A JWT, or the start of one cut by the end of the scanned text.
 const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const JWT_CUT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*$/g;
 const AWS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
+const AWS_KEY_CUT = /\bAKIA[0-9A-Z]{16}\b|\bAKIA[0-9A-Z]*$/g;
 const LONG_TOKEN = /[A-Za-z0-9_-]{32,}/g;
+const TOKEN_CHAR = /[A-Za-z0-9_-]/;
+const LONG_TOKEN_MIN = 32;
+
+interface SecretRange {
+  start: number;
+  end: number;
+  /** True when a stored secret literal contributed to the range, so the stored-secret mask is used. */
+  literal: boolean;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function storedSecretMatches(text: string, literals: readonly string[]): Array<[number, number]> {
+  const sorted = literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
+  if (sorted.length === 0) return [];
+  const pattern = new RegExp(sorted.map(escapeRegExp).join('|'), 'g');
+  return [...text.matchAll(pattern)].map(match => {
+    const start = match.index ?? 0;
+    return [start, start + match[0].length];
+  });
+}
+
+function addMatches(
+  pattern: RegExp,
+  text: string,
+  ranges: SecretRange[],
+  rangeOf: (match: RegExpExecArray) => [number, number],
+): void {
+  pattern.lastIndex = 0;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (match[0].length === 0) {
+      pattern.lastIndex += 1;
+      continue;
+    }
+    const [start, end] = rangeOf(match);
+    if (end > start) ranges.push({ start, end, literal: false });
+  }
+  pattern.lastIndex = 0;
+}
+
+function patternRanges(text: string, cut = false): SecretRange[] {
+  const ranges: SecretRange[] = [];
+  addMatches(SECRET_ASSIGNMENT, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(SECRET_OPTION, text, ranges, match => {
+    const end = match.index + match[0].length;
+    return [end - match[2].length, end];
+  });
+  addMatches(cut ? URL_PASSWORD_CUT : URL_PASSWORD, text, ranges, match => [match.index + match[1].length, match.index + match[0].length]);
+  addMatches(BEARER, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(BASIC_AUTH, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(cut ? JWT_CUT : JWT, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(cut ? AWS_KEY_CUT : AWS_KEY, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(LONG_TOKEN, text, ranges, match => [match.index, match.index + match[0].length]);
+  return ranges;
+}
+
+/**
+ * A stored secret literal that starts inside the scanned text and continues past the scan cut is not matched whole by
+ * the literal pattern. Redact the visible prefix when the full prompt shows the rest of the literal after the cut.
+ */
+function cutLiteralRanges(unfenced: string, head: string, prompt: string, literals: readonly string[]): Array<[number, number]> {
+  if (prompt.length <= head.length) return [];
+  const continuation = prompt.slice(head.length);
+  const ranges: Array<[number, number]> = [];
+  for (const literal of literals) {
+    const maxVisible = Math.min(literal.length - 1, unfenced.length);
+    for (let visible = maxVisible; visible >= 1; visible -= 1) {
+      const prefix = literal.slice(0, visible);
+      if (!unfenced.endsWith(prefix) || !head.endsWith(prefix)) continue;
+      if (!continuation.startsWith(literal.slice(visible))) continue;
+      ranges.push([unfenced.length - visible, unfenced.length]);
+      break;
+    }
+  }
+  return ranges;
+}
+
+/** A long token cut by the scan window: continue it through the cut and redact the visible part when the whole is long. */
+function cutTokenRange(unfenced: string, head: string, prompt: string): [number, number] | null {
+  if (prompt.length <= head.length) return null;
+  const tail = /[A-Za-z0-9_-]+$/.exec(unfenced)?.[0];
+  if (!tail || tail.length >= LONG_TOKEN_MIN || !head.endsWith(tail)) return null;
+  let end = head.length;
+  while (end < prompt.length && TOKEN_CHAR.test(prompt[end])) end += 1;
+  if (tail.length + end - head.length < LONG_TOKEN_MIN) return null;
+  return [unfenced.length - tail.length, unfenced.length];
+}
+
+function redactRanges(text: string, ranges: SecretRange[]): string {
+  if (ranges.length === 0) return text;
+  const merged: SecretRange[] = [];
+  for (const range of [...ranges].sort((a, b) => a.start - b.start || a.end - b.end)) {
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end) {
+      last.end = Math.max(last.end, range.end);
+      last.literal = last.literal || range.literal;
+    } else {
+      merged.push({ ...range });
+    }
+  }
+  let out = '';
+  let at = 0;
+  for (const range of merged) {
+    out += text.slice(at, range.start);
+    out += range.literal ? '[REDACTED]' : '[redacted]';
+    at = range.end;
+  }
+  return out + text.slice(at);
+}
 
 /** The text with every secret replaced by `[redacted]`. Used for queries and for captured candidates. */
 export function redactSecrets(text: string): string {
-  return text
-    .replace(SECRET_ASSIGNMENT, '[redacted]')
-    .replace(SECRET_OPTION, '$1 [redacted]')
-    .replace(URL_PASSWORD, '$1[redacted]$2')
-    .replace(BEARER, '[redacted]')
-    .replace(BASIC_AUTH, '[redacted]')
-    .replace(JWT, '[redacted]')
-    .replace(AWS_KEY, '[redacted]')
-    .replace(LONG_TOKEN, '[redacted]');
+  return redactRanges(text, patternRanges(text));
 }
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
- * Secrets are replaced by `[redacted]` before anything else sees the text.
+ * Credential patterns and stored secret literals are masked together on the same text before truncation.
  */
 export function sanitizeQuery(prompt: string): string {
-  const head = Array.from(prompt).slice(0, SCAN_CHARS).join('');
+  const chars = Array.from(prompt);
+  const cut = chars.length > SCAN_CHARS;
+  const head = chars.slice(0, SCAN_CHARS).join('');
   // A fence that opens inside the scan window but closes beyond it has no closing marker in `head`: drop its remainder too.
   const unfenced = head.replace(FENCED_CODE, ' ').replace(/```[\s\S]*$/, ' ');
-  const text = redactSecrets(unfenced).replace(/\s+/g, ' ').trim();
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) return '';
+  const ranges = patternRanges(unfenced, cut);
+  for (const [start, end] of storedSecretMatches(unfenced, secrets.literals)) ranges.push({ start, end, literal: true });
+  for (const [start, end] of cutLiteralRanges(unfenced, head, prompt, secrets.literals)) ranges.push({ start, end, literal: true });
+  const cutToken = cutTokenRange(unfenced, head, prompt);
+  if (cutToken) ranges.push({ start: cutToken[0], end: cutToken[1], literal: false });
+  const text = redactRanges(unfenced, ranges).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }

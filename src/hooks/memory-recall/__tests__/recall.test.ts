@@ -8,13 +8,14 @@ import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
 import { findMemoryDoc, globalWikiDir, searchMemoryWiki } from '../../wiki/memory-index.js';
 import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { isPastQuestion, isUserPrompt, sanitizeQuery } from '../gate.js';
+import { isPastQuestion, isUserPrompt, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
@@ -31,6 +32,7 @@ let root: string;
 let home: string;
 let savedHome: string | undefined;
 let savedConfig: string | undefined;
+let savedOmcEnv: Record<string, string | undefined> = {};
 
 function wikiPage(filename: string, title: string, content: string, extra: Partial<WikiPageFrontmatter> = {}): WikiPage {
   return {
@@ -66,6 +68,7 @@ beforeEach(async () => {
   home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-home-'));
   savedHome = process.env.HOME;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
+  savedOmcEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS, OMC_DISABLE_TOOLS: process.env.OMC_DISABLE_TOOLS };
   process.env.HOME = home;
   process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude');
 });
@@ -75,6 +78,10 @@ afterEach(async () => {
   else process.env.HOME = savedHome;
   if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedConfig;
+  for (const [name, value] of Object.entries(savedOmcEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   await fsp.rm(root, { recursive: true, force: true });
   await fsp.rm(home, { recursive: true, force: true });
 });
@@ -110,7 +117,81 @@ describe('gate and query', () => {
     expect(query).not.toContain('configSecret');
     expect(query).not.toContain('do-not-leak');
   });
+
+  it('redacts quoted secret values with backslash escapes', () => {
+    expect(sanitizeQuery('run --password "violet \\"amber meadow\\" harbor" now')).toBe('run --password [redacted] now');
+    expect(sanitizeQuery('{"password": "violet \\"amber meadow\\" harbor"}')).toBe('{"[redacted]}');
+  });
+
+  it('redacts an unterminated quoted secret value to the end of the scanned text', () => {
+    expect(sanitizeQuery('run --password "violet amber meadow')).toBe('run --password [redacted]');
+    expect(sanitizeQuery('PASSWORD="violet amber meadow')).toBe('[redacted]');
+    expect(sanitizeQuery('run --password "violet \\"amber meadow')).toBe('run --password [redacted]');
+  });
+
+  it('redacts a quoted secret cut open by the scan window to the end of the scanned text', () => {
+    const secretStart = 4060;
+    const fenced = '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n';
+    const secret = 'run --password "violet ' + 'amber '.repeat(30) + 'meadow" now';
+    const query = sanitizeQuery(fenced + secret);
+    expect(query).toBe('run --password [redacted]');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+  });
+
+  it('redacts credential patterns cut by the scan window', () => {
+    const at = (secretStart: number, secret: string): string =>
+      '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n' + secret;
+    const url = sanitizeQuery(at(4076, 'postgres://app:Haslo1234567890@db/prod tail'));
+    expect(url).not.toContain('Haslo');
+    expect(url).toContain('[redacted]');
+
+    const jwt = sanitizeQuery(at(4080, 'eyJhbGciOiJIUzI1NiJ9.payload.signature tail'));
+    expect(jwt).not.toContain('eyJhbGci');
+    expect(jwt).toContain('[redacted]');
+
+    const aws = sanitizeQuery(at(4088, 'AKIAIOSFODNN7EXAMPLE tail'));
+    expect(aws).not.toContain('AKIAIOSF');
+    expect(aws).toContain('[redacted]');
+
+    const token = sanitizeQuery(at(4080, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl tail'));
+    expect(token).not.toContain('ABCDEFGH');
+    expect(token).toContain('[redacted]');
+  });
+
+  it('keeps redacting hostile quotes and backslashes in linear time', () => {
+    const hostile = 'password="' + '\\"'.repeat(20_000) + ' tail';
+    const started = Date.now();
+    const query = sanitizeQuery(hostile);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect([...query].length).toBeLessThanOrEqual(512);
+    expect(query).not.toContain('tail');
+  });
+
+  it('leaves ordinary prompts with apostrophes and quotes near credential words unchanged', () => {
+    const ordinary = [
+      "the key's value is not in this prompt, it's only a note",
+      'please rotate the token, then check "the key" and the password policy; it\'s fine',
+      "what does the note say about \"keys\" and 'tokens'? it's not a secret",
+      'check the admin at http://localhost:3000',
+      'see https://example.com:8443',
+    ];
+    for (const text of ordinary) {
+      expect(redactSecrets(text)).toBe(text);
+      expect(sanitizeQuery(text)).toBe(text);
+    }
+  });
 });
+
+async function storeSecrets(values: Array<[string, string]>): Promise<string> {
+  const omcHome = path.join(home, 'omc-home');
+  process.env.OMC_HOME = omcHome;
+  process.env.OMC_ENABLE_TOOLS = 'secrets';
+  const dir = secretsDir(process.env);
+  await fsp.mkdir(dir, { recursive: true });
+  for (const [name, value] of values) setSecret(dir, { name, value });
+  return omcHome;
+}
 
 describe('injection through runRecall', () => {
   it('injects an approved page for a past question, inside the untrusted envelope', async () => {
@@ -655,6 +736,41 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('run --password="violet amber meadow" now')).toBe('run [redacted] now');
   });
 
+  it('masks stored secret literals in the query, including the union with credential patterns', async () => {
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    const query = sanitizeQuery('password=violet amber meadow tail');
+    expect(query).not.toContain('violet');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+    expect(query).toBe('[REDACTED] tail');
+  });
+
+  it('masks the union so a stored label does not hide a credential value', async () => {
+    await storeSecrets([['LABEL', 'password']]);
+    const query = sanitizeQuery('password=Hunter2Value');
+    expect(query).not.toContain('password');
+    expect(query).not.toContain('Hunter2Value');
+    expect(query).toBe('[REDACTED]');
+  });
+
+  it('masks stored secret literals before truncating the query', async () => {
+    await storeSecrets([['DEPLOY_ID', 'StoredSecret9137']]);
+    const query = sanitizeQuery('word '.repeat(102) + 'StoredSecret9137');
+    expect(query).not.toContain('St');
+    expect(query).not.toContain('Stored');
+    expect([...query].length).toBeLessThanOrEqual(512);
+  });
+
+  it('masks a stored secret literal cut open by the scan window', async () => {
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    const secretStart = 4070;
+    const fenced = '```\n' + 'x'.repeat(secretStart - 9) + '\n```\n';
+    const query = sanitizeQuery(fenced + 'the phrase is violet amber meadow');
+    expect(query).not.toContain('violet');
+    expect(query).not.toContain('amber');
+    expect(query).not.toContain('meadow');
+  });
+
   it('redacts a whole secret value: a quoted one to its closing quote, an unquoted one to whitespace', () => {
     expect(sanitizeQuery('password=Zx9,Qm4}rT')).toBe('[redacted]');
     expect(sanitizeQuery('password="a,b}c\'d e"')).toBe('[redacted]');
@@ -662,6 +778,36 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('password = "a b c" tail')).toBe('[redacted] tail');
     expect(sanitizeQuery('{"password": "a,b c"}')).toBe('{"[redacted]}');
     expect(sanitizeQuery('token: abc,def ghi')).toBe('[redacted] ghi');
+  });
+
+  it('keeps stored secret literals out of the query sent to the judge', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    await storeSecrets([['PHRASE', 'violet amber meadow']]);
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    let body = '';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      body = String(init?.body ?? '');
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"verdicts":[]}' } }] }));
+    });
+    try {
+      await runRecall({
+        root,
+        utilityRoot: root,
+        sessionId: SESSION,
+        prompt: `${PAST_PROMPT} password=violet amber meadow`,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body).not.toContain('violet');
+      expect(body).not.toContain('amber');
+      expect(body).not.toContain('meadow');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
   });
 
   it('keeps private blocks out of the query sent to the judge when OMC_PRIVATE_TAGS=1', async () => {

@@ -368,6 +368,12 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     expect((await capture()).added).toBe(0);
   });
 
+  it('keeps an ordinary candidate with apostrophes and quoted key words', async () => {
+    writeTranscript(transcript, [userLine(`zapamiętaj: the key's value isn't in the token's notes, it's \"fine\"`)]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual([`zapamiętaj: the key's value isn't in the token's notes, it's "fine"`]);
+  });
+
   it('takes the English trigger words as well', async () => {
     writeTranscript(transcript, [userLine('Remember: deploy only on Thursday')]);
     expect((await capture()).added).toBe(1);
