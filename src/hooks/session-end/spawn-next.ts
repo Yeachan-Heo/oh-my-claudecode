@@ -204,6 +204,8 @@ export function executeSpawnNext(chain: SpawnNextChain, directory: string, spawn
       includeUserSettings: chain.includeUserSettings === true,
     }, null, 2), 'utf8');
     spawnFn(plan.spawnArgv[0], plan.spawnArgv.slice(1), { cwd: directory });
+    // The ended session's ledger is spent now that its next link runs. A later end of this session finds no chain and spawns nothing (D05392).
+    try { fs.unlinkSync(path.join(factoryDir, `chain-${chain.sessionId}.json`)); } catch { /* the ledger is already gone */ }
   } catch (error) {
     // Don't leave a dead ledger pointing at a session that never started.
     try { fs.unlinkSync(ledgerPath); } catch { /* never written */ }

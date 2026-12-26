@@ -1,10 +1,13 @@
 /**
- * `omc attention` - the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1).
+ * `omc attention` - the sessions and OMC items that wait for you. The list needs no switch; replies into a session and the
+ * HUD cache stay behind OMC_ATTENTION=1.
  */
 import {
   collectAttention,
+  HOST_READ_TIMEOUT_MS,
   sessionHostState,
   writeAttentionCache,
+  type AttentionHostStatus,
   type AttentionItem,
   type AttentionResult,
 } from '../../features/attention/index.js';
@@ -27,7 +30,14 @@ export interface AttentionCommandResult {
   stdout: string;
 }
 
-const OFF_NOTICE = 'omc attention is off: set OMC_ATTENTION=1 to list the sessions that wait for you';
+const OFF_NOTICE = 'omc attention is off: set OMC_ATTENTION=1 to reply from here';
+
+/** One sentence for a host that gave no session list: the other sources are still listed. */
+const HOST_NOTICE: Record<Exclude<AttentionHostStatus, 'ok'>, string> = {
+  unavailable:
+    'claude agents gave no session list (missing, failed, or in an unknown format): sessions are not listed, OMC items are.',
+  timeout: `claude agents did not answer within ${HOST_READ_TIMEOUT_MS / 1000} s: sessions are not listed, OMC items are.`,
+};
 
 /** The sessions whose notification panel is known, from the same registry the messenger replies use. */
 function panelSessions(): Set<string> {
@@ -40,7 +50,7 @@ function panelSessions(): Set<string> {
  */
 export function renderAttentionText(result: AttentionResult): string {
   const lines: string[] = [];
-  if (result.host !== 'ok') lines.push(`host: ${result.host}`);
+  if (result.host !== 'ok') lines.push(HOST_NOTICE[result.host]);
   if (result.items.length === 0) {
     lines.push('(nothing waits for you)');
   } else {
@@ -121,15 +131,16 @@ export async function attentionCommand(
   options: AttentionOptions = {},
 ): Promise<AttentionCommandResult> {
   const env = options.env ?? process.env;
-  if (env.OMC_ATTENTION !== '1') return { code: 0, stdout: OFF_NOTICE };
 
   const cwd = options.cwd ?? process.cwd();
+  // A reply is offered only where replies are on: the list names `omc attention reply` only then.
+  const repliesOn = env.OMC_ATTENTION === '1';
   const panels = panelSessions();
   const result = await collectAttention({
     cwd,
     all: args.all === true,
     env,
-    hasPanel: (sessionId) => panels.has(sessionId),
+    hasPanel: (sessionId) => repliesOn && panels.has(sessionId),
   });
   if (args.refreshCache) {
     writeAttentionCache(result, cwd);

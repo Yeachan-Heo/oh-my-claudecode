@@ -1,6 +1,7 @@
 /**
  * Attention queue: the sessions that wait for a person, as the host lists them (`claude agents --json --all`), plus the
- * OMC items that wait for one (ultragoal goals to review and blocked mission workers). The callers check OMC_ATTENTION=1.
+ * OMC items that wait for one (ultragoal goals to review, blocked mission workers) and the sessions a restart or a crash
+ * interrupted (recovery records, see src/features/session-recovery). The HUD checks OMC_ATTENTION=1; the command does not.
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -17,6 +18,8 @@ import {
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { openWishes, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
+import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
+import { type RecoverCandidate, scanRecoverableSessions } from '../session-recovery/scan.js';
 import {
   listUltragoalPlanIds,
   readUltragoalPlan,
@@ -25,8 +28,16 @@ import {
 } from '../../ultragoal/artifacts.js';
 
 export type AttentionSeverity = 'high' | 'medium' | 'low';
-export type AttentionKind = 'permission' | 'question' | 'worker' | 'dialog' | 'blocked' | 'decision' | 'worker-blocked';
-export type AttentionSource = 'host' | 'ultragoal' | 'mission';
+export type AttentionKind =
+  | 'permission'
+  | 'question'
+  | 'worker'
+  | 'dialog'
+  | 'blocked'
+  | 'decision'
+  | 'worker-blocked'
+  | 'interrupted';
+export type AttentionSource = 'host' | 'ultragoal' | 'mission' | 'recover';
 export type AttentionHostStatus = 'ok' | 'unavailable' | 'timeout';
 
 export interface AttentionItem {
@@ -338,6 +349,42 @@ function missionItems(cwd: string, location: string, host: HostRead, hasPanel: (
   });
 }
 
+const INTERRUPTED_WHAT: Record<RecoverCandidate['kind'], string> = {
+  interrupted_turn: 'a turn was running',
+  interrupted_prompt: 'a prompt got no answer',
+  degraded_history: 'the transcript is unreadable',
+};
+
+function interruptedSummary(candidate: RecoverCandidate): string {
+  const why = candidate.reason === 'boot-changed' ? 'the machine restarted' : 'the claude host exited';
+  return `${INTERRUPTED_WHAT[candidate.kind]}; ${why}`;
+}
+
+/**
+ * Sessions a restart or a crash interrupted: the recovery scan lists them only with proof that they stopped (a started turn
+ * and a claude host that is gone). Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
+ */
+function recoverItems(env: NodeJS.ProcessEnv): AttentionItem[] {
+  let candidates: RecoverCandidate[];
+  try {
+    candidates = scanRecoverableSessions({ globalRoot: globalStateRoot(env) });
+  } catch {
+    return [];
+  }
+  return candidates.map((candidate): AttentionItem => ({
+    source: 'recover',
+    kind: 'interrupted',
+    severity: 'medium',
+    waiting_on: 'user',
+    session_id: candidate.sessionId,
+    location: locationOf(candidate.cwd),
+    started_at: null,
+    summary: interruptedSummary(candidate),
+    recommended_action: 'omc recover',
+    operator_question: null,
+  }));
+}
+
 function compareTimes(a: string | null, b: string | null): number {
   if (a === b) return 0;
   if (a === null) return 1;
@@ -351,7 +398,8 @@ function compareItems(a: AttentionItem, b: AttentionItem): number {
 }
 
 /**
- * Collects the attention queue: one host read, one read of each OMC source, sorted by severity and then by start time.
+ * Collects the attention queue: one host read, one read of each OMC source and of the recovery records, sorted by severity
+ * and then by start time.
  * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
  * items are listed either way. The open wishes of the project come in `wishes` when OMC_WISHLIST=1; they do not touch
  * the queue.
@@ -377,7 +425,7 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel)]
+  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel), ...recoverItems(env)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];
