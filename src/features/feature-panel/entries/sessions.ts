@@ -13,7 +13,7 @@ const features: FeatureEntry[] = [
     switch: { kind: 'env', env: 'OMC_AUTO_CHECKPOINT', on: '1', off: '0' },
     whenUnset: {
       state: 'depends',
-      note: 'On in a git repository outside the home folder, off outside git.',
+      note: 'On in a git repository whose root is not your home folder or a folder above it. Off outside git.',
     },
     reader: 'AUTO_CHECKPOINT',
     effects: [
@@ -116,10 +116,20 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'Failure rows with command output and paths are written to a local journal file.',
       },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'With OMC_CRASH_SENTRY_DSN set, a sanitized report of each unsent crash is sent to that Sentry project.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'With OMC_CRASH_SENTRY_DSN set, session start runs a background process that sends the reports.',
+      },
     ],
     surface: 'both',
     needs: [],
-    docs: 'docs/HOOKS.md',
+    docs: 'docs/REFERENCE.md#crash-journal-opt-in',
   },
   {
     id: 'tool-error-trace',
@@ -171,6 +181,11 @@ const features: FeatureEntry[] = [
         text: 'Captured observations are sent to the relay URL in OMC_OBS_REMOTE_URL.',
       },
       {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each observation is queued as a file in the OMC notification outbox until it is delivered.',
+      },
+      {
         kind: 'runs-program',
         when: 'on',
         text: 'A background child process sends the queued observations to the relay.',
@@ -178,6 +193,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'session',
     needs: [
+      { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
       { kind: 'env', anyOf: ['OMC_OBS_REMOTE_URL'] },
       { kind: 'env', anyOf: ['OMC_OBS_REMOTE_SECRET_ENV'] },
     ],
@@ -212,7 +228,7 @@ const features: FeatureEntry[] = [
       on: 'enforce',
       off: 'off',
       modes: [
-        { value: 'warn', label: 'Warn only' },
+        { value: 'warn', label: 'Warn about a changed hook' },
         { value: 'enforce', label: 'Refuse the hook' },
       ],
     },
@@ -222,7 +238,17 @@ const features: FeatureEntry[] = [
         kind: 'blocks',
         when: 'on',
         mode: 'enforce',
-        text: 'A hook that differs from its baseline is refused, and writes into the baseline folder are denied.',
+        text: 'A hook that differs from its baseline is refused or skipped.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'In warn and enforce alike, writes into the baseline folder or its parent folders are refused.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'A baseline of hook file hashes is written to OMC_STATE_DIR, else ~/.omc, when none exists or the plugin version changed.',
       },
       {
         kind: 'removes-protection',
@@ -238,19 +264,19 @@ const features: FeatureEntry[] = [
     id: 'sdk-ast-tools',
     group: 'sessions',
     title: 'AST search tools in SDK sessions',
-    summary: 'Give sessions started by the SDK the ast-grep search and replace tools.',
+    summary: 'Give SDK sessions (createOmcSession) the ast-grep tools; Claude Code sessions do not read it.',
     switch: { kind: 'config', file: 'omc-jsonc', path: 'features.astTools', on: true, off: false },
     whenUnset: { state: 'on' },
     effects: [],
     surface: 'session',
     needs: [],
-    docs: 'docs/REFERENCE.md',
+    docs: 'docs/GETTING-STARTED.md',
   },
   {
     id: 'sdk-project-context',
     group: 'sessions',
     title: 'Project files in SDK sessions',
-    summary: 'Add the project context files to the system prompt of sessions started by the SDK.',
+    summary: 'Add project context files to the system prompt of SDK sessions (createOmcSession) only.',
     switch: { kind: 'config', file: 'omc-jsonc', path: 'features.autoContextInjection', on: true, off: false },
     whenUnset: { state: 'on' },
     effects: [
@@ -270,16 +296,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'OMC_AUTO_CHECKPOINT_KEEP', feature: 'auto-checkpoint' },
   { kind: 'value', name: 'OMC_AUTO_CHECKPOINT_DAYS', feature: 'auto-checkpoint' },
   { kind: 'value', name: 'OMC_CRASH_REPO', feature: 'crash-log' },
-  {
-    kind: 'option',
-    name: 'OMC_HOOK_SHADOW',
-    feature: 'hook-timing',
-    title: 'Shadow comparison of hooks',
-    summary: 'Record how the hook dispatcher and the hook registry differ, for diagnosis.',
-    switch: { kind: 'env', env: 'OMC_HOOK_SHADOW', on: '1', off: '0', onAlso: ['true', 'on', 'observe'] },
-    whenUnset: { state: 'off' },
-    effects: [],
-  },
+  { kind: 'value', name: 'OMC_CRASH_SENTRY_DSN', feature: 'crash-log' },
   { kind: 'value', name: 'OMC_OBS_REMOTE_SECRET_ENV', feature: 'obs-remote' },
   { kind: 'value', name: 'OMC_OBS_REMOTE_URL', feature: 'obs-remote' },
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.antigravityModel', feature: 'external-models' },
@@ -289,26 +306,6 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.grokModel', feature: 'external-models' },
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.opencodeModel', feature: 'external-models' },
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.provider', feature: 'external-models' },
-  {
-    kind: 'option',
-    name: 'omc-jsonc:externalModels.fallbackPolicy.allowCrossProvider',
-    feature: 'external-models',
-    title: 'Fall back to another provider',
-    summary: 'Allow a failed external model call to fall back to a model of another provider.',
-    switch: { kind: 'config', file: 'omc-jsonc', path: 'externalModels.fallbackPolicy.allowCrossProvider', on: true, off: false },
-    whenUnset: { state: 'off' },
-    effects: [
-      {
-        kind: 'sends-data',
-        when: 'on',
-        text: 'The task is sent to a model of another provider after a failure.',
-      },
-    ],
-  },
-  { kind: 'value', name: 'omc-jsonc:externalModels.fallbackPolicy.crossProviderOrder', feature: 'external-models' },
-  { kind: 'value', name: 'omc-jsonc:externalModels.fallbackPolicy.onModelFailure', feature: 'external-models' },
-  { kind: 'value', name: 'omc-jsonc:externalModels.rolePreferences', feature: 'external-models' },
-  { kind: 'value', name: 'omc-jsonc:externalModels.taskPreferences', feature: 'external-models' },
 ];
 
 const internal: GroupFile['internal'] = [
@@ -323,6 +320,30 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_RECOVER_BOOT_TIME',
     reason: 'Replaces the boot time of the recovery scan; docs/RECOVER.md says it exists for tests.',
+  },
+  {
+    name: 'OMC_HOOK_SHADOW',
+    reason: 'The comparison records stay in the memory of the hook process; only the tests call readShadowLog and summarizeShadowLog.',
+  },
+  {
+    name: 'omc-jsonc:externalModels.fallbackPolicy.allowCrossProvider',
+    reason: 'Only the loader default reads it; no runtime code reads the fallback policy, so the value changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:externalModels.fallbackPolicy.crossProviderOrder',
+    reason: 'Only the loader default reads it; no runtime code reads the fallback order, so the value changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:externalModels.fallbackPolicy.onModelFailure',
+    reason: 'Only the loader reads it; no runtime code reads the failure policy, so the value changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:externalModels.rolePreferences',
+    reason: 'No code reads externalModels.rolePreferences; the setting changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:externalModels.taskPreferences',
+    reason: 'No code reads externalModels.taskPreferences; the setting changes nothing.',
   },
 ];
 
