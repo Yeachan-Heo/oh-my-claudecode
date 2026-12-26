@@ -1887,7 +1887,7 @@ const withIsolatedHome = (run) => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 };
-const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, [CONFIG_DIR_VAR]: path.join(home, 'config') });
+const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, 'config') });
 const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
 // Why a child process failed: the error code of a spawn or a timeout, else the line of its stderr that names the error (the first
 // line is often a location), else the exit status.
