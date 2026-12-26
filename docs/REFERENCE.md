@@ -2986,6 +2986,8 @@ Checks for:
 
 `omc doctor cache` reports which SessionStart context sections change between runs and the prompt cache read share of recent first turns (see [HOOKS.md](./HOOKS.md)). For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
 
+`omc doctor processes` lists the child processes OMC recorded (council seats, language servers) and their state. Recording needs `OMC_PROCESS_REGISTRY=1`; records written earlier are listed either way. `omc doctor processes --stop <pid>` sends SIGTERM to one orphan record, and only when its pid, start identity and process group still match. Any doubt is refused with exit 1, and so is a pid of 1 or below. There is no stop-all; on Windows the command only lists.
+
 ### Configure HUD Statusline
 
 ```bash

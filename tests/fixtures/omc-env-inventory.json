@@ -1766,6 +1766,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROCESS_REGISTRY",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROFILES_DIR",
       "class": "public"
     },

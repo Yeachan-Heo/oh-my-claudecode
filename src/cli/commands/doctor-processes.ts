@@ -74,6 +74,8 @@ function stillOrphan(record: OwnedProcess): boolean {
 }
 
 async function stopRecord(text: string): Promise<StopResult> {
+  // A signal to pid 1 or below reaches other processes (kill(-1) reaches every process of the user), so none is stopped.
+  if (Number(text) <= 1) return refusal(text, 'pid 1 and below are never stopped');
   if (process.platform === 'win32') return refusal(text, 'Windows is list-only; nothing is stopped here');
   if (!PID_TEXT.test(text)) return refusal(text, '--stop takes one pid; stopping several processes is not offered');
   const pid = Number(text);

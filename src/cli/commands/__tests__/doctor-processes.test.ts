@@ -4,7 +4,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,6 +93,7 @@ describe('omc doctor processes', () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'omc-doctor-processes-'));
+    mkdirSync(join(home, 'state', 'processes'), { recursive: true });
     savedHome = process.env.OMC_HOME;
     savedSwitch = process.env.OMC_PROCESS_REGISTRY;
     process.env.OMC_HOME = home;
@@ -137,6 +138,7 @@ describe('omc doctor processes', () => {
     pids.push(pid);
     if (mode !== 'detached') return { pid };
     const grandchild = Number(readFileSync(`${out}.grandchild`, 'utf8'));
+    expect(grandchild).toBeGreaterThan(1);
     pids.push(grandchild);
     return { pid, grandchild };
   }
@@ -263,6 +265,38 @@ describe('omc doctor processes', () => {
     expect(code).toBe(1);
     expect(logged.join('\n')).toContain('does not lead its own process group');
     expect(endedNow(pid)).toBe(false);
+  });
+
+  it('treats a record with pid 1 as damaged and never signals pid 1', async () => {
+    writeFileSync(recordPath(home, randomUUID()), JSON.stringify({
+      version: 1, pid: 1, parentPid: process.pid, processStart: null, parentStart: null,
+      kind: 'lsp', group: false, createdAt: new Date().toISOString(),
+    }));
+
+    expect(await doctorProcessesCommand({ json: true })).toBe(0);
+    const list = JSON.parse(logged[0]) as { processes: unknown[]; notes: string[] };
+    expect(list.processes).toEqual([]);
+    expect(list.notes).toHaveLength(1);
+
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const code = await doctorProcessesCommand({ stop: '1' });
+
+    expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('pid 1 and below are never stopped');
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it('keeps a record whose registering process is pid 1, as in a container', async () => {
+    const child = liveChild();
+    const registration = registerOwned({ pid: child.pid!, kind: 'lsp', group: false });
+    expect(registration).not.toBeNull();
+    const record = recordAt(home, child.pid!);
+    writeFileSync(record.path, JSON.stringify({ ...record.value, parentPid: 1 }));
+
+    expect(await doctorProcessesCommand({ json: true })).toBe(0);
+    const list = JSON.parse(logged[0]) as { processes: Array<{ pid: number }>; notes: string[] };
+    expect(list.processes).toEqual([expect.objectContaining({ pid: child.pid })]);
+    expect(list.notes).toEqual([]);
   });
 
   it.skipIf(process.platform === 'win32')('refuses every argument that is not one positive pid, and never stops all', async () => {

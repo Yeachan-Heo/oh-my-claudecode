@@ -40,7 +40,7 @@ function readRecord(path) {
     return null;
   }
   if (
-    value?.version !== RECORD_VERSION || !isPid(value.pid) || !isPid(value.parentPid) ||
+    value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) ||
     !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) ||
     typeof value.kind !== 'string' || typeof value.group !== 'boolean' ||
     typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
