@@ -40,7 +40,7 @@ export async function corePanes(id: string, options: HerdrExecOptions, includeFi
 export async function createCoreWorker(id: string, cwd: string, label: string, options: HerdrExecOptions) {
   const name = `${label}-${randomUUID().slice(0, 8)}`;
   const { address } = JSON.parse(await hc([
-    "run", "--bg", "--name", name, "--cwd", cwd, "--label", `omc.team=${id}`,
+    "run", "--bg", "--no-parent", "--name", name, "--cwd", cwd, "--label", `omc.team=${id}`,
     "--label", `omc.worker=${label}`, "--json", "--", "bash", "--noprofile", "--norc", "-i",
   ], options));
   const paneId = `${id}:${address}`;

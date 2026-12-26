@@ -45,8 +45,9 @@ With neither set, the default remains `tmux`.
 ### Headless visibility
 
 `herdr-core` workers run headlessly: starting a team does not open a terminal
-window or automatically attach a user interface. Inspect the running inventory
-with the core CLI:
+window or automatically attach a user interface. Workers are started with
+`hc run --no-parent`, so they keep running after the leader's program exits.
+Inspect the running inventory with the core CLI:
 
 ```sh
 hc ls

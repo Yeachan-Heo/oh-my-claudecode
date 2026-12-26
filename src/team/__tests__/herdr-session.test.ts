@@ -251,7 +251,7 @@ describe("herdr-core team transport", () => {
     });
     const opts = { execFn: fn };
     expect((await herdrCreateWorkerTab(workspace, "/repo", "worker-1", opts)).paneId).toBe(pane);
-    expect(calls[0]).toEqual(expect.arrayContaining(["--bg", "/repo", `omc.team=${workspace}`, "omc.worker=worker-1"]));
+    expect(calls[0]).toEqual(expect.arrayContaining(["--bg", "--no-parent", "/repo", `omc.team=${workspace}`, "omc.worker=worker-1"]));
     expect(await herdrPaneWorkspaceMembership(pane, workspace, opts)).toBe("member");
     await herdrRunPaneCommand(pane, "exec cat", opts);
     await herdrSendPrompt(pane, "--help", opts);
