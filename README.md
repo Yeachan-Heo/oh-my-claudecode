@@ -121,9 +121,10 @@ The deep interview uses Socratic questioning to clarify your thinking before any
 
 ## Core Maintainers
 
-| Role           | Name        | GitHub                                         |
-| -------------- | ----------- | ---------------------------------------------- |
-| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
+| Role            | Name        | GitHub                                                   |
+| --------------- | ----------- | -------------------------------------------------------- |
+| Creator & Lead  | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)           |
+| Core Maintainer | Malric      | [@maciejdrazkowski](https://github.com/maciejdrazkowski) |
 
 ## Ambassadors
 

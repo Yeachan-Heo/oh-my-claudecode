@@ -754,7 +754,11 @@ jobs:
           # the release-notes copy lives outside the checkout.
           git restore --worktree dist bridge hooks/hooks.json
           git clean -fdX dist
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          DIRTY=$(git status --porcelain=v1 --untracked-files=all)
+          if [ -n "$DIRTY" ]; then
+            printf 'The checkout is not clean:\n%s\n' "$DIRTY" >&2
+            exit 1
+          fi
 
       - name: Rebuild release artifacts after clean-tree assertion
         run: |

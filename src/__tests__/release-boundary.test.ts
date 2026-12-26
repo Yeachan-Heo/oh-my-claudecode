@@ -24,6 +24,13 @@ const {
   writeEvidence,
 } = releaseBoundary;
 
+describe('release CLI surface', () => {
+  it('requires exactly the bins that package.json declares', () => {
+    const manifest = JSON.parse(readFileSync(resolve(__dirname, '..', '..', 'package.json'), 'utf8')) as { bin: Record<string, string> };
+    expect(releaseBoundary.EXPECTED_BINS).toEqual(manifest.bin);
+  });
+});
+
 const PACKAGE_NAME = 'oh-my-claude-sisyphus';
 const VERSION = '4.15.4';
 const TAG = `v${VERSION}`;
@@ -97,6 +104,7 @@ function packageManifest(gitHead?: string): Record<string, unknown> {
     bin: {
       'oh-my-claudecode': 'bin/oh-my-claudecode.js',
       omc: 'bin/oh-my-claudecode.js',
+      'omc-acp': 'bin/omc-acp.js',
       'omc-cli': 'bridge/cli.cjs',
     },
   };
@@ -125,6 +133,7 @@ function releaseTarball(gitHead = SHA, extraEntries: TarEntry[] = [], readme = '
       }),
     },
     { path: 'package/bin/oh-my-claudecode.js', content: '#!/usr/bin/env node\n', mode: 0o755 },
+    { path: 'package/bin/omc-acp.js', content: '#!/usr/bin/env node\n', mode: 0o755 },
     { path: 'package/bridge/cli.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/claude-md-coordinator.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
@@ -418,6 +427,7 @@ describe('release-boundary.mjs', () => {
       'package/.mcp.json',
       'package/README.md',
       'package/bin/oh-my-claudecode.js',
+      'package/bin/omc-acp.js',
       'package/bridge/claude-md-coordinator.cjs',
       'package/bridge/cli.cjs',
       'package/bridge/mcp-server.cjs',
@@ -436,6 +446,7 @@ describe('release-boundary.mjs', () => {
       { path: 'package/.claude-plugin/marketplace.json', content: JSON.stringify({ version: VERSION, plugins: [{ name: 'oh-my-claudecode', version: VERSION, source: './' }] }) },
       { path: 'package/.mcp.json', content: JSON.stringify({ mcpServers: { omc: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/bridge/mcp-server.cjs'] } } }) },
       { path: 'package/bin/oh-my-claudecode.js', content: '#!/usr/bin/env node\n', mode: 0o755 },
+      { path: 'package/bin/omc-acp.js', content: '#!/usr/bin/env node\n', mode: 0o755 },
       { path: 'package/bridge/cli.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/runtime-cli.cjs', content: 'module.exports = {};\n' },
