@@ -2468,6 +2468,30 @@ async function answerSkipped(fallback) {
 }
 
 // Main
+// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation. Each is
+// confirmed once this hook wrote its output (printHookOutput). Loaded only with the switch on.
+let askConfirm = null;
+
+function printHookOutput(text) {
+  if (askConfirm === null) console.log(text);
+  else process.stdout.write(`${text}\n`, () => askConfirm());
+}
+
+async function askAnswerNotice(directory, sessionId) {
+  if (process.env.OMC_WISHLIST !== '1' || !sessionId) return '';
+  try {
+    const wishlist = await import('./lib/wishlist.mjs');
+    const omcRoot = await resolveOmcStateRoot(wishlist.sharedProjectDir(directory));
+    wishlist.reviveSession(omcRoot, sessionId);
+    const due = wishlist.takeAskAnswers(omcRoot, { sessionId, agentId: null });
+    if (due.length === 0) return '';
+    askConfirm = () => wishlist.confirmAskClaims();
+    return `[OMC ANSWERS]\n${due.map(wishlist.askAnswerText).join('\n')}\n\n`;
+  } catch (error) {
+    return `[OMC ANSWERS]\nOMC: the questions cannot be read or handed over (${error?.message ?? error}).\n\n`;
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -2948,9 +2972,10 @@ async function main() {
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
       // This branch ends the prompt before the claim below, so the PR watch events are claimed here too.
       const watchText = await prWatchInboxText(data);
-      const notes = [watchText, idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes].filter(Boolean);
+      const idleAskNotes = await askAnswerNotice(directory, sessionId);
+      const notes = [watchText, idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes, idleAskNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
+      printHookOutput(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       idleQuota?.commit();
@@ -3012,7 +3037,8 @@ async function main() {
     const prWatchText = await prWatchInboxText(data);
     // The quota horizon follows; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes].filter(Boolean);
+    const askNotes = await askAnswerNotice(directory, sessionId);
+    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes, askNotes].filter(Boolean);
     if (resolved.some(m => m.name === 'ralplan')) {
       const replanBlock = replanHintsBlockFor(omcRoot);
       if (replanBlock) additionalContextParts.push(replanBlock);
@@ -3029,7 +3055,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();
@@ -3062,7 +3088,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();

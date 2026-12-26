@@ -2072,7 +2072,7 @@ memoryInboxCmd
 
 memoryCmd
   .command('rebuild')
-  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs the switch: omc-setup or OMC_AUTO_MEMORY=1)')
   .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
   .action((options: { limit?: string }) => {
     const args = ['--rebuild'];
@@ -3677,6 +3677,23 @@ const attention = program
       json: options.json ?? false,
       all: options.all ?? false,
       refreshCache: options.refreshCache ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+program
+  .command('answer [askId] [text...]')
+  .description('List the open questions the agents asked, or answer one (opt-in: OMC_WISHLIST=1). Text that starts with "-" goes after "--"; "-" reads the answer from stdin')
+  .option('--drop <askId>', 'reject an open question: no answer will be handed over for it')
+  .option('--from-script', 'a script the user runs: skips the terminal and agent checks of a write (see TOOLS.md)')
+  .action(async (askId: string | undefined, words: string[], opts: { drop?: string; fromScript?: boolean }) => {
+    const { answerCommand } = await import('./commands/answer.js');
+    const result = await answerCommand({
+      askId,
+      text: words.length > 0 ? words.join(' ') : undefined,
+      drop: opts.drop,
+      fromScript: opts.fromScript,
     });
     console.log(result.stdout);
     process.exitCode = result.code;

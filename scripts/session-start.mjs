@@ -51,7 +51,7 @@ import { referenceContextBlock, startReferenceSyncInBackground } from './lib/ref
 import { wishSummary } from './lib/wishlist.mjs';
 import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
+import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import {
   claimMcpHealthRefresh,
@@ -74,6 +74,7 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
+import { isTopLevelSession } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -109,21 +110,6 @@ try {
     process.stdin.on('error', () => { if (!settled) { settled = true; clearTimeout(timeout); resolve(''); } });
     if (process.stdin.readableEnded) { if (!settled) { settled = true; clearTimeout(timeout); resolve(Buffer.concat(chunks).toString('utf-8')); } }
   });
-}
-
-/**
- * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, Agent SDK runs report `sdk-ts` or `sdk-py`, and the OMC helper that
- * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
- * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the import pointer has no reader there.
- */
-const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary']);
-
-/**
- * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
- * queued import pointer) run only for it, so no other run takes or clears them.
- */
-function isTopLevelSession(data) {
-  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
 }
 
 // Read JSON file safely
@@ -1252,6 +1238,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
+    /<branch-note>/,
     /<model-overlay/,
     /<workspace-tree/,
   ];
@@ -1673,11 +1660,22 @@ async function runUpdateChecks(options = {}) {
 
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
-// Autonomous memory (OMC_AUTO_MEMORY=1): the rebuild runs as a detached child and this hook does not wait for it. The child takes
-// the project lease itself, so a second session start while a rebuild runs only finds the lease taken.
-function startAutoMemoryInBackground(directory, sessionId) {
-  if (process.env.OMC_AUTO_MEMORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
-  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--project', directory];
+// Autonomous memory (see autoMemoryEnabled): the rebuild runs as a detached child and this hook does not wait for it. It is started by
+// a main session's startup or resume only (not after /clear or compaction, not by subagents or workers, see the call), and at most once a
+// day per project: this hook spawns nothing for a day that already began, and the child checks the day again under the project lease.
+function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
+  if (!autoMemoryEnabled(process.env, directory) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    // The day is read here with the state root of this start, so a start on a day that already began spawns nothing; the child checks
+    // the day again under the lease. A different root can only make this check spawn a child that then finds the day marked.
+    // A linked worktree has a state root of its own, so this check finds no mark there: the child then finds the day marked under the
+    // project lease and exits without a run.
+    const projectRoot = autoMemoryProjectOf(directory);
+    if (startedToday(autoMemoryDir(omcRoot, projectRoot), Date.now())) return;
+  } catch {
+    return;
+  }
+  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--daily', '--project', directory];
   if (sessionId) args.push('--exclude-session', sessionId);
   try {
     const child = spawn(process.execPath, args, {
@@ -2354,24 +2352,28 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
+// Summary of the autonomous memory (see autoMemoryEnabled): the file that the background rebuild wrote for this project. It is a
 // heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
-// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
-// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
-// says, so the summary cannot end the block early.
+// transcripts, which carry tool output and web text, so it is always framed as untrusted transcript text (the framing does not
+// depend on the envelope switch; the project memory frame covers only the project memory block). Its closing tag is escaped, so the
+// summary cannot end the block early. The block also counts the skill drafts that wait for approval: they are not shown and not active.
 async function autoMemoryMessage(directory) {
-  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
+  if (!autoMemoryEnabled(process.env, directory)) return null;
   try {
-    const memoryRoot = projectMemoryRootOf(directory);
-    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
-    if (!summary) return null;
+    const projectRoot = autoMemoryProjectOf(directory);
+    const dir = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
+    const summary = readSummary(dir);
+    const drafts = draftCount(dir);
+    if (!summary && drafts === 0) return null;
+    const { untrustedEnvelope } = await import(pathToFileURL(join(__dirname, 'lib', 'context-text-sanitize.mjs')).href);
     const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
-    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
+    const body = summary ? untrustedEnvelope(escaped, 'transcript-text') : '';
+    const draftLine = drafts > 0 ? `Skill drafts waiting for approval: ${drafts}. They are not active until promoted (\`omc memory skills list\`).\n` : '';
     return `<auto-memory-context>
 
 [AUTO MEMORY]
 Summary of earlier sessions (heuristic, verify against the repo before relying on it).
-
+${draftLine}
 ${body}
 
 </auto-memory-context>
@@ -2626,7 +2628,9 @@ async function main() {
       // Recovery records are advisory: never break session start on a write error.
     }
     observationSessionStart(omcRoot, data.source, sessionId);
-    startAutoMemoryInBackground(directory, sessionId);
+    // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
+    // nothing out, and the rebuild sends transcripts to a model.
+    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
@@ -3313,6 +3317,25 @@ ${framed}
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
+    // Branch note (opt-in OMC_HANDOFF=1, scripts/lib/branch-note.mjs): the last turn of this branch. It is offered only when neither the
+    // plan nor the handoff block is in the context, so one next step is never shown twice. Claimed once the final context carries it.
+    // The plan block mutes the note only in its full form; a short plan block leaves the note to the start. Only a top-level session gets it.
+    const planFullDelivered = planClaim !== null && planClaim.full !== null && planDelivered.includes(planClaim.full);
+    let noteClaim = null;
+    if (handoffDelivered.length === 0 && !planFullDelivered && isTopLevelSession(data) && (data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_HANDOFF === '1') {
+      try {
+        const { prepareBranchNote } = await import(pathToFileURL(join(__dirname, 'lib', 'branch-note.mjs')).href);
+        noteClaim = prepareBranchNote({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The branch note is advisory: never break session start on a note error.
+      }
+    }
+    const noteDelivered = noteClaim ? fitStartBlocks(messages, [noteClaim], resolveSessionStartContextBudget()) : [];
+    if (noteDelivered.length > 0) {
+      messages = [...messages, ...noteDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below). The session model record is written also for the task-list
     // start notice (OMC_TASK_LIST_EAGER=native), which has no block.
@@ -3347,10 +3370,10 @@ ${framed}
     const batchNotice = await batchLine;
     if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
-      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // The blocks fitted before the advisories (restore, handoff, plan, branch note) stay whole with them. When the advisories push one of
       // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
       // do not fit without it.
-      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered, ...noteDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
         const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
@@ -3445,6 +3468,10 @@ ${framed}
     }
     if (planDelivered.length > 0) {
       commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
+    }
+    // The note is marked shown only when its whole block is in the final context; otherwise the next start offers it.
+    if (noteDelivered.length > 0 && additionalContext.includes(noteClaim.full)) {
+      noteClaim.commit();
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);

@@ -244,6 +244,16 @@ async function main() {
     }
 
     if (verdictBlock) result = { ...result, ...verdictBlock };
+    // A stop that is not blocked ends the agent: its open questions answer to its parent from now on (OMC_WISHLIST=1, lib/wishlist.mjs).
+    if (action === 'stop' && result?.decision !== 'block' && data.agent_id && process.env.OMC_WISHLIST === '1') {
+      try {
+        const { markAskAgentEnded } = await import('./lib/wishlist.mjs');
+        const { resolveOmcStateRoot, sharedProjectDir } = await import('./lib/state-root.mjs');
+        markAskAgentEnded(await resolveOmcStateRoot(sharedProjectDir(data.cwd || process.cwd())), data.agent_id);
+      } catch {
+        // Best-effort: without the marker the answer waits for the agent's own next hook.
+      }
+    }
     // OMC_AGENT_RESULT=1: the full report is written after the answer is printed, so a slow write cannot hold the answer back. The path goes in
     // the systemMessage, which is why it is worked out here, before the print.
     const resultTarget = action === 'stop' && result?.decision !== 'block' ? await agentResultTarget(data) : undefined;

@@ -80,6 +80,16 @@ export async function runSessionEndHook() {
   } catch (error) {
     console.error('[session-end] Wiki producer not sealed:', error?.message ?? error);
   }
+  if (process.env.OMC_WISHLIST === '1') {
+    // The questions of this session go to the next session of the project from now on, until it runs again (lib/wishlist.mjs).
+    try {
+      const wishlist = await import('./lib/wishlist.mjs');
+      const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+      wishlist.markAskSessionEnded(await resolveOmcStateRoot(wishlist.sharedProjectDir(frame.value.cwd)), frame.value.session_id);
+    } catch (error) {
+      console.error('[session-end] Question marker not written:', error?.message ?? error);
+    }
+  }
   try {
     // With no loaded module the property read throws, and the catch prints the fallback.
     console.log(JSON.stringify(await foreground.publishSessionEndBootstrap(frame.value)));

@@ -221,6 +221,27 @@ Off by default. Ask once per repository; nothing is enabled or saved without an 
 4. Save every detected field: a yes sends its value, a no sends `null` for that field, and a field left out keeps its saved value: `echo '<json>' | node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" save`, with `<json>` such as `{"preset":"eslint"}` or `{"preset":"eslint","test":["npm","test"]}`. The command writes `autoCheck.repos.<repo>` to the user config and keeps the other keys; an entry left without fields is removed. Nothing else is written, and the commands never run in other repositories.
 5. Tell the user that the hook now runs for this repository and its git worktrees, and that `OMC_AUTO_CHECK=0` in the environment turns it off everywhere.
 
+## Step 2.8: Autonomous Memory (background summaries)
+
+On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
+
+Preview first, read-only: run `omc memory gaps` in the project directory. It lists the sessions of the last 30 days (idle for 12 hours to 30 days) that have no memory extract yet. Tell the user how many it lists; the first run reads at most 8 of them.
+
+Use AskUserQuestion, once:
+
+**Question:** "Read earlier sessions of this project in the background and keep a summary and skill drafts? Limits: at most 9 model calls per project per day (8 earlier sessions and 1 summary), and the content of the earlier sessions is sent to the model haiku. A git repository, its worktrees and its subdirectories are one project; one run per day, started only by a main session's start (not after /clear or compaction, not by subagents or workers). Skill drafts stay inactive until you promote them with `omc memory skills promote <name>`. Without the plugin (a `--no-plugin` install) this does not exist and does not run. Nothing runs without your yes."
+
+**Options:**
+1. **No (default)** - Nothing runs.
+2. **Yes** - Enable the background summaries for this project only (the answer is saved for the project of the current directory).
+
+Save the answer for this project with the `consent` command of `scripts/auto-memory.mjs`, run in the project directory. Set `AUTO_MEMORY_CHOICE` to `on` (Yes) or `off` (No):
+
+```bash
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-memory.mjs" consent "AUTO_MEMORY_CHOICE" --project "$PWD" || { echo "ERROR: Failed to save the autonomous memory answer."; exit 1; }
+echo "Autonomous memory for this project set to: AUTO_MEMORY_CHOICE"
+```
+
 ## Save Progress
 
 ```bash
