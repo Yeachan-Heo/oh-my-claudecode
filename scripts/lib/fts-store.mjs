@@ -30,6 +30,8 @@ const MAX_SEARCH_LIMIT = 50;
 const MAX_QUERY_TERMS = 16;
 const DEFAULT_FETCH_LIMIT = 3000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const BUSY_TIMEOUT_MS = 5000;
+const WAL_RETRY_MS = 10;
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}\.db$/;
 const KIND_PATTERN = /^(tool|run|doc):\S/;
@@ -44,7 +46,6 @@ const ROW_COLUMNS = 'sources.row_key AS key, sources.kind AS kind, sources.ref A
   + 'sources.session AS session, sources.agent AS agent, sources.tool AS tool, sources.created AS created, sources.body AS text';
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
 const BUSY_CODE = /^SQLITE_BUSY/;
-const BUSY_TIMEOUT_MS = 5000;
 const BUSY_RETRY_STEP_MS = 25;
 
 const SCHEMA = `

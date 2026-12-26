@@ -16,9 +16,9 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
+import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
@@ -43,6 +43,13 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
+import { loadRecallBridge } from './lib/recall-bridge.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -66,11 +73,7 @@ import {
 import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
-import { startObserverInBackground } from './lib/observer-launch.mjs';
-import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { clearBridgeContext } from './lib/memory-bridge.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
-import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -2047,10 +2050,11 @@ const indivisibleMessages = new Set();
 // horizon (OMC_QUOTA_HORIZON=1) is read from the quota state at this point and is empty unless the quota is tight.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories.
-async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
+  const externalPending = settledStep(externalStartMessage(directory, deadline));
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
@@ -2071,13 +2075,15 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap, observations] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, beads, observations, external] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
+    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
     observationIndexMessage(omcRoot, directory),
+    externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -2085,7 +2091,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
   if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, observationMessage, escalation, external, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory), beads].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2146,6 +2152,19 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
 }
+
+// The external memory context at session start (OMC_MEMORY_EXTERNAL_CONFIG with the claude-mem provider): one request for the
+// project, cut off at the session start deadline. The bridge returns the text already framed as untrusted data, or null.
+async function externalStartMessage(directory, deadline) {
+  if (!process.env.OMC_MEMORY_EXTERNAL_CONFIG) return null;
+  const bridge = loadRecallBridge();
+  if (!bridge) return null;
+  const budgetMs = Math.min(EXTERNAL_START_MAX_MS, deadline - Date.now());
+  if (budgetMs <= 0) return null;
+  return bridge.sessionStartExternal({ cwd: directory, env: process.env, budgetMs });
+}
+
+const EXTERNAL_START_MAX_MS = 3000;
 
 function settledStep(step) {
   return step.catch(() => null);
@@ -2372,9 +2391,11 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
+      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, ...advisories].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, ...advisories, beads].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2440,6 +2461,9 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
@@ -2861,6 +2885,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+
     // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
     if (process.env.OMC_WISHLIST === '1') {
       try {
@@ -3144,7 +3169,7 @@ ${framed}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline: sessionStartDeadline });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchNotice = await batchLine;

@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (194 Total)](#skills-194-total)
+- [Skills (196 Total)](#skills-196-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1739,7 +1739,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (194 Total)
+## Skills (196 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1798,6 +1798,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
 | `curate-skills`           | Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting | `/oh-my-claudecode:curate-skills`           |
 | `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
+| `memory-palace`          | Write the memory palace HTML page and report its path | `/oh-my-claudecode:memory-palace` |
+| `memory-review`          | Review the memory candidates captured from your messages. List the inbox, then accept each candidate as a note, directive or wiki page, or reject it. | `/oh-my-claudecode:memory-review` |
 | `migrate-config` | Preview, then apply with `--apply`, the MCP servers, skills, commands and instructions of Codex or Cursor | `/oh-my-claudecode:migrate-config` |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-dive`               | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:deep-dive`               |
@@ -2040,7 +2042,6 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ketchup`                               | Catch up on everything since your last message                                                |
 | `/oh-my-claudecode:ketchup-video`                         | Catch up as a short subtitled video of slides                                                 |
 | `/oh-my-claudecode:km [on\|off\|auto\|status]`            | Set or show the Knowledge Work context mode of this project                                    |
-| `/oh-my-claudecode:knowledge-agent <question>`            | Answer a question about past work from the observations of earlier sessions (needs OMC_OBSERVATIONS=1)|
 | `/oh-my-claudecode:statechart <spec.tla>`                 | Check a TLA+ model and draw the statechart with bug paths                                     |
 | `/oh-my-claudecode:how <subsystem>`                       | Two-pass subsystem walkthrough with file:line citations                                       |
 | `/oh-my-claudecode:learn-codebase [--manifest \| --next [N] \| --done <path>]` | Read every text source file of the repository in pages; resume with `--next` |

@@ -141,6 +141,9 @@ const ALIAS_MILESTONE = REMOVAL_MILESTONE;
 // ---------------------------------------------------------------------------
 
 const SKILL_ENTRIES: readonly WorkflowEntry[] = [
+  entry({ name: 'knowledge-agent', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in answers from observation corpora (omc memory corpus); manual entry point.' }),
+  entry({ name: 'memory-palace', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Writes the memory as one local HTML page behind OMC_MEMORY_PALACE; the reply is the path only.' }),
+  entry({ name: 'memory-review', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual review of the capture inbox; stores nothing until the user accepts a candidate.' }),
   // Tier-0 canonical workflows — owner direction for #3708: deep-interview and
   // ralplan remain independent Tier-0 workflow semantics; other duplicated
   // injection/procedure collapses behind the dispatcher. So Tier-0 is six.
@@ -272,7 +275,6 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'ketchup-video', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up as a short subtitled slide video on ketchup content (idea credit: pstack); read-only outside its scratch render.' }),
   entry({ name: 'webchat', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in clipboard bridge to web chats (OMC_WEBCHAT=1); writes files only after an explicit paste and an Enter.' }),
   entry({ name: 'km', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Knowledge Work context mode (dev, knowledge, auto) that runs omc km; writes only the mode file.' }),
-  entry({ name: 'knowledge-agent', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in answers from observation corpora (omc memory corpus); manual entry point.' }),
   entry({ name: 'what-did-i-get-done', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in authored-commit summary grouped by theme (idea credit: pstack).' }),
   entry({ name: 'team-report', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Manual-only team activity report: counts from gh and an optional Discord channel, summary written from counts; reads the notification bot token.' }),
   entry({ name: 'owner-goals', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual goal map and request ledger built from the prompts the owner typed; transcripts are read only on request (idea credit: claude-mem).' }),

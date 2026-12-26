@@ -213,6 +213,15 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   }, 120000);
 
+  it('skips a transcript whose first request starts with the observer line, and reads a plain one', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observer', { idleMs: 20 * HOUR, firstUser: '[OMC OBSERVER]\nWatch the session.' });
+    writeSession(box, box.project, 'plain', { idleMs: 20 * HOUR, firstUser: 'Fix the parser.' });
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(readdirSync(join(storeOf(box, box.project), 'raw'))).toEqual(['plain.md']);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+  }, 120000);
+
   it('does not read a top-level agent-*.jsonl as a session: a subagent transcript belongs to its session', () => {
     const box = sandbox();
     writeSession(box, box.project, 'agent-old', { idleMs: 20 * HOUR });

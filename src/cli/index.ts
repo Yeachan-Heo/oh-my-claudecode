@@ -96,6 +96,15 @@ import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerMediaMemoryCommand } from './commands/media-memory.js';
+import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
+import { memoryPalaceCommand } from './commands/memory-palace.js';
+import { memoryRecallLogCommand } from './commands/memory-recall.js';
+import { memoryUtilityCommand } from './commands/memory-utility.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { registerInferCommand } from './commands/infer.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -132,8 +141,6 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
-import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
-import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { runTuneCommand } from './commands/tune.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
@@ -391,6 +398,7 @@ Requirements:
     await interopCommand();
   });
 
+registerMediaMemoryCommand(program);
 registerMeetCommand(program);
 registerInferCommand(program);
 
@@ -1978,6 +1986,61 @@ memoryCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+memoryCmd
+  .command('recall-log')
+  .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
+  .option('--tail [count]', 'Rows to show, the last 20 by default')
+  .action((options: { tail?: string | boolean }) => {
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('utility')
+  .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
+  .option('--json', 'Print the projection as JSON')
+  .action((options: { json?: boolean }) => {
+    process.exit(memoryUtilityCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('palace')
+  .description('Write the memory as one local HTML page: pages, claims, conflicts, history (needs OMC_MEMORY_PALACE=1)')
+  .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
+  .option('--people', 'Add the people view: git author names and files changed together')
+  .action(async (options: { out?: string; people?: boolean }) => {
+    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(process.cwd()), options);
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+const memoryInboxCmd = memoryCmd
+  .command('inbox')
+  .description('Review the memory candidates captured from your messages (needs OMC_MEMORY_CAPTURE=1)');
+
+memoryInboxCmd
+  .command('list')
+  .description('List the pending candidates with their ids')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryInboxListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryInboxCmd
+  .command('accept <id>')
+  .description('Move a candidate into project memory as a note or directive, or into the wiki')
+  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
+  .action(async (id: string, options: { as: InboxKind }) => {
+    const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryInboxCmd
+  .command('reject <id>')
+  .description('Remove a candidate from the inbox without writing it anywhere')
+  .action(async (id: string) => {
+    const exitCode = await memoryInboxRejectCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 memoryDirectivesCmd
   .command('remove <id>')
   .description('Remove a directive by the id shown in `omc memory directives list`')
@@ -2040,6 +2103,8 @@ memorySkillsCmd
 
 registerMemoryCorpusCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 /**
  * Offline tuners (off by default): switch, run, review of the corrections and revert.

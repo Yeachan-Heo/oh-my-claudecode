@@ -69,6 +69,7 @@ describe('docs/TOOLS.md', () => {
       expect(documented).toEqual(registered);
     } finally {
       delete process.env.OMC_RECALL_SEARCH;
+      delete process.env.OMC_SEMANTIC_INDEX;
     }
   });
 

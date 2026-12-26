@@ -584,9 +584,10 @@ function traceOf(candidates, budget) {
     const c = candidates[i];
     const gitCall = c.tool === 'Bash' && GIT_COMMAND.test(c.target ?? '');
     const targetMasker = PATH_TARGET_KEYS.has(c.targetKey) ? pathOut : (text) => secretsOut(text, { gitCall });
-    const target = c.target ? capped(c.target, LIMITS.targetChars, targetMasker).text : null;
-    const shown = c.result === null || process.env.OMC_PRIVATE_TAGS !== '1' ? c.result : stripPrivate(c.result);
-    const masked = shown === null ? null : secretsOut(shown, { gitCall });
+    const targetShown = c.target ? (process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(c.target) : c.target) : null;
+    const target = targetShown ? capped(targetShown, LIMITS.targetChars, targetMasker).text : null;
+    const resultShown = c.result === null ? null : (process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(c.result) : c.result);
+    const masked = resultShown === null ? null : secretsOut(resultShown, { gitCall });
     const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;

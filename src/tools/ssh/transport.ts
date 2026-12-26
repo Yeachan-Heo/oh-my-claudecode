@@ -113,6 +113,7 @@ export function runSsh(args: string[], timeoutMs: number, input = ''): Promise<S
       },
     );
     activeSshChildren.add(child);
+    // The deadline has its own timer: an ssh stopped at it can still exit with a number, such as 255.
     const timer = setTimeout(() => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       timedOut = true;

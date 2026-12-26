@@ -3,13 +3,14 @@
  * OMC_OBSERVATIONS=1, the observations and summaries of the project's events database. A row is read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The kind names the project
  * (a hash of its root), so projects that share one index file never see each other's rows: the id, the state key and every
  * read carry it. Observation and summary rows have the kinds `observation` and `summary`: they come from the events database
- * under the project's own OMC state root, and the ids the session start index shows name them. Only transcript rows whose
+ * under the project's OMC state root, and the ids the session start index shows name them. Only transcript rows whose
  * working directory (`cwd`) lies inside the project's roots are indexed. Secrets are masked
  * before a row is stored.
  */
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, type Stats } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   getMeta,
@@ -33,7 +34,7 @@ import {
   summaryRows,
   type EventsDb,
 } from '../../../scripts/lib/observation-store.mjs';
-import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot, OmcPaths, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import {
   buildCurrentProjectTargets,
   currentProjectRootsOf,
@@ -192,14 +193,14 @@ function readEvents(file: string, read: (db: EventsDb) => MemRow[]): MemRow[] {
 
 const observationMemRows = (db: EventsDb): MemRow[] => observationRows(db, OBSERVATION_LIMIT).map((row) => ({
   pos: row.id,
-  text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
+  text: maskSecrets(`${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`),
   created: row.ts,
   session: row.session,
 }));
 
 const summaryMemRows = (db: EventsDb): MemRow[] => summaryRows(db, OBSERVATION_LIMIT).map((row) => ({
   pos: row.id,
-  text: `investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`,
+  text: maskSecrets(`investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`),
   created: row.ts,
   session: row.session,
 }));
@@ -247,10 +248,10 @@ export interface MemSearchOptions {
 }
 
 /**
- * The rows of the project that match the query, best first, one per row id. An observation or summary row counts only when its
- * session belongs to the project. The filter runs on the pool that search returns: at most SEARCH_CANDIDATES (50) best sources
- * across both tables. Rows of other projects in that pool take no slot of the result, but they can push this project's own rows
- * out of the pool, so the result may hold fewer than `limit` rows.
+ * The rows of the project that match the query, best first, one per row id (see projectRowFilter). The filter runs on the pool
+ * that search returns: at most SEARCH_CANDIDATES (50) best sources across both tables. Rows of other projects in that pool
+ * take no slot of the result, but they can push this project's own rows out of the pool, so the result may hold fewer than
+ * `limit` rows.
  */
 export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
@@ -262,13 +263,14 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
     since: options.since ?? null,
     perSource: true,
   });
+  const ownRow = projectRowFilter(store, projectRoot);
   const out: MemHit[] = [];
   const seen = new Set<string>();
   for (const hit of hits) {
     if (hit.key === null || seen.has(hit.key)) continue;
     seen.add(hit.key);
     const row = getRow(store, hit.key);
-    if (!row || !isProjectRow(store, projectRoot, row)) continue;
+    if (!row || !ownRow(row)) continue;
     out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(row.text) });
     if (out.length === limit) break;
   }
@@ -276,18 +278,24 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
 }
 
 /**
- * An observation or summary row has no project of its own. It belongs to the project whose transcripts hold its session: the
- * sources of that session include a transcript row of this project.
+ * The one decision on whether an indexed row belongs to the project. A transcript row does when it carries the project's kind.
+ * In the project's own OMC state directory every observation and summary row does, also one that `omc memory import` brought
+ * from another machine. Outside git and outside a workspace there is no own directory: every such folder shares the events
+ * database under `$OMC_STATE_DIR/non-git` or `~/.omc`, so there a row belongs to the project only when the index holds a
+ * transcript row of its session for this project. The state root is resolved once per filter: it can run git.
  */
-export function ownsSession(store: FtsStore, projectRoot: string, session: string | null): boolean {
-  if (session === null) return false;
-  return hasSource(store, { session, kind: kindOf(projectRoot) });
-}
-
-// A transcript row of this project, or an observation or summary row of a session this project owns.
-function isProjectRow(store: FtsStore, projectRoot: string, row: Row): boolean {
-  if (row.kind === kindOf(projectRoot)) return true;
-  return EVENT_KINDS.has(row.kind) && ownsSession(store, projectRoot, row.session);
+function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => boolean {
+  const kind = kindOf(projectRoot);
+  let shared: boolean | undefined;
+  return (row) => {
+    if (row.kind === kind) return true;
+    if (!EVENT_KINDS.has(row.kind)) return false;
+    if (shared === undefined) {
+      const custom = process.env.OMC_STATE_DIR;
+      shared = getOmcRoot(projectRoot) === (custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
+    }
+    return !shared || (row.session !== null && hasSource(store, { session: row.session, kind }));
+  };
 }
 
 /**
@@ -303,14 +311,15 @@ export function timelineMem(
   if (!store) return null;
   const rows = neighbors(store, id, { before: options.before ?? 0, after: options.after ?? 0 });
   const anchor = rows?.find((row) => row.key === id);
-  if (rows === null || !anchor || !isProjectRow(store, projectRoot, anchor)) return null;
+  const ownRow = projectRowFilter(store, projectRoot);
+  if (rows === null || !anchor || !ownRow(anchor)) return null;
   // The neighbours share the reference of the anchor, but an observation's neighbours can belong to other sessions: each is checked.
-  return rows.filter((row) => isProjectRow(store, projectRoot, row)).map(entryOf);
+  return rows.filter(ownRow).map(entryOf);
 }
 
 /** The whole row of the project with this id, or null (also for a row of another project). */
 export function getMem(store: FtsStore | null, projectRoot: string, id: string): MemEntry | null {
   if (!store) return null;
   const row = getRow(store, id);
-  return row && isProjectRow(store, projectRoot, row) ? entryOf(row) : null;
+  return row && projectRowFilter(store, projectRoot)(row) ? entryOf(row) : null;
 }

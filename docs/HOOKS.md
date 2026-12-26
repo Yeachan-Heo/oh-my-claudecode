@@ -1649,6 +1649,24 @@ Set `OMC_READ_SKELETON` to `1` to have a full `Read` of a large source file (ove
 |----------|---------|-------------|
 | `OMC_READ_SKELETON` | (unset, off) | `1` redirects a full `Read` of a large source file to its skeleton, as described above. Any other value keeps the read budget gate. |
 
+## Memory recall (opt-in, OMC_MEMORY_RECALL)
+
+`scripts/memory-recall.mjs` runs on `UserPromptSubmit` (third entry), `PreCompact` and `PostCompact`. It is off unless `OMC_MEMORY_RECALL` is `on` (inject) or `shadow` (write `.omc/state/memory-recall/shadow.jsonl` only; read it with `omc memory recall-log --tail`; shadow does not simulate the dedupe, the reminders, the judge breaker or the hints, so a row shows the candidates of one turn, not what `on` would inject after earlier turns). Only when the user asks about the past (`OMC_MEMORY_RECALL_GATE=escalate`, the default, or `always`), it injects approved memory: wiki pages with `recall: true` and a `recall_summary`, claims with a `recall_summary`, project directives and notes. Conflicted, withdrawn or superseded items are never injected. With `OMC_UNTRUSTED_ENVELOPE` on, the text is framed as untrusted data. An item injected in the last eight turns is not repeated, whether it was approved or chosen by the judge or reranker; a removed or changed approved item gets one reminder. Project directives and notes count as approved as stored: the directive detector writes each explicit pattern hit of a user message as a directive.
+
+Optional: `OMC_MEMORY_JUDGE_URL` (with `OMC_MEMORY_JUDGE_MODEL`, `OMC_MEMORY_JUDGE_API=openai|anthropic`, `OMC_MEMORY_JUDGE_KEY_ENV` naming the `OMC_` variable that holds the key (any other name is ignored and no key is sent), and `OMC_MEMORY_JUDGE_MODE=select|summarize`) judges the wiki search hits, which need `OMC_MEMORY_INDEX=1`. `OMC_MEMORY_RERANK_URL` with `OMC_MEMORY_RERANK_THRESHOLD` reranks them instead. Without a judge or reranker, approved items are injected and search hits are shown as titles only. Endpoints are https, or http on a literal `127.0.0.1` or `[::1]`. The hook spends at most 4 s per prompt and gives up silently. The external memory search (`autoRecall`, when configured) runs beside them with its own `timeoutMs` (at most 5 s) inside the same 4 s: a search that has not answered by then drops the whole injection of that prompt. Its items are not deduplicated: an external item may repeat on each later past-question prompt.
+
+## Memory utility (opt-in, OMC_MEMORY_UTILITY=1)
+
+`scripts/memory-utility-posttool.mjs` runs on `PostToolUse` (async) for `Bash` and the wiki recall tools, and on `PostToolUseFailure` (async) for a failed `Bash` call, which Claude Code delivers with its output in the `error` field. With the switch on it records two kinds of observation: a project test or lint command that fails and then passes after a recall gives one `set` observation (helpful, deterministic effect); a prompt that corrects an item injected in this session and names it (`scripts/memory-recall.mjs` passes the prompt on) gives one harmful owner correction for that item. Nothing is recorded for a prompt that names no injected item. The owner correction needs `OMC_MEMORY_RECALL=on` or `shadow`: only the recall state records what was injected, so with `OMC_MEMORY_UTILITY=1` alone no correction is ever recorded. `OMC_SKIP_HOOKS=memory-utility-posttool` turns off the observations and the owner correction both. Off by default; the hook answers silently and records nothing.
+
+Optional, all off by default:
+
+- `OMC_MEMORY_RECALL_DELIVERY=async` (with `OMC_MEMORY_RECALL=on`): the hook starts a detached worker per prompt and waits `OMC_RECALL_WAIT_MS` (default 100) for it. If the worker has not settled, the hook injects the approved-only answer at once, and the worker's answer goes in at the next `PostToolUse`, once. A new prompt stops the previous worker, but only when the process still has the start identity recorded for it.
+- `OMC_MEMORY_SELECTOR=model`: the worker asks the claude child (no tools, no settings, no session written) which approved items answer the question. An unknown identifier rejects the whole answer; a failed call injects nothing and writes a `recall_failed` row to `.omc/state/memory-recall/recall-failed.jsonl`.
+- `OMC_MEMORY_EXTERNAL_CONFIG` with `"provider": {"type": "claude-mem", ...}`: the claude-mem context endpoint serves the prompt recall and the session start, as untrusted text of at most 6 KB. Addresses follow the same rules as the other providers (https, or http on a literal loopback address).
+- `OMC_MEMORY_REMOTE_INGEST=1` with `OMC_MEMORY_REMOTE_URL` and `OMC_MEMORY_REMOTE_KEY_ENV` (the name of the variable that holds the key): the capture hook sends each tool call, after the private blocks are removed and the secrets masked, to `POST /api/hooks/ingest`. The spool is `.omc/state/memory-remote/spool.jsonl`; a session that is off-record sends and stores nothing.
+
+
 ## Grep context hook (`post-tool-grep-context.mjs`)
 
 A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
@@ -1695,6 +1713,18 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 | `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
+
+### Observation timeline in the read gate (`read-gate-history.mjs`)
+
+Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file's realpath. The timeline lists up to 15 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
+
+- A full `Read` of an oversized file (no `offset` or `limit`) gets the timeline in its warning and in its denial, at most 2000 bytes. With `OMC_READ_SKELETON=1` the skeleton redirect carries it instead.
+- A full `Read` of a file of 8 KB or more, below the budget, gets the timeline once per file and session as context, at most 1400 bytes. Reads with `offset` or `limit` and subagent reads get nothing.
+- The timeline is left out when the file changed after its newest observation, when the observation store is missing, or when the lookup takes more than 300 ms.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_GATE_HISTORY` | (unset, off) | `1` adds the observation timeline to the read gate, as described above; it needs `OMC_OBSERVATIONS=1`. Any other value leaves the gate as before. |
 
 ## Magic Keywords
 

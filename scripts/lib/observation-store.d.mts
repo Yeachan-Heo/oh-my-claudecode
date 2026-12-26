@@ -40,9 +40,6 @@ export function observerMaxCalls(env?: NodeJS.ProcessEnv): number;
 /** The events database of an OMC state root. */
 export function eventsDbPath(omcRoot: string): string;
 
-/** The 10-character row id of an observation or summary row of the events database at `reference`. */
-export function memRowId(kind: string, reference: string, rowId: number): string;
-
 /** Opens the events database, or null when the store is off or (with create false) the file is missing. */
 export function openEvents(omcRoot: string, options?: { create?: boolean }): EventsDb | null;
 
@@ -51,11 +48,17 @@ export function openEventsFile(file: string, options?: { create?: boolean }): Ev
 
 export function closeEvents(db: EventsDb | null): void;
 
+/** Writes a consistent copy of the events database at `file` to `target` (VACUUM INTO, read-only). The target must not exist. */
+export function vacuumEventsInto(file: string, target: string): void;
+
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
-/** Summaries, newest first. */
-export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
+/** Observations whose `files` list has `file` as one entry, newest first. */
+export function observationRowsForFile(db: EventsDb, file: string, limit?: number): ObservationRow[];
+
+/** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
+export function sanitizeText(text: unknown): string;
 
 /** Failed observer calls of a session since its last answered call. */
 export function failuresUsed(db: EventsDb, session: string): number;
@@ -82,10 +85,24 @@ export function pendingCount(db: EventsDb, session: string): number;
 /** Time of the newest event of a session, processed or not, or 0. */
 export function lastEventTime(db: EventsDb, session: string): number;
 
-/** Stores one observation and returns its id. Fields are cleaned first. */
+/** Stores one observation (its text is cleaned first) and returns its row id. */
 export function insertObservation(
   db: EventsDb,
   session: string,
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
+
+/** Stores one summary (its text is cleaned first) and returns its row id. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
+): number;
+
+/** The mem id of a row of the mem index: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. */
+export function memRowId(kind: string, reference: string, position: number): string;
+
+/** Summaries, newest first. */
+export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];

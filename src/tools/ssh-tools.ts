@@ -34,6 +34,7 @@ const HOST_KEY_FAILED = 'Host key verification failed';
 const SSH_FAILURE_PATTERN = new RegExp(
   [
     '^ssh: ',
+    '^Unable to negotiate with ',
     '^ssh_exchange_identification:',
     '^kex_exchange_identification:',
     '^ssh_dispatch_run_fatal:',
@@ -45,12 +46,9 @@ const SSH_FAILURE_PATTERN = new RegExp(
     '^Connection closed by .* port \\d+',
     '^Connection to .* closed by remote host\\.',
     '^Connection reset by peer$',
-    '^Connection reset by .* port \\d+',
     '^Connection timed out during banner exchange',
     '^Timeout, server ',
     '^Received disconnect from ',
-    '^Disconnected from ',
-    '^Unable to negotiate with ',
     '^Too many authentication failures',
     '^no matching (?:host key type|key exchange method|cipher|MAC) found',
     '^Server refused our key',

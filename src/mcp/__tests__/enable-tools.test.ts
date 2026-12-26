@@ -331,6 +331,15 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(stale).toThrow('optInInstructions(tools)');
   });
 
+  it('names the research group in the instruction line when its tools are registered', () => {
+    const line = optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'research' })) ?? '';
+    expect(line).toContain('research');
+  });
+
+  it('leaves a group that is disabled out of the instructions', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' }))).toBeUndefined();
+  });
+
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
@@ -348,14 +357,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     for (const group of ['acp', 'binary', 'memory-directives', 'artifact', 'conflict', 'meetings']) {
       expect(index, group).toContain(group);
     }
-  });
-});
-
-describe('hindsight group', () => {
-  it('registers its three tools only when the group is enabled', () => {
-    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
-    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
-    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { trackTempFile } from '../../../scripts/lib/temp-tracker.mjs';
+import { listTempTracked, sweepTempCleanup, trackTempFile } from '../../../scripts/lib/temp-tracker.mjs';
 import { runTmpCommand } from '../commands/tmp.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -174,5 +174,17 @@ describe('omc tmp track under a temp root of its own', () => {
 
     expect(result.output).not.toContain('project-dir');
     expect(result.exitCode).toBe(0);
+  });
+
+  it('clean collects a manually tracked temp file whose name is not a temp name', () => {
+    const file = join(tmp, 'build.log');
+    writeFileSync(file, 'x');
+    expect(runTmpCommand('track', { cwd: project, filePath: file, category: 'temp' }).exitCode).toBe(0);
+    const tracked = listTempTracked(stateDir).map((entry) => entry.path);
+
+    const swept = sweepTempCleanup({ stateDir, now: new Date(Date.now() + 8 * DAY_MS) });
+
+    expect(swept.deleted).toEqual(tracked);
+    expect(existsSync(file)).toBe(false);
   });
 });

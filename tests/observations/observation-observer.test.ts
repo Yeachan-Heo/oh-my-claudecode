@@ -103,6 +103,7 @@ describe('observer run', () => {
     else process.env.OMC_STATE_DIR = savedStateDir;
     rmSync(root, { recursive: true, force: true });
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   // The transcript of a session of root. The mem index owns a session's observation rows only when this transcript exists.
@@ -285,9 +286,10 @@ describe('observer run', () => {
       closeEvents(db);
     }
     const reference = eventsDbPath(omcRoot);
-    const store = openMemStore(root);
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    const store = openMemStore(root)!;
     try {
-      withObservations(() => indexMemSources(store, root));
+      indexMemSources(store, root);
       const hits = searchMem(store, root, { query: 'Choice', kind: 'observation', limit: 10 });
       expect(hits.map((hit) => hit.id).sort()).toEqual(rows.map((row) => memRowId('observation', reference, row.id)).sort());
       expect(getMem(store, root, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');

@@ -176,6 +176,7 @@ function describeConfig(
   const shown = Object.fromEntries(
     Object.entries(values).map(([key, value]) => [key, sensitiveKeys.has(key) ? '<redacted>' : value]),
   );
+  if (!('args' in config)) return config;
   return {
     ...config,
     args: config.args.map((arg, index) => (config.args[index - 1] === '--config' ? JSON.stringify(shown) : arg)),

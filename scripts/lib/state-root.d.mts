@@ -14,6 +14,9 @@ export interface SessionStatePathOptions {
   hashInvalidSessionId?: boolean;
 }
 
+/** A path in the local .omc folder of a directory that OMC_STATE_DIR does not move. */
+export function localOmcPath(directory: string, ...segments: string[]): string;
+
 /** The absolute path of the .omc root of a worktree directory, respecting OMC_STATE_DIR. */
 export function resolveOmcStateRoot(directory: string): Promise<string>;
 

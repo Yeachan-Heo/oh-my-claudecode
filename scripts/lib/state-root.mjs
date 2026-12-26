@@ -38,9 +38,15 @@ export function findWorkspaceRoot(directory, env = process.env) {
   }
 }
 
+// A file in the `.omc` folder of one directory that OMC_STATE_DIR does not move: user-authored project config and skills, or
+// legacy home-level state. Centralized state paths belong to resolveOmcStateRoot().
+export function localOmcPath(directory, ...segments) {
+  return join(directory, '.omc', ...segments);
+}
+
 // The `.omc/config.json` of one directory. This is user-authored project config, not state, so OMC_STATE_DIR does not move it.
 export function projectConfigFile(directory) {
-  return join(directory, '.omc', 'config.json');
+  return localOmcPath(directory, 'config.json');
 }
 
 // The project config file of a repository: the workspace root's when a `.omc-workspace` marker holds the repository (multi-repo layout), else the repository's own.
