@@ -20,17 +20,17 @@ const GH_TOKEN_TIMEOUT_MS = 5_000;
 const PUBLIC_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN'] as const;
 const ENTERPRISE_TOKEN_VARIABLES = ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 
-function ghConfigDir(cwd: string): string {
-  if (process.env.GH_CONFIG_DIR) return resolve(cwd, process.env.GH_CONFIG_DIR);
-  if (process.env.XDG_CONFIG_HOME) return join(resolve(cwd, process.env.XDG_CONFIG_HOME), 'gh');
-  const appData = process.env.AppData ?? process.env.APPDATA;
+function ghConfigDir(cwd: string, env: NodeJS.ProcessEnv): string {
+  if (env.GH_CONFIG_DIR) return resolve(cwd, env.GH_CONFIG_DIR);
+  if (env.XDG_CONFIG_HOME) return join(resolve(cwd, env.XDG_CONFIG_HOME), 'gh');
+  const appData = env.AppData ?? env.APPDATA;
   if (process.platform === 'win32' && appData) return join(resolve(cwd, appData), 'GitHub CLI');
   return join(homedir(), '.config', 'gh');
 }
 
-function readHostsFile(cwd: string, strict = false): string | undefined {
+function readHostsFile(cwd: string, env: NodeJS.ProcessEnv, strict = false): string | undefined {
   try {
-    return readFileSync(join(ghConfigDir(cwd), 'hosts.yml'), 'utf8');
+    return readFileSync(join(ghConfigDir(cwd, env), 'hosts.yml'), 'utf8');
   } catch (error) {
     // A missing file is an empty configuration; other read errors surface only to a caller that asked for strictness.
     if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -43,12 +43,13 @@ function readHostsFile(cwd: string, strict = false): string | undefined {
  * the system keyring, so the hosts file alone does not identify the credential: a replaced token must change the
  * fingerprint.
  */
-async function activeGhToken(host: string, cwd: string): Promise<string | undefined> {
+async function activeGhToken(host: string, cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   try {
     const stdout = await runGhProcess(['auth', 'token', '--hostname', host], {
       timeoutMs: GH_TOKEN_TIMEOUT_MS,
       maxBufferBytes: 1024 * 1024,
       cwd,
+      env,
     });
     const token = stdout.trim();
     return token || undefined;
@@ -272,14 +273,14 @@ function configuredHosts(hosts: string): string[] | undefined {
 }
 
 /** GH_HOST as a host: surrounding white space is not part of it, and a value that is blank after trimming is unset. */
-function envGhHost(): string | undefined {
-  const host = process.env.GH_HOST?.trim();
+function envGhHost(env: NodeJS.ProcessEnv): string | undefined {
+  const host = env.GH_HOST?.trim();
   return host ? normalizeGhHost(host) : undefined;
 }
 
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
-function defaultGhHost(hosts: string[]): string {
-  const fromEnv = envGhHost();
+function defaultGhHost(hosts: string[], env: NodeJS.ProcessEnv): string {
+  const fromEnv = envGhHost(env);
   if (fromEnv !== undefined) return fromEnv;
   return hosts.length === 1 ? hosts[0] : 'github.com';
 }
@@ -290,18 +291,18 @@ function defaultGhHost(hosts: string[]): string {
  * instead of counting as absent.
  */
 export function resolveDefaultGhHost(cwd = process.cwd(), strictRead = false): string | undefined {
-  const fromEnv = envGhHost();
+  const fromEnv = envGhHost(process.env);
   if (fromEnv !== undefined) return fromEnv;
-  const hostsFile = readHostsFile(cwd, strictRead);
+  const hostsFile = readHostsFile(cwd, process.env, strictRead);
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
-  return configured === undefined ? undefined : defaultGhHost(configured);
+  return configured === undefined ? undefined : defaultGhHost(configured, process.env);
 }
 
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
-function targetHost(repo: string | undefined, hosts: string[]): string {
+function targetHost(repo: string | undefined, hosts: string[], env: NodeJS.ProcessEnv): string {
   const parts = repo?.split('/') ?? [];
   if (parts.length === 3 && parts[0]) return normalizeGhHost(parts[0]);
-  return defaultGhHost(hosts);
+  return defaultGhHost(hosts, env);
 }
 
 /** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
@@ -310,22 +311,35 @@ function isPublicHost(host: string): boolean {
   return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
 }
 
+/** The variable gh reads the token of `host` from: GH_TOKEN for github.com and ghe.com, GH_ENTERPRISE_TOKEN for any other host. */
+export function tokenVariableForHost(host: string): 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN' {
+  return isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
+}
+
 export interface ResolvedAuth {
   key: string;
   credential: ViewCredential;
 }
 
-export async function resolveAuth(repo?: string, cwd = process.cwd()): Promise<ResolvedAuth | undefined> {
-  const hostsFile = readHostsFile(cwd);
+/**
+ * The view-cache key and bound credential of a read in the environment `env` (the process environment by default, a
+ * GitHub identity profile environment for a read under a profile).
+ */
+export async function resolveAuth(
+  repo?: string,
+  cwd = process.cwd(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ResolvedAuth | undefined> {
+  const hostsFile = readHostsFile(cwd, env);
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   if (configured === undefined) return undefined;
-  const host = targetHost(repo, configured);
+  const host = targetHost(repo, configured, env);
   const parts = [`host:${host}`];
   let found = false;
   let effective: { name: string; value: string } | undefined;
   const variables = isPublicHost(host) ? PUBLIC_TOKEN_VARIABLES : ENTERPRISE_TOKEN_VARIABLES;
   for (const name of variables) {
-    const value = process.env[name];
+    const value = env[name];
     if (value) {
       found = true;
       effective = { name, value };
@@ -340,13 +354,12 @@ export async function resolveAuth(repo?: string, cwd = process.cwd()): Promise<R
   if (!found) return undefined;
   let token = effective?.value;
   if (token === undefined) {
-    token = await activeGhToken(host, cwd);
+    token = await activeGhToken(host, cwd, env);
     if (token === undefined) return undefined;
     parts.push(`token:${token}`);
   }
   const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-  const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
-  return { key, credential: { variable, token, host } };
+  return { key, credential: { variable: tokenVariableForHost(host), token, host } };
 }
 
 /**

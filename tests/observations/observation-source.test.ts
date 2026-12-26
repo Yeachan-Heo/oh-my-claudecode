@@ -89,6 +89,25 @@ describe('observation source of the mem index', () => {
     expect(searchMem(store, root, { query: 'tokens', kind: 'summary' })).toHaveLength(1);
   });
 
+  it('masks a password that the store kept when it indexes an observation and a summary', () => {
+    process.env.OMC_OBSERVATIONS = '1';
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 3000, { type: 'change', title: 'ledger login', narrative: 'PGPASSWORD=hunter2hunter2 psql', files: '', concepts: '' });
+      insertSummary(db, 's1', 4000, { investigated: '', learned: 'ledger uses PGPASSWORD=hunter2hunter2', completed: '', notes: '' });
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(root);
+    indexMemSources(store, root);
+
+    for (const kind of ['observation', 'summary'] as const) {
+      const hits = searchMem(store, root, { query: 'ledger', kind });
+      expect(hits).toHaveLength(1);
+      expect(getMem(store, root, hits[0].id)!.text).not.toContain('hunter2');
+    }
+  });
+
   it('indexes an observation inserted after the first pass while the events database is open', () => {
     process.env.OMC_OBSERVATIONS = '1';
     const store = openMemStore(root);

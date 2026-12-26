@@ -8,11 +8,6 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
 }));
 
-vi.mock("../../lib/presence.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
-  readScreenLock: () => ({ state: "unlocked" }),
-}));
-
 vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {
@@ -42,6 +37,14 @@ vi.mock("https", async () => {
     }),
   };
 });
+
+// The screen lock the handoff gate reads: unknown on a machine without a desktop session, set by the test that needs it.
+const screen = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
+
+vi.mock("../../lib/presence.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
+  readScreenLock: () => ({ state: screen.state }),
+}));
 
 import { notifyCommand, runNotifySend, type NotifySendDeps } from "../commands/notify.js";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -292,6 +295,7 @@ describe("runNotifySend", () => {
     process.env.OMC_NTFY_TOPIC = "omc-topic";
     process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS = "60";
     process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD = "false";
+    screen.state = "unlocked";
     const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     try {
@@ -302,6 +306,7 @@ describe("runNotifySend", () => {
       expect(outcome.stderr.join("\n")).toContain("ntfy: no result");
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
+      screen.state = "unknown";
       vi.unstubAllGlobals();
       delete process.env.OMC_NTFY;
       delete process.env.OMC_NTFY_TOPIC;
@@ -432,7 +437,7 @@ describe("notifyCommand", () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");
     try {
-      const { code } = issuePairingCode("pair-chat", "alice", paths)!;
+      const code = issuePairingCode("pair-chat", "alice", paths)?.code ?? "";
 
       await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
 

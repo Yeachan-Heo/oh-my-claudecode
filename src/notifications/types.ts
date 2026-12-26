@@ -21,6 +21,7 @@ export type NotificationEvent =
   | "compact-start"
   | "human-ask"
   | "cron-output"
+  | "agent-stuck"
   | "script-message";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
@@ -194,6 +195,8 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
+    "agent-stuck"?: EventNotificationConfig;
     "script-message"?: EventNotificationConfig;
   };
 }
@@ -259,6 +262,8 @@ export interface NotificationPayload {
   agentType?: string;
   /** Output of a scheduled cron script (for cron-output events) */
   cronOutput?: string;
+  /** Category and detail of an agent-stuck event (report_stuck) */
+  stuckReport?: { category: string; detail: string };
   /** Captured tmux pane content (last N lines) */
   tmuxTail?: string;
   /** Max meaningful lines to display from tmux tail */
@@ -351,7 +356,9 @@ export interface XReplyConfig {
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
   platform: string;
-  /** Telegram chat id, Discord channel id or Slack channel id */
+  /** Feishu/Lark only: the app whose chat this route reads; one enabled route per app and chat */
+  appId?: string;
+  /** Telegram chat id, Discord channel id, Slack channel id or Feishu chat id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */
   thread?: string;

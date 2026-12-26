@@ -28,6 +28,8 @@ export interface PlatformAdapter {
   readonly id: string;
   /** Deliver one notification. Errors are reported in the result, never thrown. */
   send(payload: NotificationPayload): Promise<NotificationResult>;
+  /** Reply in the chat an inbound message came from, through the adapter's own transport. Absent when the adapter cannot reply in a chat; the caller then sends nothing. */
+  replyInChat?(message: InboundMessage, text: string): Promise<NotificationResult>;
   /** Receive messages until `signal` aborts. Only adapters that take input implement it. */
   startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
   /** False when a pairing code must not be issued for this adapter, because its sender is not a single person. */

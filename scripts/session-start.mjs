@@ -26,6 +26,11 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import {
@@ -45,6 +50,7 @@ import { referenceContextBlock, startReferenceSyncInBackground } from './lib/ref
 import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -64,13 +70,8 @@ import {
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
-import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
-import { startObserverInBackground } from './lib/observer-launch.mjs';
-import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
-import { clearBridgeContext } from './lib/memory-bridge.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
+import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -1208,6 +1209,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
+    /\[OMC: work state from before the compaction, session journal\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
     /\[OBSERVATION INDEX\]/,
@@ -1897,6 +1899,33 @@ function retiredAgentPreflightNotice(env = process.env) {
 }
 
 /**
+ * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1), of the agent this SessionStart is for
+ * (journalAgentOf: the transcript's or the SessionStart's agent). '' when the session has
+ * no rows; any failure leaves session start unchanged.
+ */
+async function journalStateBlock(omcRoot, sessionId, data) {
+  try {
+    const { journalAgentOf, journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    return journalBlock(omcRoot, sessionId, journalAgentOf(data));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+ */
+async function pruneSessionJournalsAtStart(omcRoot) {
+  if (!existsSync(join(omcRoot, 'state', 'session-journal'))) return;
+  try {
+    const { pruneSessionJournals } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    pruneSessionJournals(omcRoot);
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
+}
+
+/**
  * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
  * Printed once per session here; per-prompt hooks and the HUD do not print it.
  * Returns the notice text or null; any failure leaves session start unchanged.
@@ -2286,6 +2315,17 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
+    // Opt-in delta delivery of the Stop context (OMC_CONTEXT_DELTA=1): a compact or clear starts a new epoch, so the next block is in full.
+    // The state root is the one the Stop hook resolves from the same cwd, and the bump runs before the no-workspace return below.
+    const deltaSessionId = data.session_id || data.sessionId || '';
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId && process.env.OMC_CONTEXT_DELTA === '1') {
+      try {
+        const { bumpContextEpoch } = await import(pathToFileURL(join(__dirname, 'lib', 'context-delivery.mjs')).href);
+        bumpContextEpoch({ stateRoot: await resolveOmcStateRoot(rawDirectory), session: deltaSessionId, source: data.source });
+      } catch {
+        // never breaks the hook
+      }
+    }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
@@ -2361,6 +2401,13 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The session journal of a session outside a repository lives under the state root its hooks resolved for that directory. With the
+      // switch off nothing here is read or pruned, as before.
+      const looseOmcRoot = process.env.OMC_COMPACT_STATE === '1' ? await resolveOmcStateRoot(rawDirectory) : null;
+      if (looseOmcRoot) await pruneSessionJournalsAtStart(looseOmcRoot);
+      const journalText = looseOmcRoot && data.source === 'compact' && noWorkspaceSessionId
+        ? await journalStateBlock(looseOmcRoot, noWorkspaceSessionId, data)
+        : '';
       // The observation state of a session outside a workspace lives under the root the hooks resolve for its cwd.
       if (observationsOn(process.env) && noWorkspaceSessionId) {
         try {
@@ -2374,7 +2421,7 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, ...advisories].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2415,6 +2462,8 @@ async function main() {
         // Retention is advisory: session start goes on.
       }
     }
+    // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+    await pruneSessionJournalsAtStart(omcRoot);
     // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
     // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {
@@ -2445,6 +2494,9 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2485,6 +2537,12 @@ async function main() {
 
     // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
     const pendingQuestionSlot = messages.length;
+
+    // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block goes back into the context.
+    const journalText = data.source === 'compact' && sessionId && process.env.OMC_COMPACT_STATE === '1'
+      ? await journalStateBlock(omcRoot, sessionId, data)
+      : '';
+    if (journalText) messages.push(`<session-restore>\n\n${cleanBlock(journalText)}\n\n</session-restore>\n\n---\n`);
     // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
     // The pointer is committed only after the complete block survives the final context budget (see below).
     let auditBlock = null;
@@ -2511,7 +2569,8 @@ async function main() {
       }
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    let listLineAdded = false;
+    // The session journal's block, when it went in, carries the open tasks too.
+    let listLineAdded = /^Open tasks:$/m.test(journalText);
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);

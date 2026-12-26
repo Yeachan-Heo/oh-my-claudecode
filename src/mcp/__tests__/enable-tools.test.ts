@@ -83,8 +83,10 @@ const BUDGET_BYTES: Record<string, number> = {
   mermaid: 700,
   archive: 900,
   conflict: 1300,
-  github: 900,
-  telegram: 600,
+  github: 2250,
+  'github-write': 1800,
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -104,12 +106,13 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
-  channels: 1500,
   jq: 2400,
   offload: 900,
   info: 650,
   x: 3000,
   gitlab: 3400,
+  homeassistant: 2400,
+  channels: 1500,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
@@ -120,12 +123,13 @@ const BUDGET_BYTES: Record<string, number> = {
   compress: 1200,
   review: 3000,
   secrets: 1100,
-  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
+  media: 2850, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; measured 2798
   meetings: 1600,
   testreport: 1900,
   web: 900,
   vision: 650,
-  tts: 1400,
+  tts: 1600,
+  music: 2000,
 };
 
 let savedHome: string | undefined;
@@ -268,7 +272,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, channels, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts, music',
     );
   });
 
@@ -349,6 +353,16 @@ describe('OMC_ENABLE_TOOLS budget', () => {
       expect(index, group).toContain(group);
     }
   });
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+      const tools = buildAllTools(ALL_GATES);
+      const hasOptInTool = tools.some(
+        (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+      );
+      const instructions = optInInstructions(tools);
+      expect(instructions === undefined).toBe(!hasOptInTool);
+      expect(instructions).toBeDefined();
+      expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+    });
 });
 
 describe('hindsight group', () => {

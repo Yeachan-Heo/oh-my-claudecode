@@ -1,0 +1,314 @@
+/**
+ * Synchronisation of the memory sets of several devices through a folder the user syncs with their own tool (Syncthing, Dropbox, git).
+ * A device pushes its bundle to `<folder>/<device id>/` and pulls the bundles of the other devices.
+ *
+ * For each element and each device folder the sync compares three versions, each a digest of the element's masked body and meta (without a wiki page's `revision`):
+ * `seen`, the version that folder held at the last pull from it; `live`, the local version now; and `incoming`, the version in the folder.
+ * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version, unless that version
+ * is older than `live`, which then stays; on a tie of times the local text is kept as a conflict copy too. In any other case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to
+ * `state/memory-sync/conflicts/`, and so is the local text that a masked version replaces, so no text a device wrote is lost.
+ * A skill is matched by its location, not by its id: two skill files can share one folder name.
+ * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
+ * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
+ */
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join, resolve } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  type BundleElement,
+  elementsOf,
+  isConceptPath,
+  readBundleDir,
+  refreshBundleIndex,
+  renderConcept,
+  type UnreadableEntry,
+  unreadableEntryNote,
+  versionOf,
+  writeBundleDir,
+} from './bundle.js';
+import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
+import { copyName, importMemoryBundle, unreadableReason } from './import.js';
+import { lintBundle } from './lint.js';
+
+export interface SyncOptions {
+  projectRoot: string;
+  /** The shared folder. */
+  dir: string;
+  push: boolean;
+  pull: boolean;
+  now?: Date;
+}
+
+export interface SyncReport {
+  /** Files written locally (pushed files and imported elements) and conflict copies kept. */
+  changed: number;
+  pulled: Array<{ device: string; written: number; unchanged: number; conflicts: number }>;
+  rejected: Array<{ device: string; reason: string }>;
+  pushed: number;
+  /** Notices: a device id that came from another host, and parts of a bundle that were not imported. */
+  warnings: string[];
+  /** 0 when every bundle was accepted, 2 when one was rejected. */
+  code: 0 | 2;
+}
+
+export interface DeviceIdentity {
+  id: string;
+  /** Set when a device id was recorded on another host and a new one is made. */
+  warning?: string;
+}
+
+/**
+ * The random id of this device, created once under the state root and bound to the host it was made on. A project copied to another
+ * host (with its state folder) gets a new id there, so the two devices do not share one folder.
+ */
+export function deviceIdOf(projectRoot: string): DeviceIdentity {
+  const host = hostname();
+  const stateDir = join(getOmcRoot(projectRoot), 'state');
+  const file = join(stateDir, 'device-id');
+  let warning: string | undefined;
+  if (existsSync(file)) {
+    const [id = '', recordedHost = ''] = readFileSync(file, 'utf8').split('\n');
+    if (id.trim() !== '' && recordedHost.trim() === host) return { id: id.trim() };
+    warning = `the device id was made on host "${recordedHost.trim() || 'unknown'}", not on this host "${host}"; a new device id is made`;
+  }
+  const id = randomUUID();
+  mkdirSync(stateDir, { recursive: true });
+  atomicWriteFileSync(file, `${id}\n${host}\n`);
+  return { id, warning };
+}
+
+/** What one device folder asks of the local elements: the paths to leave out of the import, and the conflict copies to keep. */
+interface ConflictPlan {
+  /** Incoming concept paths to leave out of this import: the local version is kept. */
+  dropped: Set<string>;
+  /** Conflict copies to keep, as file name and text. */
+  copies: Array<{ name: string; text: string }>;
+}
+
+/** The version of each element, by its sync key: the digest of its masked body and meta. */
+type SyncBase = Record<string, string>;
+
+/** What the sync keeps between runs, in `state/memory-sync/base.json`. */
+interface SyncState {
+  /** Per device folder: the version of each element in that folder at the last pull from it, by sync key. */
+  devices: Record<string, SyncBase>;
+}
+
+const CONFLICT_KINDS = new Set(['note', 'directive', 'wiki', 'skill', 'notepad']);
+
+function baseFile(projectRoot: string): string {
+  return join(getOmcRoot(projectRoot), 'state', 'memory-sync', 'base.json');
+}
+
+function readState(projectRoot: string): SyncState {
+  const file = baseFile(projectRoot);
+  if (!existsSync(file)) return { devices: {} };
+  try {
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as Partial<SyncState>;
+    return { devices: stored.devices ?? {} };
+  } catch {
+    return { devices: {} };
+  }
+}
+
+/**
+ * The key of an element in the comparisons and in the sync state: `kind:id`, except a skill, which is keyed by its location. The bundle
+ * gives a second skill file with the same folder name a suffixed id, so the id would not pair the same file on two devices.
+ */
+function syncKeyOf(element: Pick<BundleElement, 'kind' | 'id' | 'meta'>): string {
+  return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `${element.kind}:${element.id}`;
+}
+
+/** The conflict-kind elements of a bundle, each with its path in the bundle and its sync key. */
+function conflictElementsOf(incoming: Map<string, string>): Array<{ path: string; key: string; element: BundleElement }> {
+  const found: Array<{ path: string; key: string; element: BundleElement }> = [];
+  for (const path of [...incoming.keys()].filter(isConceptPath)) {
+    const [element] = elementsOf(new Map([[path, incoming.get(path) ?? '']]));
+    if (CONFLICT_KINDS.has(element.kind)) found.push({ path, key: syncKeyOf(element), element });
+  }
+  return found;
+}
+
+/** Whether the import can write a skill on this device: its location does not go through a symbolic link. */
+function skillWritable(projectRoot: string, element: BundleElement): boolean {
+  try {
+    skillPathOf(projectRoot, element.meta.location);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The local text of an element as a conflict copy: unmasked, and named for the device whose bundle it was compared with. */
+function localCopy(raw: BundleElement, device: string, now: Date, stamp: string): { name: string; text: string } {
+  return {
+    name: copyName(stamp, device, 'local', syncKeyOf(raw)),
+    text: renderConcept(raw, device, now.toISOString()),
+  };
+}
+
+/**
+ * Compares each incoming element with the local one of the same key, against the version this device last pulled from the folder. The
+ * local elements are read again for each folder, so `live` is the local version as it is now, after the folders pulled before.
+ */
+async function planConflicts(projectRoot: string, incoming: Map<string, string>, device: string, now: Date, state: SyncState): Promise<ConflictPlan> {
+  const plan: ConflictPlan = { dropped: new Set(), copies: [] };
+  // The local elements unmasked: a conflict copy keeps the local text as it is. The comparisons use the masked form.
+  const local = new Map((await collectElements(projectRoot, { masked: false, events: false })).map((element) => [syncKeyOf(element), element] as const));
+  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  const seenFrom = state.devices[device] ?? {};
+  for (const { path, key, element } of conflictElementsOf(incoming)) {
+    const raw = local.get(key);
+    if (element.kind === 'skill' && !skillWritable(projectRoot, element)) {
+      // The import leaves this skill out (a symbolic link on its location), so its text would be lost here: it is kept once as a conflict copy,
+      // unless the local element already has it or this folder held it at the last pull. It is not dropped from the import, so the import still warns.
+      const localVersion = raw === undefined ? undefined : versionOf(maskElement(raw));
+      const folderVersion = versionOf(element);
+      if (folderVersion !== seenFrom[key] && folderVersion !== localVersion) {
+        plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
+      }
+      continue;
+    }
+    if (!raw) continue; // new here: the import creates it
+    const live = maskElement(raw);
+    const liveVersion = versionOf(live);
+    const incomingVersion = versionOf(element);
+    if (incomingVersion === liveVersion) continue; // the same once masked: nothing to take and nothing to keep
+    const seen: string | undefined = seenFrom[key];
+    if (incomingVersion === seen) {
+      plan.dropped.add(path); // this folder has not changed since the last pull from it: the local version stays
+      continue;
+    }
+    if (liveVersion === seen) {
+      // Only this folder changed. An older version does not replace the newer local one: the local text stays and the folder's text is kept
+      // once as a conflict copy. An unreadable time counts as older, as in the rule below.
+      const incomingTime = Date.parse(element.updated);
+      const liveTime = Date.parse(live.updated);
+      if (!(incomingTime >= liveTime)) {
+        plan.dropped.add(path);
+        plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
+        continue;
+      }
+      // Otherwise take its version. The local text is kept first when the masking changes it, and also on a tie of times, where the
+      // folder's version wins and the local text would otherwise be lost.
+      if (versionOf(raw) !== liveVersion || incomingTime === liveTime) plan.copies.push(localCopy(raw, device, now, stamp));
+      continue;
+    }
+    // Both sides changed. The strictly newer `updated` wins and an equal one takes the incoming version; an unreadable time keeps the
+    // local version. The loser is kept as a conflict copy.
+    if (Date.parse(element.updated) >= Date.parse(live.updated)) {
+      plan.copies.push(localCopy(raw, device, now, stamp));
+    } else {
+      plan.dropped.add(path);
+      plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
+    }
+  }
+  return plan;
+}
+
+/** Synchronises with the shared folder. Pulls first, so the push carries what was pulled. */
+export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
+  const now = options.now ?? new Date();
+  const omcRoot = getOmcRoot(options.projectRoot);
+  const identity = deviceIdOf(options.projectRoot);
+  const device = identity.id;
+  const shared = resolve(options.dir);
+  mkdirSync(shared, { recursive: true });
+  const report: SyncReport = { changed: 0, pulled: [], rejected: [], pushed: 0, warnings: identity.warning ? [identity.warning] : [], code: 0 };
+  const conflictDir = join(omcRoot, 'state', 'memory-sync', 'conflicts');
+  const state = readState(options.projectRoot);
+
+  if (options.pull) {
+    for (const entry of readdirSync(shared).sort()) {
+      const path = join(shared, entry);
+      // Hidden entries are not devices: a sync folder holds tool state such as .git or .stfolder.
+      if (entry.startsWith('.') || entry === device) continue;
+      // A dangling link or a folder removed mid-sync is not a device: skip it and keep the other devices.
+      try {
+        if (!statSync(path).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      let incoming: Map<string, string>;
+      try {
+        incoming = readBundleDir(path);
+      } catch (error) {
+        report.rejected.push({ device: entry, reason: `unreadable: ${(error as Error).message}` });
+        continue;
+      }
+      const lint = lintBundle(incoming);
+      if (lint.code === 2) {
+        const reasons = lint.issues.filter((issue) => issue.severity === 'critical').map((issue) => issue.code);
+        report.rejected.push({ device: entry, reason: `lint: ${reasons.join(', ')}` });
+        continue;
+      }
+      // Checked before any conflict copy is written: a bundle the import would refuse leaves no copies behind.
+      const unreadable = unreadableReason(incoming);
+      if (unreadable !== undefined) {
+        report.rejected.push({ device: entry, reason: `unreadable: ${unreadable}` });
+        continue;
+      }
+      try {
+        const plan = await planConflicts(options.projectRoot, incoming, entry, now, state);
+        const kept = new Map(incoming);
+        if (plan.dropped.size > 0) {
+          for (const path of plan.dropped) kept.delete(path);
+          refreshBundleIndex(kept);
+        }
+        if (plan.copies.length > 0) {
+          mkdirSync(conflictDir, { recursive: true });
+          for (const copy of plan.copies) atomicWriteFileSync(join(conflictDir, copy.name), copy.text);
+        }
+        const result = await importMemoryBundle({ projectRoot: options.projectRoot, files: kept });
+        if (result.refused !== undefined) {
+          report.rejected.push({ device: entry, reason: result.refused });
+          continue;
+        }
+        // The bundle is in: this device has seen its folder as it is now. An element the import skipped is seen too, so it is not
+        // retried, and its conflict copies are not made again.
+        const versions: SyncBase = {};
+        for (const { key, element } of conflictElementsOf(incoming)) versions[key] = versionOf(element);
+        state.devices[entry] = versions;
+        report.warnings.push(...result.warnings.map((warning) => `${entry}: ${warning}`));
+        report.pulled.push({ device: entry, written: result.written, unchanged: result.unchanged, conflicts: plan.copies.length });
+        report.changed += result.written + plan.copies.length;
+      } catch (error) {
+        // One bundle that fails does not stop the others.
+        report.rejected.push({ device: entry, reason: `error: ${(error as Error).message}` });
+      }
+    }
+  }
+
+  if (options.push) {
+    const deviceDir = join(shared, device);
+    const skipped: string[] = [];
+    const unreadable: UnreadableEntry[] = [];
+    // The earlier bundle of this device folder is read only while a skill folder holds a link. Then it is passed, so a skill under a folder left
+    // out now stays in the folder; an entry of it that cannot be read is skipped with a warning.
+    const previous = existsSync(deviceDir) && hasSkillLink(options.projectRoot)
+      ? readBundleDir(deviceDir, (path, reason) => { unreadable.push({ path, reason }); })
+      : undefined;
+    const files = await buildMemoryBundle({
+      projectRoot: options.projectRoot,
+      bundleId: device,
+      now,
+      skipped,
+      previous,
+    });
+    skipped.push(...unreadable.map((entry) => unreadableEntryNote(entry, files)));
+    report.warnings.push(...skipped.map((item) => `push: skipped: ${item}`));
+    const written = writeBundleDir(deviceDir, files).written;
+    report.pushed = written;
+    report.changed += written;
+  }
+
+  if (options.pull) {
+    mkdirSync(join(omcRoot, 'state', 'memory-sync'), { recursive: true });
+    atomicWriteFileSync(baseFile(options.projectRoot), `${JSON.stringify(state, null, 2)}\n`);
+  }
+  report.code = report.rejected.length > 0 ? 2 : 0;
+  return report;
+}

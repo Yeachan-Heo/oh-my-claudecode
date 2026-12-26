@@ -17,6 +17,7 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
   { name: 'adversarial-qa', maxBytes: 6500 },
+  { name: 'agent-mailbox', maxBytes: 4096 },
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'api-debug', maxBytes: 7000 },
@@ -24,6 +25,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
+  { name: 'browser', maxBytes: 6000 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'code-wiki', maxBytes: 8000 },
@@ -36,9 +38,11 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'design-extract', maxBytes: 3500 },
   { name: 'doc-sync', maxBytes: 8192 },
   { name: 'docs-audit', maxBytes: 8192 },
+  { name: 'dream', maxBytes: 3200 },
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'figma', maxBytes: 3584 },
   { name: 'find-simplifications', maxBytes: 6000 },
+  { name: 'follow-through', maxBytes: 4096 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'graph-design', maxBytes: 8000 },
   { name: 'healthcheck', maxBytes: 3600 },
@@ -47,6 +51,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'manager', maxBytes: 8192 },
   { name: 'mcp-call', maxBytes: 4096 },
   { name: 'mcp-setup', maxBytes: 700 },
+  { name: 'media-gen', maxBytes: 8192 },
   { name: 'merge-gate', maxBytes: 8192 },
   { name: 'merge-readiness', maxBytes: 700 },
   { name: 'mobile-qa', maxBytes: 3072 },
@@ -74,13 +79,17 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'test-failures', maxBytes: 4000 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
+  { name: 'ux-adversary', maxBytes: 5000 },
+  { name: 'verify-pr', maxBytes: 8192 },
   { name: 'visual-qa', maxBytes: 8000 },
+  { name: 'web-dogfood', maxBytes: 5500 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },
 ];
 
 // Repo-level scripts a skill tells the user to run from the repository or plugin root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  browser: ['scripts/browser-mcp.mjs'],
   'design-extract': ['scripts/', 'scripts/cluster-colors.mjs', 'scripts/extract-tokens.mjs'],
   figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],

@@ -25,7 +25,7 @@ const telegram = vi.hoisted(() => ({
 
 vi.mock("https", async () => {
   const { EventEmitter } = await import("node:events");
-  const { readFileSync } = await import("node:fs");
+  const { existsSync, readFileSync } = await import("node:fs");
   const answer = (callback: (res: unknown) => void, status: number, body: Buffer) => {
     setImmediate(() => {
       const res = new EventEmitter() as import("node:events").EventEmitter & Record<string, unknown>;
@@ -87,7 +87,8 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: () => "$ ready",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
-  sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
+  // The ingress queue drain sends through the outcome form.
+  sendToPaneOutcome: (paneId: string, text: string, enter = true) =>
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 

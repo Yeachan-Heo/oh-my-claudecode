@@ -149,11 +149,7 @@ import {
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
-/** Every message id of a dispatch result: each part of a split message, or the single message when it succeeded. */
-function dispatchReplyIds(result: NotificationResult): string[] {
-  if (result.messageIds !== undefined) return result.messageIds;
-  return result.success && result.messageId ? [result.messageId] : [];
-}
+import { replyMessageIds } from "./dispatcher.js";
 
 /**
  * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
@@ -161,15 +157,11 @@ function dispatchReplyIds(result: NotificationResult): string[] {
  */
 export async function registerDispatchReplies(
   payload: NotificationPayload,
-  results: ReadonlyArray<NotificationResult>,
+  results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>,
 ): Promise<void> {
   for (const r of results) {
-    const messageIds = dispatchReplyIds(r);
-    if (
-      messageIds.length > 0 &&
-      (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
-    ) {
-      for (const messageId of messageIds) {
+    if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined) {
+      for (const messageId of replyMessageIds(r)) {
         await registerReplyMessage(payload, r.platform, messageId, r.threadId);
       }
     }
@@ -316,6 +308,10 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
+    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
+      return null;
+    }
 
     // Verbosity filter (second gate after isEventEnabled).  An explicitly
     // enabled ask-user-question event is user intent to surface an interactive
@@ -383,6 +379,10 @@ export async function notify(
       incompleteTasks: data.incompleteTasks,
       agentName: data.agentName,
       agentType: data.agentType,
+      // The detail is text written by the agent and leaves the machine: redact it like the other texts.
+      stuckReport: data.stuckReport
+        ? { category: data.stuckReport.category, detail: redactTokens(data.stuckReport.detail) }
+        : undefined,
       replyChannel: data.replyChannel ?? process.env.OPENCLAW_REPLY_CHANNEL ?? undefined,
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
@@ -482,7 +482,7 @@ export async function notify(
     // a pane: a chat reply to it would otherwise be typed into that shell.
     // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.results.some((r) => dispatchReplyIds(r).length > 0) &&
+      result.results.some((r) => replyMessageIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {

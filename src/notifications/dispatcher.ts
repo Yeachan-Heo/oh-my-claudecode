@@ -7,6 +7,7 @@
  */
 
 import { request as httpsRequest, type RequestOptions } from "https";
+import { chatSessionsEnabled, taskSourceLabel, type ChatTaskChannel } from "./chat-tasks.js";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
@@ -42,10 +43,13 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
-import { handoffAllows } from "./platforms/handoff.js";
+import { cachedPresenceSensor, defaultPresenceSensor, handoffAllows } from "./platforms/handoff.js";
 import { channelMediaEnabled } from "./inbound-media.js";
 import { chunkBlock } from "./progress-draft.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
+import { sendApprovalCard } from "./lark-cards.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -461,6 +465,41 @@ export async function sendDiscord(
   }
 }
 
+let taskLabelWarned = false;
+
+/**
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
+ * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
+ */
+function withTaskLabel(
+  message: string,
+  channel: ChatTaskChannel,
+  chatId: string | undefined,
+  paneId: string | undefined,
+  format: (label: string) => string = (label) => label,
+): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return message;
+  let label: string;
+  try {
+    label = taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return message;
+  }
+  return `${format(label)}${message}`;
+}
+
+/**
+ * Escapes a task label for the Telegram parse mode in use. Legacy Markdown (the default) reads an unpaired _, *, ` or [ as the
+ * start of an entity, and Telegram then refuses the whole message with HTTP 400. HTML needs no escape for these labels.
+ */
+function escapeTelegramLabel(label: string, parseMode: string): string {
+  return parseMode === "HTML" ? label : label.replace(/[_*`[]/g, "\\$&");
+}
+
 /**
  * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
  * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
@@ -498,7 +537,7 @@ async function sendDiscordBotText(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      withTaskLabel(payload.message, "discord-bot", channelId, payload.tmuxPaneId),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -684,7 +723,15 @@ async function sendTelegramText(
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
     const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
-    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, tags) };
+    // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
+    const textFor = (mode: string | undefined): string =>
+      prefixMessageWithTags(
+        withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId, (label) =>
+          mode === undefined ? label : escapeTelegramLabel(label, mode),
+        ),
+        tags,
+      );
+    const message = { chat_id: config.chatId, text: textFor(parseMode) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -699,7 +746,7 @@ async function sendTelegramText(
     // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
     // as plain text, so the user still gets the message.
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
-      sent = await sendWithinDeadline(message);
+      sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined) });
     }
     return sent.result;
   } catch (error) {
@@ -1027,7 +1074,7 @@ async function sendSlackBotText(
   }
 
   try {
-    const text = composeSlackText(payload.message, config.mention);
+    const text = composeSlackText(withTaskLabel(payload.message, "slack-bot", channelId, payload.tmuxPaneId), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {
@@ -1095,6 +1142,28 @@ export async function sendFeishu(
       domain,
       now: Date.now(),
     });
+    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts). Only the card consumer reads the
+    // clicks, and it runs with OMC_FEISHU_CONSUME=1; without a listed operator no button could be pressed. Otherwise the
+    // gate goes out as text.
+    const operators = config.authorizedOpenIds ?? [];
+    const clicksRead = larkProviderEnabled(process.env) && process.env.OMC_FEISHU_CONSUME === "1";
+    if (payload.approval && operators.length > 0 && clicksRead) {
+      const messageId = await sendApprovalCard({
+        // The click is read by the reply daemon, which runs in another directory: both use the global state root
+        stateDir: getGlobalOmcStateRoot(),
+        domain,
+        token,
+        appId,
+        chatId,
+        operators,
+        approvalRef: payload.approval,
+        title: "Approval requested",
+        summary: payload.message,
+        mention: config.mention,
+        nowMs: Date.now(),
+      });
+      return { platform: "feishu", success: true, messageId };
+    }
     const text = config.mention
       ? `${config.mention} ${payload.message}`
       : payload.message;
@@ -1311,11 +1380,11 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
-  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time), or the
-  // event has notifications off.
+  // the payload, unless its handoff gate holds it (the screen is unlocked) or the event has notifications off.
   const eventOff = config.events?.[event]?.enabled === false;
+  const presence = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || eventOff || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, presence)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

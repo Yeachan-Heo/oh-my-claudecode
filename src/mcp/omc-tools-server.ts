@@ -14,6 +14,9 @@ import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createMemTools } from "../tools/mem-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
 import { createSshFileTools } from "../tools/ssh-file-tools.js";
+import { createOutputTools } from "../tools/output-tools.js";
+import { createCompressTools } from "../tools/compress-tools.js";
+import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -29,6 +32,7 @@ interface ToolDef {
   describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
+  _meta?: { 'anthropic/requiresUserInteraction'?: boolean };
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
@@ -57,7 +61,7 @@ export const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph and the mem tools resolve their project from it, and the ssh tools read that project's ssh host registry.
+// CodeGraph, the mem, output, compress and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
 function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
@@ -66,6 +70,12 @@ function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
     (tool) => tool.name === t.name,
   );
   if (sshTool) return { ...t, ...(sshTool as unknown as ToolDef) };
+  const projectTool = [
+    ...createOutputTools(workingDirectory),
+    ...createSandboxTools(workingDirectory),
+    ...createCompressTools(workingDirectory),
+  ].find((tool) => tool.name === t.name);
+  if (projectTool) return { ...t, ...(projectTool as unknown as ToolDef) };
   const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
   return memTool ? (memTool as unknown as ToolDef) : t;
 }
@@ -143,6 +153,11 @@ export async function getOmcToolsServer() {
  * Only includes tools that are enabled (not disabled via OMC_DISABLE_TOOLS).
  */
 export const omcToolNames = enabledTools.map(t => `mcp__t__${t.name}`);
+
+// Tools the host must confirm on every call (_meta anthropic/requiresUserInteraction). A session never pre-approves them.
+const userConfirmedToolNames = new Set(
+  enabledTools.filter(t => t._meta?.['anthropic/requiresUserInteraction'] === true).map(t => `mcp__t__${t.name}`),
+);
 
 // Build a map from MCP tool name to category for efficient lookup
 // Built from allTools so getOmcToolNames() category filtering works correctly
@@ -239,6 +254,11 @@ function filterToolNames(
  */
 export function getOmcToolNames(options?: ToolNameFilterOptions): string[] {
   return filterToolNames(omcToolNames, toolCategoryMap, options);
+}
+
+/** The names of getOmcToolNames that an SDK session may pre-approve: tools the host confirms on each call are left out. */
+export function getPreApprovableOmcToolNames(options?: ToolNameFilterOptions): string[] {
+  return getOmcToolNames(options).filter(name => !userConfirmedToolNames.has(name));
 }
 
 /**
