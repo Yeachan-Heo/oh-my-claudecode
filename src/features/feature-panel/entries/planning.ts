@@ -680,7 +680,7 @@ const file: GroupFile = {
     {
       kind: 'value',
       name: 'OMC_PYTHON_LSP',
-      feature: 'lsp-daemon',
+      feature: 'lsp-tools',
     },
     {
       kind: 'value',
@@ -699,21 +699,19 @@ const file: GroupFile = {
     },
     {
       kind: 'value',
-      name: 'omc-jsonc:planOutput.directory',
-      feature: 'plans',
-    },
-    {
-      kind: 'value',
-      name: 'omc-jsonc:planOutput.filenameTemplate',
-      feature: 'plans',
-    },
-    {
-      kind: 'value',
       name: 'omc-jsonc:keywordDetector.disabled',
       feature: 'keyword-routing',
     },
   ],
   internal: [
+    {
+      name: 'omc-jsonc:planOutput.directory',
+      reason: 'Read only by the plan path helpers when a config object is passed; the autopilot and ralplan callers pass none, so the value never reaches a plan path. Listed as to be connected.',
+    },
+    {
+      name: 'omc-jsonc:planOutput.filenameTemplate',
+      reason: 'Read only by the plan path helpers when a config object is passed; the autopilot and ralplan callers pass none, so the value never reaches a plan path. Listed as to be connected.',
+    },
     {
       name: 'OMC_PROXY_TRANSPARENT',
       reason: 'Set by omc --headroom for its loopback proxy; a provider process must not inherit it, so the user does not set it.',
