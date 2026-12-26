@@ -9,7 +9,7 @@ export const BOUNDED_GIT_TIMEOUT_MS = 2000;
 // Lists the files git knows under `cwd` (tracked, or untracked and not ignored), relative to `cwd`.
 // The caller passes the ceiling for this call; the call throws when git fails or runs past it.
 export function listGitFiles(cwd, timeoutMs) {
-  const output = execFileSync('git', ['ls-files', '--others', '--cached', '--exclude-standard', '-z'], {
+  const output = execFileSync('git', ['-c', 'core.fsmonitor=false', 'ls-files', '--others', '--cached', '--exclude-standard', '-z'], {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
