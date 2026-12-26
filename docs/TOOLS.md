@@ -1172,6 +1172,8 @@ Questions and answers are stored under the state root of the repository's primar
 
 `omc answer` lists the open questions with their ids, and the files it cannot read. `omc answer <ask_id> <text>` stores the answer of the user, once, up to 1000 characters. Text that starts with `-` goes after `--`; `-` reads the answer from stdin. The line it prints says who the answer goes to. Writing needs the user's terminal, and a command that an agent runs (the host sets `CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in its Bash) is refused. A script the user runs passes `--from-script` and skips both checks. `omc answer --drop <ask_id>` rejects an open question: no answer is handed over for it.
 
+A hook confirms an answer after it wrote its output. An answer that is not confirmed within 60 seconds goes back to the pool, and its repeat says that it may have been handed over before. The hook output quotes the question as the asker's data, with angle brackets and control marks removed, and labels the answer as the answer of the user of this computer. The Stop of the asking session names its open questions once, in a system message; a Stop never blocks for them. With `OMC_WISHLIST=1`, `omc attention` lists them in a `questions` section that does not change the queue.
+
 ---
 
 ## Skills
