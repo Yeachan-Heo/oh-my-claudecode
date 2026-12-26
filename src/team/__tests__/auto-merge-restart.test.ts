@@ -413,6 +413,20 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
+  // commit it checked out, and a merge moves it to the leader before merging; the prune starts from that state.
+  function pruneSuperseded(repoRoot: string, leaderSha: string): void {
+    const worktrees = git(repoRoot, 'worktree', 'list', '--porcelain')
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length));
+    for (const path of worktrees) {
+      git(path, 'reflog', 'expire', '--expire=all', '--all');
+      if (/[\\/]merger$/.test(path)) git(path, 'checkout', '--detach', leaderSha);
+    }
+    git(repoRoot, 'gc', '--prune=now');
+  }
+
   it('does not infer an inherited base after an actual Git prune', async () => {
     const { repoRoot, leaderBranch, teamName } = config;
     const reset = fixture.getBranchSha(leaderBranch);
@@ -428,8 +442,7 @@ describe('M6: restart recovery', () => {
     expect(savedState().lastShas[worker.workerName]).toBe(discarded);
 
     git(repoRoot, 'reset', '--hard', reset);
-    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
-    git(repoRoot, 'gc', '--prune=now');
+    pruneSuperseded(repoRoot, reset);
     expect(spawnSync('git', ['cat-file', '-e', creation], { cwd: repoRoot, stdio: 'pipe' }).status)
       .toBeGreaterThan(0);
     const restarted = await start();
@@ -556,8 +569,7 @@ describe('M6: restart recovery', () => {
     git(second.worktreePath, 'reset', '--hard', reset);
     await handle.pollOnce();
     expect(savedState().lastShas[second.name]).toBe(reset);
-    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
-    git(repoRoot, 'gc', '--prune=now');
+    pruneSuperseded(repoRoot, reset);
     expect(spawnSync('git', ['cat-file', '-e', inherited], { cwd: repoRoot, stdio: 'pipe' }).status)
       .toBeGreaterThan(0);
 
