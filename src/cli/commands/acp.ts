@@ -75,6 +75,11 @@ async function spawnTurn(alias: string | undefined, options: SpawnOptions): Prom
   });
   console.log(result.text);
   if (result.stopReason === 'cancelled') process.exitCode = EXIT_CANCELLED;
+  else if (result.stopReason !== 'end_turn') {
+    // Max tokens, max turn requests, refusal: stdout stays the reply, which alone reads as a finished answer.
+    console.error(`[stopped: ${result.stopReason}]`);
+    process.exitCode = 1;
+  }
 }
 
 export function acpCommand(): Command {
