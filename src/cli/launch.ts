@@ -1188,6 +1188,7 @@ export function extractDiscordFlag(args: string[]): { discordEnabled: boolean | 
  * Selects the omc profile directory for this launch and is stripped before Claude CLI.
  * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
  * pass through unchanged, so task text after `--` is never read as an OMC option.
+ * @deprecated The --profile flag is deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function extractProfileFlag(args: string[]): { profileName: string | undefined; remainingArgs: string[] } {
   let profileName: string | undefined = undefined;

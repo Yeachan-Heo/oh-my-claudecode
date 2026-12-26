@@ -12,6 +12,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
 - [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
+- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
@@ -81,6 +82,21 @@ These commands are removed. Typing one prints a single line with its replacement
 | Removed | Replacement |
 | --- | --- |
 | `omc config-star-reminder on` or `off` | none: the star request is removed. The `starReminder` key in `.omc-config.json` is ignored and can be deleted. |
+
+---
+
+## Unreleased: Deprecated APIs
+
+These symbols are deprecated in the next release and are removed in the next major. A row whose name is a code declaration is marked `@deprecated` in the source. A row about a flag, an environment variable, a directory, an MCP tool or a CLI command has no declaration to mark, so the row is its only notice.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | set `CLAUDE_CONFIG_DIR=<dir>` for each account; that directory holds the account's own settings, memory, skills and sessions; removed in the next major | #6212 |
+| Custom tools: the `custom_tools_reload` MCP tool, the `custom` tool group (`OMC_ENABLE_TOOLS=custom`) and the user tool directories (`tools/` under the OMC config root, `OMC_CUSTOM_TOOLS_PATHS`, and the project `tools/` with `OMC_TRUST_PROJECT_TOOLS=1`) (`src/tools/custom/`) | MCP servers configured in Claude Code (`claude mcp add`); removed in the next major | #6212 |
+| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and the `<model-overlay>` blocks added at SessionStart and subagent start (`isModelOverlayEnabled`). Not affected: recording the session model, which `OMC_TASK_LIST_EAGER=native` enables in `scripts/model-overlay.mjs` | no replacement; removed in the next major | #6212 |
+| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212 |
+| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | the plugin's `commands/` and `skills/` directories, which Claude Code loads; removed in the next major | #6212 |
+| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill (`skills/autoresearch/`); removed in the next major | #6212 |
 
 ---
 
