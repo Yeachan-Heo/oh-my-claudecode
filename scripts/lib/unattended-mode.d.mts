@@ -12,16 +12,11 @@ export interface LiveRunCandidate {
   source: string;
 }
 
-export declare function lastToolCallAt(stateRoot: string, sessionId: string | null | undefined): number | null;
-
 export declare function noteToolCall(stateRoot: string, sessionId: string | null | undefined, now?: number): void;
 
-export declare function unattendedRuns(
-  stateRoot: string,
-  sessionId: string | null | undefined,
-  now?: number,
-  toolAt?: number | null,
-): UnattendedRun[];
+export declare function clearToolActivity(stateRoot: string, sessionId: string | null | undefined): void;
+
+export declare function unattendedRuns(stateRoot: string, sessionId: string | null | undefined, now?: number): UnattendedRun[];
 
 export declare function activeUnattendedRun(
   stateRoot: string,

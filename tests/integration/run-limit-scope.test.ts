@@ -2,17 +2,21 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { setRunCostLimit } from '../../src/cli/commands/budget.js';
 import { runLimitFileApplies, runLimitsOf } from '../../scripts/lib/run-budget.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
-import { activeUnattendedRun, noteToolCall, unattendedRuns } from '../../scripts/lib/unattended-mode.mjs';
+import { activeUnattendedRun, unattendedRuns } from '../../scripts/lib/unattended-mode.mjs';
 
 const root = process.cwd();
 const fixtures: string[] = [];
 // An empty Claude config dir, so a developer's own settings never reach these runs.
 const claudeConfig = mkdtempSync(join(tmpdir(), 'omc-run-limit-config-'));
 fixtures.push(claudeConfig);
+// Preloaded into each hook process (NODE_OPTIONS): Date.now() moves by PROBE_OFFSET_MS, so a call made hours later sees the run as it would then.
+const clockFile = join(claudeConfig, 'clock.mjs');
+writeFileSync(clockFile, 'const offset = Number(process.env.PROBE_OFFSET_MS || 0);\nconst real = Date.now.bind(Date);\nDate.now = () => real() + offset;\n');
 
 afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
@@ -77,8 +81,21 @@ function transcriptWith(dir: string, tokens: number): string {
   return transcript;
 }
 
+// The environment of a hook process: token limit 1000, hard enforcement, and Date.now moved by offsetMs.
+function hookEnv(offsetMs: number): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: claudeConfig,
+    OMC_BUDGET_ENFORCE: 'hard',
+    OMC_RUN_BUDGET_TOKENS: '1000',
+    OMC_RUN_BUDGET_USD: '',
+    NODE_OPTIONS: `--import ${pathToFileURL(clockFile).href}`,
+    PROBE_OFFSET_MS: String(offsetMs),
+  };
+}
+
 // One PreToolUse call through the real budget gate hook, token limit 1000. Returns the permission decision, or null when it passes.
-function gateCall(dir: string, sessionId: string, transcript: string): string | null {
+function gateCall(dir: string, sessionId: string, transcript: string, offsetMs = 0): string | null {
   const payload = JSON.stringify({
     cwd: dir,
     session_id: sessionId,
@@ -87,14 +104,7 @@ function gateCall(dir: string, sessionId: string, transcript: string): string | 
     tool_name: 'Bash',
     tool_input: { command: 'ls' },
   });
-  const env = {
-    ...process.env,
-    CLAUDE_CONFIG_DIR: claudeConfig,
-    OMC_BUDGET_ENFORCE: 'hard',
-    OMC_RUN_BUDGET_TOKENS: '1000',
-    OMC_RUN_BUDGET_USD: '',
-  };
-  const out = spawnSync(process.execPath, [join(root, 'scripts', 'budget-gate.mjs')], { input: payload, env, encoding: 'utf8' });
+  const out = spawnSync(process.execPath, [join(root, 'scripts', 'budget-gate.mjs')], { input: payload, env: hookEnv(offsetMs), encoding: 'utf8' });
   const text = out.stdout.trim();
   return text === '' ? null : (JSON.parse(text).hookSpecificOutput?.permissionDecision ?? null);
 }
@@ -270,10 +280,73 @@ describe('omc budget usd: the amount is per run', () => {
 });
 
 describe('a tool call keeps its session run live, the run of another session never blocks', () => {
-  it('denies a tool call of a run whose state is 3 h stale, at 150% of the limit', async () => {
+  const STEP = 30 * 60 * 1000;
+
+  function stopCall(dir: string, sessionId: string, transcript: string, offsetMs = 0): string {
+    const payload = JSON.stringify({ cwd: dir, session_id: sessionId, transcript_path: transcript, hook_event_name: 'Stop' });
+    const out = spawnSync(process.execPath, [join(root, 'scripts', 'budget-guard.mjs')], { input: payload, env: hookEnv(offsetMs), encoding: 'utf8' });
+    return out.status === 2 ? 'block' : 'pass';
+  }
+
+  function promptCall(dir: string, sessionId: string, offsetMs: number): void {
+    const payload = JSON.stringify({ cwd: dir, session_id: sessionId, prompt: 'status check', hook_event_name: 'UserPromptSubmit' });
+    spawnSync(process.execPath, [join(root, 'scripts', 'keyword-detector.mjs')], { input: payload, env: hookEnv(offsetMs), encoding: 'utf8' });
+  }
+
+  it('keeps denying through tool calls every 30 min for 5 h, with no state write', async () => {
     const { dir, stateRoot } = await project();
-    writeSession(stateRoot, 'sess-busy', 'ralph', agoIso(3 * HOUR_MS));
-    expect(gateCall(dir, 'sess-busy', transcriptWith(dir, 1500))).toBe('deny');
+    writeSession(stateRoot, 'sess-busy', 'ralph', now());
+    const tx = transcriptWith(dir, 1500);
+    const decisions = Array.from({ length: 11 }, (_, i) => gateCall(dir, 'sess-busy', tx, i * STEP));
+    expect(decisions).toEqual(Array(11).fill('deny'));
+  });
+
+  it('denies through the hook when autopilot runs beside ralph', async () => {
+    const { dir, stateRoot } = await project();
+    writeSession(stateRoot, 'sess-p', 'ralph', now());
+    writeSession(stateRoot, 'sess-p', 'autopilot', now());
+    expect(gateCall(dir, 'sess-p', transcriptWith(dir, 1500))).toBe('deny');
+  });
+
+  it('a stale run with no tool activity passes its tool calls and its Stop, for a 3 h and a 7 day state, own or without session_id', async () => {
+    const cases: Array<[string, number, boolean]> = [
+      ['own 3 h', 3 * HOUR_MS, true],
+      ['own 7 days', 7 * 24 * HOUR_MS, true],
+      ['no session_id 3 h', 3 * HOUR_MS, false],
+      ['no session_id 7 days', 7 * 24 * HOUR_MS, false],
+    ];
+    for (const [label, age, ownSession] of cases) {
+      const { dir, stateRoot } = await project();
+      if (ownSession) writeSession(stateRoot, 'sess-s', 'ralph', agoIso(age));
+      else writeJson(join(stateRoot, 'state', 'ralph-state.json'), { active: true, started_at: agoIso(age), updated_at: agoIso(age), last_checked_at: agoIso(age) });
+      const tx = transcriptWith(dir, 1500);
+      expect([gateCall(dir, 'sess-s', tx), gateCall(dir, 'sess-s', tx), gateCall(dir, 'sess-s', tx)], label).toEqual([null, null, null]);
+      expect(stopCall(dir, 'sess-s', tx), label).toBe('pass');
+    }
+  });
+
+  it('a new user prompt ends the turn: the run is then live by its own state only', async () => {
+    const { dir, stateRoot } = await project();
+    writeSession(stateRoot, 'sess-lt', 'ralph', now());
+    const tx = transcriptWith(dir, 1500);
+    const turn = Array.from({ length: 8 }, (_, i) => gateCall(dir, 'sess-lt', tx, i * STEP));
+    expect(turn).toEqual(Array(8).fill('deny'));
+    const fourHours = 4 * HOUR_MS;
+    promptCall(dir, 'sess-lt', fourHours);
+    expect(gateCall(dir, 'sess-lt', tx, fourHours)).toBeNull();
+    expect(stopCall(dir, 'sess-lt', tx, fourHours)).toBe('pass');
+  });
+
+  it('counts spend from the fresh autopilot when an abandoned 7 day ralph of the same session is still on disk', async () => {
+    const { dir, stateRoot } = await project();
+    writeSession(stateRoot, 'sess-mix', 'ralph', agoIso(7 * 24 * HOUR_MS));
+    writeSession(stateRoot, 'sess-mix', 'autopilot', now());
+    const before = join(dir, 'before.jsonl');
+    writeFileSync(before, `${JSON.stringify({ type: 'assistant', timestamp: agoIso(HOUR_MS), message: { id: 'old', model: 'm-x', usage: { input_tokens: 1500, output_tokens: 0 } } })}\n`);
+    expect(gateCall(dir, 'sess-mix', before)).toBeNull();
+    const after = join(dir, 'after.jsonl');
+    writeFileSync(after, `${readFileSync(before, 'utf8')}${JSON.stringify({ type: 'assistant', timestamp: now(), message: { id: 'new', model: 'm-x', usage: { input_tokens: 1500, output_tokens: 0 } } })}\n`);
+    expect(gateCall(dir, 'sess-mix', after)).toBe('deny');
   });
 
   it('a run of its own session that made no tool call and is 3 h stale is not live', async () => {
@@ -333,11 +406,10 @@ describe('omc budget usd: the run it pins is a live one', () => {
     expect(message).toContain('sess-b');
   });
 
-  it('a run of the session 3 h stale pins once a tool call of that session is recorded', async () => {
-    const { stateRoot } = await project();
+  it('a stale run is not pinned, even after a tool call of its session through the hook', async () => {
+    const { dir, stateRoot } = await project();
     writeSession(stateRoot, 'sess-busy', 'ralph', agoIso(3 * HOUR_MS));
+    expect(gateCall(dir, 'sess-busy', transcriptWith(dir, 1500))).toBeNull();
     expect(() => setRunCostLimit('5', stateRoot, 'sess-busy')).toThrow('no active unattended run in session sess-busy');
-    noteToolCall(stateRoot, 'sess-busy');
-    expect(setRunCostLimit('5', stateRoot, 'sess-busy')).toMatchObject({ mode: 'ralph', session_id: 'sess-busy' });
   });
 });

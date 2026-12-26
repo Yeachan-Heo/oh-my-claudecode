@@ -1,6 +1,6 @@
 // Live unattended runs of a session (ralph, autopilot, team, ultragoal, graph), shared by the budget hooks and
 // `omc budget usd`. This module is the one place that decides whether a run is live.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 // graph runs are one file per run: <state>/state/graph-runs/<run>.json, written by `omc graph run` (setGraphRunState
@@ -8,8 +8,11 @@ import { join } from 'path';
 export const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal', 'graph'];
 
 // A mode state not touched for this long is not live (same threshold as isStaleState in scripts/persistent-mode.mjs).
-// A state whose session made a tool call within the same window stays live: a run that keeps using tools keeps running.
 const STALE_STATE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
+
+// One file per session: <state>/state/sessions/<sid>/tool-activity.json = { last_tool_at, runs: [{ mode, started_at }] }.
+// It records the last tool call of the session and the runs that call kept live. A new user prompt deletes it.
+const TOOL_ACTIVITY_FILE = 'tool-activity.json';
 
 function modeStatePath(stateRoot, mode, sessionId) {
   // session-scoped first, legacy fallback (mirrors resolveSessionStatePaths)
@@ -35,12 +38,6 @@ function isStale(state, now) {
   return now - Math.max(...times) > STALE_STATE_THRESHOLD_MS;
 }
 
-/** A mode state is live when it is fresh, or its session made a tool call (toolAt, ms) within the window. */
-function isLive(state, now, toolAt) {
-  if (!isStale(state, now)) return true;
-  return toolAt !== null && now - toolAt <= STALE_STATE_THRESHOLD_MS;
-}
-
 function pidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -60,6 +57,10 @@ function readJson(path) {
 
 function startedOf(state) {
   return typeof state.started_at === 'string' ? state.started_at : null;
+}
+
+function runKey(mode, startedAt) {
+  return `${mode}|${startedAt ?? ''}`;
 }
 
 /** Earliest start first; a run without a start time goes last. */
@@ -86,32 +87,55 @@ function liveGraphState(path) {
   return state;
 }
 
-/** Time (ms) of the last tool call of this session, or null. Written by noteToolCall. */
-export function lastToolCallAt(stateRoot, sessionId) {
+/** The session's last tool call: { at (ms), keys (run keys it kept live) }, or null. */
+function activityOf(stateRoot, sessionId) {
   if (!sessionId) return null;
-  const value = readJson(join(sessionDir(stateRoot, sessionId), 'tool-activity.json'));
-  const time = typeof value?.last_tool_at === 'string' ? Date.parse(value.last_tool_at) : NaN;
-  return Number.isFinite(time) ? time : null;
+  const value = readJson(join(sessionDir(stateRoot, sessionId), TOOL_ACTIVITY_FILE));
+  const at = typeof value?.last_tool_at === 'string' ? Date.parse(value.last_tool_at) : NaN;
+  if (!Number.isFinite(at) || !Array.isArray(value.runs)) return null;
+  return { at, keys: new Set(value.runs.map((run) => runKey(run.mode, run.started_at))) };
 }
 
 /**
- * Records a tool call of this session, when the session has a run (stale or not). The call keeps the run live from
- * now on, so the budget judges this very call with the run live. Only the time of the last call is kept.
+ * A file-based run is live when its state is fresh, or when it is stale but the session's last tool call kept this
+ * run live and that call is within the window. Tool calls only extend a run that was live just before them: a stale
+ * run with no such call is never revived. A state without a session_id is never extended by tool calls.
+ */
+function isLive(state, mode, sessionId, now, activity) {
+  if (!isStale(state, now)) return true;
+  if (activity === null || now - activity.at > STALE_STATE_THRESHOLD_MS) return false;
+  if (typeof state.session_id !== 'string' || state.session_id !== sessionId) return false;
+  return activity.keys.has(runKey(mode, startedOf(state)));
+}
+
+/**
+ * Records a tool call of this session. The call keeps alive the runs that are live right before it (fresh, or kept
+ * live by the previous call); when none is live the call records nothing. Called before the budget judges the call.
  */
 export function noteToolCall(stateRoot, sessionId, now = Date.now()) {
-  if (!sessionId || unattendedRuns(stateRoot, sessionId, now, now).length === 0) return;
-  const path = join(sessionDir(stateRoot, sessionId), 'tool-activity.json');
+  if (!sessionId) return;
+  const runs = unattendedRuns(stateRoot, sessionId, now);
+  if (runs.length === 0) return;
+  const path = join(sessionDir(stateRoot, sessionId), TOOL_ACTIVITY_FILE);
   mkdirSync(join(path, '..'), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ last_tool_at: new Date(now).toISOString() }), 'utf8');
+  const record = { last_tool_at: new Date(now).toISOString(), runs: runs.map((run) => ({ mode: run.mode, started_at: run.startedAt })) };
+  writeFileSync(tmp, JSON.stringify(record), 'utf8');
   renameSync(tmp, path);
+}
+
+/** Deletes the tool activity of this session: a new user prompt starts a new turn, which keeps no run live by itself. */
+export function clearToolActivity(stateRoot, sessionId) {
+  if (!sessionId) return;
+  rmSync(join(sessionDir(stateRoot, sessionId), TOOL_ACTIVITY_FILE), { force: true });
 }
 
 /**
  * The live runs of one session, earliest start first: [{ mode, startedAt }]. A state of another session never counts;
- * an unscoped (legacy) state counts for any session. toolAt defaults to the session's last tool call.
+ * an unscoped (legacy) state counts for any session.
  */
-export function unattendedRuns(stateRoot, sessionId, now = Date.now(), toolAt = lastToolCallAt(stateRoot, sessionId)) {
+export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
+  const activity = activityOf(stateRoot, sessionId);
   const runs = [];
   for (const mode of GUARDED_MODES) {
     try {
@@ -127,7 +151,7 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now(), toolAt = 
       const state = readJson(modeStatePath(stateRoot, mode, sessionId));
       if (!state || state.active !== true) continue;
       if (typeof state.session_id === 'string' && sessionId && state.session_id !== sessionId) continue;
-      if (!isLive(state, now, toolAt)) continue;
+      if (!isLive(state, mode, sessionId, now, activity)) continue;
       runs.push({ mode, startedAt: startedOf(state) });
     } catch {
       // unreadable state files never trigger the guard
@@ -159,7 +183,7 @@ export function liveRunCandidates(stateRoot, now = Date.now()) {
       const state = readJson(source);
       if (!state || state.active !== true) continue;
       const session = typeof state.session_id === 'string' ? state.session_id : owner;
-      if (!isLive(state, now, lastToolCallAt(stateRoot, session))) continue;
+      if (!isLive(state, mode, session, now, activityOf(stateRoot, session))) continue;
       found.push({ mode, session_id: session, startedAt: startedOf(state), source });
     }
   }
