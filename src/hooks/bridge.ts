@@ -59,9 +59,7 @@ import {
 } from "./keyword-detector/index.js";
 import {
   recordIntentShadow,
-  recordSkillTriggerShadow,
 } from "./keyword-detector/jev-shadow.js";
-import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
 import {
   processOrchestratorPreTool,
   processOrchestratorPostTool,
@@ -1894,10 +1892,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
   const taskSizeConfig = config.taskSizeDetection ?? {};
   const promptPrerequisiteConfig = getPromptPrerequisiteConfig(config);
 
-  // Record task-size judgment (Jev active/shadow/off); use Jev result if active
-  const taskSizeJudgment = await recordTaskSizeShadow(cleanedText).catch(() => undefined);
-  const jevTaskSizeResult = taskSizeJudgment?.mode === 'active' ? taskSizeJudgment.answer : undefined;
-
   // Get all keywords with optional task-size filtering (issue #790)
   const sizeCheckResult = getAllKeywordsWithSizeCheck(cleanedText, {
     enabled: taskSizeConfig.enabled !== false,
@@ -1905,7 +1899,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     largeWordLimit: taskSizeConfig.largeWordLimit ?? 200,
     suppressHeavyModesForSmallTasks:
       taskSizeConfig.suppressHeavyModesForSmallTasks !== false,
-    jevTaskSizeResult,
   });
 
   // Apply ralplan-first gate BEFORE task-size suppression (issue #997).
@@ -1977,10 +1970,9 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     }
   }
 
-  // Jev shadow points (issue #3669): record skill-trigger and intent
-  // comparisons for later eval (task-size already recorded above).
+  // Jev shadow point (issue #3669): record the intent comparison for later
+  // eval.
   // Fire-and-forget for shadow/off mode; awaited for active mode.
-  void recordSkillTriggerShadow(cleanedText).catch(() => {});
   void recordIntentShadow(cleanedText).catch(() => {});
 
   const promptPrerequisiteParse = parsePromptPrerequisiteSections(promptText, promptPrerequisiteConfig);
