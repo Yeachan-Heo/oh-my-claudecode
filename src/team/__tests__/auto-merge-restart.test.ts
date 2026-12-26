@@ -22,7 +22,8 @@ import {
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
-import { createWorkerWorktree } from '../git-worktree.js';
+import { createWorkerWorktree, installWorktreeRootAgents } from '../git-worktree.js';
+import { startFallbackPoller } from '../worker-commit-cadence.js';
 
 describe('M6: restart recovery', () => {
   let fixture: GitFixture;
@@ -99,6 +100,28 @@ describe('M6: restart recovery', () => {
       vi.unstubAllEnvs();
       await fixture.cleanup();
     }
+  });
+
+  it('integrates edits made before the owner attached its fallback watcher without committing the overlay', async () => {
+    const { repoRoot, teamName } = config;
+    const { worktreePath, name, branch } = fixture.workers[0];
+    const base = fixture.getBranchSha(branch);
+    installWorktreeRootAgents(teamName, name, repoRoot, worktreePath, 'managed instructions');
+    writeFileSync(join(worktreePath, 'early.txt'), 'early worker output');
+    const handle = await start();
+    await handle.registerWorker(name, base);
+    const watcher = startFallbackPoller(worktreePath, name, {
+      intervalMs: 10, ownsService: () => true, initialSweep: { repoRoot, teamName },
+    });
+    try {
+      await vi.waitFor(() => expect(fixture.getBranchSha(branch)).not.toBe(base), { timeout: 5000 });
+    } finally {
+      watcher.stop();
+    }
+    const sha = fixture.getBranchSha(branch);
+    expect(git(worktreePath, 'diff', '--name-only', base, sha)).toBe('early.txt');
+    await drain(handle);
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {

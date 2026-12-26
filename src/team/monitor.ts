@@ -243,7 +243,9 @@ function isServiceDescriptor(value: unknown): boolean {
 }
 
 function isShutdownAttempt(value: unknown): boolean {
-  return isRecord(value) && isNonEmptyString(value.nonce) && isSafeCounter(value.pid) && value.pid > 0
+  return isRecord(value) && (value.force === undefined || typeof value.force === 'boolean')
+    && (value.timeout_ms === undefined || Number.isFinite(value.timeout_ms))
+    && isNonEmptyString(value.nonce) && isSafeCounter(value.pid) && value.pid > 0
     && isNonEmptyString(value.process_started_at) && isSafeCounter(value.state_revision) && isTimestamp(value.created_at)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id));
 }

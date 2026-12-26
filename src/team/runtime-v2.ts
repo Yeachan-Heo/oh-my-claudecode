@@ -943,7 +943,11 @@ export async function reconcileCommittedTeamServices(
         config.name,
         context,
         installedCadence.method === "fallback-poll"
-          ? startFallbackPoller(context.worktreePath, context.workerName, { ownsService })
+          ? startFallbackPoller(context.worktreePath, context.workerName, {
+              ownsService,
+              ...(startupBases !== undefined
+                ? { initialSweep: { repoRoot: cwd, teamName: config.name } } : {}),
+            })
           : undefined,
       );
     }
@@ -8993,7 +8997,7 @@ export async function startTeamV2(
           for (const [name, worktree] of workerWorktrees) {
             if (worktree.created && worktree.baseCommit) bases[name] = worktree.baseCommit;
           }
-          await startServiceOwner(teamConfig, leaderCwd, bases);
+          await startServiceOwner(teamConfig, leaderCwd, bases, session.sessionMode);
         } else {
           const orchestrator = await startMergeOrchestrator({
             teamName: sanitized,
@@ -10828,6 +10832,7 @@ async function runShutdownTeamV2(
     );
   };
   let instance!: TeamInstanceBinding;
+  let resumedGracefulRequest: string | undefined;
   const admission = await withTeamInstanceLifecycleLock(
     cwd,
     sanitized,
@@ -10941,6 +10946,10 @@ async function runShutdownTeamV2(
         if (!ownerIsDead && !(isSameOwner && (isAllDeadExpiry || settledOwnerAttempt))) {
           throw new Error("shutdown_in_progress");
         }
+        // A rejection written during the interruption still belongs to this shutdown.
+        if (isSameOwner && settledOwnerAttempt && attempt.force === false && !force) {
+          resumedGracefulRequest = attempt.created_at;
+        }
       } else if (current.config.lifecycle_state !== "stopped") {
         await assertShutdownGate(current.config);
       }
@@ -10954,10 +10963,12 @@ async function runShutdownTeamV2(
         state_revision: nextRevision,
         shutdown_attempt: {
           nonce: ownedShutdownNonce,
+          force,
+          timeout_ms: timeoutMs,
           pid: process.pid,
           process_started_at: processStartedAt,
           state_revision: nextRevision,
-          created_at: new Date().toISOString(),
+          created_at: resumedGracefulRequest ?? new Date().toISOString(),
           instance_id: boundInstance.instance_id,
         },
         // Clearing all_dead_recovery when adopting into a real shutdown attempt.
@@ -11276,7 +11287,7 @@ async function runShutdownTeamV2(
     try {
       const requestedAt = new Date().toISOString();
       await writeShutdownRequest(sanitized, w.name, "leader-fixed", cwd);
-      shutdownRequestTimes.set(w.name, requestedAt);
+      shutdownRequestTimes.set(w.name, resumedGracefulRequest ?? requestedAt);
       // Write shutdown inbox
       const shutdownRoot = workerInstructionStateRoot(cwd, sanitized);
       const shutdownAckPath = `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;

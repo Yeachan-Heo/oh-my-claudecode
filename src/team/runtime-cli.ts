@@ -39,6 +39,7 @@ export { runTmuxServerIdentityGuard } from './tmux-session.js';
 hardenWindowsExeSearch();
 
 export interface RuntimeWorkerPaneRefresh {
+  shutdownOwner?: PersistedTeamConfig['runtime_owner_epoch'];
   authoritativePaneIds: string[];
   allWorkerPaneIdsKnown: boolean;
 }
@@ -110,6 +111,8 @@ export async function refreshRuntimeWorkerPaneIds(
       .filter((paneId): paneId is string => typeof paneId === 'string' && paneId.length > 0);
     runtime.workerPaneIds = [...new Set([...runtime.workerPaneIds, ...authoritativePaneIds])];
     return {
+      ...(current.config.service_descriptor?.auto_merge_enabled && !current.config.active_recovery
+        ? { shutdownOwner: current.config.runtime_owner_epoch } : {}),
       authoritativePaneIds,
       allWorkerPaneIdsKnown: authoritativePaneIds.length === current.config.workers.length,
     };
@@ -468,6 +471,7 @@ type OwnerLoopInput = RecoverDeadWorkerOwnerInput | Pick<StartupOwnerInput, 'tea
 };
 
 export interface PersistentRecoveryOwnerLoopOptions {
+  sessionMode?: StartupOwnerInput['sessionMode'];
   expectedEpoch?: number;
   pollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -477,7 +481,7 @@ export interface PersistentRecoveryOwnerLoopOptions {
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
   verifyFence?: (input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
   shouldContinue?: (iteration: number) => boolean;
-  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string }) => Promise<void>;
+  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; timeoutMs?: number }) => Promise<void>;
 }
 
 function ownsPersistentRecoveryFence(input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number): boolean {
@@ -507,6 +511,18 @@ export async function runPersistentRecoveryOwnerLoop(
   const monitor = options.monitor ?? monitorTeamV2;
   const sleep = options.sleep ?? (async ms => { await new Promise(resolve => setTimeout(resolve, ms)); });
   const shutdown = options.shutdown ?? shutdownTeamV2;
+  const resumeShutdown = async (config: PersistedTeamConfig) => {
+    const attempt = config.shutdown_attempt;
+    try {
+      await shutdown(input.teamName, input.cwd, {
+        force: attempt?.force ?? true,
+        ...(attempt?.timeout_ms !== undefined ? { timeoutMs: attempt.timeout_ms } : {}),
+        instanceId: expectedInstanceId,
+      });
+    } catch (error) {
+      process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
+    }
+  };
   let iteration = 0;
   let repairReported = false;
   let bootstrapBindingRequired = Boolean(input.bootstrap);
@@ -535,17 +551,10 @@ export async function runPersistentRecoveryOwnerLoop(
     const fenceOwned = options.verifyFence?.(input, fence, options.expectedEpoch)
       ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch);
     if (!fenceOwned) return;
-    if (current.config.service_descriptor?.auto_merge_enabled &&
+    if (current.config.service_descriptor?.auto_merge_enabled && !activeRecovery &&
         await processOwnerShutdown(input.teamName, input.cwd, expectedInstanceId, shutdownTeamV2, configured)) return;
     if (current.config.lifecycle_state === 'shutting_down') {
-      try {
-        await shutdown(input.teamName, input.cwd, {
-          force: true,
-          instanceId: expectedInstanceId,
-        });
-      } catch (error) {
-        process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
-      }
+      await resumeShutdown(current.config);
       iteration += 1;
       if (!(options.shouldContinue?.(iteration) ?? true)) return;
       await sleep(options.pollIntervalMs ?? 250);
@@ -622,14 +631,7 @@ export async function runPersistentRecoveryOwnerLoop(
       || !(options.verifyFence?.(input, fence, options.expectedEpoch)
         ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch))) return;
     if (afterIntents.config.lifecycle_state === 'shutting_down') {
-      try {
-        await shutdown(input.teamName, input.cwd, {
-          force: true,
-          instanceId: expectedInstanceId,
-        });
-      } catch (error) {
-        process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
-      }
+      await resumeShutdown(afterIntents.config);
       iteration += 1;
       if (!(options.shouldContinue?.(iteration) ?? true)) return;
       await sleep(options.pollIntervalMs ?? 250);
@@ -657,7 +659,9 @@ export async function runPersistentRecoveryOwnerLoop(
           && panes.length > 0 && panes.length === snapshot.workers.length
           && snapshot.workers.every(worker => worker.liveness === 'dead' && worker.providerLiveness === 'dead')) {
           const target = await observeTeamSessionTargetPresence({
-            sessionName: config.tmux_session, sessionMode: 'detached-session',
+            sessionName: config.tmux_session,
+            sessionMode: options.sessionMode === 'dedicated-window'
+              ? 'dedicated-window' : 'detached-session',
             leaderPaneId: config.leader_pane_id, tmuxServerIdentity: config.tmux_server_identity,
           });
           if (target.kind === 'absent') evidence = 'all_dead';
@@ -1127,6 +1131,10 @@ export async function main(): Promise<void> {
     finalStatus = phase === 'complete' ? 'completed' : 'failed';
     const result = await captureTerminalCliResult(cwd, stateRoot, teamName, phase, workerCount, startTime, instanceId);
     process.stderr.write(result.notice);
+    await publishTerminalResult(result);
+  }
+
+  async function publishTerminalResult(result: TerminalCliResult): Promise<void> {
     try {
       await writeResultArtifact(result.output, new Date().toISOString());
     } catch (err) {
@@ -1214,6 +1222,20 @@ export async function main(): Promise<void> {
     if (!paneRefresh) {
       process.stderr.write('[runtime-cli/v2] Authoritative pane evidence missing; preserving team state\n');
       continue;
+    }
+
+    // Recovery can elect this resident runtime as the auto-merge owner.
+    // Capture its job output before shutdown disposes the instance, and exit only after replying.
+    if (paneRefresh.shutdownOwner) {
+      let terminal: TerminalCliResult | undefined;
+      const cleaned = await processOwnerShutdown(teamName, cwd, instanceId, async (team, root, options) => {
+        terminal = await captureTerminalCliResult(cwd, stateRoot, teamName, 'failed', workerCount, startTime, instanceId);
+        return shutdownTeamV2(team, root, options);
+      }, paneRefresh.shutdownOwner);
+      if (cleaned && terminal) {
+        await publishTerminalResult(terminal);
+        return;
+      }
     }
 
       let snap: TeamSnapshotV2 | null;
@@ -1395,7 +1417,9 @@ async function runServiceOwner(): Promise<void> {
     throw new Error('service_owner_registration_failed');
   }
   process.send(attemptId);
-  await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId }, { expectedEpoch: owner.epoch });
+  await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId }, {
+    expectedEpoch: owner.epoch, sessionMode: input.sessionMode,
+  });
   // A stale owner must also release any referenced fallback watchers.
   process.exit(0);
 }

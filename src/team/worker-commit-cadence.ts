@@ -15,6 +15,7 @@ import { existsSync, watch as fsWatch } from 'fs';
 import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import { exec, execFileSync } from 'child_process';
+import { autoCommitWorkerWorktree, isInstalledRootAgentsOverlay, untrackedFilesUnder } from './git-worktree.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -324,7 +325,11 @@ export interface FallbackPollerHandle {
 export function startFallbackPoller(
   worktreePath: string,
   workerName: string,
-  opts?: { intervalMs?: number; ownsService?: () => boolean },
+  opts?: {
+    intervalMs?: number;
+    ownsService?: () => boolean;
+    initialSweep?: { repoRoot: string; teamName: string };
+  },
 ): FallbackPollerHandle {
   // Validate up-front so a malicious name cannot reach `buildHookCommand` from
   // a debounce-timer callback (where the throw would be lost to the runtime).
@@ -333,11 +338,25 @@ export function startFallbackPoller(
   const debounceMs = opts?.intervalMs ?? DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  let initialSweep = opts?.initialSweep;
 
   const runAutoCommit = (): void => {
     if (stopped || (opts?.ownsService && !opts.ownsService())) return;
     if (isHookPaused(worktreePath)) return;
 
+    if (initialSweep) {
+      // A launched worktree can contain leader-installed instructions. Only commit worker output.
+      if (workerWorktreeCommitBlock(worktreePath)) return;
+      const { repoRoot, teamName } = initialSweep;
+      const overlay = isInstalledRootAgentsOverlay(repoRoot, teamName, workerName, worktreePath);
+      const untracked = untrackedFilesUnder(worktreePath, ['.claude']);
+      const error = 'error' in untracked ? untracked.error : autoCommitWorkerWorktree(
+        worktreePath, overlay ? ['AGENTS.md'] : [], untracked.files, `${AUTO_COMMIT_MARKER}${workerName} at ${new Date().toISOString()}`,
+      );
+      if (error) process.stderr.write(`[worker-commit-cadence] initial sweep failed for ${workerName}: ${error}\n`);
+      initialSweep = undefined;
+      return;
+    }
     const cmd = buildHookCommand(workerName);
     exec(cmd, { cwd: worktreePath }, (_err) => {
       // Errors are intentionally swallowed here — empty-diff case exits non-zero
@@ -366,6 +385,9 @@ export function startFallbackPoller(
     if (filename && filename.split(/[\\/]/)[0] === '.git') return;
     scheduleDebounce();
   });
+
+  // Attach first so edits during the handoff share the same debounce as the initial sweep.
+  if (initialSweep) scheduleDebounce();
 
   return {
     stop(): void {

@@ -476,6 +476,9 @@ export interface TeamScaleDownAttempt {
 }
 
 export interface TeamShutdownAttempt {
+  /** Preserve graceful worker vetoes when a persistent owner resumes cleanup. */
+  force?: boolean;
+  timeout_ms?: number;
   /** Required by instance-bound shutdown; older records are read-only evidence. */
   instance_id?: TeamInstanceId;
   nonce: string;

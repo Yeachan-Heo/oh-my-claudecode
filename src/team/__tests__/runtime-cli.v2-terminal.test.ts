@@ -7,7 +7,9 @@ import { main, runPersistentRecoveryOwnerLoop } from '../runtime-cli.js';
 import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from '../runtime-v2.js';
 import { waitForSentinelReadiness } from '../sentinel-gate.js';
 import { absPath, TeamPaths } from '../state-paths.js';
-import { reserveTeamInstance } from '../team-instance.js';
+import { publishOwnerEpoch } from '../team-owner-epoch.js';
+import { requestOwnerShutdown } from '../runtime-owner-client.js';
+import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import { readTeamEvents } from '../events.js';
 import * as tmux from '../tmux-session.js';
 
@@ -193,12 +195,28 @@ describe('runtime-cli persistent owner bootstrap', () => {
     writeFileSync(path, JSON.stringify({
       ...JSON.parse(ownerConfig(1)), active_recovery: undefined,
       worker_count: 1, workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1' }],
-      leader_pane_id: '%0', tmux_server_identity: { socket_path: '/tmp/test', server_pid: 7, process_started_at: 'linux:7' },
+      leader_pane_id: '%0', tmux_window_owned: true,
+      tmux_server_identity: { socket_path: '/tmp/test', server_pid: 7, process_started_at: 'linux:7' },
       service_descriptor: { schema_version: 1, service_generation: 1, service_attempt_id: '1:owner',
         auto_merge_enabled: true, workspace_root: cwd, leader_branch: 'feature', cadence_policy: 'worker-auto-commit-v1' },
     }));
     return path;
   }
+
+  it('consumes forwarded shutdown in the resident runtime after taking ownership during recovery', async () => {
+    const path = await writeServiceOwner();
+    const owner = publishOwnerEpoch(cwd, TEAM, 1);
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), runtime_owner_epoch: owner }));
+    const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const wait = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 0 });
+    vi.mocked(monitorTeamV2).mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'failed'));
+    vi.mocked(shutdownTeamV2).mockClear().mockResolvedValue({ outcome: 'cleaned' });
+    expect(await runMain()).toBe(1);
+    expect(shutdownTeamV2).toHaveBeenCalledExactlyOnceWith(TEAM, cwd, expect.objectContaining({
+      instanceId: INSTANCE_ID, force: true, timeoutMs: 0,
+    }));
+    await expect(wait()).resolves.toEqual({ outcome: 'cleaned' });
+  });
 
   it('reports a single repair event per outage and reports again after service recovery', async () => {
     const path = await writeServiceOwner();
@@ -223,19 +241,21 @@ describe('runtime-cli persistent owner bootstrap', () => {
     expect((await readTeamEvents(TEAM, cwd)).filter(event => event.reason === 'auto_merge_repair_required')).toHaveLength(2);
   });
 
-  it('drains a completed team only after the session and workers are confirmed gone for the grace period', async () => {
+  it.each(['detached-session', 'dedicated-window'] as const)('drains a completed team after %s grace', async mode => {
     const path = await writeServiceOwner();
     vi.useFakeTimers({ toFake: ['Date'] });
     const observe = vi.spyOn(tmux, 'observeTeamSessionTargetPresence')
       .mockResolvedValueOnce({ kind: 'owned' })
       .mockResolvedValueOnce({ kind: 'unknown' })
-      .mockResolvedValue({ kind: 'absent' });
+      // The team window can disappear while the host session survives.
+      .mockImplementation(async ({ sessionMode }) => ({ kind: sessionMode === mode ? 'absent' : 'present_unowned' } as const));
     const completed = snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 1, failed: 0 }, 'completed');
     const shutdown = vi.fn(async () => undefined);
     const states: string[] = [];
     const panes = ['alive', 'unknown', 'dead', 'dead', 'dead', 'dead'] as const;
     let index = 0;
     await runPersistentRecoveryOwnerLoop({ teamName: TEAM, cwd, instanceId: INSTANCE_ID }, {
+      sessionMode: mode,
       reconcileServices: async () => 'synced',
       monitor: async () => ({ ...completed, workers: [{ liveness: panes[index++], providerLiveness: 'dead' }] } as TeamSnapshotV2),
       shutdown,

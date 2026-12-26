@@ -19,7 +19,7 @@ import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance
 import * as teamInstanceModule from '../team-instance.js';
 import * as processIdentityLockModule from '../process-identity-lock.js';
 import * as processUtilsModule from '../../platform/process-utils.js';
-import { resolveRuntimeCliPath, startServiceOwner } from '../runtime-owner-client.js';
+import { requestOwnerShutdown, resolveRuntimeCliPath, startServiceOwner } from '../runtime-owner-client.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readRevisionedTeamConfig, readShutdownAck } from '../monitor.js';
@@ -1162,6 +1162,77 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     await expect(shutdownTeamV2(name, repoDir, { timeoutMs: 1_000 })).rejects.toThrow('interrupted_after_admission');
     expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('shutting_down');
     await expect(retry()).resolves.toEqual({ outcome: 'cleaned' });
+  });
+
+  it('honors a worker rejection across an interrupted graceful owner shutdown', async () => {
+    const name = 'shutdown-owner-reject';
+    const config = await seedServiceTeam(name);
+    config.runtime_owner_epoch = publishOwnerEpoch(repoDir, name, 1);
+    const root = fixtureTeamRoot(repoDir, name);
+    writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    const { runPersistentRecoveryOwnerLoop } = await import('../runtime-cli.js');
+    monitorMocks.readShutdownAck.mockImplementationOnce(async () => {
+      writeFileSync(join(root, 'workers', 'worker-1', 'shutdown-ack.json'), JSON.stringify({
+        status: 'reject', reason: 'working', updated_at: new Date().toISOString(),
+      }));
+      throw new Error('interrupted_after_admission');
+    });
+    await expect(shutdownTeamV2(name, repoDir, { timeoutMs: 1000 })).rejects.toThrow('interrupted_after_admission');
+    const retry = vi.fn(shutdownTeamV2);
+    await runPersistentRecoveryOwnerLoop({ teamName: name, cwd: repoDir, instanceId: TEAM_INSTANCE_ID }, {
+      shouldContinue: iteration => iteration === 0,
+      shutdown: async (team, cwd, options) => { await retry(team, cwd, options); },
+    });
+    expect(retry).toHaveBeenCalledWith(name, repoDir, { instanceId: TEAM_INSTANCE_ID, force: false, timeoutMs: 1000 });
+    expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('active');
+    expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps forced shutdown pending past five seconds during recovery', async () => {
+    const name = 'shutdown-during-recovery';
+    const config = await seedServiceTeam(name);
+    const child = join(repoDir, 'recovering-owner.cjs');
+    writeFileSync(child, "process.once('message', input => process.send(input.attemptId)); setInterval(() => {}, 1000);");
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    const checkOwnerFence = ownerEpoch.checkOwnerFence;
+    const check = vi.spyOn(ownerEpoch, 'checkOwnerFence');
+    try {
+      await startServiceOwner(config, repoDir, {});
+      const owner = config.runtime_owner_epoch!;
+      const path = join(fixtureTeamRoot(repoDir, name), 'config.json');
+      const current = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...current, active_recovery: {
+        request_id: 'request', recovery_id: 'recovering', worker_name: 'worker-1', owner_epoch: owner.epoch,
+        owner_nonce: owner.nonce, phase: 'reserved', state_revision: current.state_revision,
+        created_at: current.created_at, updated_at: current.created_at,
+      } }));
+      const binding = createTeamInstanceBinding({ teamName: name, cwd: repoDir, instanceId: TEAM_INSTANCE_ID });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const fenceChecked = new Promise<void>(resolve => {
+        check.mockImplementationOnce((...args) => {
+          const fence = checkOwnerFence(...args);
+          resolve();
+          return fence;
+        });
+      });
+      const retry = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      const result = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 0 }, retry)();
+      vi.setSystemTime(Date.now() + 6000);
+      await Promise.race([fenceChecked, result]);
+      expect(isProcessIdentityDead(owner)).toBe(false);
+      expect(retry).not.toHaveBeenCalled();
+      writeFileSync(path, JSON.stringify(current));
+      process.kill(owner.pid, 'SIGTERM');
+      await expect(result).resolves.toEqual({ outcome: 'cleaned' });
+      expect(retry).toHaveBeenCalledOnce();
+    } finally {
+      check.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      const owner = config.runtime_owner_epoch;
+      if (owner && currentProcessStartIdentity(owner.pid) === owner.process_started_at) process.kill(owner.pid, 'SIGKILL');
+    }
   });
 
   it.skipIf(process.platform !== 'linux')('forces local cleanup of a stalled service owner only with a matching strict identity', async () => {

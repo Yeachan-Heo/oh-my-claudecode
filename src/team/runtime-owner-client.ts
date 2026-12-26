@@ -18,6 +18,7 @@ import {
   type RecoveryRequestReservation,
 } from './recovery-request-store.js';
 import { atomicWriteJson } from './fs-utils.js';
+import type { TeamSessionMode } from './tmux-session.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
 import { absPath, assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -493,6 +494,7 @@ export function resolveRuntimeCliPath(): string {
 }
 
 export interface StartupOwnerInput {
+  sessionMode: TeamSessionMode;
   teamName: string;
   cwd: string;
   instanceId: string;
@@ -502,11 +504,13 @@ export interface StartupOwnerInput {
 }
 
 /** The launcher holds the instance lock until the child acknowledges registration. */
-export async function startServiceOwner(config: TeamConfig, cwd: string, bases: Record<string, string>): Promise<void> {
+export async function startServiceOwner(
+  config: TeamConfig, cwd: string, bases: Record<string, string>, sessionMode: TeamSessionMode = 'detached-session',
+): Promise<void> {
   const service = config.service_descriptor!;
   const input: StartupOwnerInput = {
     teamName: config.name, cwd, instanceId: config.instance_id!,
-    generation: service.service_generation, attemptId: service.service_attempt_id, bases,
+    generation: service.service_generation, attemptId: service.service_attempt_id, bases, sessionMode,
   };
   const logPath = join(absPath(cwd, TeamPaths.root(config.name)), 'service-owner.log');
   assertTeamStatePathSafeSync(cwd, logPath);
@@ -889,7 +893,7 @@ function readShutdownMessage(cwd: string, path: string): ShutdownMessage | null 
 
 async function retireStalledServiceOwner(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, path: string, id: string, allowDrain: boolean,
-): Promise<boolean> {
+): Promise<boolean | 'recovering'> {
   const { cwd, team_name: teamName } = binding;
   return withTeamInstanceLifecycleLock(cwd, teamName, async () => {
     const message = readShutdownMessage(cwd, path);
@@ -902,10 +906,11 @@ async function retireStalledServiceOwner(
       || !current || current.epoch !== owner.epoch || current.nonce !== owner.nonce
       || current.pid !== owner.pid || current.process_started_at !== owner.process_started_at
       || !fence.ok || !fence.record.service_owner_started_at || owner.pid <= 1 || owner.pid === process.pid
-      || config.lifecycle_state === 'stopped' || config.active_recovery || config.active_scale_down
+      || config.lifecycle_state === 'stopped' || config.active_scale_down
       || (config.active_scale_up && config.active_scale_up.phase !== 'committed')) {
       throw new Error('shutdown_request_timeout');
     }
+    if (config.active_recovery) return 'recovering';
     if (allowDrain && config.lifecycle_state === 'shutting_down') return false;
     requireOwnerProcessIdentity(fence.record, owner.pid, owner.process_started_at);
     if (process.platform === 'linux') {
@@ -953,9 +958,15 @@ export function requestOwnerShutdown(
         if (options.force && retryLocally) {
           if (dead) return await retryLocally();
           if (Date.now() >= forceAt) {
-            if (await retireStalledServiceOwner(binding, owner, path, id, allowDrain)) return await retryLocally();
-            allowDrain = false;
-            forceAt = Date.now() + 30_000 + Math.max(0, options.timeoutMs ?? 15_000);
+            const retired = await retireStalledServiceOwner(binding, owner, path, id, allowDrain);
+            if (retired === true) return await retryLocally();
+            if (retired === 'recovering') {
+              // Keep the request alive without consuming the owner's drain allowance.
+              forceAt = Date.now() + 5_000;
+            } else {
+              allowDrain = false;
+              forceAt = Date.now() + 30_000 + Math.max(0, options.timeoutMs ?? 15_000);
+            }
           }
         } else if (dead) throw new Error('runtime_owner_unavailable');
         await new Promise(resolve => setTimeout(resolve, 100));

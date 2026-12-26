@@ -128,11 +128,16 @@ describe('runtime-v2 committed service reconciliation', () => {
     try {
       await expect(reconcileCommittedTeamServices(team, '/repo', bases)).resolves.toBe('repair_required');
       expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
-      cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
+      cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' })
+        .mockResolvedValueOnce({ method: 'fallback-poll' });
       await expect(reconcileCommittedTeamServices(team, '/repo', bases)).resolves.toBe('synced');
       await expect(reconcileCommittedTeamServices(team, '/repo')).resolves.toBe('synced');
       expect(mergeMocks.registerWorker.mock.calls).toEqual([['worker-1', bases['worker-1']], ['worker-2']]);
-      expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledTimes(1);
+      const initialSweep = { repoRoot: '/repo', teamName: team.name };
+      expect(cadenceMocks.startFallbackPoller.mock.calls).toEqual([
+        [team.workers[0].worktree_path, 'worker-1', { ownsService: undefined, initialSweep }],
+        [team.workers[1].worktree_path, 'worker-2', { ownsService: undefined, initialSweep }],
+      ]);
     } finally {
       branch.mockRestore();
     }
