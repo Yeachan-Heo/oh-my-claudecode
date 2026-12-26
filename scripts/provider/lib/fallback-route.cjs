@@ -142,31 +142,29 @@ function replaceModel(body, value) {
 const BREAKER_OUTCOMES = new Set(['ok', 'infra', 'abandoned']);
 
 // Outage breaker of the account pool. It lives in memory only (nothing is written to disk). After `threshold` infra failures in a
-// row it opens for `openMs`; then exactly one caller gets 'probe' and the others 'fallback'. The caller reports every answer with
-// record(outcome, isProbe): 'ok' (the provider answered) closes the breaker, 'infra' (the provider or its transport failed) counts
-// toward the threshold, or reopens the breaker after a failed probe. 'abandoned' is the report of an answer that says nothing about
-// the provider (an invalid key, a count_tokens refusal, a request that was interrupted): it never opens or closes the breaker, and
-// a probe that is abandoned frees the probe at once. A probe that is not reported within `openMs` is treated as abandoned, so a lost
-// probe cannot leave the breaker half-open. record returns whether the breaker is open.
+// row it opens for `openMs`; then exactly one caller gets 'probe' and the others 'fallback' until that probe is reported. The caller
+// reports every answer with record(outcome, isProbe): 'ok' (the provider answered) closes the breaker, 'infra' (the provider or its
+// transport failed) counts toward the threshold, or reopens the breaker after a failed probe. 'abandoned' is the report of a request
+// that got no verdict from the provider (an invalid key, a count_tokens refusal, a request that was interrupted): it never opens or
+// closes the breaker, and a probe that is abandoned frees the probe at once. A probe is out until its caller reports it, so the caller
+// must report every probe it was handed, once; the probe holder does that in a finally. record returns whether the breaker is open.
 function createOutageBreaker({ threshold = 3, openMs = 60000, now = Date.now } = {}) {
   let failures = 0; // infra failures in a row while closed
   let openedAt = null; // when the breaker opened; null while closed
-  let probeAt = null; // when the probe in flight was handed out; null when none
+  let probing = false; // the probe is out and not reported yet
   const isOpen = () => openedAt !== null;
   return {
     next() {
       if (!isOpen()) return 'main';
-      const at = now();
-      if (at - openedAt < openMs) return 'fallback';
-      if (probeAt !== null && at - probeAt < openMs) return 'fallback';
-      probeAt = at;
+      if (probing || now() - openedAt < openMs) return 'fallback';
+      probing = true;
       return 'probe';
     },
     record(outcome, isProbe) {
       if (!BREAKER_OUTCOMES.has(outcome)) throw new TypeError('outcome must be ok, infra or abandoned');
       if (typeof isProbe !== 'boolean') throw new TypeError('isProbe must be true or false');
       if (isProbe) {
-        probeAt = null;
+        probing = false;
         if (outcome === 'ok') {
           failures = 0;
           openedAt = null;

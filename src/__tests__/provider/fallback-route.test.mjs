@@ -157,15 +157,30 @@ describe('fallback route: outage breaker', () => {
     expect(breaker.next()).toBe('probe');
   });
 
-  it('a probe that is never reported counts as abandoned after 60 s, so the breaker is not stuck half-open', () => {
+  it('a probe that is still out is not handed out again, however long after its start: only its report frees it', () => {
     const { breaker, clock } = breakerAt();
     trip(breaker);
     clock.t = 60000;
     expect(breaker.next()).toBe('probe');
-    clock.t = 60000 + 59999;
+    clock.t = 60000 + 60000 * 10;
     expect(breaker.next()).toBe('fallback');
+    expect(breaker.record('abandoned', true)).toBe(true);
+    expect(breaker.next()).toBe('probe');
+  });
+
+  it('a second probe waits while the first one is out, and an ok between failures starts the count again at once', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.next()).toBe('fallback');
+    expect(breaker.record('infra', true)).toBe(true);
     clock.t = 120000;
     expect(breaker.next()).toBe('probe');
+    expect(breaker.record('ok', true)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.next()).toBe('main');
   });
 
   it('abandoned answers that say nothing about the provider never open the breaker', () => {

@@ -112,6 +112,12 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
           setTimeout(() => res.destroy(), 20);
           return;
         }
+        if (step.open) {
+          // Headers and the first bytes of an answer; the body stays open until the test or the client ends it.
+          res.writeHead(step.status, { 'content-type': 'application/json' });
+          res.write(step.body);
+          return;
+        }
         res.writeHead(step.status, { 'content-type': 'application/json', ...(step.headers ?? {}) });
         res.end(step.body);
       });
@@ -1103,5 +1109,103 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(fake.seen).toHaveLength(1);
     expect(fake.seen[0].account).toBe('alpha');
     expect(backup.seen).toHaveLength(0);
+  });
+
+  // The breaker tests below mark their bodies: a body with the word FAIL, HOLD or SUCCESS gets the answer the test sets for it.
+  const withText = (text) => FALLBACK_BODY.replace('"hi"', `"${text}"`);
+  // A request whose answer headers the client has read; the body is still open. The caller destroys req when done.
+  function openStream(c, body) {
+    return new Promise((done) => {
+      const req = http.request({
+        host: '127.0.0.1', port: proxyPort(c), method: 'POST', path: '/v1/messages',
+        headers: { authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': 'sess-1', 'content-type': 'application/json' },
+      }, (res) => done({ req, res }));
+      req.on('error', () => {});
+      req.end(body);
+    });
+  }
+
+  it('(OUT-11) a 200 stream held after its headers records ok at once: while that stream is still open, the next request gets the main answer and the fallback gets nothing', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-held', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = (r) => (r.body.includes('HOLD') ? { status: 200, body: '{"type":"message"', open: true } : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+
+    const held = await openStream(c, withText('HOLD'));
+    try {
+      expect(held.res.statusCode).toBe(200);
+      // Two failures before the held answer; had its ok come only at the end of the stream, this third failure would open the breaker.
+      const after = await call(c, { body: FALLBACK_BODY });
+      expect(after.status).toBe(529);
+      expect(backup.seen).toHaveLength(0);
+    } finally {
+      held.req.destroy();
+    }
+  });
+
+  it('(OUT-12) an ok between infra failures starts the count again at once: two failures after it do not open the breaker, the next one does', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-reset', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = (r) => (r.body.includes('SUCCESS') ? OK : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('SUCCESS') })).status).toBe(200);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+  });
+
+  it('(OUT-13) a probe whose key Node refuses goes on to the next account; its verdict closes the breaker after 60 s, and the key refusal alone is no verdict', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-probe-invalid', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    let mainUp = false;
+    fake.answer = () => (mainUp ? OK : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+
+    mainUp = true;
+    await sleep(61_000);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(logOf(c)).toContain('outage: the main provider answers again; requests go to the main provider');
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBeGreaterThan(0);
+  }, 120_000);
+
+  it('(OUT-14) an open breaker with an exhausted fallback pool: the request stays on the main provider, and the client gets the main answer', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-fb-exhausted', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    accounts.markFailure(loadProfile(c.env, { name: 'backup', file: join(c.dir, 'providers.jsonc') }).profile, c.env, { account: 'gamma', reason: 'quota', resetAt: Date.now() + HOUR });
+    expect((await start(c)).code).toBe(0);
+
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    const third = await call(c, { body: FALLBACK_BODY });
+    expect(third.status).toBe(529);
+    expect(third.text).toBe(OVERLOADED.body);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    expect(fake.count('alpha')).toBe(12);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row');
+    expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
   });
 });

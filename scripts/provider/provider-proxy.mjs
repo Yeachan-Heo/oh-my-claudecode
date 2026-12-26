@@ -1964,7 +1964,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
+  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null, watch = null }) {
     const { opts: options } = ctx;
     const kiroHeaders = xlate && xlate.wireApi === 'kiro' ? kiroWire.serviceHeaders('GenerateAssistantResponse', key, { attempt: 1, maxAttempts: 1 }) : {};
     const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...kiroHeaders, ...ctx.routerHeaders(req.headers) };
@@ -1987,6 +1987,8 @@ function startServer(opts, auth, clientToken, onReady) {
       recordAnswer(options.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
     }
     if (code >= 200 && code < 400) {
+      // The provider answered: the verdict is known now, before the answer streams to the client (the stream may take long).
+      if (watch !== null) reportOutage(watch, 'ok');
       const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
       accountsLib.markSuccess(pool.view(), env, { session, account, usedPercent: usage.usedPercent, resetAt: usage.resetAt, now: Date.now() });
       if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
@@ -2118,8 +2120,10 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     // As on the main route, the translated answer names the virtual id the client asked for, not the fallback model.
     if (translated && virtualModel !== null) translated.model = virtualModel;
-    const sessionKey = session ?? '';
-    if (!onFallback.has(sessionKey)) {
+    // The journal row and the log line are written by commit, which the caller runs right before the request goes there.
+    const commit = () => {
+      const sessionKey = session ?? '';
+      if (onFallback.has(sessionKey)) return;
       onFallback.add(sessionKey);
       // The journal row is an audit record: a failure to write it is logged and the request goes on.
       try {
@@ -2128,7 +2132,7 @@ function startServer(opts, auth, clientToken, onReady) {
         logger.line(`fallback journal row not written: ${error.code ?? 'error'}`);
       }
       logger.line(`requests go to the fallback profile ${fallbackRoute.name}`);
-    }
+    };
     return {
       route: fallbackRoute,
       xlate: translated,
@@ -2138,6 +2142,7 @@ function startServer(opts, auth, clientToken, onReady) {
         routerHeaders: routerHeadersOf(fallbackRoute.profile),
       },
       body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : turnBody, fallbackRoute.extraBody),
+      commit,
     };
   }
 
@@ -2150,22 +2155,33 @@ function startServer(opts, auth, clientToken, onReady) {
     const view = route.pool.view();
     if (view.accountPool.fallbackOnOutage !== true || view.accountPool.fallbackProfile !== fallbackRoute.name) return null;
     if (accountsLib.isStrictPinned(view, route.env, session)) return null;
-    return { probe: false };
+    return { probe: false, reported: false };
   }
 
-  // Reports one answer of a watched request to the breaker and returns whether the breaker is open now. Logs when it opens and when it
-  // closes again. A probe is used up by the first report; the reports after it are not probes.
+  // Whether the fallback pool has an account for this session now: the same choice poolAttempts makes on that route. A request goes
+  // there only when this is true, so the fallback never answers with its own rate-limit answer.
+  function fallbackTakes(session) {
+    fallbackRoute.pool.refresh();
+    return accountsLib.select(fallbackRoute.pool.view(), fallbackRoute.env, { session, avoid: [], now: Date.now() }).ok;
+  }
+
+  // Reports the verdict of a watched request to the breaker, once per request: the first verdict counts, later ones change nothing.
+  // Returns whether the breaker is open now. Logs when it opens and when it closes again. The verdict uses up the probe the request
+  // holds, if any.
   function reportOutage(watch, outcome) {
-    const isProbe = watch.probe;
-    watch.probe = false;
-    const open = outage.record(outcome, isProbe);
-    if (open !== outageOpen) {
-      outageOpen = open;
-      logger.line(open
-        ? `outage: ${OUTAGE.threshold} requests failed in a row; requests go to the fallback profile ${fallbackRoute.name} for ${OUTAGE.openMs / 1000} s`
-        : 'outage: the main provider answers again; requests go to the main provider');
+    if (!watch.reported) {
+      watch.reported = true;
+      const isProbe = watch.probe;
+      watch.probe = false;
+      const open = outage.record(outcome, isProbe);
+      if (open !== outageOpen) {
+        outageOpen = open;
+        logger.line(open
+          ? `outage: ${OUTAGE.threshold} requests failed in a row; requests go to the fallback profile ${fallbackRoute.name} for ${OUTAGE.openMs / 1000} s`
+          : 'outage: the main provider answers again; requests go to the main provider');
+      }
     }
-    return open;
+    return outageOpen;
   }
 
   // The fallback route of a request the breaker has taken. Null when the fallback profile cannot take it; a thinking block in the
@@ -2219,27 +2235,33 @@ function startServer(opts, auth, clientToken, onReady) {
       });
       return { ...nested, attempts: attempts + nested.attempts };
     };
-    // The final infra answer is reported to the breaker. When the breaker is open now and the fallback profile takes the request, the
-    // held answer is dropped and the request runs there: no answer has reached the client. Otherwise the answer is sent as it is.
+    // The final infra answer is the verdict of the request. When the breaker is open now and the fallback pool takes the request, the
+    // held answer is dropped and the request runs there: no answer has reached the client. Otherwise the held answer is sent as it is.
+    // The fallback is checked again right before the request goes there (no await in between), so its pool cannot be exhausted by then.
     const answerFinal = async () => {
-      if (watch !== null) {
+      if (watch !== null && !watch.reported) {
         const open = reportOutage(watch, final.invalid ? 'abandoned' : 'infra');
-        const via = open ? await outageVia(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
-        if (via) {
+        const via = open && fallbackTakes(session) ? await outageVia(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
+        if (via && fallbackTakes(session)) {
           dropFinal();
+          via.commit();
           return goVia(via);
         }
       }
       await forwardAnswer(res, final, xlate);
       return { status: final.status, attempts };
     };
-    // An open breaker sends the request to the fallback profile before an account is chosen. A probe goes to the main provider.
+    // An open breaker sends the request to the fallback profile before an account is chosen, when the fallback pool takes it. A probe
+    // goes to the main provider. Without a fallback account the request stays on the main provider.
     if (watch !== null) {
       const decision = outage.next();
       if (decision === 'probe') watch.probe = true;
-      if (decision === 'fallback') {
+      if (decision === 'fallback' && fallbackTakes(session)) {
         const via = await outageVia(pool, source, ctx, session, req, virtualModel, abort.signal);
-        if (via) return goVia(via);
+        if (via && fallbackTakes(session)) {
+          via.commit();
+          return goVia(via);
+        }
       }
     }
     for (;;) {
@@ -2250,7 +2272,12 @@ function startServer(opts, auth, clientToken, onReady) {
         if (final) return answerFinal();
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
         const via = allowFallback && pick.reason === 'exhausted' ? await toFallback(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
-        if (via) return goVia(via);
+        if (via) {
+          // No provider answer came for this request: the probe it may hold is freed.
+          if (watch !== null) reportOutage(watch, 'abandoned');
+          via.commit();
+          return goVia(via);
+        }
         return { status: answerExhausted(res, pick, pool, env, xlate), attempts };
       }
       if (route === mainRoute) onFallback.delete(session ?? '');
@@ -2265,7 +2292,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env, virtualModel });
+        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env, virtualModel, watch });
       } finally {
         slot();
       }
@@ -2273,7 +2300,8 @@ function startServer(opts, auth, clientToken, onReady) {
       const retryDelay = (n) => (outcome.retryAfterMs ?? jittered(n));
 
       if (outcome.kind === 'aborted') return { status: '-', attempts };
-      // Every answer of the provider but an infra failure is a verdict that the provider answers.
+      // Every answer of the provider but an infra failure is a verdict that the provider answers (a 2xx or 3xx was reported in oneAttempt,
+      // before its body was sent; the report is once per request, so this one changes nothing for it).
       if (watch !== null && outcome.kind !== 'infra') reportOutage(watch, 'ok');
       if (outcome.kind === 'success') {
         dropFinal();
@@ -2322,8 +2350,6 @@ function startServer(opts, auth, clientToken, onReady) {
       }
       // infra: one attempt and two retries on the first account of the request, one attempt on the next account.
       // A header value Node refuses (this account's key) fails the same way on a retry, so it goes straight to the next account.
-      // Such a refusal says nothing about the provider: it is no verdict for the breaker.
-      if (watch !== null && outcome.invalid) reportOutage(watch, 'abandoned');
       infraFirst = infraFirst ?? account;
       count.infra += 1;
       if (!outcome.invalid && count.infra < (account === infraFirst ? 3 : 1)) {
