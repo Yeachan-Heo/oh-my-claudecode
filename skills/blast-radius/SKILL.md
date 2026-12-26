@@ -1,6 +1,6 @@
 ---
 name: blast-radius
-description: "Find what a change could break beyond the diff. Test safety facts, pinned dependencies, timing and format consumers with real code. Separate confirmed risks, checked-cleared cases, and unverified claims."
+description: "Find what real code a change could break beyond the diff: pinned deps, timing, format consumers."
 aliases: []
 metadata:
   credits:

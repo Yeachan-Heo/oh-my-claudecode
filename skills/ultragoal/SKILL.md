@@ -1,6 +1,6 @@
 ---
 name: ultragoal
-description: Durable multi-goal workflow that persists plan/ledger artifacts under .omc/ultragoal and prints Claude /goal handoff text for the active session
+description: "Durable multi-goal workflow: plan and ledger under .omc/ultragoal, /goal handoff text."
 argument-hint: "<brief or subcommand>"
 level: 3
 ---

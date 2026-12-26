@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Draft a PR body from OMC's paper trail — the smallest visual that proves the change, evidence consumed from the verify protocol (never re-collected), reversibility from the ADR test on the diff, glossary language throughout.
+description: "Draft a PR body or description from OMC paper trail: proof visual, reversibility, glossary."
 metadata:
   credits:
     summary-visuals: show-me
