@@ -313,6 +313,7 @@ const OMC_HOOK_FILENAMES = new Set([
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
 export const STANDALONE_HOOK_LIB_FILES = [
+  'agent-model-config.mjs',
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
@@ -971,7 +972,7 @@ function configureInstallerSettings(
   return settings;
 }
 
-const STANDALONE_HOOK_TEMPLATE_FILES = [
+export const STANDALONE_HOOK_TEMPLATE_FILES = [
   'keyword-detector.mjs',
   'session-start.mjs',
   'session-end.mjs',

@@ -31,6 +31,7 @@ import {
   formatUpdateNotification,
   getInstalledVersion,
   reconcileUpdateRuntime,
+  silentAutoUpdate,
   CONFIG_FILE,
   type OMCConfig,
 } from '../features/auto-update.js';
@@ -1151,6 +1152,7 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
+  .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
   $ omc update                   Check and install updates
@@ -1158,6 +1160,11 @@ Examples:
   $ omc update --force           Force reinstall
   $ omc update --standalone      Force npm update in plugin context`)
   .action(async (options) => {
+    if (options.background) {
+      // Started detached by the standalone SessionStart hook. silentAutoUpdate() repeats the opt-in and security checks.
+      await silentAutoUpdate();
+      return;
+    }
     if (!options.quiet) {
       console.log(chalk.blue('Oh-My-ClaudeCode Update\n'));
     }

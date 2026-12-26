@@ -61,6 +61,7 @@ function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hoo
 
 // Shared helpers the installer copies from scripts/lib into hooks/lib.
 const STANDALONE_HOOK_LIB_FILES = [
+  'agent-model-config.mjs',
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
