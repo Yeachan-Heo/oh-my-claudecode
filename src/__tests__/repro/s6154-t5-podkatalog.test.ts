@@ -32,6 +32,7 @@ describe('wholeWorktree snapshots the work tree that holds a subdirectory', () =
     const result = preserveDirtyWorktree(join(root, 'sub'), { wholeWorktree: true });
     expect(result.dirty).toBe(true);
     expect(result.snapshotComplete).toBe(true);
+    if (result.path === null) throw new Error('a dirty worktree has no snapshot');
     expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(root);
     expect(readFileSync(join(result.path, 'diff.patch'), 'utf8')).toContain('+two');
   });
@@ -39,6 +40,7 @@ describe('wholeWorktree snapshots the work tree that holds a subdirectory', () =
   it('keeps the subdirectory copy without the option (clean and other plain targets)', () => {
     const root = repoWithDirtyRoot(true);
     const result = preserveDirtyWorktree(join(root, 'sub'));
+    if (result.path === null) throw new Error('a dirty worktree has no snapshot');
     expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(join(root, 'sub'));
   });
 });
