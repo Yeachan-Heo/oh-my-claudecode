@@ -10,6 +10,7 @@ import chalk from 'chalk';
 import { ZodError } from 'zod';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
   canonicalJson,
   GraphDescriptorValidationError,
@@ -427,6 +428,8 @@ async function runAction(
     ...(signal === undefined ? {} : { signal }),
   };
 
+  const stateRoot = budgetOmcRoot(process.cwd());
+  setGraphRunState(stateRoot, sealed.run_id, true);
   try {
     const result: RunResult = await runGraph(sealed, options);
     process.exitCode = result.exit_code;
@@ -441,7 +444,19 @@ async function runAction(
       return;
     }
     fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
+  } finally {
+    setGraphRunState(stateRoot, sealed.run_id, false);
   }
+}
+
+/**
+ * Marks a graph run in <state>/state/graph-state.json. The budget hooks read this file as an unattended
+ * mode (GUARDED_MODES in scripts/lib/unattended-mode.mjs), so the run's session is held to its limit.
+ */
+function setGraphRunState(stateRoot: string, runId: string, active: boolean): void {
+  const dir = join(stateRoot, 'state');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'graph-state.json'), `${JSON.stringify({ active, run_id: runId, updated_at: new Date().toISOString() })}\n`);
 }
 
 /**

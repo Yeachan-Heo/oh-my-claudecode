@@ -6,16 +6,22 @@
  *
  * Hard budget (OMC_BUDGET_ENFORCE=hard, with OMC_RUN_BUDGET_TOKENS and/or
  * OMC_RUN_BUDGET_USD, in an active unattended mode):
- *   90% of the budget   additionalContext once per session (the model sees it;
- *                       a systemMessage reaches the user only)
- *   100% of the budget  every tool is denied except Read, Glob, Grep and a Write
- *                       of <state>/budget-report.md, so the run can end with a report
+ *   90% of the budget   additionalContext once per session (the model sees it) and a
+ *                       systemMessage (the user sees it)
+ *   100% of the budget  every tool is denied except Read, Glob, Grep and Write or Edit
+ *                       of Markdown under <state>/state, which includes the budget report
+ *                       <state>/state/budget-report.md, so the run can end with a report
  *   a plan (omc budget) that stops the running goal denies the same way
  * The spend counts the main transcript and the subagent transcripts of the session.
- * USD is a lower bound when a model has no price: the denial and the enforcement
- * log say so. A row without tokens (for example '<synthetic>') costs nothing.
+ * USD uses the bundled Anthropic price table (scripts/lib/pricing-anthropic.mjs) or
+ * OMC_PRICING_FILE when set. A model without a price shows "brak ceny dla <model>":
+ * its tokens count only through OMC_RUN_BUDGET_TOKENS, and USD is a lower bound. When
+ * USD cannot be checked and there is no token budget, the call is denied at 100%.
+ * A row without tokens (for example '<synthetic>') costs nothing.
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the
  * enforcement shadow log.
+ * The settings file env block fills in any of these variables the process does not
+ * set, so an amount given during a session applies at once.
  *
  * OMC_AGENT_MAX_STEPS=N: a subagent (agent_id present) may make N tool calls;
  * the next one is denied with a request to return its result to the parent.
@@ -33,18 +39,25 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { join, resolve } from 'path';
+import { join, resolve, sep } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
+import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { activeUnattendedMode } from './lib/unattended-mode.mjs';
-import { costOf, loadPricing, readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
+import { costOf, pricesFor, readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
 import { decideBudgetPlan, readBudgetPlan } from './lib/budget-plan.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
 const REASON_LIMIT_BYTES = 400;
 const CONTEXT_LIMIT_BYTES = 160;
 const ALLOWED_TOOLS = new Set(['Read', 'Glob', 'Grep']);
+const BUDGET_VARIABLES = ['OMC_BUDGET_ENFORCE', 'OMC_RUN_BUDGET_TOKENS', 'OMC_RUN_BUDGET_USD', 'OMC_PRICING_FILE', 'OMC_AGENT_MAX_STEPS', 'OMC_LOOP_ACTION'];
+
+/** True when the spend ratio reaches a limit; the tolerance keeps an exact 90% or 100% (0.18 / 0.2 is 0.8999...) from falling short. */
+function reached(ratio, limit) {
+  return ratio >= limit - 1e-9;
+}
 
 function positiveNumber(value) {
   const number = Number(value);
@@ -57,19 +70,39 @@ function capBytes(text, limit) {
   return out;
 }
 
-function emit(hookSpecificOutput) {
-  process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...hookSpecificOutput } })}\n`);
+function emit(hookSpecificOutput, extra = {}) {
+  process.stdout.write(`${JSON.stringify({ ...extra, hookSpecificOutput: { hookEventName: 'PreToolUse', ...hookSpecificOutput } })}\n`);
 }
 
 function decide(permissionDecision, reason) {
   emit({ permissionDecision, permissionDecisionReason: capBytes(reason, REASON_LIMIT_BYTES) });
 }
 
+/** Env block of the user settings. Claude Code loads it at launch; the hook reads it too, so a changed value applies to the running session. */
+function settingsEnv() {
+  try {
+    const env = JSON.parse(readFileSync(join(getClaudeConfigDir(), 'settings.json'), 'utf8')).env;
+    return env && typeof env === 'object' && !Array.isArray(env) ? env : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Process env first, then the settings env block, for the budget variables only. */
+function budgetEnv(settings) {
+  const env = {};
+  for (const name of BUDGET_VARIABLES) {
+    const value = process.env[name] ?? settings[name];
+    if (typeof value === 'string') env[name] = value;
+  }
+  return env;
+}
+
 function stateFile(stateRoot, key) {
   return join(stateRoot, 'state', 'budget-gate', `${key}.json`);
 }
 
-/** Absolute path of the report the denial asks for; the gate lets a Write to exactly this path through. */
+/** Absolute path of the report the denial asks for. */
 function budgetReportPath(stateRoot) {
   return resolve(stateRoot, 'state', 'budget-report.md');
 }
@@ -111,37 +144,35 @@ function overStepLimit(path, agentId, maxSteps) {
 
 /**
  * Token and USD spend of the session; null when the transcripts cannot be read.
- * costUsd is the sum over the priced rows and a lower bound when `unpriced` rows
- * carry tokens; costUsd is null and `pricing` says why when no USD total exists.
+ * costUsd is the sum over the priced rows: a lower bound when `unpriced` lists models
+ * without a price. costUsd is null and `pricing` says why when the price table is unreadable.
  */
-function sessionSpend(stateRoot, key, transcriptPath, usdBudget) {
+function sessionSpend(stateRoot, key, transcriptPath, usdBudget, pricingFile) {
   if (scanSessionUsage({ stateRoot, key, transcriptPath }) === null) return null;
   const rows = readUsageRows(stateRoot, { key });
   const tokens = sumRows(rows).total;
-  if (usdBudget === null) return { tokens, costUsd: null, unpriced: 0, pricing: null };
-  const file = process.env.OMC_PRICING_FILE;
-  if (!file) return { tokens, costUsd: null, unpriced: 0, pricing: 'OMC_PRICING_FILE is not set' };
+  if (usdBudget === null) return { tokens, costUsd: null, unpriced: [], pricing: null };
   let prices;
   try {
-    prices = loadPricing(file);
+    prices = pricesFor(pricingFile);
   } catch (error) {
-    return { tokens, costUsd: null, unpriced: 0, pricing: `pricing file unreadable (${error instanceof Error ? error.message : String(error)})` };
+    return { tokens, costUsd: null, unpriced: [], pricing: `pricing file unreadable (${error instanceof Error ? error.message : String(error)})` };
   }
   let costUsd = 0;
-  let unpriced = 0;
+  const unpriced = new Set();
   for (const row of rows) {
     if (sumRows([row]).total === 0) continue;
     const cost = costOf(row, prices);
-    if (cost === null) unpriced += 1;
+    if (cost === null) unpriced.add(String(row.model ?? 'unknown'));
     else costUsd += cost;
   }
-  return { tokens, costUsd, unpriced, pricing: null };
+  return { tokens, costUsd, unpriced: [...unpriced].sort(), pricing: null };
 }
 
-/** Why the USD limit is not exact; null when it is exact. */
+/** Why the USD limit is not exact, with the models that have no price; null when it is exact. */
 function usdNote(spend) {
   if (spend.pricing !== null) return `USD limit not checked: ${spend.pricing}`;
-  if (spend.unpriced > 0) return `USD is a lower bound: ${spend.unpriced} message(s) use a model without a price`;
+  if (spend.unpriced.length > 0) return `brak ceny dla ${spend.unpriced.join(', ')}; USD is a lower bound`;
   return null;
 }
 
@@ -158,19 +189,26 @@ async function loopAction(payload) {
   return `The same ${toolName} call has repeated ${state.loopCount} times in a row without a change. Change the approach or stop and report.`;
 }
 
-function isBudgetReportWrite(payload, stateRoot) {
-  if (payload.tool_name !== 'Write') return false;
+/**
+ * At 100% a Write or Edit may still save the run: the budget report, and Markdown notes under
+ * <state>/state. Mode state is JSON (*-state.json), so an exhausted run cannot switch its mode off.
+ */
+function isRunStateWrite(payload, stateRoot) {
+  if (payload.tool_name !== 'Write' && payload.tool_name !== 'Edit') return false;
   const target = payload.tool_input?.file_path;
   if (typeof target !== 'string') return false;
-  return resolve(payload.cwd ?? process.cwd(), target) === budgetReportPath(stateRoot);
+  const path = resolve(payload.cwd ?? process.cwd(), target);
+  return path.startsWith(join(stateRoot, 'state') + sep) && path.toLowerCase().endsWith('.md');
 }
 
 async function main() {
-  const enforce = process.env.OMC_BUDGET_ENFORCE || 'shadow';
-  const tokenBudget = positiveNumber(process.env.OMC_RUN_BUDGET_TOKENS);
-  const usdBudget = positiveNumber(process.env.OMC_RUN_BUDGET_USD);
-  const maxSteps = positiveNumber(process.env.OMC_AGENT_MAX_STEPS);
-  const loopMode = process.env.OMC_LOOP_ACTION === 'ask' || process.env.OMC_LOOP_ACTION === 'deny' ? process.env.OMC_LOOP_ACTION : null;
+  const settings = settingsEnv();
+  const env = budgetEnv(settings);
+  const enforce = env.OMC_BUDGET_ENFORCE || 'shadow';
+  const tokenBudget = positiveNumber(env.OMC_RUN_BUDGET_TOKENS);
+  const usdBudget = positiveNumber(env.OMC_RUN_BUDGET_USD);
+  const maxSteps = positiveNumber(env.OMC_AGENT_MAX_STEPS);
+  const loopMode = env.OMC_LOOP_ACTION === 'ask' || env.OMC_LOOP_ACTION === 'deny' ? env.OMC_LOOP_ACTION : null;
   // A budget plan (omc budget) is enforced under hard even without a token or USD budget.
   const budgetCapable = enforce !== 'off' && (tokenBudget !== null || usdBudget !== null || enforce === 'hard');
   if (!budgetCapable && maxSteps === null && loopMode === null) process.exit(0);
@@ -218,12 +256,15 @@ async function main() {
   const planDecision = enforce === 'hard' && readBudgetPlan(stateRoot) !== null ? decideBudgetPlan({ stateRoot }) : null;
   const hasBudget = tokenBudget !== null || usdBudget !== null;
   if (!hasBudget && planDecision === null) passCall();
-  const spend = hasBudget ? sessionSpend(stateRoot, key, payload.transcript_path, usdBudget) : null;
+  const spend = hasBudget ? sessionSpend(stateRoot, key, payload.transcript_path, usdBudget, env.OMC_PRICING_FILE || undefined) : null;
+  const usdExact = spend === null || usdBudget === null || (spend.pricing === null && spend.unpriced.length === 0);
   const note = spend !== null && usdBudget !== null ? usdNote(spend) : null;
+  // USD cannot be checked and no token limit stands in for it: the call is refused, so the cost cap is never skipped silently.
+  const usdBlind = spend !== null && usdBudget !== null && !usdExact && tokenBudget === null;
   const ratios = [];
   if (spend !== null && tokenBudget !== null) ratios.push(spend.tokens / tokenBudget);
   if (spend !== null && usdBudget !== null && spend.costUsd !== null) ratios.push(spend.costUsd / usdBudget);
-  const ratio = ratios.length > 0 ? Math.max(...ratios) : 0;
+  const ratio = usdBlind ? 1 : ratios.length > 0 ? Math.max(...ratios) : 0;
   const latencyMs = Date.now() - started;
   const percent = Math.round(ratio * 100);
   const detail = spend === null
@@ -234,23 +275,28 @@ async function main() {
   }
 
   const blockedByPlan = planDecision !== null && planDecision.decision !== 'eligible';
-  if (spend !== null && ratio >= 1 || blockedByPlan) {
+  if (spend !== null && reached(ratio, 1) || blockedByPlan) {
     const why = blockedByPlan
       ? `Budget plan: ${planDecision.reason} for ${planDecision.goal ?? 'the plan'}.`
-      : `Run budget exhausted (${percent}%) in ${mode}.`;
+      : usdBlind
+        ? `Run cost limit cannot be checked in ${mode} (${note}); set OMC_RUN_BUDGET_TOKENS.`
+        : `Run budget exhausted (${percent}%) in ${mode}.`;
     if (enforce !== 'hard') {
       logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'warn', detail, latencyMs });
       passCall();
     }
-    if (ALLOWED_TOOLS.has(payload.tool_name) || isBudgetReportWrite(payload, stateRoot)) passCall();
+    if (ALLOWED_TOOLS.has(payload.tool_name) || isRunStateWrite(payload, stateRoot)) passCall();
     logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'block', detail, latencyMs });
-    const caveat = note !== null ? ` ${note}.` : '';
+    const caveat = note !== null && !usdBlind ? ` ${note}.` : '';
     decide('deny', `${why} Write the budget report to ${budgetReportPath(stateRoot)} and stop; do not start new work.${caveat}`);
     process.exit(0);
   }
 
-  if (enforce === 'hard' && ratio >= 0.9 && loopReason === null && claimOnce(stateFile(stateRoot, key), 'warned90')) {
-    emit({ additionalContext: capBytes(`[BUDGET] ${mode} run at ${percent}% of its budget. Finish the current unit, then stop with a budget report.`, CONTEXT_LIMIT_BYTES) });
+  if (enforce === 'hard' && reached(ratio, 0.9) && loopReason === null && claimOnce(stateFile(stateRoot, key), 'warned90')) {
+    emit(
+      { additionalContext: capBytes(`[BUDGET] ${mode} run at ${percent}% of its budget. Finish the current unit, then stop with a budget report.`, CONTEXT_LIMIT_BYTES) },
+      { systemMessage: `[BUDGET] ${mode} run at ${percent}% of its budget; new work stops at 100%.` },
+    );
     process.exit(0);
   }
   passCall();

@@ -2,7 +2,8 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
-export const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
+// graph: `omc graph run` writes <state>/state/graph-state.json with active while a run executes.
+export const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal', 'graph'];
 
 function modeStatePath(stateRoot, mode, sessionId) {
   // session-scoped first, legacy fallback (mirrors resolveSessionStatePaths)

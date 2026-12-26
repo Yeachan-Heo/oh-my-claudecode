@@ -27,6 +27,7 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { ANTHROPIC_PRICING } from './pricing-anthropic.mjs';
 
 export const BUCKETS = ['input', 'output', 'cacheCreation', 'cacheRead'];
 const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheRead'];
@@ -325,20 +326,43 @@ export function millisOf(ts) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function ownPrice(prices, model) {
+  if (!Object.hasOwn(prices, model)) return null;
+  const price = prices[model];
+  return price && typeof price === 'object' ? price : null;
+}
+
+/**
+ * Price of a model: the exact id, else the id without its -YYYYMMDD snapshot suffix.
+ * Null when the model has no price, or when there is no price table.
+ */
+export function priceOf(model, prices) {
+  if (typeof model !== 'string' || prices == null) return null;
+  return ownPrice(prices, model) ?? ownPrice(prices, model.replace(/-\d{8}$/, ''));
+}
+
+/** Price table in force: the OMC_PRICING_FILE map when a file is given, else the bundled Anthropic table. */
+export function pricesFor(pricingFile) {
+  return pricingFile ? loadPricing(pricingFile) : ANTHROPIC_PRICING.models;
+}
+
 /**
  * Cost of one row in USD. `prices` maps a model to { input, output, cacheWrite,
- * cacheRead } per million tokens. Null when the model has no price for a
+ * cacheRead } per million tokens; a price may carry `over` (same fields) for
+ * prompts above `over.threshold` tokens. Null when the model has no price for a
  * bucket that carries tokens.
  */
 export function costOf(row, prices) {
-  const price = prices?.[row.model];
-  if (!price || typeof price !== 'object') return null;
-  const rates = [['input', 'input'], ['output', 'output'], ['cacheCreation', 'cacheWrite'], ['cacheRead', 'cacheRead']];
+  const price = priceOf(row.model, prices);
+  if (!price) return null;
+  const prompt = tokens(row.input) + tokens(row.cacheCreation) + tokens(row.cacheRead);
+  const rates = price.over && prompt > price.over.threshold ? price.over : price;
+  const buckets = [['input', 'input'], ['output', 'output'], ['cacheCreation', 'cacheWrite'], ['cacheRead', 'cacheRead']];
   let usd = 0;
-  for (const [bucket, field] of rates) {
+  for (const [bucket, field] of buckets) {
     const amount = tokens(row[bucket]);
     if (amount === 0) continue;
-    const rate = price[field];
+    const rate = rates[field];
     if (typeof rate !== 'number' || !(rate >= 0)) return null;
     usd += (amount * rate) / 1_000_000;
   }

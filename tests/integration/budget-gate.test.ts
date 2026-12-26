@@ -11,6 +11,9 @@ const root = process.cwd();
 const script = join(root, 'scripts', 'budget-gate.mjs');
 const fixtures: string[] = [];
 const SESSION = 'sess-gate-1';
+// An empty Claude config dir: the hook reads the settings env block from it, so a developer's own settings never leak into the runs.
+const claudeConfig = mkdtempSync(join(tmpdir(), 'omc-budget-config-'));
+fixtures.push(claudeConfig);
 
 afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
@@ -49,7 +52,7 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
   return new Promise((resolve, reject) => {
     const child = spawn('node', [script], {
       cwd: root,
-      env: { ...process.env, ...env },
+      env: { ...process.env, CLAUDE_CONFIG_DIR: claudeConfig, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -198,7 +201,7 @@ describe('budget-gate hook: spend of the whole session', () => {
     writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
     await runHook(base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: prices });
     const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
-    expect(log).toContain('USD is a lower bound: 1 message(s) use a model without a price');
+    expect(log).toContain('brak ceny dla m-unknown; USD is a lower bound');
   });
 
   it('logs the USD note once per session, not on every call', async () => {
@@ -266,5 +269,71 @@ describe('budget-gate hook: repeated call action', () => {
     loopState(fx, 3, 'ls');
     const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { ...HARD, OMC_LOOP_ACTION: 'ask' });
     expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+  });
+});
+
+// One assistant message of the given model and input tokens, as the only row of the session.
+function priced(fx: Fixture, model: string, inputTokens: number): void {
+  writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'p-1', model, usage: { input_tokens: inputTokens, output_tokens: 0 } } })}\n`);
+}
+
+describe('budget-gate hook: run cost limit in USD', () => {
+  const USD = { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.20' };
+  const bash = { tool_name: 'Bash', tool_input: { command: 'ls' } };
+
+  it('prices an Anthropic model from the bundled table when OMC_PRICING_FILE is not set', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8-20260528', 1_000_000);
+    const result = await runHook(base(fx, bash), USD);
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+    const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
+    expect(log).toContain('5.0000 USD/0.2 (2500%)');
+  });
+
+  it('warns at 90% with a systemMessage for the user and additionalContext for the model', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 38_000);
+    const result = await runHook(base(fx, bash), USD);
+    expect(JSON.parse(result.stdout).systemMessage).toContain('95%');
+    expect(decisionOf(result.stdout).additionalContext).toContain('95%');
+  });
+
+  it('at 100% denies tools, but lets reads, the report and Markdown notes under .omc/state through', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    expect(decisionOf((await runHook(base(fx, bash), USD)).stdout).permissionDecision).toBe('deny');
+    const state = join(fx.dir, '.omc', 'state');
+    const report = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: join(state, 'budget-report.md') } }), USD);
+    expect(report.stdout.trim()).toBe('');
+    const notes = await runHook(base(fx, { tool_name: 'Edit', tool_input: { file_path: join(state, 'notes.md') } }), USD);
+    expect(notes.stdout.trim()).toBe('');
+    const mode = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: join(state, 'ralph-state.json') } }), USD);
+    expect(decisionOf(mode.stdout).permissionDecision).toBe('deny');
+    const outside = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: join(fx.dir, 'notes.md') } }), USD);
+    expect(decisionOf(outside.stdout).permissionDecision).toBe('deny');
+  });
+
+  it('names a model without a price and denies at 100% when there is no token limit', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'm-unknown', 1200);
+    const result = await runHook(base(fx, bash), USD);
+    const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+    expect(reason).toContain('brak ceny dla m-unknown');
+  });
+
+  it('applies the token limit to a model without a price', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'm-unknown', 1200);
+    const result = await runHook(base(fx, bash), { ...USD, OMC_RUN_BUDGET_TOKENS: '1000' });
+    expect(decisionOf(result.stdout).permissionDecisionReason).toContain('Run budget exhausted (120%)');
+  });
+
+  it('counts a graph run as an unattended mode', async () => {
+    const fx = makeFixture([1200]);
+    writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
+    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1' }));
+    const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
+    expect(decisionOf(result.stdout).permissionDecisionReason).toContain('in graph');
   });
 });
