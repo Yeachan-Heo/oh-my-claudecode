@@ -62,6 +62,23 @@ describe('pr-watch store', () => {
     expect(readRecord('acme', 'app', 12, root)?.delivered).toHaveLength(1);
   });
 
+  it('takes events while they fit the byte limit, and leaves the rest pending in order', () => {
+    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', nowMs: 1 }, root);
+    const summaries = ['a'.repeat(250), 'b'.repeat(250), 'c'.repeat(250)];
+    mutateRecord('acme', 'app', 12, (rec) => { rec.pending.push(...summaries.map((summary) => event(summary))); }, root);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(summaries.slice(0, 2));
+    expect(readRecord('acme', 'app', 12, root)?.pending.map((e) => e.summary)).toEqual([summaries[2]]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual([summaries[2]]);
+  });
+
+  it('takes the first event even when it is longer than the limit, so the queue moves on', () => {
+    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', nowMs: 1 }, root);
+    const long = 'd'.repeat(1000);
+    mutateRecord('acme', 'app', 12, (rec) => { rec.pending.push(event(long), event('next')); }, root);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual([long]);
+    expect(claimPending('/w/app', 's1', root, { maxBytes: 600 }).map((e) => e.summary)).toEqual(['next']);
+  });
+
   it('delivers only to the bound directory and, when bound, the bound session', () => {
     addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', sessionId: 's1', nowMs: 1 }, root);
     mutateRecord('acme', 'app', 12, (rec) => { rec.pending.push(event('PR #12 x')); }, root);
