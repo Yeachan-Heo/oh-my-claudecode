@@ -40,7 +40,13 @@ import {
   pruneProcessedEvents,
 } from './observation-store.mjs';
 
-const { runClaudeChild } = providerLib('claude-child.cjs');
+let runClaudeChild = null;
+
+// Loaded on first use: a bundle running alone has no scripts/provider/lib beside it.
+function claudeChild() {
+  runClaudeChild ??= providerLib('claude-child.cjs').runClaudeChild;
+  return runClaudeChild;
+}
 
 export const OBSERVER_MODEL = 'haiku';
 // A failed model call is not charged to the call budget. After a failure the session waits FAILED_CALL_PAUSE_MS; each further
@@ -157,7 +163,7 @@ export function buildObserverPrompt(events) {
 
 /** The model call of the observer: one turn, no tools, the role in the system prompt. */
 export function defaultRunModel({ prompt, env, role = OBSERVER_ROLE }) {
-  return runClaudeChild({ env, role, model: OBSERVER_MODEL, prompt, maxTurns: 1 });
+  return claudeChild()({ env, role, model: OBSERVER_MODEL, prompt, maxTurns: 1 });
 }
 
 function logLine(dir, record) {

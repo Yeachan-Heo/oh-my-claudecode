@@ -387,6 +387,17 @@ export async function transitionTaskStatus(
         ? extractEscalationLane(terminalData?.error)
         : undefined;
 
+    const metadata = { ...(v.metadata ?? {}), ...terminalData?.metadata };
+    if (to === 'completed' && deps.completionMetadata) {
+      // This completion's worktree record is authoritative: a reclaimed task must
+      // not keep a stale completion commit or refusal from an earlier completion.
+      delete metadata.worktree_completion_commit;
+      delete metadata.worktree_completion_refusal;
+    }
+    if (completion) Object.assign(metadata, completion);
+    const writesMetadata = terminalData?.metadata !== undefined || completion !== undefined
+      || (to === 'completed' && deps.completionMetadata && v.metadata !== undefined);
+
     const updated: TeamTaskV2 = {
       ...v,
       status: to,
@@ -398,9 +409,7 @@ export async function transitionTaskStatus(
       claim: undefined,
       last_claim_launch_attempt_id: v.claim.launch_attempt_id,
       version: v.version + 1,
-      ...(terminalData?.metadata || completion
-        ? { metadata: { ...(v.metadata ?? {}), ...terminalData?.metadata, ...completion } }
-        : {}),
+      ...(writesMetadata ? { metadata } : {}),
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
 

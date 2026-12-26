@@ -46,6 +46,24 @@ describe('extractModelProfileFlag', () => {
       remainingArgs: ['--madmax'],
     });
   });
+
+  it('stops at a bare -- and forwards it and everything after it unchanged', () => {
+    expect(extractModelProfileFlag(['--model-profile', 'eco', '--', '--model-profile', 'opus'])).toEqual({
+      modelProfile: 'eco',
+      missingName: false,
+      remainingArgs: ['--', '--model-profile', 'opus'],
+    });
+    expect(extractModelProfileFlag(['--', '--model-profile', 'eco'])).toEqual({
+      modelProfile: undefined,
+      missingName: false,
+      remainingArgs: ['--', '--model-profile', 'eco'],
+    });
+    expect(extractModelProfileFlag(['--', '--model-profile=eco'])).toEqual({
+      modelProfile: undefined,
+      missingName: false,
+      remainingArgs: ['--', '--model-profile=eco'],
+    });
+  });
 });
 
 describe('withProfileMainModel', () => {

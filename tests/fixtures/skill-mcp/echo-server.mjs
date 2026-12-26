@@ -3,6 +3,8 @@
 //   --starts <file>     appends this process's pid to <file> at every start
 //   --fail-first <n>    exits at start while the counter file records fewer than n failed starts
 //   --counter <file>    the counter file for --fail-first
+//   --paged             list the tools in two pages
+//   --repeat-cursor     always answer with the same nextCursor
 // Tools: echo {text} returns the text; pid returns the pid; env {name} returns the variable or "absent";
 // fail {message} throws the message; fail-result {message} returns it as an error result.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'fs';
@@ -57,7 +59,17 @@ const text = (value) => ({ content: [{ type: 'text', text: value }] });
 
 const server = new Server({ name: 'echo', version: '1.0.0' }, { capabilities: { tools: {} } });
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+const paged = args.includes('--paged');
+const repeatCursor = args.includes('--repeat-cursor');
+
+server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+  if (repeatCursor) return { tools: TOOLS.slice(0, 1), nextCursor: 'repeat' };
+  if (!paged) return { tools: TOOLS };
+  const cursor = request.params?.cursor;
+  if (cursor === undefined) return { tools: TOOLS.slice(0, 1), nextCursor: '1' };
+  if (cursor === '1') return { tools: TOOLS.slice(1) };
+  throw new Error(`unknown cursor ${cursor}`);
+});
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const input = request.params.arguments ?? {};
