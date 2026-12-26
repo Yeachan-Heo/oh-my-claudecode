@@ -75,7 +75,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [{ kind: 'check', name: 'telegram-token' }],
-      docs: 'docs/NOTIFICATIONS.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'tools-channels',
@@ -116,7 +116,8 @@ const file: GroupFile = {
       title: 'Home Assistant entities and services',
       summary: 'Lists and reads Home Assistant entities and calls their services.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'homeassistant' },
-      whenUnset: { state: 'off' },
+      whenUnset: { state: 'depends', note: 'Also on when OMC_HOMEASSISTANT=1 is set.' },
+      reader: 'HOMEASSISTANT',
       effects: [
         {
           kind: 'sends-data',
@@ -149,7 +150,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['channel'] }],
-      docs: 'docs/TOOLS.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'channel-email',
@@ -164,11 +165,17 @@ const file: GroupFile = {
           when: 'on',
           text: 'Replies to delivered mail are sent through himalaya.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The mailbox cursor and the thread records are kept in the mail and OMC state folders.',
+        },
       ],
       surface: 'session',
       needs: [
         { kind: 'feature', anyOf: ['email'] },
         { kind: 'feature', anyOf: ['channel'] },
+        { kind: 'program', anyOf: ['himalaya'] },
       ],
       docs: 'docs/TOOLS.md',
     },
@@ -208,6 +215,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Pending events, and recordings when OMC_MSGRAPH_STT_CMD is set, are written to the state directory.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Listens on the port in OMC_MSGRAPH_PORT for Microsoft Graph notifications while the session runs.',
+        },
       ],
       surface: 'session',
       needs: [
@@ -216,7 +228,7 @@ const file: GroupFile = {
         { kind: 'env', anyOf: ['OMC_MSGRAPH_ACCEPTED_RESOURCES'] },
         { kind: 'env', anyOf: ['OMC_MSGRAPH_PORT'] },
       ],
-      docs: 'docs/TOOLS.md',
+      docs: 'docs/REFERENCE.md',
     },
 
     // ----- browser, media and tools -----
@@ -224,7 +236,7 @@ const file: GroupFile = {
       id: 'tools-sqlite',
       group: 'browser',
       title: 'Read SQLite databases',
-      summary: 'Runs read-only queries on SQLite database files in the project.',
+      summary: 'Runs read-only queries on SQLite files, also outside the project unless security.restrictToolPaths is on.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'sqlite' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -325,6 +337,8 @@ const file: GroupFile = {
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The task is sent to the remote host over SSH.' },
         { kind: 'writes-files', when: 'on', text: 'Every event of a run is kept under the remote state folder.' },
+        { kind: 'costs-money', when: 'on', text: 'Each task is a claude run on the remote host, which uses its account.' },
+        { kind: 'writes-files', when: 'on', text: 'The remote run can change files in the remote workspace.' },
       ],
       surface: 'session',
       needs: [{ kind: 'program', anyOf: ['ssh'] }],
@@ -342,7 +356,14 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'Images are saved under .omc/artifacts/images.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_IMAGE_PROVIDER'] }],
+      needs: [
+        { kind: 'env', anyOf: ['OMC_IMAGE_PROVIDER'] },
+        { kind: 'env', anyOf: ['OMC_IMAGE_MODEL'] },
+        {
+          kind: 'env',
+          anyOf: ['OMC_IMAGE_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'DASHSCOPE_API_KEY'],
+        },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -368,9 +389,13 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The database is downloaded from OMC_GEOIP_DB_URL when none is present, unless OMC_GEOIP_DOWNLOAD=0.',
+          text: 'The database is requested from OMC_GEOIP_DB_URL when it is missing or older than 30 days, unless OMC_GEOIP_DOWNLOAD=0.',
         },
-        { kind: 'writes-files', when: 'on', text: 'The downloaded database is saved on disk.' },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The downloaded database is saved in the geoip folder of the OMC config root.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -403,7 +428,17 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      needs: [
+        {
+          kind: 'env',
+          anyOf: [
+            'OMC_ARTIFACT_S3_BUCKET',
+            'VERCEL_TOKEN',
+            'CLOUDFLARE_API_TOKEN',
+            'CLOUDFLARE_PAGES_PROJECT_NAME',
+          ],
+        },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -544,7 +579,7 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'The audio file is written into the project.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_TTS_API_KEY'] }],
+      needs: [{ kind: 'env', anyOf: ['OMC_TTS_API_KEY', 'XAI_API_KEY'] }],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -574,6 +609,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The prompt is sent to the external agent.' },
         { kind: 'writes-files', when: 'on', text: 'The full stream of each turn is kept in .omc/state/acp.' },
+        { kind: 'runs-program', when: 'on', text: 'Starts the external agent command configured for ACP once for each prompt.' },
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['acp'] }],
@@ -586,7 +622,10 @@ const file: GroupFile = {
       summary: 'Sends messages to accepted peer agents and checks or cancels their tasks.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'a2a' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Messages are sent to the peer agent over the network.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Messages are sent to the peer agent over the network.' },
+        { kind: 'writes-files', when: 'on', text: 'Peer task records are kept in the OMC state directory.' },
+      ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['a2a'] }],
       docs: 'docs/TOOLS.md',
@@ -624,6 +663,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Long output is kept in the output index under .omc.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the Python, Node or bash code of each call in a child process of the project.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -636,9 +680,16 @@ const file: GroupFile = {
       summary: 'Sends one protected external action to the provider command, which decides whether it runs.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'effect' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'The effect is sent to the provider command.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'The effect is sent to the provider command.' },
+        { kind: 'runs-program', when: 'on', text: 'Starts the provider command in the foreground for each effect.' },
+        { kind: 'writes-files', when: 'on', text: 'Each effect is recorded in the journal under .omc/state/effects.' },
+      ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_EFFECT_ACCEPT'] }],
+      needs: [
+        { kind: 'env', anyOf: ['OMC_EFFECT_ACCEPT'] },
+        { kind: 'env', anyOf: ['OMC_EFFECT_PROVIDER_CMD'] },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -663,10 +714,16 @@ const file: GroupFile = {
       id: 'allow-bash',
       group: 'safety',
       title: 'Bash without approval',
-      summary: 'Lets the agent run Bash commands without asking for approval each time.',
+      summary: 'Pre-approves Bash in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowBash', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'removes-protection', when: 'on', text: 'Bash runs without a permission prompt.' }],
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Bash runs without a permission prompt.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
@@ -675,10 +732,16 @@ const file: GroupFile = {
       id: 'allow-edit',
       group: 'safety',
       title: 'Edit without approval',
-      summary: 'Lets the agent edit files without asking for approval each time.',
+      summary: 'Pre-approves Edit in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowEdit', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'removes-protection', when: 'on', text: 'Edit runs without a permission prompt.' }],
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Edit runs without a permission prompt.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
@@ -687,10 +750,16 @@ const file: GroupFile = {
       id: 'allow-write',
       group: 'safety',
       title: 'Write without approval',
-      summary: 'Lets the agent write new files without asking for approval each time.',
+      summary: 'Pre-approves Write in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowWrite', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'removes-protection', when: 'on', text: 'Write runs without a permission prompt.' }],
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Write creates or overwrites files without a permission prompt.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
@@ -879,21 +948,29 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      needs: [
+        { kind: 'program', anyOf: ['gh'] },
+        { kind: 'config', file: 'omc-config', path: 'githubIdentity' },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
       id: 'tools-gitlab',
       group: 'git',
       title: 'GitLab merge requests and issues',
-      summary: 'Reads and writes GitLab merge requests, issues, files and pipelines through glab.',
+      summary: 'Reads GitLab through glab; writes merge requests and notes, retries jobs and makes merge request worktrees.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'gitlab' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'gitlab_write changes merge requests, issues and pipelines on GitLab.',
+          text: 'gitlab_write changes merge requests and their notes, retries jobs and can push to the source branch.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Merge request worktrees, job traces and viewed items are kept under .omc and a local cache.',
         },
       ],
       surface: 'session',
@@ -959,7 +1036,7 @@ const file: GroupFile = {
       id: 'continuation-enforcement',
       group: 'long-running',
       title: 'Keep working until the task is done',
-      summary: 'Adds instructions to the system prompt that keep the agent working until the task is done.',
+      summary: 'Adds continuation rules to the system prompt in createOmcSession() SDK sessions only; Claude Code ignores it.',
       switch: {
         kind: 'config',
         file: 'omc-jsonc',
@@ -972,7 +1049,7 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'off',
-          text: 'The system prompt loses the continuation rules, so the agent gets less guidance to finish open tasks.',
+          text: 'In a createOmcSession() session, the system prompt loses the continuation rules, so the agent gets less guidance to finish open tasks.',
         },
       ],
       surface: 'session',
@@ -1042,11 +1119,20 @@ const file: GroupFile = {
       name: 'OMC_GEOIP_DOWNLOAD',
       feature: 'tools-geoip',
       title: 'Download the city database',
-      summary: 'Downloads the IP city database when none is present. Set 0 to turn the download off.',
+      summary: 'Download the IP city database when missing and refresh it after 30 days. Set 0 to turn both off.',
       switch: { kind: 'env', env: 'OMC_GEOIP_DOWNLOAD', on: '1', off: '0' },
       whenUnset: { state: 'on' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'The database is requested from OMC_GEOIP_DB_URL when none is present.' },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The database is requested from OMC_GEOIP_DB_URL when it is missing or older than 30 days.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The downloaded database is saved in the geoip folder of the OMC config root.',
+        },
       ],
     },
     {
