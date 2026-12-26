@@ -74,7 +74,7 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
-import { isTopLevelSession } from './lib/top-level-session.mjs';
+import { isTopLevelSession, leanWorkerStart } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1053,6 +1053,7 @@ const SESSION_END_MODE_STATE_FILES = [
 ];
 
 import { MODEL_ROUTING_OVERRIDE_MESSAGE } from './lib/model-routing-override-message.mjs';
+import { NATIVE_FIRST_MESSAGE, nativeFirstOn } from './lib/native-first.mjs';
 export { MODEL_ROUTING_OVERRIDE_MESSAGE };
 
 /**
@@ -2130,6 +2131,11 @@ async function absorbedRescan(directory, sessionId) {
 // The wiki index: on the rescan's child while that child is alive. When that child ends or disconnects before it answers and the wiki
 // budget has not passed, the wiki goes once to a child of its own with the time left. Null when the step is refused.
 async function absorbedWikiIndex(data, rescanChild) {
+  // A lean worker start (leanWorkerStart) skips the wiki index. The rescan child is released here, as the wiki step would have done.
+  if (leanWorkerStart(process.env)) {
+    disconnectAdvisoryChild(rescanChild);
+    return null;
+  }
   const deadline = Date.now() + ABSORBED_STEP_BUDGET_MS;
   if (!rescanChild || !isAdvisoryChildAlive(rescanChild)) {
     disconnectAdvisoryChild(rescanChild);
@@ -2193,6 +2199,8 @@ const indivisibleMessages = new Set();
 // returned apart: the main path fits them after the advisories. The external context is a remote request that does not read the
 // memory: it starts before the rescan, so the rescan does not take its time from the budget.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
+  // A lean worker start (leanWorkerStart) skips auto memory and the observation index here; the wiki index is skipped in absorbedWikiIndex.
+  const lean = leanWorkerStart(process.env);
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
@@ -2221,10 +2229,10 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const [wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
     settledStep(absorbedWikiIndex(data, rescanChild)),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
-    autoMemoryMessage(directory),
+    lean ? null : autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    observationIndexMessage(omcRoot, directory),
+    lean ? null : observationIndexMessage(omcRoot, directory),
     externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
@@ -2403,7 +2411,7 @@ function referencesMessage(directory) {
 // is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
 // not read the ledger, which the whats-new test pins. A failure adds nothing.
 async function whatsNewNoticeMessage() {
-  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
+  if (leanWorkerStart(process.env) || process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
   try {
     const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
     return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
@@ -2601,6 +2609,8 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     // Read once for this SessionStart: an off-record session starts none of the sends below (index build, update checks, star check, crash relay, notification, reply listener).
     const offRecord = offRecordMarkedSync(sessionId);
+    // A lean team worker start (OMC_WORKER_LEAN_START=1): the advisories and notices a worker does not read are skipped below.
+    const leanStart = leanWorkerStart(process.env);
     // OpenClaw wake for session-start (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
     if (sessionId && !offRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId, projectPath: directory }), () => {});
     const omcRoot = await resolveOmcStateRoot(directory);
@@ -2857,7 +2867,7 @@ async function main() {
     }
 
     // Check for version drift between components
-    const driftInfo = detectVersionDrift();
+    const driftInfo = leanStart ? null : detectVersionDrift();
     if (driftInfo && shouldNotifyDrift(driftInfo)) {
       let driftMsg = `[OMC VERSION DRIFT DETECTED]\n\nPlugin version: ${driftInfo.pluginVersion}\n`;
       for (const d of driftInfo.drift) {
@@ -2871,7 +2881,7 @@ async function main() {
     }
 
     // Check npm registry for available updates (with 24h cache). An off-record session makes no registry request.
-    const updateNotice = offRecord ? null : await runUpdateChecks();
+    const updateNotice = offRecord || leanStart ? null : await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
     // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
@@ -2904,12 +2914,12 @@ async function main() {
 
     // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
     // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.
-    const hudCheck = await checkHudInstallation();
+    const hudCheck = leanStart ? null : await checkHudInstallation();
     const hudReminderMarker = join(configDir, '.omc', 'hud-setup-reminded');
     let hudReminder = null;
-    if (hudCheck.installed) {
+    if (hudCheck?.installed) {
       try { rmSync(hudReminderMarker, { force: true }); } catch { /* the next session clears it */ }
-    } else {
+    } else if (hudCheck) {
       let remindedFor = null;
       try { remindedFor = readFileSync(hudReminderMarker, 'utf-8'); } catch { /* no reminder shown yet */ }
       if (remindedFor !== hudCheck.reason) {
@@ -2922,6 +2932,10 @@ async function main() {
 
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
+    }
+    // Native-first line (OMC_NATIVE_FIRST=1), a top-level session only. It is a message like the others, so the budget cuts it as it cuts them.
+    if (nativeFirstOn(process.env) && isTopLevelSession(data)) {
+      messages.push(NATIVE_FIRST_MESSAGE);
     }
 
     // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result, with its check time in the notice.
@@ -2984,7 +2998,7 @@ async function main() {
         ralphState = readJsonFile(join(omcRoot, 'ralph-state.json'));
       }
     }
-    if (shouldRestoreModeState(omcRoot, 'ralph', ralphState, sessionId)) {
+    if (!leanStart && shouldRestoreModeState(omcRoot, 'ralph', ralphState, sessionId)) {
       messages.push(`<session-restore>
 
 [RALPH LOOP RESTORED]
@@ -3022,7 +3036,7 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
       }
     }
 
-    if (incompleteCount > 0 && !listLineAdded) {
+    if (incompleteCount > 0 && !listLineAdded && !leanStart) {
       messages.push(`<session-restore>
 
 [PENDING TASKS DETECTED]
@@ -3061,7 +3075,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
-    if (process.env.OMC_WISHLIST === '1') {
+    if (process.env.OMC_WISHLIST === '1' && !leanStart) {
       try {
         const wishes = wishSummary(omcRoot);
         if (wishes) {

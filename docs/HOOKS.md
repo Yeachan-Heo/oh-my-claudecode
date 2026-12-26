@@ -197,6 +197,10 @@ Fires when a new session begins.
 
 The `maintenance` matcher only runs in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
+Lean team worker start (`OMC_WORKER_LEAN_START=1`, with `OMC_TEAM_WORKER` set): `session-start.mjs` skips the wiki index, auto memory, the observation index, the version drift and update checks, the HUD check and its reminder marker, the ralph restore, the pending-task count, wishes and the what's-new notice. The model routing override, project memory, notepad, discipline mode, guards and state writes stay. When the wiki index is skipped, its rescan child is released at once. Without the variable the start is unchanged.
+
+Native-first line (`OMC_NATIVE_FIRST=1`): a top-level session (not a subagent, team worker or headless run) gets one line that asks for `/init`, `/code-review` or `/security-review` for a plain request when available, and for OMC when the user names OMC, another model or a stricter review. It is one more start message, so the context budget can cut it. Both switches are read by the plugin's `session-start.mjs` only; the standalone hook template does not have them.
+
 ### PreToolUse
 
 Fires immediately before Claude uses a tool.
