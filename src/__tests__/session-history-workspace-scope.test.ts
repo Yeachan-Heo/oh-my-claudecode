@@ -21,7 +21,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
-  return { ...actual, readFile: vi.fn(actual.readFile) };
+  return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
 });
 
 const query = 'workspace fixture needle';
@@ -64,6 +64,7 @@ describe('workspace-only session history', () => {
     vi.mocked(fs.createReadStream).mockClear();
     vi.mocked(fs.readdirSync).mockClear();
     vi.mocked(fsp.readFile).mockClear();
+    vi.mocked(fsp.open).mockClear();
   }
 
   function expectNoForeignReads() {
@@ -77,6 +78,7 @@ describe('workspace-only session history', () => {
     const opened = [
       ...vi.mocked(fs.createReadStream).mock.calls.map(call => recordedPath(call[0])),
       ...vi.mocked(fsp.readFile).mock.calls.map(call => recordedPath(call[0])),
+      ...vi.mocked(fsp.open).mock.calls.map(call => recordedPath(call[0])),
     ];
     const enumerated = vi.mocked(fs.readdirSync).mock.calls.map(call => recordedPath(call[0]));
     for (const canary of canaries) expect(opened).not.toContain(normalized(canary));
@@ -114,6 +116,7 @@ describe('workspace-only session history', () => {
         }
         throw Object.assign(new Error('not a repository'), { status: 128, stderr: 'fatal: not a git repository' });
       }
+      if (args[0] === 'ls-files') return '100644\0';
       if (args.includes('--show-superproject-working-tree')) return '';
       if (args.includes('--git-common-dir')) return join(main, '.git');
       throw new Error('Fixture has no remote');
@@ -250,8 +253,8 @@ describe('workspace-only session history', () => {
     const report = await search({ workingDirectory: cwd });
     expect(report.results.map(result => result.sessionId)).toEqual(['canonical']);
     expect(report.scope.workingDirectory).toBe(active);
-    if (process.platform !== 'win32') {
-      const differentCase = join(home, 'MAIN');
+    const differentCase = join(home, 'MAIN');
+    if (process.platform !== 'win32' && !fs.existsSync(differentCase)) {
       fs.mkdirSync(differentCase);
       transcript(active, 'different-case', differentCase);
       expect((await search()).results.map(result => result.sessionId)).toEqual(['canonical']);
@@ -339,7 +342,81 @@ describe('workspace-only session history', () => {
 
     expect(report.results.map(result => result.sessionId).sort()).toEqual(['replay', 'summary']);
     expect(report.results.every(result => result.projectPath === active)).toBe(true);
-    expect(vi.mocked(fsp.readFile).mock.calls.map(call => String(call[0]))).toContain(join(sessions, 'summary.json'));
+    expect(vi.mocked(fsp.open).mock.calls.map(call => String(call[0]))).toContain(join(sessions, 'summary.json'));
+    expectNoForeignReads();
+  });
+
+  it.each(['gitlink', 'unknown'])('requires recorded ownership for native artifacts when the index has %s status', async kind => {
+    const git = vi.mocked(execFileSync).getMockImplementation()!;
+    vi.mocked(execFileSync).mockImplementation(((command: unknown, args: string[], options: { cwd?: string }) => {
+      if (args[0] !== 'ls-files') return git(command as never, args as never, options as never);
+      if (kind === 'unknown') throw new Error('Cannot inspect index');
+      return '100644\0' + '160000\0';
+    }) as typeof execFileSync);
+    const state = join(active, '.omc', 'state');
+    const event = { t: 0, agent: 'a', event: 'agent_start', task: query };
+    writeJson(join(state, 'agent-replay-child.jsonl'), event);
+    writeJson(join(state, 'agent-replay-parent.jsonl'), { ...event, cwd: active });
+    writeJson(join(active, '.omc', 'sessions', 'unknown.json'), { session_id: 'unknown', summary: query });
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['parent']);
+  });
+
+  it('streams workspace replays from the validated handle without reopening the path', async () => {
+    const file = writeJson(join(active, '.omc', 'state', 'agent-replay-local.jsonl'), {
+      t: 0, agent: 'a', event: 'agent_start', task: query,
+    });
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['local']);
+    expect(vi.mocked(fsp.open).mock.calls.map(call => call[0])).toContain(file);
+    const handle = await vi.mocked(fsp.open).mock.results[0].value;
+    expect(fs.createReadStream).toHaveBeenCalledWith(file, expect.objectContaining({ fd: handle }));
+    expect(handle.fd).toBe(-1);
+  });
+
+  it.each(['summary', 'replay'])('rejects a %s directory replaced during a pending read', async kind => {
+    const summary = kind === 'summary';
+    const directory = join(active, '.omc', summary ? 'sessions' : 'state');
+    const name = summary ? 'same.json' : 'agent-replay-same.jsonl';
+    const record = (text: string) => summary ? { session_id: 'same', summary: text }
+      : { t: 0, agent: 'a', event: 'agent_start', task: text };
+    const replacement = join(home, 'replacement');
+    writeJson(join(directory, name), record('unrelated'));
+    writeJson(join(replacement, name), record(query));
+    const pending = search();
+    fs.renameSync(directory, `${directory}-old`);
+    fs.symlinkSync(replacement, directory, 'junction');
+    expect((await pending).results).toEqual([]);
+  });
+
+  it('keeps POSIX backslash paths distinct in the workspace ownership cache', async () => {
+    const nestedPath = join(active, 'src\\deep');
+    if (process.platform === 'win32') {
+      expect(normalized(nestedPath)).toBe(normalized(join(active, 'src', 'deep')));
+      return;
+    }
+    fs.mkdirSync(nestedPath);
+    fs.mkdirSync(join(nestedPath, '.git'));
+    const child = join(active, 'src', 'deep');
+    process.chdir(child);
+    const owned = transcript(child, 'owned-child');
+    const foreign = transcript(nestedPath, 'nested-repository');
+    expect(dirname(foreign)).toBe(dirname(owned));
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['owned-child']);
+    // Both transcripts must be inspected to distinguish their recorded cwd.
+    expect(vi.mocked(fs.createReadStream).mock.calls.map(call => call[0])).toContain(foreign);
+  });
+
+  it.each(['home', 'workspace'])('does not infer artifact ownership at a shared %s root', async kind => {
+    if (kind === 'home') {
+      vi.stubEnv('HOME', active);
+      vi.stubEnv('USERPROFILE', active);
+    } else {
+      fs.writeFileSync(join(active, '.omc-workspace'), '{}');
+    }
+    const sessions = join(active, '.omc', 'sessions');
+    canaries.push(writeJson(join(sessions, 'shared.json'), { session_id: 'shared', summary: query }));
+    foreignDirs.push(sessions);
+    transcript(active, 'local');
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['local']);
     expectNoForeignReads();
   });
 
