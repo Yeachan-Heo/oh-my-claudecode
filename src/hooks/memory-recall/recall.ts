@@ -282,8 +282,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.candidate.id, text: hit.candidate.text }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
-  const judge = deterministic ? null : judgeConfigFrom(env);
-  const rerank = deterministic ? null : rerankConfigFrom(env);
+  const judge = deterministic ? null : judgeConfigFrom(env, input.root);
+  const rerank = deterministic ? null : rerankConfigFrom(env, input.root);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];

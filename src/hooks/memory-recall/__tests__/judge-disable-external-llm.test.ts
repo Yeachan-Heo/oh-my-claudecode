@@ -1,0 +1,189 @@
+/**
+ * security.disableExternalLLM and the recall hook. A judge, a reranker or an external memory service at a remote address
+ * gets no request, and recall answers as it does when that service fails. A literal loopback address works, and without
+ * the switch nothing changes. The switch is read from the project file of the recall root, as the hook reads it.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fsp from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { writePage } from '../../wiki/storage.js';
+import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
+import { runRecall } from '../recall.js';
+import { startFakeService, writeProviderFiles, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
+
+const SESSION = 'session-disable-external-llm';
+const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+const ON = { OMC_MEMORY_RECALL: 'on' };
+const REMOTE_JUDGE = 'https://judge.example/v1/chat';
+const REMOTE_RERANK = 'https://rerank.example/v1';
+const REMOTE_MEMORY = 'https://memory.example.test';
+const APPROVED = 'Deploy tylko w czwartek po 14:00';
+const FREE = 'Deploy checklist notes in full.';
+
+let root: string;
+let home: string;
+let savedHome: string | undefined;
+let savedIndex: string | undefined;
+let service: FakeService | null = null;
+
+function wikiPage(filename: string, title: string, content: string, extra: Partial<WikiPageFrontmatter> = {}): WikiPage {
+  return {
+    filename,
+    content,
+    frontmatter: {
+      title,
+      tags: [],
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      sources: [],
+      links: [],
+      category: 'decision',
+      confidence: 'high',
+      schemaVersion: 1,
+      ...extra,
+    },
+  };
+}
+
+/** One approved page (recall_summary, shares one word with the prompt) and one free page that only a judge can pick. */
+function seedPages(): void {
+  writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: APPROVED }));
+  writePage(root, wikiPage('checklist.md', 'Deploy checklist', FREE, { recall: true }));
+}
+
+/** Writes the project file that turns the switch on for the recall root, as a user would. */
+async function setSwitch(on: boolean): Promise<void> {
+  if (!on) return;
+  await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
+  await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+}
+
+function judgeAnswer(relevant: number[]): Response {
+  const verdicts = relevant.map(n => ({ n, verdict: 'relevant' }));
+  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ verdicts }) } }] }));
+}
+
+function rerankAnswer(): Response {
+  return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.9 }] }));
+}
+
+async function recall(env: NodeJS.ProcessEnv): Promise<string | null> {
+  const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+  return result.context;
+}
+
+beforeEach(async () => {
+  // Projects that write OMC state live under the home directory, not under the system temp directory.
+  root = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-root-'));
+  home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-home-'));
+  savedHome = process.env.HOME;
+  savedIndex = process.env.OMC_MEMORY_INDEX;
+  process.env.HOME = home;
+  process.env.OMC_MEMORY_INDEX = '1';
+});
+
+afterEach(async () => {
+  if (service) await service.close();
+  service = null;
+  vi.restoreAllMocks();
+  if (savedHome === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome;
+  if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+  else process.env.OMC_MEMORY_INDEX = savedIndex;
+  await fsp.rm(root, { recursive: true, force: true });
+  await fsp.rm(home, { recursive: true, force: true });
+});
+
+describe('disableExternalLLM and the judge', () => {
+  it('sends the judge no request at a remote address, and the approved item is still recalled', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).toContain(APPROVED);
+    expect(context).not.toContain(FREE);
+  });
+
+  it('calls the judge at a remote address when the switch is not set, as before', async () => {
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(context).toContain(FREE);
+  });
+
+  it('still calls a judge at the literal loopback address with the switch set', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(context).toContain(FREE);
+  });
+});
+
+describe('disableExternalLLM and the reranker', () => {
+  it('sends the reranker no request at a remote address, and the approved item is still recalled', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => rerankAnswer());
+
+    const context = await recall({ ...ON, OMC_MEMORY_RERANK_URL: REMOTE_RERANK });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).toContain(APPROVED);
+    expect(context).not.toContain(FREE);
+  });
+
+  it('calls the reranker at a remote address when the switch is not set, as before', async () => {
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => rerankAnswer());
+
+    const context = await recall({ ...ON, OMC_MEMORY_RERANK_URL: REMOTE_RERANK });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(context).toContain(FREE);
+  });
+});
+
+describe('disableExternalLLM and the external memory search', () => {
+  it('sends no search to a remote provider, and the approved item is still recalled', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"results":[]}'));
+    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+
+    const context = await recall(env);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).toContain(APPROVED);
+  });
+
+  it('searches a provider at the literal loopback address with the switch set', async () => {
+    await setSwitch(true);
+    service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
+    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), service.origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+
+    await recall(env);
+
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('searches a remote provider when the switch is not set, as before', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"results":[]}'));
+    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+
+    await recall(env);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
