@@ -194,14 +194,14 @@ test('standalone fallback layout dispatches the registered skill name', (t) => {
   assert.deepEqual(JSON.parse(result.stdout).dispatch, { skill: 'omc-plan', args });
 });
 
-function createCatalogFixture(t) {
+function createCatalogFixture(t, { ownerSkill = '---\nname: fixture-owner\n---\n' } = {}) {
   const workspace = mkdtempSync(join(tmpdir(), 'omc-map-mismatch-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const mapDir = join(workspace, 'skills', 'map');
   mkdirSync(join(mapDir, 'playbooks'), { recursive: true });
   mkdirSync(join(workspace, 'skills', 'fixture-owner'));
   cpSync(selector, join(mapDir, 'select.mjs'));
-  writeFileSync(join(workspace, 'skills', 'fixture-owner', 'SKILL.md'), '---\nname: fixture-owner\n---\n');
+  writeFileSync(join(workspace, 'skills', 'fixture-owner', 'SKILL.md'), ownerSkill);
   const run = (resource, banner) => {
     writeFileSync(join(mapDir, 'playbooks', 'index.json'),
       JSON.stringify({ recipes: { fixture: { owner: 'fixture-owner', resource } } }));
@@ -238,6 +238,21 @@ test('owner-banner catalog disagreement refuses without a dispatch', (t) => {
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /Catalog and recipe disagree/);
   assert.equal(refused.stdout, '');
+});
+
+test('owners without a registered skill name refuse without a dispatch', (t) => {
+  for (const ownerSkill of [
+    '---\ndescription: Missing registered name.\n---\n',
+    '---\nname: Fixture_Owner\n---\n',
+    '---\nname: \n---\n',
+    'No frontmatter at all\n',
+  ]) {
+    const { run, resource, banner } = createCatalogFixture(t, { ownerSkill });
+    const refused = run(resource, banner);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Missing registered skill name/);
+    assert.equal(refused.stdout, '');
+  }
 });
 
 test('manual-only owners select their recipe while returning no dispatch', (t) => {
