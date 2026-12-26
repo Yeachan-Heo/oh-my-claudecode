@@ -373,13 +373,14 @@ const skillMcpListTool: ToolDef = {
     if (!parsed.success) return invalidArgs(parsed.error);
     const { skill, server } = parsed.data;
     try {
-      const deadline = Date.now() + LIST_LIMIT_MS;
-      const remaining = (): number => {
-        const ms = deadline - Date.now();
-        if (ms <= 0) throw new Error(`no answer within ${LIST_LIMIT_MS / 1000} s`);
-        return ms;
-      };
       const tools = await withServer(skill, server, async (client) => {
+        // The listing budget starts once the connection is ready, so startup retries do not consume it.
+        const deadline = Date.now() + LIST_LIMIT_MS;
+        const remaining = (): number => {
+          const ms = deadline - Date.now();
+          if (ms <= 0) throw new Error(`no answer within ${LIST_LIMIT_MS / 1000} s`);
+          return ms;
+        };
         const listed: Array<{ name: string; description?: string; inputSchema: unknown }> = [];
         const seenCursors = new Set<string>();
         let cursor: string | undefined;

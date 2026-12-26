@@ -415,6 +415,31 @@ describe('skill MCP server start, environment and errors', () => {
     expect(failed.isError).toBe(true);
     expect(textOf(failed)).toContain('after 3 attempts');
   }, 30_000);
+
+  it('gives skill_mcp_list its full budget after a startup retry', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: {
+        command: process.execPath,
+        args: [FIXTURE, '--starts', startsFile, '--fail-first', '1', '--counter', join(root, 'failed-listing')],
+      },
+    });
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      // The retry pause crosses the 15 s listing limit; the listing itself must still get its full budget.
+      if (delay === 500) now += 20_000;
+      return realSetTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+    const result = await toolNamed('skill_mcp_list').handler({ skill: 'fx', server: 'echo' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('Returns the text it is given.');
+    expect(startedCount()).toBe(2);
+  }, 15_000);
 });
 
 function readJsonBody(request: IncomingMessage): Promise<unknown> {
