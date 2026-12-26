@@ -126,6 +126,9 @@ describe('Team drain foreign loose ref locks', () => {
     { writer: 'tag', ref: 'refs/tags/loose-tag' },
     { writer: 'branch', ref: 'refs/heads/loose-branch' },
     { writer: 'branch', ref: 'leader' },
+    // Git 2.43 fetch --prune and remote prune prepare packed refs before loose locks.
+    { writer: 'fetch', ref: 'refs/remotes/origin/loose-branch' },
+    { writer: 'remote', ref: 'refs/remotes/origin/loose-branch' },
   ])('does not pin an existing loose or pseudo lock from a packed-only deletion callback ($writer $ref)', ({ writer, ref: scenario }) => {
     const { repoRoot, leaderBranch } = config;
     const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
@@ -135,6 +138,7 @@ describe('Team drain foreign loose ref locks', () => {
     const ref = scenario === 'leader' ? leader : scenario;
     git(repoRoot, 'pack-refs', '--all');
     if (ref.startsWith('refs/tags/')) git(repoRoot, 'tag', ref.slice('refs/tags/'.length));
+    else if (ref.startsWith('refs/remotes/')) git(repoRoot, 'update-ref', ref, 'HEAD');
     else if (ref !== leader) git(repoRoot, 'branch', ref.slice('refs/heads/'.length));
     const packed = join(common, 'packed-refs');
     const foreign = join(common, ref + '.lock');

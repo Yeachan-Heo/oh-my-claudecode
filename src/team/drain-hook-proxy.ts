@@ -350,6 +350,12 @@ exec git "$@"
       ln -f "$1" "$scratch/$2" || exit 1
     fi
   }
+  deletion_writer() {
+    case "$OMC_DRAIN_WRITER" in
+      branch|tag|fetch|remote|pull) return 0 ;;
+    esac
+    return 1
+  }
   if [ "$1" = prepared ] && ${defaultIndex}; then
     ${captureCommit}
   fi
@@ -357,7 +363,7 @@ exec git "$@"
   cat > "$input" || exit 1
   # Drivers inherit the proxy but can bypass the hook's git shim.
   case "\${GIT_TRACE2_PARENT_NAME##*/}" in
-    pack-refs|update-ref|branch|tag) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
+    pack-refs|update-ref|branch|tag|fetch|remote|pull) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
   esac
   # A loose-only deletion aborts Git's inner packed transaction while
   # retaining the store lock for the outer transaction. Verify also emits
@@ -484,8 +490,7 @@ exec git "$@"
     packed_only=0
     case "$name:$new" in
       refs/*:0*)
-        if ${packedOnlyCheck} &&
-           { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
+        if ${packedOnlyCheck} && deletion_writer &&
            [ -f "$(git rev-parse --git-path packed-refs).new" ]; then
           packed_only=1
         fi ;;
@@ -538,8 +543,7 @@ exec git "$@"
         # Git 2.43 and older can prepare the packed pair before taking the loose lock.
         # Restrict that evidence to deletion commands: update-ref can also
         # report a zero new OID for verify while another writer holds the pair.
-        if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
-           [ -f "$packed.lock" ] && { [ -f "$path" ] || [ -f "$packed.new" ]; }; then
+        if deletion_writer && [ -f "$packed.lock" ] && { [ -f "$path" ] || [ -f "$packed.new" ]; }; then
           pin "$packed.lock" packed-refs.lock
           # Some Git versions already discarded the unchanged replacement.
           pin "$packed.new" packed-refs.new
