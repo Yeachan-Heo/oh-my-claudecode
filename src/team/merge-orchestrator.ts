@@ -65,7 +65,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -104,7 +104,10 @@ export interface OrchestratorHandle {
   /**
    * Stop polling and reconcile every worker's live branch. Bounded by drainTimeoutMs.
    */
-  drainAndStop(): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }>;
+  /** `handOff`: the work moves to another owner, so unmerged work is not reported as left at shutdown. */
+  drainAndStop(options?: { handOff?: boolean }): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }>;
+  /** Holds merges (polls) while the team state cannot be read. Registration and drain still run. */
+  setPaused(paused: boolean): void;
   /** Run one poll cycle immediately (testing / debugging). */
   pollOnce(): Promise<void>;
   /** Inspect in-memory state (testing / debugging). */
@@ -396,12 +399,6 @@ export async function startMergeOrchestrator(
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
 
-  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
-  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
-  // Applies across the merger worktree and every worker worktree because they
-  // share the common git dir (#3224).
-  configureHarnessMergeAttributes(config.repoRoot);
-
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -417,6 +414,7 @@ export async function startMergeOrchestrator(
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
+  let paused = false;
 
   function persistState(): void {
     const payload: PersistedState = {
@@ -442,6 +440,25 @@ export async function startMergeOrchestrator(
 
   function canProcess(entry: WorkerEntry, deadline?: number): boolean {
     return isCurrentWorker(entry) && (deadline === undefined ? !stopped : Date.now() < deadline);
+  }
+
+  /**
+   * Adopts a rebase that Git has paused in a worker worktree and this process did not start: one left across a
+   * hand-off, or one the worker started itself. Its resolution then sets the base as for a rebase this process
+   * started. `onto` counts only when it is an ancestor of the leader, because the worker's Git state is not trusted.
+   */
+  function adoptRebase(entry: WorkerEntry, rebaseDir: string): void {
+    if (entry.rebase) return;
+    let originalSha = entry.lastObservedSha;
+    let onto: string | undefined;
+    try {
+      originalSha = readFileSync(join(rebaseDir, 'orig-head'), 'utf-8').trim() || originalSha;
+      const candidate = readFileSync(join(rebaseDir, 'onto'), 'utf-8').trim();
+      if (candidate && isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName))) onto = candidate;
+    } catch {
+      // Without Git's files the rebase still resolves; its base stays unknown.
+    }
+    entry.rebase = { originalSha, onto };
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
@@ -643,6 +660,16 @@ export async function startMergeOrchestrator(
   }
 
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+    // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
+    const lease = configureHarnessMergeAttributes(config.repoRoot);
+    try {
+      return await processWorkerLocked(entry, deadline);
+    } finally {
+      removeHarnessMergeAttributes(config.repoRoot, lease);
+    }
+  }
+
+  async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       const draining = deadline !== undefined;
@@ -673,8 +700,9 @@ export async function startMergeOrchestrator(
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
         }
 
-        if (rebaseStateDir(wtPath)) {
-          if (!entry.rebase) entry.baseSha = undefined;
+        const rebaseDir = rebaseStateDir(wtPath);
+        if (rebaseDir) {
+          adoptRebase(entry, rebaseDir);
           if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) return;
           return 'rebase-in-progress';
         }
@@ -810,7 +838,7 @@ export async function startMergeOrchestrator(
   }
 
   async function runPollOnce(): Promise<void> {
-    if (stopped || polling || !ownsService()) return;
+    if (stopped || paused || polling || !ownsService()) return;
     polling = true;
     try {
       for (const entry of workers.values()) {
@@ -825,16 +853,26 @@ export async function startMergeOrchestrator(
   }
 
   // ----- Polling driver -----
+  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
+  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
+  // Applies across the merger worktree and every worker worktree because they
+  // share the common git dir (#3224). Taken after the last throw point before the
+  // handle is returned, so a failed start cannot leak it; stop() releases it.
+  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
   let pollTickCount = 0;
+  // The timer is referenced on purpose: the poll loop keeps the process alive
+  // until drainAndStop clears it, or until a superseding owner takes the service.
   const interval = setInterval(() => {
+    if (!ownsService()) {
+      clearInterval(interval);
+      return;
+    }
     pollTickCount += 1;
     void runPollOnce().catch(() => {
       // Errors bubble up here as a defence; per-worker failures already
       // emit events and bump consecutiveFailures inside pollOnce().
     });
   }, pollIntervalMs);
-  // Don't keep the event loop alive on its own.
-  if (typeof interval.unref === 'function') interval.unref();
 
   // ----- Public handle -----
   return {
@@ -852,7 +890,13 @@ export async function startMergeOrchestrator(
       };
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
-        if (!rebaseStateDir(workerWorktreePath)) {
+        const rebaseDir = rebaseStateDir(workerWorktreePath);
+        if (rebaseDir) {
+          // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
+          // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
+          if (freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          adoptRebase(entry, rebaseDir);
+        } else {
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
           const status = workerStatus(
             entry,
@@ -874,14 +918,18 @@ export async function startMergeOrchestrator(
       if (workers.delete(workerName)) persistState();
     },
 
+    setPaused(value: boolean): void {
+      paused = value;
+    },
+
     async pollOnce(): Promise<void> {
       await runPollOnce();
     },
 
-    async drainAndStop(): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
-      if (!ownsService()) return { unmerged: [] };
+    async drainAndStop(options: { handOff?: boolean } = {}): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
       stopped = true;
       clearInterval(interval);
+      if (!ownsService()) return { unmerged: [] };
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
@@ -907,8 +955,11 @@ export async function startMergeOrchestrator(
         }
       }
 
+      // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
+      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+
       // Audit any unmerged drain residue.
-      if (unmerged.length > 0 && ownsService()) {
+      if (unmerged.length > 0 && ownsService() && !options.handOff) {
         try {
           process.stderr.write(
             `[team/merge-orchestrator] WARNING: auto-merge left worker commits unmerged at shutdown: ${unmerged.map((u) => `${u.workerName}:${u.reason}`).join(', ')}\n`,

@@ -40,6 +40,7 @@ const FAKE_PROVIDER_SCENARIO = process.env.OMC_FAKE_PROVIDER_SCENARIO;
 const STOP_SCENARIOS: Record<string, { reason: string; step: string }> = {
   'claude-bypass-permissions': { reason: 'claude_bypass_permissions_consent_required', step: 'await-bypass-answer' },
   'claude-onboarding': { reason: 'claude_onboarding_required', step: 'await-onboarding-answer' },
+  'claude-trust': { reason: 'claude_directory_consent_required', step: 'await-trust-answer' },
 };
 const STOP_SCENARIO = FAKE_PROVIDER_SCENARIO && Object.hasOwn(STOP_SCENARIOS, FAKE_PROVIDER_SCENARIO)
   ? STOP_SCENARIOS[FAKE_PROVIDER_SCENARIO]
@@ -583,9 +584,8 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await withKilledWorkerTeam(async team => {
       const result = await team.recover('smoke-recover-1');
       expect(result, `${JSON.stringify(result)}\n${await team.diagnostics()}`).toMatchObject({ outcome: 'recovered' });
-      // Recovery succeeds only once the replacement shows its idle prompt
-      // (claude-trust: after the trust dialog is answered), not while it is
-      // still blocked at startup.
+      // Recovery succeeds only once the replacement shows its idle prompt,
+      // not while it is still blocked at startup.
       const [, replacementPid] = await providerPids();
       expect(await stepsOfProvider(replacementPid!), await team.diagnostics()).toContain('idle-prompt');
     });

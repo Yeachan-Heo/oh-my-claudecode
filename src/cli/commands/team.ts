@@ -77,6 +77,8 @@ Auto-merge (v2-only):
                         Each worker runs in a dedicated git worktree on omc-team/{team}/{worker}.
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Leader branch must not be 'main' or 'master'.
+                        The merge service runs in a detached process; the command returns at once.
+                        Stop it with: omc team shutdown <team-name>.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
 
 Startup preview:
@@ -823,8 +825,18 @@ async function printTeamStartupDryRun(
   console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
 }
 
+// The leader's ANTHROPIC_API_KEY reaches Claude workers only when it is named in
+// OMC_TEAM_WORKER_ENV_PASSTHROUGH. The value is never printed. The hint is
+// shown only when the team has a Claude worker.
+function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string | null {
+  if (!workerTypes.includes('claude') || !env.ANTHROPIC_API_KEY) return null;
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map(name => name.trim());
+  if (passthrough.includes('ANTHROPIC_API_KEY')) return null;
+  return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
-  const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
+  const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, handOffAutoMergeService } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
     throw new Error(
       'team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1',
@@ -871,13 +883,33 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     throw error;
   }
 
+  // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
+  let autoMergeError: string | undefined;
+  let autoMergeWarning: string | undefined;
+  if (parsed.autoMerge) {
+    try {
+      const handOff = await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
+      if (!handOff.ready) {
+        // The owner keeps running; a warning, not a failed start.
+        autoMergeWarning = handOff.reason;
+        console.error(`warning: auto-merge ${handOff.reason}`);
+      }
+    } catch (error) {
+      autoMergeError = error instanceof Error ? error.message : String(error);
+      process.exitCode = 1;
+      console.error(`auto-merge service not started: ${autoMergeError}; stop the team with: omc team shutdown ${runtime.teamName}`);
+    }
+  }
+
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
-  const ok = startupFailures.length === 0;
+  const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
 
+  const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
   if (parsed.json) {
+    if (apiKeyHint) console.error(apiKeyHint);
     console.log(JSON.stringify({
       teamName: runtime.teamName,
       sessionName: runtime.sessionName,
@@ -887,10 +919,19 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       tasks: snapshot ? snapshot.tasks : null,
       ok,
       startupFailures,
+      ...(parsed.autoMerge
+        ? {
+          autoMerge: autoMergeError !== undefined
+            ? { ready: false, error: autoMergeError }
+            : autoMergeWarning !== undefined ? { ready: false, warning: autoMergeWarning } : { ready: true },
+        }
+        : {}),
     }));
     return;
   }
 
+  if (apiKeyHint) console.log(apiKeyHint);
+  if (parsed.autoMerge && autoMergeError === undefined && autoMergeWarning === undefined) console.log(`auto-merge: ready in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
@@ -908,6 +949,13 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
         'Claude Code has first-run screens that omc team does not answer for you. '
         + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
         + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+        + 'exit Claude Code, then run omc team again.',
+      );
+    }
+    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+      console.error(
+        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
         + 'exit Claude Code, then run omc team again.',
       );
     }
@@ -931,7 +979,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
-    const { monitorTeamV2 } = await import('../../team/runtime-v2.js');
+    const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
     const { deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
@@ -960,6 +1008,8 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     console.log(`team=${snapshot.teamName} instance_id=${config?.instance_id ?? 'n/a'} phase=${snapshot.phase}`);
     console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
     console.log(`workers: total=${snapshot.workers.length}`);
+    const autoMerge = describeAutoMergeService(teamName, cwd);
+    if (autoMerge) console.log(autoMerge);
     for (const worker of config?.workers ?? []) {
       console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
     }

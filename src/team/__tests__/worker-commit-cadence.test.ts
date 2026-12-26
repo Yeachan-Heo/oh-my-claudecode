@@ -34,7 +34,7 @@ function mkWorktree(): string {
 }
 
 function readSettings(worktreePath: string): Record<string, unknown> {
-  const p = join(worktreePath, '.claude', 'settings.json');
+  const p = join(worktreePath, '.claude', 'settings.local.json');
   return JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>;
 }
 
@@ -53,7 +53,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     rmSync(worktreePath, { recursive: true, force: true });
   });
 
-  it('creates .claude/settings.json with correct Claude Code hook schema', async () => {
+  it('creates .claude/settings.local.json with correct Claude Code hook schema', async () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     const settings = readSettings(worktreePath);
@@ -129,7 +129,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     // settings.json should not have been created
-    expect(existsSync(join(worktreePath, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(worktreePath, '.claude', 'settings.local.json'))).toBe(false);
   });
 
   it('merges into existing settings.json without clobbering other keys', async () => {
@@ -137,7 +137,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     const claudeDir = join(worktreePath, '.claude');
     mkdirSync(claudeDir, { recursive: true });
     writeFileSync(
-      join(claudeDir, 'settings.json'),
+      join(claudeDir, 'settings.local.json'),
       JSON.stringify({ theme: 'dark', hooks: { PreToolUse: [] } }, null, 2),
       'utf-8',
     );
@@ -472,7 +472,7 @@ describe('worker name validation (shell injection guard)', () => {
   it('accepts safe alphanumeric/dash/underscore names', async () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe('hook');
   });
 });
 
@@ -503,7 +503,7 @@ describe('uninstallCommitCadence durability', () => {
   it('retains generation ownership after malformed settings and removes it only after a durable retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     writeFileSync(settingsPath, '{ malformed settings', 'utf-8');
 
     await expect(uninstallCommitCadence(current)).rejects.toThrow();
@@ -517,7 +517,7 @@ describe('uninstallCommitCadence durability', () => {
   it('propagates non-ENOENT read errors and permits a later durable uninstall retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     rmSync(settingsPath);
     mkdirSync(settingsPath);
 
@@ -562,7 +562,7 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
     worktreePath = mkWorktree();
     mkdirSync(join(worktreePath, '.claude'), { recursive: true });
     writeFileSync(
-      join(worktreePath, '.claude', 'settings.json'),
+      join(worktreePath, '.claude', 'settings.local.json'),
       JSON.stringify({ hooks: { PostToolUse: [userGroup] } }),
       'utf-8',
     );
@@ -595,7 +595,7 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
       hooks: [{ type: 'command', command: "sh -c 'old auto-commit by worker writer at now'" }],
     };
     writeFileSync(
-      join(worktreePath, '.claude', 'settings.json'),
+      join(worktreePath, '.claude', 'settings.local.json'),
       JSON.stringify({ hooks: { PostToolUse: [userGroup, legacyGroup] } }),
       'utf-8',
     );
