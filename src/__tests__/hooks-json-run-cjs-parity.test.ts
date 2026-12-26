@@ -257,10 +257,21 @@ function normalize(text: string, base: string): string {
   return text
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
+    .replace(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\r?$/gm, '### <TS>')
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
     .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
 }
+
+describe('normalize', () => {
+  it('ignores the notepad minute stamp but keeps content differences', () => {
+    const base = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in src\n', '/sandbox');
+    const nextMinute = normalize('## Working Memory\n### 2026-12-25 00:41\ntests live in src\n', '/sandbox');
+    const changedContent = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in test\n', '/sandbox');
+    expect(nextMinute).toBe(base);
+    expect(changedContent).not.toBe(base);
+  });
+});
 
 // Detached children of session-start can create or remove entries while the sandbox is walked.
 // An entry that vanishes between listing and reading counts as absent.
