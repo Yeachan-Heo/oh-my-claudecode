@@ -59,6 +59,27 @@ test('the multi-phase-plan recipe uses the registered skill name, not its direct
     { skill: 'oh-my-claudecode:omc-plan', args });
 });
 
+test('map helper refuses wrong command prefixes and missing or non-string invocations', () => {
+  const payloads = [
+    { invocation: '/oh-my-claudecode:foo --playbook feature implement the endpoint' },
+    { invocation: '/oh-my-claudecode:map-extra --playbook feature implement the endpoint' },
+    { invocation: 'map --playbook feature implement the endpoint' },
+    {},
+    { invocation: null },
+    { invocation: 42 },
+    { invocation: ['/oh-my-claudecode:map --playbook feature implement the endpoint'] },
+  ];
+  for (const payload of payloads) {
+    const result = spawnSync(process.execPath, [selector], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1, JSON.stringify(payload));
+    assert.match(result.stderr, /Expected \/oh-my-claudecode:map/);
+    assert.equal(result.stdout, '');
+  }
+});
+
 test('map rejects malformed and incompatible requests before handoff', () => {
   const work = { intent: 'work' };
   invoke('--playbook feature --playbook feature', work, /Repeated/);
