@@ -15,6 +15,19 @@ export const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
  * it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root. */
 export const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
 
+/** The offload tool of the opt-in offload group (src/tools/offload-tools.ts): a generate task writes the file named in `target`. */
+export const OFFLOAD_WRITE_TOOL = /(^|__)offload_task$/;
+
+/** The file an offload_task input names as its target: one path, or none. */
+export function offloadTargetsOf(input) {
+  return typeof input?.target === 'string' && input.target !== '' ? [input.target] : [];
+}
+
+/** The directory the offload worker resolves its target against (scripts/provider/provider-offload.cjs). */
+export function offloadWriteRoot(cwd) {
+  return process.env.OMC_PROVIDER_FILE_ROOT || patchWriterRoot(cwd);
+}
+
 // The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
 // the first colon. Lines are split on LF after CRLF becomes LF, as the parser splits them; a lone CR, U+2028 or U+2029 is part of
 // the path, as it is for the parser, so the guard and the writer resolve the same text.

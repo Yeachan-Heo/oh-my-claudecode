@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -25,6 +26,7 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  observationsPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
@@ -51,15 +53,16 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
 // pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
 // budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
-// set, but the process still starts for every tool call.
+// set, but the process still starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the
+// Bash and PowerShell matchers, so each registration is 1 process.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 10,
-  PreToolUse: 8,
+  PreToolUse: 10,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 10, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
+  PostToolUse: 11, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -75,10 +78,10 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 15,
-  PreToolUse: 9,
+  PreToolUse: 11,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 13, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
+  PostToolUse: 14, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -98,6 +101,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+  // With OMC_OBSERVATIONS unset the observation hooks exit in run.cjs: only the runner process starts.
+  if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
@@ -130,6 +135,55 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
+    for (const script of ['observation-capture.mjs', 'memory-bridge-pretool.mjs']) {
+      const target = join(REPO_ROOT, 'scripts', script);
+      expect(runner.observationsPreCheck(target, {})).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '0' })).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '1' })).toBeNull();
+    }
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs starts the observation capture child only with OMC_OBSERVATIONS=1', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-budget-obs-'));
+    try {
+      // A preload records the script name of every node process: the runner itself and any child it starts (NODE_OPTIONS reaches children).
+      // The name is argv[1] only: argv[2] of the runner is the hook's path, so the whole argv would name the hook in the runner's own line.
+      const preload = join(root, 'record-starts.cjs');
+      const log = join(root, 'starts.log');
+      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, require('node:path').basename(process.argv[1] || '') + '\\n');\n");
+      const payload = JSON.stringify({
+        session_id: 'budget',
+        cwd: root,
+        tool_name: 'Bash',
+        tool_input: { command: 'true' },
+        tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+      });
+      const run = (extra: Record<string, string>) => {
+        rmSync(log, { force: true });
+        const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'observation-capture.mjs')], {
+          cwd: root,
+          input: payload,
+          encoding: 'utf-8',
+          timeout: 30_000,
+          env: { PATH: process.env.PATH ?? '', HOME: root, CLAUDE_PLUGIN_ROOT: REPO_ROOT, NODE_OPTIONS: `--require ${preload}`, PRELOAD_LOG: log, ...extra },
+        });
+        return { status: result.status, starts: existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [] };
+      };
+
+      const off = run({});
+      expect(off.status).toBe(0);
+      expect(off.starts).toContain('run.cjs');
+      expect(off.starts).not.toContain('observation-capture.mjs');
+
+      const on = run({ OMC_OBSERVATIONS: '1' });
+      expect(on.starts).toContain('observation-capture.mjs');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
