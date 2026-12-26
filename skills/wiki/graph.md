@@ -46,7 +46,7 @@ Rules:
 Record relations with the `relations` argument of `wiki_ingest`:
 
 ```
-wiki_ingest(title="Acme", content="Acme completed its acquisition of Target Co. on 3 March.", tags=["org"], category="reference", sources=["raw/articles/acme-news-2026.md"], relations=[{"rel": "ACQUIRED", "to": "target-co", "evidence": "Acme completed its acquisition of Target Co. on 3 March", "since": "2026-03-03", "confidence": "high"}])
+wiki_ingest(title="Acme", content="Acme completed its acquisition of Target Co. on 3 March.", tags=["org"], category="reference", sources=["file:raw/articles/acme-news-2026.md"], relations=[{"rel": "ACQUIRED", "to": "target-co", "evidence": "Acme completed its acquisition of Target Co. on 3 March", "since": "2026-03-03", "confidence": "high"}])
 ```
 
 - The tool checks each relation and rejects it with a reason; the page is still saved. A relation is rejected when its type is not in the table, when the subject lacks the From tag, when the target page does not exist or lacks the To tag, when source or evidence is missing, or when the evidence quote is not in the content.

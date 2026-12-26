@@ -32,7 +32,7 @@ import {
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
-import { staleSourceLines } from '../hooks/wiki/wiki-evidence.js';
+import { pageStaleLines, staleSourceChecker, type SourceCheck } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
   type WikiLifecycleInput,
@@ -71,9 +71,20 @@ interface QueryRow {
   lines: string[];
 }
 
-/** `**Check:**` lines for the file sources of a page whose file changed or is gone, read as the page is read. */
-function checkLines(root: string, sources: readonly string[]): string[] {
-  return staleSourceLines(root, sources).map(line => `**Check:** ${line}`);
+/** `**Check:**` lines for a page's file sources that changed or are gone; `check` is the checker of the calling tool. */
+function checkLines(page: WikiPage, check: SourceCheck): string[] {
+  return pageStaleLines(page, check).map(line => `**Check:** ${line}`);
+}
+
+/** Check lines of an index hit on a page file. Only a project page (`wiki:<slug>`) has file sources. */
+function checkPageFile(root: string, filename: string, check: SourceCheck): string[] {
+  const page = readPage(root, filename);
+  return page ? checkLines(page, check) : [];
+}
+
+/** A note that the ingest stored some file sources without a hash, so they are not checked on read. */
+function unhashedLine(paths: readonly string[]): string {
+  return paths.length === 0 ? '' : `\n- File sources not checked (missing, outside the project or not a regular file): ${paths.join(', ')}`;
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -152,7 +163,7 @@ export const wikiIngestTool: ToolDefinition<{
     content: z.string().max(50_000).describe('Markdown content to ingest (max 50KB)'),
     tags: z.array(z.string().max(50)).max(20).describe('Searchable tags (max 20 tags, 50 chars each)'),
     category: z.enum(WIKI_CATEGORIES).describe('Page category'),
-    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs)'),
+    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs). `file:<path from the project root>`, e.g. file:src/a.ts, is checked: a read reports when that file changes or is gone'),
     confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level (default: medium)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -197,7 +208,7 @@ export const wikiIngestTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${unhashedLine(result.unhashed)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -343,6 +354,7 @@ export const wikiQueryTool: ToolDefinition<{
         })
         : null;
       const indexed = search?.matches ?? null;
+      const check = staleSourceChecker(root);
       const matches: QueryRow[] = indexed
         ? indexed.map(m => ({
           filename: basename(m.doc.path),
@@ -356,7 +368,7 @@ export const wikiQueryTool: ToolDefinition<{
             `**Preview:** ${m.preview.text}`,
             `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
             `**Citation:** ${JSON.stringify(m.citation)}`,
-            ...checkLines(root, readPage(root, basename(m.doc.path))?.frontmatter.sources ?? []),
+            ...(m.doc.id.startsWith('wiki:') ? checkPageFile(root, basename(m.doc.path), check) : []),
           ],
         }))
         : queryWiki(root, args.query, {
@@ -373,7 +385,7 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.page.frontmatter.confidence,
           tags: m.page.frontmatter.tags,
           score: m.score,
-          lines: [`**Snippet:** ${m.snippet}`, ...checkLines(root, m.page.frontmatter.sources)],
+          lines: [`**Snippet:** ${m.snippet}`, ...checkLines(m.page, check)],
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
@@ -792,7 +804,7 @@ export const wikiReadTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: [formatPageText(root, page), ...checkLines(root, page.frontmatter.sources)].join('\n'),
+          text: [formatPageText(root, page), ...checkLines(page, staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {
@@ -940,7 +952,7 @@ export const wikiLookupTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: [formatPageText(root, found[0]), ...checkLines(root, found[0].frontmatter.sources)].join('\n'),
+          text: [formatPageText(root, found[0]), ...checkLines(found[0], staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {

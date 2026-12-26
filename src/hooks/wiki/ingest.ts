@@ -23,7 +23,7 @@ import {
   extractWikiLinkNames,
 } from './storage.js';
 import { addRelations, checkRelations, readGraphSchema } from './relations.js';
-import { hashedFilePath, recordFileSources } from './wiki-evidence.js';
+import { fileSourcePath, isProjectFile, recordFileSources } from './wiki-evidence.js';
 
 /**
  * Ingest knowledge into the wiki.
@@ -38,7 +38,7 @@ import { hashedFilePath, recordFileSources } from './wiki-evidence.js';
  */
 export function ingestKnowledge(root: string, input: WikiIngestInput): WikiIngestResult {
   const now = new Date().toISOString();
-  const result: WikiIngestResult = { created: [], updated: [], totalAffected: 0 };
+  const result: WikiIngestResult = { created: [], updated: [], totalAffected: 0, unhashed: [] };
 
   withWikiLock(root, () => {
     const slug = resolvePageFilename(root, input.title);
@@ -48,11 +48,12 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
       throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
     }
 
-    const sources = recordFileSources(root, input.sources ?? []);
+    const recorded = recordFileSources(root, input.sources ?? []);
+    result.unhashed = recorded.unhashed;
     // Merge into an existing page, or create a new one
     const page = existing
-      ? mergePage(existing, input, links, now, sources)
-      : createPage(slug, input, links, now, sources);
+      ? mergePage(root, existing, input, links, now, recorded.sources)
+      : createPage(slug, input, links, now, recorded.sources);
     recordRelations(root, page, input, result);
     writePageUnsafe(root, page, { op: 'ingest' });
     if (existing) result.updated.push(slug);
@@ -144,9 +145,9 @@ function normalizeAliases(aliases: readonly string[]): string[] {
  * - Confidence: keep higher level
  * - Content: append as new timestamped section
  */
-function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], now: string, sources: string[]): WikiPage {
+function mergePage(root: string, existing: WikiPage, input: WikiIngestInput, links: string[], now: string, sources: string[]): WikiPage {
   const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
-  const mergedSources = mergeSources(existing.frontmatter.sources, sources);
+  const mergedSources = mergeSources(root, existing.frontmatter.sources, sources);
   const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
   const mergedAliases = normalizeAliases([...(existing.frontmatter.aliases ?? []), ...(input.aliases ?? [])]);
 
@@ -176,14 +177,18 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
 }
 
 /**
- * The existing sources, minus the file hashes that the new sources replace, then the new sources once each.
- * A file source without a hash does not replace the stored hash of the same file.
+ * The existing sources, then the new ones once each. A new file source replaces the existing entry for the same file.
+ * When new file sources are given, an existing file source whose file is gone is dropped: its line would repeat on every
+ * read, and the ingest that names new files is the place to take it out.
  */
-function mergeSources(existing: readonly string[], incoming: readonly string[]): string[] {
-  const rehashed = new Set(incoming.map(hashedFilePath).filter((path): path is string => path !== undefined));
+function mergeSources(root: string, existing: readonly string[], incoming: readonly string[]): string[] {
+  const incomingFiles = new Set(incoming.map(fileSourcePath).filter((path): path is string => path !== undefined));
+  const dropGone = incomingFiles.size > 0;
   const kept = existing.filter(source => {
-    const path = hashedFilePath(source);
-    return path === undefined || !rehashed.has(path);
+    const path = fileSourcePath(source);
+    if (path === undefined) return true;
+    if (incomingFiles.has(path)) return false;
+    return !dropGone || isProjectFile(root, path);
   });
   return [...new Set([...kept, ...incoming])];
 }

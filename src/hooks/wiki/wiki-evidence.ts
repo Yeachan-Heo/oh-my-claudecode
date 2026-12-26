@@ -11,12 +11,13 @@
 
 import { createHash, randomUUID } from 'crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { CLAIM_ID_PATTERN, type ClaimConfidence } from './claims.js';
 import { sha256Hex } from './history.js';
-import { getWikiDir, withWikiLock } from './storage.js';
+import { getWikiDir, readPage, withWikiLock } from './storage.js';
+import type { WikiPage } from './types.js';
 
 const EVIDENCE_DIR = 'evidence';
 const FILES_DIR = 'files';
@@ -266,6 +267,11 @@ const FILE_SOURCE = 'file:';
 const SOURCE_HASH = '#sha256:';
 const CR = 0x0d;
 const LF = 0x0a;
+const UTF8_BOM = [0xef, 0xbb, 0xbf];
+/** A line range or line anchor after a path: `:12`, `:1-2`, `#L1`, `#L1-L2` */
+const LINE_SUFFIX = /(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/;
+/** Control characters and the Unicode line separators: a path with one would break the line that names it */
+const CONTROL_CHARS = /[\p{Cc}\u2028\u2029]/gu;
 
 interface FileSource {
   path: string;
@@ -282,21 +288,71 @@ function parseFileSource(source: string): FileSource | null {
     : { path: source.slice(FILE_SOURCE.length) };
 }
 
-/** sha256 of a file with CRLF read as LF, streamed in chunks. A CR at the end of a chunk waits for the next byte. */
-function hashFileTextSync(abs: string): string {
-  const hash = createHash('sha256');
+/** The file a source names, hashed or not; undefined for any other source. */
+export function fileSourcePath(source: string): string | undefined {
+  return parseFileSource(source)?.path;
+}
+
+/**
+ * The path of a file source in the form it is stored: `/` separators, no line range, no control characters, relative to
+ * the project root when it is inside the project. A path outside the project keeps its cleaned form.
+ */
+export function normalizeFileSourcePath(root: string, raw: string): string {
+  const cleaned = raw.replace(CONTROL_CHARS, '').trim().replace(/\\/g, '/').replace(LINE_SUFFIX, '').trim();
+  const rel = relative(resolve(root), resolve(root, cleaned));
+  const parts = rel.split(/[\\/]/);
+  if (cleaned === '' || rel === '' || isAbsolute(rel) || parts[0] === '..') return cleaned;
+  return parts.join('/');
+}
+
+/** Whether a file source names a regular file inside the project now. Only the path is checked, not the content. */
+export function isProjectFile(root: string, path: string): boolean {
+  try {
+    projectFile(root, path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A path for display: control characters removed, so a name cannot start a new line. */
+function displayPath(path: string): string {
+  return path.replace(CONTROL_CHARS, '');
+}
+
+/**
+ * sha256 of a file that is a source. A text file is hashed with CRLF read as LF and a leading UTF-8 byte order mark
+ * left out, so a line-ending or BOM change alone is no change. A file with a NUL byte is binary: it is hashed as it is,
+ * read again from its start. Streamed in chunks.
+ */
+function hashSourceFile(abs: string): string {
+  const text = createHash('sha256');
+  let binary = false;
   const fd = openSync(abs, 'r');
   try {
     const input = Buffer.alloc(64 * 1024);
     const output = Buffer.alloc(input.length + 1);
     let heldCr = false;
+    let first = true;
     for (let n = readSync(fd, input, 0, input.length, null); n > 0; n = readSync(fd, input, 0, input.length, null)) {
-      let len = 0;
+      const chunk = input.subarray(0, n);
+      if (chunk.includes(0)) {
+        binary = true;
+        break;
+      }
+      const start = first && n >= UTF8_BOM.length && UTF8_BOM.every((byte, i) => input[i] === byte) ? UTF8_BOM.length : 0;
+      first = false;
       if (heldCr) {
         heldCr = false;
-        if (input[0] !== LF) output[len++] = CR;
+        if (input[0] !== LF) text.update(Buffer.from([CR]));
       }
-      for (let i = 0; i < n; i++) {
+      if (chunk.indexOf(CR) === -1) {
+        // No CR in the chunk: its bytes are hashed as they are, without the byte loop.
+        text.update(chunk.subarray(start));
+        continue;
+      }
+      let len = 0;
+      for (let i = start; i < n; i++) {
         const byte = input[i];
         if (byte === CR) {
           if (i + 1 === n) {
@@ -307,49 +363,103 @@ function hashFileTextSync(abs: string): string {
         }
         output[len++] = byte;
       }
-      hash.update(output.subarray(0, len));
+      text.update(output.subarray(0, len));
     }
-    if (heldCr) hash.update(Buffer.from([CR]));
+    if (heldCr && !binary) text.update(Buffer.from([CR]));
   } finally {
     closeSync(fd);
   }
-  return hash.digest('hex');
+  return binary ? hashFileSync(abs) : text.digest('hex');
+}
+
+/** The digest of a file source's file, or undefined when it is not a readable file inside the project. */
+function digestOfSource(root: string, path: string): string | undefined {
+  try {
+    return hashSourceFile(projectFile(root, path));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * The sources as a page stores them: each file source gets the current hash of its file. A file that cannot be read
- * (missing, outside the project) is stored without a hash, so nothing is checked for it later.
+ * The file sources as a page stores them: each names its file by the normalized path and carries the current hash of that
+ * file. A file that cannot be read (missing, outside the project, not a regular file) is stored without a hash and listed
+ * in `unhashed`, so nothing is checked for it later. A source with an empty path is dropped; one file gives one entry.
  */
-export function recordFileSources(root: string, sources: readonly string[]): string[] {
-  return sources.map(source => {
-    const file = parseFileSource(source);
-    if (!file) return source;
-    try {
-      return `${FILE_SOURCE}${file.path}${SOURCE_HASH}${hashFileTextSync(projectFile(root, file.path))}`;
-    } catch {
-      return `${FILE_SOURCE}${file.path}`;
-    }
-  });
-}
-
-/** The path of a file source that has a stored hash, or undefined for any other source. */
-export function hashedFilePath(source: string): string | undefined {
-  const file = parseFileSource(source);
-  return file?.sha256 === undefined ? undefined : file.path;
-}
-
-/**
- * One line per file source of a page whose file changed or is gone. A source without a stored hash gives no line,
- * so older pages read as they did before.
- */
-export function staleSourceLines(root: string, sources: readonly string[]): string[] {
-  const lines: string[] = [];
+export function recordFileSources(root: string, sources: readonly string[]): { sources: string[]; unhashed: string[] } {
+  const recorded: string[] = [];
+  const seen = new Set<string>();
   for (const source of sources) {
     const file = parseFileSource(source);
-    if (file?.sha256 === undefined) continue;
-    const state = compareFile(root, file.path, file.sha256, hashFileTextSync);
-    if (state === 'drift') lines.push(`${file.path} changed since this note was written; check the note against it`);
-    if (state === 'missing') lines.push(`${file.path} is missing (moved, deleted or outside the project); check the note against it`);
+    if (!file) {
+      recorded.push(source);
+      continue;
+    }
+    const path = normalizeFileSourcePath(root, file.path);
+    if (path === '' || seen.has(path)) continue;
+    seen.add(path);
+    const digest = digestOfSource(root, path);
+    recorded.push(digest === undefined ? `${FILE_SOURCE}${path}` : `${FILE_SOURCE}${path}${SOURCE_HASH}${digest}`);
   }
-  return lines;
+  const unhashed = recorded.flatMap(source => {
+    const file = parseFileSource(source);
+    return file && file.sha256 === undefined ? [file.path] : [];
+  });
+  return { sources: recorded, unhashed };
+}
+
+/** Checks the file sources of the pages one tool call reads. Each line names a source whose file changed or is gone. */
+export type SourceCheck = (sources: readonly string[]) => string[];
+
+/**
+ * A checker for the file sources of the pages a tool call reads. A source without a stored hash gives no line, so older
+ * pages read as they did before. A file is hashed once per checker, however many pages name it.
+ */
+export function staleSourceChecker(root: string): SourceCheck {
+  const digests = new Map<string, string>();
+  return sources => {
+    const lines: string[] = [];
+    for (const source of sources) {
+      const file = parseFileSource(source);
+      if (file?.sha256 === undefined) continue;
+      const shown = displayPath(file.path);
+      let abs: string;
+      try {
+        abs = projectFile(root, file.path);
+      } catch {
+        lines.push(missingLine(shown));
+        continue;
+      }
+      let digest = digests.get(abs);
+      if (digest === undefined) {
+        try {
+          digest = hashSourceFile(abs);
+        } catch {
+          lines.push(missingLine(shown));
+          continue;
+        }
+        digests.set(abs, digest);
+      }
+      if (digest !== file.sha256) lines.push(`${shown} changed since this note was written; check the note against it`);
+    }
+    return lines;
+  };
+}
+
+function missingLine(path: string): string {
+  return `${path} is missing (moved, deleted or outside the project); check the note against it`;
+}
+
+/** The check lines of a page. A withdrawn page gives none, because it is not served as current. */
+export function pageStaleLines(page: WikiPage, check: SourceCheck): string[] {
+  return page.frontmatter.lifecycle === 'withdrawn' ? [] : check(page.frontmatter.sources);
+}
+
+/** The check lines of a wiki page read as a file. Only a path `<root>/.omc/wiki/<page>` gives lines; any other path gives none. */
+export function staleLinesForPageFile(pageFile: string): string[] {
+  const wikiDir = dirname(pageFile);
+  const root = dirname(dirname(wikiDir));
+  if (getWikiDir(root) !== wikiDir) return [];
+  const page = readPage(root, basename(pageFile));
+  return page ? pageStaleLines(page, staleSourceChecker(root)) : [];
 }

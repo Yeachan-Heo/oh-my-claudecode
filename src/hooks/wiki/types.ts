@@ -164,6 +164,8 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** File sources stored without a hash (missing, outside the project or not a regular file); they are not checked on read */
+  unhashed: string[];
   /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
   rejectedRelations?: WikiRejectedRelation[];
   /** Set when relations were given but ignored, e.g. "graph mode off" */

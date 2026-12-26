@@ -17,6 +17,8 @@ Process knowledge into wiki pages. A single ingest can touch multiple pages.
 wiki_ingest({ title: "Auth Architecture", content: "...", tags: ["auth", "architecture"], category: "architecture" })
 ```
 
+Sources: a `file:<path>` source names a project file by its path from the project root (e.g. `file:src/a.ts`). Its hash is stored with the page. A later read of the page (`wiki_read`, `wiki_query`, `wiki_lookup`, or a plain Read of `.omc/wiki/<page>.md`) adds a `**Check:**` line when the file changed or is gone. Other source ids (session IDs) are not checked. A plain Read of any other file gets no check line.
+
 ### Query
 Search across all wiki pages by keywords and tags. Returns matching pages with snippets — YOU (the LLM) synthesize answers with citations from the results.
 
