@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Command } from 'commander';
 import { decideBudgetPlanOf, readBudgetPlanOf, writeBudgetPlanOf } from '../../features/usage-ledger/index.js';
 import { budgetOmcRoot } from '../../lib/worktree-paths.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
+
+const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal', 'graph'];
+const USD_PATTERN = /^\d+(\.\d+)?$/;
 
 function parseGoalShare(value: string, previous: Record<string, number>): Record<string, number> {
   const separator = value.lastIndexOf('=');
@@ -22,31 +24,55 @@ function fail(error: unknown): void {
   process.exitCode = 2;
 }
 
-/**
- * Writes the run cost limit into the env block of the Claude settings file: OMC_RUN_BUDGET_USD and
- * OMC_BUDGET_ENFORCE=hard, the switch that makes the limit apply. 0 removes the limit only.
- * The budget hook reads this block when the process env does not set the variable.
- */
-function setRunCostLimit(amount: string): Record<string, unknown> {
-  const usd = Number(amount);
-  if (!Number.isFinite(usd) || usd < 0) throw new Error(`the run cost limit is an amount in USD, 0 or more; got "${amount}"`);
-  const path = join(getClaudeConfigDir(), 'settings.json');
-  const settings: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
-  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error(`${path} is not a JSON object`);
-  const record = settings as Record<string, unknown>;
-  const env = record.env && typeof record.env === 'object' && !Array.isArray(record.env) ? record.env as Record<string, unknown> : {};
-  if (usd === 0) {
-    delete env.OMC_RUN_BUDGET_USD;
-  } else {
-    env.OMC_RUN_BUDGET_USD = String(usd);
-    env.OMC_BUDGET_ENFORCE = 'hard';
+interface ActiveRun {
+  mode: string;
+  session_id: string | null;
+}
+
+/** The guarded mode whose state is active now, with its session id (null for legacy, unscoped state). */
+function activeRunOf(stateRoot: string): ActiveRun | null {
+  const candidates: Array<{ mode: string; session: string | null; path: string }> = [];
+  for (const mode of GUARDED_MODES) candidates.push({ mode, session: null, path: join(stateRoot, 'state', `${mode}-state.json`) });
+  const sessionsDir = join(stateRoot, 'state', 'sessions');
+  if (existsSync(sessionsDir)) {
+    for (const session of readdirSync(sessionsDir)) {
+      for (const mode of GUARDED_MODES) candidates.push({ mode, session, path: join(sessionsDir, session, `${mode}-state.json`) });
+    }
   }
-  record.env = env;
+  for (const candidate of candidates) {
+    try {
+      const state = JSON.parse(readFileSync(candidate.path, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
+      if (state.active !== true) continue;
+      const session = typeof state.session_id === 'string' ? state.session_id : candidate.session;
+      return { mode: candidate.mode, session_id: session };
+    } catch {
+      // an unreadable state file is not an active run
+    }
+  }
+  return null;
+}
+
+/**
+ * Sets the run cost limit in USD for the run that is active now. The amount goes to <state>/state/run-limit.json,
+ * which the budget hooks read; the settings file is never written, so the amount lasts for this run only.
+ * 0 removes the limit.
+ */
+function setRunCostLimit(amount: string, stateRoot: string): Record<string, unknown> {
+  const text = amount.trim();
+  if (!USD_PATTERN.test(text)) throw new Error(`the run cost limit is a decimal amount in USD (5 or 0.50), got "${amount}"`);
+  const usd = Number(text);
+  const path = join(stateRoot, 'state', 'run-limit.json');
+  if (usd === 0) {
+    rmSync(path, { force: true });
+    return { ok: true, path, usd: null };
+  }
+  const run = activeRunOf(stateRoot);
+  const record = { usd, mode: run?.mode ?? null, session_id: run?.session_id ?? null, started_at: new Date().toISOString() };
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
-  return { ok: true, path, OMC_RUN_BUDGET_USD: env.OMC_RUN_BUDGET_USD ?? null, OMC_BUDGET_ENFORCE: env.OMC_BUDGET_ENFORCE ?? null };
+  return { ok: true, path, ...record };
 }
 
 /**
@@ -57,7 +83,7 @@ function setRunCostLimit(amount: string): Record<string, unknown> {
 export function budgetCommand(program: Command): void {
   const budget = program
     .command('budget')
-    .description('Token budget plan split between ultragoal goals, and the run cost limit (omc budget plan|status|should-run|usd)');
+    .description('Token budget plan split between ultragoal goals, and the run cost limit in USD (omc budget plan|status|should-run|usd)');
 
   budget
     .command('plan')
@@ -125,10 +151,10 @@ export function budgetCommand(program: Command): void {
 
   budget
     .command('usd <amount>')
-    .description('Set the run cost limit in USD in the Claude settings env block (0 removes it)')
+    .description('Set the run cost limit in USD for the active run (decimal, e.g. 5 or 0.50; 0 removes it)')
     .action((amount: string) => {
       try {
-        printJson(setRunCostLimit(amount));
+        printJson(setRunCostLimit(amount, budgetOmcRoot(process.cwd())));
       } catch (error) {
         fail(error);
       }

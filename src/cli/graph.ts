@@ -456,7 +456,13 @@ async function runAction(
 function setGraphRunState(stateRoot: string, runId: string, active: boolean): void {
   const dir = join(stateRoot, 'state');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'graph-state.json'), `${JSON.stringify({ active, run_id: runId, updated_at: new Date().toISOString() })}\n`);
+  const now = new Date().toISOString();
+  // pid and started_at let the hooks tell a live run from one that was killed before it cleared the flag, and
+  // start the run's spend count.
+  const state = active
+    ? { active, run_id: runId, pid: process.pid, started_at: now, updated_at: now }
+    : { active, run_id: runId, updated_at: now };
+  writeFileSync(join(dir, 'graph-state.json'), `${JSON.stringify(state)}\n`);
 }
 
 /**

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { writeBudgetPlan } from '../../scripts/lib/budget-plan.mjs';
+import { stopVerdict } from '../../scripts/lib/run-budget.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { callSignature } from '../../scripts/tool-loop-warning.mjs';
 
@@ -31,7 +32,8 @@ function makeFixture(inputTokens: number[]): Fixture {
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   const statePath = join(dir, '.omc', 'state', 'ralph-state.json');
   mkdirSync(join(statePath, '..'), { recursive: true });
-  writeFileSync(statePath, JSON.stringify({ active: true }));
+  // The run started before the transcript rows, and was touched now: a live run for the spend counted from its start.
+  writeFileSync(statePath, JSON.stringify({ active: true, started_at: '2026-12-01T00:00:00.000Z', updated_at: new Date().toISOString() }));
   const transcript = join(dir, 'transcript.jsonl');
   const lines = inputTokens.map((input, i) => JSON.stringify({
     type: 'assistant',
@@ -298,7 +300,7 @@ describe('budget-gate hook: run cost limit in USD', () => {
     expect(decisionOf(result.stdout).additionalContext).toContain('95%');
   });
 
-  it('at 100% denies tools, but lets reads, the report and Markdown notes under .omc/state through', async () => {
+  it('at 100% denies tools, but lets reads and writes under .omc/state through', async () => {
     const fx = makeFixture([]);
     priced(fx, 'claude-opus-4-8', 40_000);
     expect(decisionOf((await runHook(base(fx, bash), USD)).stdout).permissionDecision).toBe('deny');
@@ -308,7 +310,7 @@ describe('budget-gate hook: run cost limit in USD', () => {
     const notes = await runHook(base(fx, { tool_name: 'Edit', tool_input: { file_path: join(state, 'notes.md') } }), USD);
     expect(notes.stdout.trim()).toBe('');
     const mode = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: join(state, 'ralph-state.json') } }), USD);
-    expect(decisionOf(mode.stdout).permissionDecision).toBe('deny');
+    expect(mode.stdout.trim()).toBe('');
     const outside = await runHook(base(fx, { tool_name: 'Write', tool_input: { file_path: join(fx.dir, 'notes.md') } }), USD);
     expect(decisionOf(outside.stdout).permissionDecision).toBe('deny');
   });
@@ -332,8 +334,78 @@ describe('budget-gate hook: run cost limit in USD', () => {
   it('counts a graph run as an unattended mode', async () => {
     const fx = makeFixture([1200]);
     writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
-    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1' }));
+    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: process.pid, started_at: '2026-12-01T00:00:00.000Z' }));
     const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
     expect(decisionOf(result.stdout).permissionDecisionReason).toContain('in graph');
+  });
+});
+
+describe('budget-gate hook: run limit scope, run limit file and Stop reminder', () => {
+  const bash = { tool_name: 'Bash', tool_input: { command: 'ls' } };
+  const RUN_START = '2026-12-01T00:00:00.000Z';
+
+  function setRalph(fx: Fixture, state: Record<string, unknown>): void {
+    writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify(state));
+  }
+
+  function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+    const saved = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, vars);
+    return fn().finally(() => {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+  }
+
+  it('does not count spend from before the run started', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000); // a row dated 2026-12-18
+    setRalph(fx, { active: true, started_at: '2026-12-25T00:00:00.000Z', updated_at: new Date().toISOString() });
+    const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.20' });
+    expect(result.stdout.trim()).toBe('');
+  });
+
+  it('ignores a run that was not touched for more than two hours', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    setRalph(fx, { active: true, started_at: RUN_START, updated_at: old, last_checked_at: old });
+    const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.20' });
+    expect(result.stdout.trim()).toBe('');
+  });
+
+  it('enforces a run limit file without an env amount, and applies it to its own session only', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    setRalph(fx, { active: true, started_at: RUN_START, updated_at: new Date().toISOString() });
+    const file = join(fx.dir, '.omc', 'state', 'run-limit.json');
+    writeFileSync(file, JSON.stringify({ usd: 0.2, mode: 'ralph', session_id: null, started_at: RUN_START }));
+    expect(decisionOf((await runHook(base(fx, bash), {})).stdout).permissionDecision).toBe('deny');
+    writeFileSync(file, JSON.stringify({ usd: 0.2, mode: 'ralph', session_id: 'another-session', started_at: RUN_START }));
+    expect((await runHook(base(fx, bash), {})).stdout.trim()).toBe('');
+  });
+
+  it('gives a run at its limit one Stop reminder, then releases the next Stop', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    setRalph(fx, { active: true, started_at: RUN_START, updated_at: new Date().toISOString() });
+    const stateRoot = await resolveOmcStateRoot(fx.dir);
+    await withEnv({ OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.20', CLAUDE_CONFIG_DIR: claudeConfig }, async () => {
+      const first = await stopVerdict({ stateRoot, sessionId: SESSION, transcriptPath: fx.transcript });
+      expect(first?.remind).toBe(true);
+      expect(first?.reason).toContain('omc budget usd <amount>');
+      const second = await stopVerdict({ stateRoot, sessionId: SESSION, transcriptPath: fx.transcript });
+      expect(second?.remind).toBe(false);
+    });
+  });
+
+  it('does not count a graph run whose process is gone', async () => {
+    const fx = makeFixture([1200]);
+    writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
+    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: 999999999, started_at: RUN_START }));
+    const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
+    expect(result.stdout.trim()).toBe('');
   });
 });
