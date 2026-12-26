@@ -129,7 +129,7 @@ describe('hand-over', () => {
     const first = takeAskAnswers(omcRoot, { sessionId: SESSION, agentId: null });
     expect(first).toEqual([expect.objectContaining({ ask_id: askId, answer: 'Keep it.', route: 'main', owner: { session_id: SESSION, agent_id: null } })]);
     confirmAskClaims();
-    expect(takeAskAnswers(omcRoot, { sessionId: SESSION, agent_id: null })).toEqual([]);
+    expect(takeAskAnswers(omcRoot, { sessionId: SESSION, agentId: null })).toEqual([]);
   });
 
   it('keeps an answer from the other session', () => {
@@ -263,6 +263,7 @@ describe('text and storage', () => {
     const [open] = openAsks(omcRoot);
     expect(open).toBeUndefined();
     const [due] = takeAskAnswers(omcRoot, { sessionId: SESSION, agentId: null }, NOW);
+    if (!due || 'damaged' in due) throw new Error('expected the answer to the question');
     expect(due.question).not.toContain('AKIAIOSFODNN7EXAMPLE');
     expect(due.answer).not.toContain('AKIAIOSFODNN7EXAMPLE');
   });
