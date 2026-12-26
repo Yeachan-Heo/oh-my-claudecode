@@ -466,6 +466,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_EMAIL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_ADDRESS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_AUTHSERV_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_POLL_SECONDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_SKIP_ATTACHMENTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMAIL_TRUST_FROM",
+      "class": "public"
+    },
+    {
       "name": "OMC_EMBED_KEY_ENV",
       "class": "public"
     },
@@ -674,6 +698,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_HA_COOLDOWN_SECONDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_IGNORE_ENTITIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_ALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_DOMAINS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_ENTITIES",
+      "class": "public"
+    },
+    {
       "name": "OMC_HERDR_BRIDGE",
       "class": "public"
     },
@@ -696,6 +740,10 @@
     {
       "name": "OMC_HOME",
       "class": "internal"
+    },
+    {
+      "name": "OMC_HOMEASSISTANT",
+      "class": "public"
     },
     {
       "name": "OMC_HOOK_BRIDGE",
@@ -1123,6 +1171,38 @@
     },
     {
       "name": "OMC_MODEL_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_ACCEPTED_RESOURCES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_ALLOWED_CIDRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_BIND",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_CLIENT_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_PATH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_PORT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MSGRAPH_TRANSCRIPT_RETRY",
       "class": "public"
     },
     {
@@ -1844,6 +1924,14 @@
     {
       "name": "OMC_TEAMS_AUTO_MERGE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_DELIVERY_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAMS_WEBHOOK_URL",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_ALLOW_KILL_CURRENT_SESSION",

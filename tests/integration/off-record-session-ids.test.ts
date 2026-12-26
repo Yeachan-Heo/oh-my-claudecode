@@ -66,6 +66,7 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__effect_commit",
     "mcp__omc-channel__message_channel",
     "mcp__plugin_omc_t__room_send",
+    "mcp__plugin_omc_t__ha_call_service",
     "mcp__plugin_omc_t__generate_image",
     "mcp__plugin_omc_t__x_read",
     "mcp__plugin_omc_t__video_generate",

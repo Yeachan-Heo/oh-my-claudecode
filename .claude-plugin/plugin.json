@@ -20,6 +20,7 @@
     "./skills/actions-audit/",
     "./skills/adversarial-qa/",
     "./skills/agent-doc-discipline/",
+    "./skills/agent-mailbox/",
     "./skills/agent-quality/",
     "./skills/agent-reproduce-align/",
     "./skills/agent-reproduce-feature/",

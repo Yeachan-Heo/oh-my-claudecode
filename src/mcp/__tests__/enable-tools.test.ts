@@ -110,6 +110,7 @@ const BUDGET_BYTES: Record<string, number> = {
   info: 650,
   x: 3000,
   gitlab: 3400,
+  homeassistant: 2400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
@@ -268,7 +269,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, homeassistant, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 

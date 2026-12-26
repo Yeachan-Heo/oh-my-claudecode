@@ -58,6 +58,7 @@ export const TOOL_CATEGORIES = {
   SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
+  HOMEASSISTANT: 'homeassistant',
   CHANNELS: 'channels',
   X: 'x',
   MEDIA: 'media',

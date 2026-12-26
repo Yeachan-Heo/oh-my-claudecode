@@ -164,7 +164,7 @@ describe("pairing limits and adapters", () => {
   });
 
   it("keeps at most PAIRING_MAX_PENDING pending codes", () => {
-    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+    for (let i = 0; i < PAIRING_MAX_PENDING + 1; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
 
     const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
     expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);

@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PendingChannelStore } from '../channel-pending.js';
 import { createChannelServer } from '../channel-server.js';
 import {
@@ -67,6 +67,48 @@ describe('PendingChannelStore', () => {
       expect(store.append(event)).toBe(true);
       expect(store.append(event)).toBe(false);
       expect(store.takeForRedelivery().map((row) => row.eventId)).toEqual(['durable-fake:e1']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PendingChannelStore.deliver', () => {
+  const event = { eventId: 'msgraph:lc-1:run-a:1', content: 'reminder', meta: { kind: 'note' } };
+
+  it('sends an id once: a repeat after a sent event is not sent, a repeat after a failed send is', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-pending-deliver-'));
+    try {
+      const store = new PendingChannelStore(dir);
+      const failing = vi.fn(async () => {
+        throw new Error('transport down');
+      });
+      await expect(store.deliver(event, failing)).rejects.toThrow('transport down');
+      const send = vi.fn(async () => {});
+      await store.deliver(event, send);
+      expect(send).toHaveBeenCalledTimes(1);
+      await store.deliver(event, send);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('after a restart, an unacknowledged event is sent again once, and a reminder with a new run id is a new delivery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-pending-restart-'));
+    try {
+      await new PendingChannelStore(dir).deliver(event, async () => {});
+      // The next start: the event of the earlier run is still pending and is redelivered through deliver.
+      const after = new PendingChannelStore(dir);
+      const [row] = after.takeForRedelivery();
+      expect(row.eventId).toBe(event.eventId);
+      const redelivered = vi.fn(async () => {});
+      await after.deliver({ eventId: row.eventId, content: row.content, meta: row.meta }, redelivered);
+      expect(redelivered).toHaveBeenCalledTimes(1);
+      // A reminder of this run has its own id, so the pending entry of the earlier run does not swallow it.
+      const fresh = vi.fn(async () => {});
+      await after.deliver({ ...event, eventId: 'msgraph:lc-1:run-b:1' }, fresh);
+      expect(fresh).toHaveBeenCalledTimes(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
