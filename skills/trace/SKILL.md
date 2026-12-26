@@ -144,6 +144,8 @@ Useful evidence sources include:
 - existing trace artifacts via `trace_timeline`
 - existing aggregate trace evidence via `trace_summary`
 
+Hook runs and tool calls are in these traces only when `OMC_TRACE_EVENTS=1` was set before the session started. A trace without them does not show that no hooks ran. Agent and skill events do not need the switch. For details of the current session, point the user to Claude Code's `/debug`.
+
 Recommended worker return structure:
 
 1. **Lane**
