@@ -90,7 +90,7 @@ describe('omc answer', () => {
     return env;
   };
   const cli = (args: { askId?: string; text?: string; drop?: string; fromScript?: boolean }) =>
-    answerCommand(args, { cwd: stateDir, env: terminalEnv(), terminal: true });
+    answerCommand(args, { cwd: validateWorkingDirectory(), env: terminalEnv(), terminal: true });
 
   it('is off without OMC_WISHLIST=1', async () => {
     expect((await answerCommand({}, { cwd: stateDir, env: {} })).code).toBe(1);
