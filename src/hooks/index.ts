@@ -338,20 +338,6 @@ export {
 } from './preemptive-compaction/index.js';
 
 export {
-  // Background Notification
-  createBackgroundNotificationHook,
-  processBackgroundNotification,
-  processBackgroundNotificationHook,
-  checkBackgroundNotifications,
-  handleBackgroundEvent,
-  HOOK_NAME as BACKGROUND_NOTIFICATION_HOOK_NAME,
-  type BackgroundNotificationHookConfig,
-  type BackgroundNotificationHookInput,
-  type BackgroundNotificationHookOutput,
-  type NotificationCheckResult
-} from './background-notification/index.js';
-
-export {
   // Directory README / AGENTS.md Injector
   createDirectoryReadmeInjectorHook,
   getReadmesForPath,
@@ -366,54 +352,6 @@ export {
   TRACKED_TOOLS as README_TRACKED_TOOLS,
   type InjectedPathsData
 } from './directory-readme-injector/index.js';
-
-export {
-  // Empty Message Sanitizer
-  createEmptyMessageSanitizerHook,
-  sanitizeMessages,
-  sanitizeMessage,
-  hasTextContent,
-  isToolPart,
-  hasValidContent,
-  PLACEHOLDER_TEXT,
-  TOOL_PART_TYPES,
-  HOOK_NAME as EMPTY_MESSAGE_SANITIZER_HOOK_NAME,
-  DEBUG_PREFIX as EMPTY_MESSAGE_SANITIZER_DEBUG_PREFIX,
-  ERROR_PATTERNS as EMPTY_MESSAGE_SANITIZER_ERROR_PATTERNS,
-  type MessagePart,
-  type MessageInfo,
-  type MessageWithParts,
-  type EmptyMessageSanitizerInput,
-  type EmptyMessageSanitizerOutput,
-  type EmptyMessageSanitizerConfig
-} from './empty-message-sanitizer/index.js';
-
-export {
-  // Thinking Block Validator
-  createThinkingBlockValidatorHook,
-  isExtendedThinkingModel,
-  hasContentParts,
-  startsWithThinkingBlock,
-  findPreviousThinkingContent,
-  prependThinkingBlock,
-  validateMessage,
-  validateMessages,
-  getValidationStats,
-  HOOK_NAME as THINKING_BLOCK_VALIDATOR_HOOK_NAME,
-  CONTENT_PART_TYPES,
-  THINKING_PART_TYPES,
-  THINKING_MODEL_PATTERNS,
-  DEFAULT_THINKING_CONTENT,
-  SYNTHETIC_THINKING_ID_PREFIX,
-  PREVENTED_ERROR,
-  type MessagePart as ThinkingValidatorMessagePart,
-  type MessageInfo as ThinkingValidatorMessageInfo,
-  type MessageWithParts as ThinkingValidatorMessageWithParts,
-  type MessagesTransformInput,
-  type MessagesTransformOutput,
-  type MessagesTransformHook,
-  type ValidationResult
-} from './thinking-block-validator/index.js';
 
 export {
   // Non-Interactive Environment
