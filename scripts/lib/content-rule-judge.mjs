@@ -11,7 +11,7 @@ import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { jevModeFor, recordJevShadow } from './jev-shadow.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { INTENT_CHARS } from './content-rule-when.mjs';
-import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn, maskStoredSecretsWith } from './secret-literals.mjs';
 
 /** The judgment point the judges ask (scripts/lib/jev-points.mjs). */
 export const JUDGE_POINT = 'content-rule-judge';
@@ -61,11 +61,12 @@ export function judgeQuestions(classifier, literals) {
 }
 
 /**
- * The text a judge sees, cut to `limit` characters: the stored secret values masked first, then the known patterns, then the cut. A cut
- * before the masking could leave part of a stored value, so the masking always runs on the whole text.
+ * The text a judge sees, cut to `limit` characters: the stored secret values and the known patterns are found on the original
+ * text and their union is masked, then the text is cut. A cut before the masking could leave part of a stored value, so the
+ * masking always runs on the whole text.
  */
 function cappedMasked(text, literals, limit = JUDGE_TEXT_CHARS) {
-  return maskHighConfidenceSecrets(maskStoredSecretsIn(String(text ?? ''), literals)).slice(0, limit);
+  return maskStoredSecretsWith(String(text ?? ''), literals, maskHighConfidenceSecrets).slice(0, limit);
 }
 
 /** The state the judge sees: the tool, the masked input and output (no output before the call), and the intent (its start). */

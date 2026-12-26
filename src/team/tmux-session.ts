@@ -4537,25 +4537,6 @@ export async function terminatePaneProcessTree(
   }
 }
 
-/**
- * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`): before a tmux pane is killed, terminate
- * every descendant process of the pane's root process (see
- * `capturePaneProcessTree` and `terminatePaneProcessTree`). Callers that end
- * the pane's provider first take the capture before that step and terminate
- * after it, because a descendant that left the provider's process group is no
- * longer below the pane's root once the provider is gone.
- */
-export async function killWorkerPaneProcessTree(
-  identity: TmuxServerIdentity,
-  paneId: string,
-  dependencies: PaneProcessTreeDependencies = {},
-): Promise<void> {
-  await terminatePaneProcessTree(
-    await capturePaneProcessTree(identity, paneId, dependencies),
-    dependencies,
-  );
-}
-
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
   // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
   if (process.platform === "win32") return readWindowsProcessRecords();

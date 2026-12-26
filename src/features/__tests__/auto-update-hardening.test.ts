@@ -144,7 +144,7 @@ describe("auto-update hardening", () => {
     });
   });
 
-  describe("silent update state, log and team flag follow CLAUDE_CONFIG_DIR set after import", () => {
+  describe("silent update state and log follow CLAUDE_CONFIG_DIR set after import", () => {
     function useOtherConfigDir(): string {
       const otherDir = join(tempRoot, "profile-b");
       process.env.CLAUDE_CONFIG_DIR = otherDir;
@@ -205,20 +205,6 @@ describe("auto-update hardening", () => {
       const state = JSON.parse(readFileSync(join(otherDir, ".omc-silent-update.json"), "utf-8"));
       expect(state).toMatchObject({ consecutiveFailures: 0, pendingRestart: false });
       expect(existsSync(join(configDir, ".omc-silent-update.json"))).toBe(false);
-    });
-
-    it("reads the team flag from settings.json in the directory active at call time", async () => {
-      delete process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-      const autoUpdate = await loadAutoUpdate();
-      const otherDir = useOtherConfigDir();
-      writeFile(
-        join(otherDir, "settings.json"),
-        JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" } }),
-      );
-
-      expect(autoUpdate.isTeamEnabled()).toBe(true);
-      process.env.CLAUDE_CONFIG_DIR = configDir;
-      expect(autoUpdate.isTeamEnabled()).toBe(false);
     });
   });
 

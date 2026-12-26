@@ -121,9 +121,10 @@ The deep interview uses Socratic questioning to clarify your thinking before any
 
 ## Core Maintainers
 
-| Role           | Name        | GitHub                                         |
-| -------------- | ----------- | ---------------------------------------------- |
-| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
+| Role            | Name        | GitHub                                                   |
+| --------------- | ----------- | -------------------------------------------------------- |
+| Creator & Lead  | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)           |
+| Core Maintainer | Malric      | [@maciejdrazkowski](https://github.com/maciejdrazkowski) |
 
 ## Ambassadors
 
@@ -170,8 +171,6 @@ Enable Claude Code native teams in `~/.claude/settings.json`:
   }
 }
 ```
-
-> If teams are disabled, OMC will warn you and fall back to non-team execution where possible.
 
 ### tmux CLI Workers — Codex, Gemini & Antigravity (v4.4.0+)
 
@@ -221,7 +220,7 @@ This config makes the autopilot execution stage use `omc team 1:cursor "..."` or
 
 Pin a Cursor model with the `OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL` environment variable, or per role with `team.roleRouting.<role>.model`. `externalModels.defaults.cursorModel` applies to workers routed through `team.roleRouting`. Ids come from `cursor-agent --list-models`, for example `cursor-grok-4.6-high` or `composer-2.5`. Left unset, `cursor-agent` chooses its own model.
 
-Native team worker worktrees are being added behind an opt-in/config gate. See [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md) for the workspace contract, canonical state-root rules, dirty-worktree preservation policy, and verification checklist.
+Native team worker worktrees are opt-in: set `team.ops.worktreeMode` or `OMC_TEAM_WORKTREE_MODE`. See [Native Team Worktree Mode](docs/TEAM-WORKTREE-MODE.md) for the workspace contract, canonical state-root rules, dirty-worktree preservation policy, and verification checklist.
 
 > **Note: Package naming** — The project is branded as **oh-my-claudecode** (repo, plugin, commands), but the npm package is published as [`oh-my-claude-sisyphus`](https://www.npmjs.com/package/oh-my-claude-sisyphus). If you install or upgrade the CLI tools via npm/bun, use `npm i -g oh-my-claude-sisyphus@latest`; the package installs both `oh-my-claudecode` and the short `omc` command aliases.
 
@@ -637,9 +636,8 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 4k)
 - [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.8k)
 - [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 482)
-- [@devswha](https://github.com/devswha) — [patina](https://github.com/devswha/patina) (⭐ 399)
 - [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 379)
-- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 312)
+- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 313)
 - [@xqnode](https://github.com/xqnode) — [codex-zh-CN](https://github.com/xqnode/codex-zh-CN) (⭐ 307)
 - [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 297)
 - [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 286)
@@ -649,7 +647,7 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 238)
 - [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 198)
 - [@anduinnn](https://github.com/anduinnn) — [HiFiNi-Auto-CheckIn](https://github.com/anduinnn/HiFiNi-Auto-CheckIn) (⭐ 171)
-- [@Oscar-Williams](https://github.com/Oscar-Williams) — [dsh-deepcanary](https://github.com/Oscar-Williams/dsh-deepcanary) (⭐ 153)
+- [@Oscar-Williams](https://github.com/Oscar-Williams) — [dsh-deepcanary](https://github.com/Oscar-Williams/dsh-deepcanary) (⭐ 152)
 - [@Znuff](https://github.com/Znuff) — [consolas-powerline](https://github.com/Znuff/consolas-powerline) (⭐ 146)
 
 <!-- OMC:FEATURED-CONTRIBUTORS:END -->

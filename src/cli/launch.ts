@@ -857,7 +857,8 @@ export function extractWebhookFlag(args: string[]): { webhookEnabled: boolean | 
 /**
  * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
  * Consumes the profile name. A missing name (end of args, a following flag, or an
- * empty value) sets missingName and does not consume the next flag.
+ * empty value) sets missingName and does not consume the next flag. Stops at the `--`
+ * terminator: it and every argument after it pass through unchanged.
  */
 export function extractModelProfileFlag(args: string[]): {
   modelProfile: string | undefined;
@@ -869,6 +870,10 @@ export function extractModelProfileFlag(args: string[]): {
   const remainingArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--') {
+      remainingArgs.push(...args.slice(i));
+      break;
+    }
     if (arg === MODEL_PROFILE_FLAG) {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
