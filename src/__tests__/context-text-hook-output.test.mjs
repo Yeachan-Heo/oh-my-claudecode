@@ -253,7 +253,7 @@ process.stdin.on('end', () => {
     '**Completion Claim:**', state.completion_claim, '',
     state.architect_feedback ? '**Previous Architect Feedback (rejected):**\n' + state.architect_feedback + '\n' : '',
     '3. **Based on the response:**',
-    '   - If APPROVED: Output the exact correlated approval tag ' + tick + tag + tick + ', then run ' + tick + '/oh-my-claudecode:cancel' + tick + ' to cleanly exit',
+    '   - If APPROVED: the approval tag ' + tick + tag + tick + ' is in the reviewer report; do not output it yourself. Run ' + tick + '/oh-my-claudecode:cancel' + tick + ' to cleanly exit',
     '', '</ralph-verification>', '', '---', '',
   ].join('\n');
   process.stdout.write(JSON.stringify(process.env.BRIDGE_SHAPE === 'message' ? { continue: false, message: text } : { decision: 'block', reason: text }));
