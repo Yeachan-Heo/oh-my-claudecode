@@ -2155,6 +2155,7 @@ describe('worker launch acknowledgement', () => {
     let bootstrap: ReturnType<typeof runWorkerLaunchBootstrap> | undefined;
     const launchAttempt = await attempt();
     const descendantPidPath = join(cwd, 'timer-transition-descendant.pid');
+    const providerStopPath = join(cwd, 'timer-transition-provider-stop');
     let providerGroupId: number | undefined;
     try {
       const workerLaunch = await import('../worker-launch-ack.js');
@@ -2165,7 +2166,9 @@ describe('worker launch acknowledgement', () => {
           "const descendant=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'})",
           'descendant.unref()',
           `fs.writeFileSync(${JSON.stringify(descendantPidPath)},String(descendant.pid))`,
-          'process.exit(0)',
+          // Stay alive until the test lets it exit, so publication of the
+          // started record cannot race a provider that exited immediately.
+          `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(providerStopPath)})){clearInterval(timer);process.exit(0)}},5)`,
         ].join(';')],
         cwd,
         { releaseAfterSpawn: true },
@@ -2182,6 +2185,7 @@ describe('worker launch acknowledgement', () => {
         process_group_id: number;
       };
       providerGroupId = started.process_group_id;
+      await writeFile(providerStopPath, 'stop', 'utf8');
       await vi.waitFor(async () => {
         const terminal = JSON.parse(await readFile(`${launchAttempt.startedPath}.terminal`, 'utf8'));
         expect(terminal).toMatchObject({
@@ -2205,6 +2209,7 @@ describe('worker launch acknowledgement', () => {
         });
       }, { timeout: 5_000, interval: 20 });
     } finally {
+      await writeFile(providerStopPath, 'stop', 'utf8').catch(() => undefined);
       try {
         if (providerGroupId) process.kill(-providerGroupId, 'SIGKILL');
       } catch { /* group already absent */ }
