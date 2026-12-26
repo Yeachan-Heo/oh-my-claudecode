@@ -1,0 +1,313 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../git-transport.js';
+import { deviceIdOf } from '../sync.js';
+import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+const REF = 'refs/omc/memory';
+/** An invented device folder name, in the form the sync gives a device. */
+const DEVICE = '0a1b2c3d-0000-4000-8000-000000000001';
+/** A commit id that only a gitlink entry names; no object is needed for it. */
+const GITLINK = '1234567890123456789012345678901234567890';
+const IDENTITY = {
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.invalid',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.invalid',
+};
+
+/** A tree node for the remote fixtures: a regular file, a symbolic link, a submodule, or a folder. */
+type Node = { file: string } | { link: string } | { gitlink: true } | { dir: Record<string, Node> };
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...IDENTITY } }).trim();
+}
+
+function blobOf(bare: string, content: string): string {
+  return execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: bare, input: content, encoding: 'utf8' }).trim();
+}
+
+function entryOf(bare: string, name: string, node: Node): string {
+  if ('dir' in node) return `040000 tree ${treeOf(bare, node.dir)}\t${name}`;
+  if ('gitlink' in node) return `160000 commit ${GITLINK}\t${name}`;
+  if ('link' in node) return `120000 blob ${blobOf(bare, node.link)}\t${name}`;
+  return `100644 blob ${blobOf(bare, node.file)}\t${name}`;
+}
+
+/** Writes the tree of `dir` into the remote. `mktree` takes a name such as `..`, which a checkout would never create. */
+function treeOf(bare: string, dir: Record<string, Node>): string {
+  const lines = Object.entries(dir).map(([name, node]) => `${entryOf(bare, name, node)}\n`);
+  return execFileSync('git', ['mktree'], { cwd: bare, input: lines.join(''), encoding: 'utf8' }).trim();
+}
+
+function commitOf(bare: string, tree: string, parent: string | undefined, message: string): string {
+  return git(bare, 'commit-tree', tree, ...(parent === undefined ? [] : ['-p', parent]), '-m', message);
+}
+
+/** Makes the remote's `refs/omc/memory` a commit of the tree `root`. */
+function publish(bare: string, root: Record<string, Node>): string {
+  const sha = commitOf(bare, treeOf(bare, root), undefined, 'remote tree');
+  git(bare, 'update-ref', REF, sha);
+  return sha;
+}
+
+describe('omc memory git transport', () => {
+  let dirs: string[];
+
+  beforeEach(() => {
+    dirs = [];
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function scratch(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    dirs.push(dir);
+    return dir;
+  }
+
+  /** A project with its own memory set and one commit, so its index and branches exist. */
+  function project(): string {
+    const dir = tempDir('omc-git-project-');
+    dirs.push(dir);
+    writeText(join(dir, 'README.md'), 'readme\n');
+    git(dir, 'add', 'README.md');
+    git(dir, 'commit', '-q', '-m', 'init');
+    return dir;
+  }
+
+  /** A bare repository standing for the remote. */
+  function remote(): string {
+    const bare = join(scratch('omc-git-remote-'), 'remote.git');
+    execFileSync('git', ['init', '--bare', '--quiet', bare], { stdio: 'ignore' });
+    return bare;
+  }
+
+  function options(projectRoot: string, address: string, extra: Partial<MemoryGitSyncOptions> = {}): MemoryGitSyncOptions {
+    return { projectRoot, remote: address, allowNonPrivate: true, ...extra };
+  }
+
+  function refFiles(bare: string): string[] {
+    return git(bare, 'ls-tree', '-r', '--name-only', REF).split('\n').filter(Boolean);
+  }
+
+  function idOf(projectRoot: string): string {
+    return deviceIdOf(projectRoot).id;
+  }
+
+  async function notesOf(projectRoot: string): Promise<string[]> {
+    return ((await loadProjectMemory(projectRoot))?.customNotes ?? []).map((entry) => entry.content);
+  }
+
+  /** The index and the branches of a project: what a sync must not change. */
+  function indexAndBranches(projectRoot: string): string {
+    return `${git(projectRoot, 'for-each-ref')}\n${git(projectRoot, 'ls-files', '--stage')}`;
+  }
+
+  /** Puts a `gh` that prints `output` and exits with `status` first on the PATH, so no GitHub call leaves the machine. */
+  function fakeGh(body: string): void {
+    const bin = scratch('omc-git-gh-');
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+  }
+
+  it('two clones that write at the same time both keep their entries', async () => {
+    const bare = remote();
+    const a = project();
+    const b = project();
+    await writeProjectMemory(a, [note('from A')]);
+    await writeProjectMemory(b, [note('from B')]);
+
+    const [reportA, reportB] = await Promise.all([
+      syncMemoryGit(options(a, bare, { yes: true })),
+      syncMemoryGit(options(b, bare, { yes: true })),
+    ]);
+
+    expect([reportA.code, reportB.code]).toEqual([0, 0]);
+    const files = refFiles(bare);
+    expect(files.some((file) => file.startsWith(`${idOf(a)}/`))).toBe(true);
+    expect(files.some((file) => file.startsWith(`${idOf(b)}/`))).toBe(true);
+  });
+
+  it('repeats from the new remote head after a rejected push, and keeps the entries of both clones', async () => {
+    const bare = remote();
+    const a = project();
+    const b = project();
+    await writeProjectMemory(a, [note('from A')]);
+    await writeProjectMemory(b, [note('from B')]);
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+
+    // Another clone moves the ref during the first push of B: the pre-receive hook sets the ref and rejects the push, once.
+    const first = git(bare, 'rev-parse', REF);
+    const other = commitOf(bare, git(bare, 'rev-parse', `${first}^{tree}`), first, 'written by another clone');
+    const marker = join(dirname(bare), 'rejected-once');
+    writeFileSync(
+      join(bare, 'hooks', 'pre-receive'),
+      `#!/bin/sh\nif [ ! -e "${marker}" ]; then\n  : > "${marker}"\n  git update-ref ${REF} ${other}\n  echo "moved by another clone" >&2\n  exit 1\nfi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const report = await syncMemoryGit(options(b, bare, { yes: true }));
+
+    expect(report.code).toBe(0);
+    expect(report.pushed).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+    expect(git(bare, 'rev-list', REF).split('\n')).toContain(other);
+    expect(refFiles(bare)).toEqual(expect.arrayContaining([`${idOf(a)}/index.md`, `${idOf(b)}/index.md`]));
+  });
+
+  it('refuses a remote whose device folder is a link before checkout, and leaves the file outside the clone untouched', async () => {
+    const bare = remote();
+    const outside = scratch('omc-git-outside-');
+    writeFileSync(join(outside, 'keep.md'), 'keep\n');
+    publish(bare, { [DEVICE]: { link: outside } });
+    const local = project();
+
+    const report = await syncMemoryGit(options(local, bare, { yes: true }));
+
+    expect(report.code).toBe(2);
+    expect(report.messages.join('\n')).toMatch(/120000/);
+    expect(readFileSync(join(outside, 'keep.md'), 'utf8')).toBe('keep\n');
+    expect(readdirSync(outside)).toEqual(['keep.md']);
+    expect(memorySyncStatus(local).head).toBeNull();
+  });
+
+  it.each<[string, Record<string, Node>]>([
+    ['a submodule', { [DEVICE]: { dir: { sub: { gitlink: true } } } }],
+    ['a .gitattributes file', { '.gitattributes': { file: '* text=auto\n' } }],
+    [
+      'a ../ path that leaves the clone',
+      { [DEVICE]: { dir: { '..': { dir: { '..': { dir: { 'escape.md': { file: 'escaped\n' } } } } } } } },
+    ],
+  ])('refuses %s before checkout', async (_name, tree) => {
+    const bare = remote();
+    publish(bare, tree);
+    const local = project();
+
+    const report = await syncMemoryGit(options(local, bare, { yes: true }));
+
+    expect(report.code).toBe(2);
+    expect(existsSync(join(getOmcRoot(local), 'state', 'memory-sync', 'escape.md'))).toBe(false);
+    expect(memorySyncStatus(local).head).toBeNull();
+  });
+
+  it('does not import an unknown device or a new skill without yes, and imports them with yes', async () => {
+    const bare = remote();
+    const a = project();
+    const b = project();
+    const idA = idOf(a);
+    await writeProjectMemory(a, [note('from A')]);
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+
+    await writeProjectMemory(b, [note('from B')]);
+    const unknown = await syncMemoryGit(options(b, bare));
+    expect(unknown.code).toBe(3);
+    expect(unknown.held).toEqual([`${idA}: new device`]);
+    expect(await notesOf(b)).not.toContain('from A');
+
+    const approved = await syncMemoryGit(options(b, bare, { yes: true }));
+    expect(approved.code).toBe(0);
+    expect(approved.approved).toEqual([`${idA}: new device`]);
+    expect(await notesOf(b)).toContain('from A');
+
+    // A new skill of a known device is held too.
+    writeText(join(a, '.omc', 'skills', 'review.md'), 'review v1\n');
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+    const heldSkill = await syncMemoryGit(options(b, bare));
+    expect(heldSkill.code).toBe(3);
+    expect(heldSkill.held).toEqual([`${idA}: skill:.omc/skills/review.md is new`]);
+    expect(existsSync(join(b, '.omc', 'skills', 'review.md'))).toBe(false);
+    expect((await syncMemoryGit(options(b, bare, { yes: true }))).code).toBe(0);
+    expect(readFileSync(join(b, '.omc', 'skills', 'review.md'), 'utf8')).toContain('review v1');
+
+    // A changed skill is held as well: the copy of B keeps v1 until yes.
+    writeText(join(a, '.omc', 'skills', 'review.md'), 'review v2\n');
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+    const heldChange = await syncMemoryGit(options(b, bare));
+    expect(heldChange.code).toBe(3);
+    expect(heldChange.held).toEqual([`${idA}: skill:.omc/skills/review.md changed`]);
+    expect(readFileSync(join(b, '.omc', 'skills', 'review.md'), 'utf8')).toContain('review v1');
+    expect((await syncMemoryGit(options(b, bare, { yes: true }))).code).toBe(0);
+    expect(readFileSync(join(b, '.omc', 'skills', 'review.md'), 'utf8')).toContain('review v2');
+  });
+
+  describe('address policy', () => {
+    it("refuses the project's own remote unless allowProjectRemote is given", async () => {
+      const bare = remote();
+      const local = project();
+      git(local, 'remote', 'add', 'origin', bare);
+
+      const byName = await syncMemoryGit({ projectRoot: local, remote: 'origin', allowNonPrivate: true, yes: true });
+      expect(byName.code).toBe(3);
+      expect(byName.messages.join('\n')).toMatch(/remote of this project/);
+
+      const byUrl = await syncMemoryGit(options(local, bare, { yes: true }));
+      expect(byUrl.code).toBe(3);
+      expect(memorySyncStatus(local).initialised).toBe(false);
+    });
+
+    it('refuses a public GitHub repository without allowNonPrivate', async () => {
+      fakeGh('echo false');
+      const local = project();
+
+      const report = await syncMemoryGit({
+        projectRoot: local,
+        remote: 'https://github.com/example-owner/example-repo.git',
+        yes: true,
+      });
+
+      expect(report.code).toBe(3);
+      expect(report.messages.join('\n')).toMatch(/public GitHub repository/);
+    });
+
+    it('refuses an address whose gh check fails, and keeps the credentials out of the report', async () => {
+      fakeGh('exit 1');
+      const local = project();
+
+      const report = await syncMemoryGit({
+        projectRoot: local,
+        remote: 'https://user:s3cret-token@github.com/example-owner/example-repo.git',
+        yes: true,
+      });
+
+      expect(report.code).toBe(3);
+      expect(report.messages.join('\n')).toMatch(/could not be checked/);
+      expect(report.messages.join('\n')).not.toContain('s3cret-token');
+    });
+  });
+
+  it('keeps a test secret out of every commit of the ref', async () => {
+    const bare = remote();
+    const local = project();
+    const token = `ghp_${'a'.repeat(36)}`;
+    await writeProjectMemory(local, [note(`deploy with ${token}`)]);
+
+    const report = await syncMemoryGit(options(local, bare, { yes: true }));
+
+    expect(report.code).toBe(0);
+    expect(refFiles(bare).some((file) => file.includes('/notes/'))).toBe(true);
+    expect(git(bare, 'log', '-p', REF)).not.toContain(token);
+  });
+
+  it('exits 1 with no local change when the remote cannot be reached', async () => {
+    const local = project();
+    await writeProjectMemory(local, [note('local')]);
+    const before = indexAndBranches(local);
+    const missing = join(scratch('omc-git-missing-'), 'missing.git');
+
+    const report = await syncMemoryGit(options(local, missing, { yes: true }));
+
+    expect(report.code).toBe(1);
+    expect(report.messages.join('\n')).toMatch(/cannot read the remote/);
+    expect(indexAndBranches(local)).toBe(before);
+    expect(memorySyncStatus(local).head).toBeNull();
+  });
+});

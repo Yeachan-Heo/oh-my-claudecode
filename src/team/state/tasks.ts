@@ -197,6 +197,8 @@ interface ClaimTaskDeps extends TaskReadDeps {
   isClaimFenced?: () => Promise<boolean>;
   /** Re-checked under the claim lock on the locked task read; false refuses the claim. */
   claimGate?: (task: TeamTaskV2) => Promise<boolean>;
+  /** Lease window for claim and renewal; defaults to taskLeaseMs(). */
+  leaseMs?: number;
 }
 
 export async function claimTask(
@@ -256,7 +258,7 @@ export async function claimTask(
       claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
         ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
       },
       version: v.version + 1,
@@ -543,7 +545,7 @@ export async function renewTaskClaim(
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
       },
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

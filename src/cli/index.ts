@@ -58,6 +58,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
+import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
@@ -239,6 +240,7 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { boardCommand } from './commands/board.js';
 import { teamReportCommand } from './commands/team-report.js';
 import { gateCommand } from './commands/gate.js';
 import { modelCostCommand } from './commands/model-cost.js';
@@ -1757,6 +1759,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope: current (default) or all')
   .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--cost', 'Add the cost at list prices (OMC_PRICING_FILE, else the bundled table); not a bill')
   .option('--json', 'Output usage as JSON')
   .action(async (options) => {
     const code = await sessionUsageCommand({
@@ -1764,6 +1767,7 @@ sessionCmd
       since: options.since,
       project: options.project,
       subagents: options.subagents,
+      cost: options.cost,
       json: options.json,
       workingDirectory: process.cwd(),
     });
@@ -2956,6 +2960,7 @@ Examples:
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
+  $ omc doctor processes                        List the child processes OMC recorded and their state
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -2993,6 +2998,22 @@ Examples:
   $ omc doctor team-routing --json              Output results as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorTeamRoutingCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('processes')
+  .description('List the child processes OMC recorded, or stop one orphan record by pid')
+  .option('--json', 'Output as JSON')
+  .option('--stop <pid>', 'Stop one orphan record by pid; refused unless its start identity still matches')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor processes                        List recorded processes and their state
+  $ omc doctor processes --stop 4242            Stop the orphan record with pid 4242
+  $ omc doctor processes --json                 Output the list as JSON`)
+  .action(async (_options, command) => {
+    const opts = command.optsWithGlobals();
+    const exitCode = await doctorProcessesCommand({ json: opts.json ?? false, stop: opts.stop as string | undefined });
     process.exit(exitCode);
   });
 
@@ -4372,6 +4393,7 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+if (process.env.OMC_BOARD === '1') program.addCommand(boardCommand());
 if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());

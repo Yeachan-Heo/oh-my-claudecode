@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { getRuntimePackageRoot } from '../../installer/index.js';
+import { skillScanCommand } from './skill-scan.js';
 import {
   bundledSkillTable,
   changeSkillStates,
@@ -27,6 +28,7 @@ Usage:
   omc skills disable <name...> [--scope user|project]
   omc skills enable <name...> [--scope user|project]
   omc skills default-off <name...> [--scope user|project]
+  omc skills scan <dir|file> [--json] [--remember <name>]
 
 Names are the registered names of the skills (omc-plan, omc-review, ...); an alias names the skill it belongs to.
 Scope defaults to user: the file <Claude config dir>/.omc-config.json. Project writes .omc/config.json at the repository root, or at the workspace root in a multi-repo layout.
@@ -125,6 +127,10 @@ export async function skillStatesCommand(args: string[], options: SkillStatesOpt
     }
     if (command === 'list') {
       listSkills(rest, cwd);
+      return;
+    }
+    if (command === 'scan') {
+      skillScanCommand(rest, { cwd });
       return;
     }
     if (SKILL_STATE_ACTIONS.includes(command as SkillStateAction)) {

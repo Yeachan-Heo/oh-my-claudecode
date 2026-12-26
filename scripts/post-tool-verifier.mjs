@@ -1559,6 +1559,18 @@ async function loopWarningText(data) {
   }
 }
 
+// The stall warning of lib/stall-warning.mjs (OMC_STALL_WARNING=log|warn, off by default): a note for the model and a system message for
+// the user, both null unless a streak of results that brought nothing new completes here. The module loads only with the switch set. Fail-open.
+async function stallWarningOf(data, directory) {
+  if (!['log', 'warn'].includes(String(process.env.OMC_STALL_WARNING ?? '').trim())) return null;
+  try {
+    const { evaluateStallWarning } = await import('./lib/stall-warning.mjs');
+    return await evaluateStallWarning(data, directory);
+  } catch {
+    return null;
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
@@ -2178,6 +2190,7 @@ async function main() {
       } catch { /* the advisor never breaks the hook */ }
     }
     const loopWarning = await loopWarningText(data);
+    const stallWarning = await stallWarningOf(maskedData, directory);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -2349,6 +2362,7 @@ async function main() {
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
+      stallWarning?.note,
       prWatchText,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
@@ -2385,6 +2399,7 @@ async function main() {
     );
 
     const response = { continue: true };
+    if (stallWarning?.systemMessage) response.systemMessage = stallWarning.systemMessage;
     const hookOutput = {};
     // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
     // subagent never takes them: the answer belongs to the main thread.

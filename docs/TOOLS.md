@@ -2524,8 +2524,9 @@ With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the s
 With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
 
 - Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
-- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
-- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool. With `OMC_MEDIA_VIDEO_SPEECH=1` the audio of the video is transcribed below the sheet: `ffmpeg` writes it as mono 16 kHz WAV, at most 600 s and `OMC_MEDIA_MAX_BYTES`, the recognizers run as for audio, and the transcript is cached and cut like an audio transcript. A video with no audio stream says so; a failed transcription keeps the sheet and says why.
+- Remote recognition: with `OMC_MEDIA_ASK_REMOTE=1`, a remote `OMC_VOICE_STT_URL` (not localhost, `127.0.0.1` or `::1`) gets the audio of a prompt or of a video only with `OMC_MEDIA_REMOTE=1`. Without it no request is sent, and a file that no local recognizer transcribes gets a line that names `OMC_MEDIA_REMOTE=1`. A custom `OMC_VOICE_STT_CMD` may send the data itself; these switches do not control what it does, and it takes the place of the URL.
+- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout. Set it to `30000` for a shorter wait; the speech of a video shares this deadline.
 - The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, with room kept for the short lines of the files after it; a file with no room left is not recognized and is named in a short line.
 - A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
 
@@ -2534,13 +2535,16 @@ With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `OMC_MEDIA_UNDERSTANDING` | off | Set to `1` to turn the hook and `media_frame` on |
-| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell |
-| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint |
+| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell; may send the data itself |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint; a remote one is held back by `OMC_MEDIA_ASK_REMOTE` |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL` |
 | `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
 | `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
 | `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
-| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
+| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000); `30000` for a shorter wait |
+| `OMC_MEDIA_VIDEO_SPEECH` | off | Set to `1` to transcribe the audio of a video below its contact sheet |
+| `OMC_MEDIA_ASK_REMOTE` | off | Set to `1` to hold back a remote `OMC_VOICE_STT_URL` until `OMC_MEDIA_REMOTE=1` |
+| `OMC_MEDIA_REMOTE` | off | Set to `1` to send audio to a remote `OMC_VOICE_STT_URL` while `OMC_MEDIA_ASK_REMOTE=1` |
 
 ## Session Resources
 
