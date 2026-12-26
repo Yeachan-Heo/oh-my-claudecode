@@ -10,6 +10,9 @@ import { join, resolve } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readRequiredServers, refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
 
+// Registered by the removed browser skill (user scope). It cannot start, so the check names the command that removes it.
+const ORPHAN_BROWSER_SERVER = 'omc-browser';
+
 interface DoctorRow {
   name: string;
   status: string;
@@ -62,6 +65,9 @@ export function doctorMcpCommand(cwd: string = process.cwd()): number {
     if (row.required && !connected) exitCode = 1;
     const mark = connected ? 'ok  ' : 'warn';
     console.log(`  ${mark} ${row.status.padEnd(16)} ${printable(row.name)}${row.required ? '  (required)' : ''}`);
+  }
+  if (health.servers.some((server) => server.name === ORPHAN_BROWSER_SERVER)) {
+    console.log(`  ${ORPHAN_BROWSER_SERVER} is left over from the removed browser skill; remove it with: claude mcp remove --scope user ${ORPHAN_BROWSER_SERVER}`);
   }
   return exitCode;
 }
