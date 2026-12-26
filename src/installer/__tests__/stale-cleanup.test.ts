@@ -632,6 +632,52 @@ describe('cleanupStaleSkills', () => {
 
 // ── Plugin Duplicate Skill Pruning (#2252) ──────────────────────────────────
 
+describe('cleanupStaleSkills and retired skill names', () => {
+  let tempDir: string;
+  let originalConfigDir: string | undefined;
+  const log = vi.fn();
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'omc-stale-retired-skills-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = tempDir;
+    log.mockClear();
+  });
+
+  afterEach(() => {
+    if (originalConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const RETIRED = [
+    'ultrawork', 'ultraqa', 'merge-readiness', 'deep-dive', 'sciomc', 'ccg', 'omc-teams', 'mcp-setup',
+    'omc-reference', 'learner', 'writer-memory', 'ultrapilot', 'swarm', 'pipeline', 'setup', 'local-build-reminder',
+  ];
+
+  it.each(RETIRED)('removes a standalone copy of retired %s that carries the OMC marker', (name) => {
+    const skillsDir = join(tempDir, 'skills');
+    mkdirSync(join(skillsDir, name), { recursive: true });
+    writeFileSync(join(skillsDir, name, 'SKILL.md'), `---\nname: ${name}\n---\n\nOld copy.\n`);
+    createManagedSkillMarker(skillsDir, name);
+
+    expect(cleanupStaleSkills(log)).toContain(name);
+    expect(existsSync(join(skillsDir, name))).toBe(false);
+  });
+
+  it('keeps an unmarked copy of a retired name', () => {
+    const skillsDir = join(tempDir, 'skills');
+    mkdirSync(join(skillsDir, 'ultraqa'), { recursive: true });
+    writeFileSync(join(skillsDir, 'ultraqa', 'SKILL.md'), '---\nname: ultraqa\n---\n\nUser copy.\n');
+
+    expect(cleanupStaleSkills(log)).not.toContain('ultraqa');
+    expect(existsSync(join(skillsDir, 'ultraqa', 'SKILL.md'))).toBe(true);
+  });
+});
+
 describe('prunePluginDuplicateSkills', () => {
   let tempDir: string;
   let originalConfigDir: string | undefined;
