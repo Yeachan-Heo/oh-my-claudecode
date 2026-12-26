@@ -81,6 +81,12 @@ describe('SSRF Guard', () => {
       it('blocks AWS metadata', () => {
         expect(validateUrlForSSRF('http://169.254.169.254/latest/meta-data/').allowed).toBe(false);
       });
+
+      it('blocks GCP computeMetadata paths regardless of case', () => {
+        expect(validateUrlForSSRF('http://metadata.google.internal/computeMetadata/v1/').allowed).toBe(false);
+        expect(validateUrlForSSRF('https://proxy.example.com/computeMetadata/v1/instance').allowed).toBe(false);
+        expect(validateUrlForSSRF('https://proxy.example.com/computemetadata/v1/instance').allowed).toBe(false);
+      });
     });
 
     describe('blocks encoded IP bypass forms', () => {
@@ -180,6 +186,7 @@ describe('SSRF Guard', () => {
       it('denies credentials in the URL and cloud metadata paths', () => {
         expect(validateAnthropicBaseUrl(`http://user:pw@127.0.0.1:${PORT}`, { allowLoopbackPort: PORT }).allowed).toBe(false);
         expect(validateAnthropicBaseUrl(`${loopback}/latest/meta-data`, { allowLoopbackPort: PORT }).allowed).toBe(false);
+        expect(validateAnthropicBaseUrl(`${loopback}/computeMetadata/v1/`, { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
 
       it('gives a lookalike host the same result with and without the option', () => {
