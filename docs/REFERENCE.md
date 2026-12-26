@@ -1391,7 +1391,7 @@ omc integration-branch sync --execute  # move the local integration branch
 
 `--repo` takes `[HOST/]OWNER/REPO`. Without a host it resolves like gh: `GH_HOST`, else the only host in gh's `hosts.yml`, else `github.com`. Every registry key, lock key and gh call uses the canonical `HOST/owner/repo` (lowercase), so `o/r`, `github.com/O/R` and a GHES host never split one PR into two entries. `list` and `sweep` without `--repo` use the repository gh resolves in the working directory, with its host.
 
-Registry of PRs under babysit. A PR that babysit stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
+Registry of PRs under the PR fix loop. Rounds are recorded by `fix-ci`. A PR the fix loop stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
 
 ```bash
 OMC_FLEET=1 omc fleet record --repo owner/repo --pr 123 --round 3 --verdict progress
@@ -1975,7 +1975,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ask-navigator`           | Shipyard navigator: chart foggy efforts into decision-ticket maps, hand off to launch | `/oh-my-claudecode:ask-navigator`    |
 | `autopilot`               | Full autonomous execution from idea to working code                            | `/oh-my-claudecode:autopilot`               |
 | `autoresearch`            | Stateful evaluator-driven improvement loop                                     | `/oh-my-claudecode:autoresearch`            |
-| `babysit`                 | Drive an open PR to merge-ready: watch-pr verdicts, fix CI, address comments; never merges | `/oh-my-claudecode:babysit`       |
+| `babysit`                 | Deprecated, removed in the next major (see [MIGRATION](MIGRATION.md#unreleased-babysit-skill-deprecated)); drives an open PR to merge-ready; never merges | `/oh-my-claudecode:babysit`       |
 | `bash-stats`              | Show the tool-result compression savings (`omc compress stats`); manual only                  | `/oh-my-claudecode:bash-stats`    |
 | `beads`                   | Persistent task memory with the bd tracker for multi-session work, dependencies and compaction recovery | `/oh-my-claudecode:beads`        |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
@@ -2045,7 +2045,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `integration-branch`      | Rebuild one local integration branch from ordered source branches (opt-in)      | `/oh-my-claudecode:integration-branch`      |
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
-| `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
+| `in-your-own-words`       | Play back the goal, problem, and success check before work starts. Deprecated: removed in the next major, see [MIGRATION](MIGRATION.md)              | `/oh-my-claudecode:in-your-own-words`       |
 | `issues`                  | Open-issue register in the state root: list, add, resolve, show. Manual only                  | `/oh-my-claudecode:issues`                  |
 | `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `issue-create`            | Draft a GitHub issue from the repository template; create it after the user agrees | `/oh-my-claudecode:issue-create`            |
@@ -2189,7 +2189,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:blast-radius [path]`                  | Map what a change could break and prove safety by running code                                |
 | `/oh-my-claudecode:brainstorm <topic> [--team]`          | Explore one idea through questions and export the session; `--team` adds a multi-provider round |
 | `/oh-my-claudecode:bro`                                  | Restate the last message in plain language                                                    |
-| `/oh-my-claudecode:babysit <PR>`                         | Drive an open PR to merge-ready; watch verdicts, fix CI, never merges                          |
+| `/oh-my-claudecode:babysit <PR>`                         | Deprecated, removed in the next major (see [MIGRATION](MIGRATION.md#unreleased-babysit-skill-deprecated)); never merges |
 | `/oh-my-claudecode:bash-stats`                           | Show the tool-result compression savings; manual only                                         |
 | `/oh-my-claudecode:beads [task or command]`             | Track multi-session work in bd: ready tasks, claims, compaction recovery, Dolt conflicts       |
 | `/oh-my-claudecode:benchmark-checklist`                  | Vet a measured number before reporting or acting on it                                        |
@@ -2203,7 +2203,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:maintain-formal-verification-skill`   | Re-sync a formal verification skill after the covered code changed                            |
 | `/oh-my-claudecode:maintain-verification-skill`          | Re-sync the project verify skill when its commands drift                                      |
 | `/oh-my-claudecode:correct`                              | Make repeated agent mistakes impossible at the highest enforcing level                        |
-| `/oh-my-claudecode:compact [note]`                       | Prepare an OMC-safe manual handoff telling the user to run bare `/compact [note]`              |
+| `/oh-my-claudecode:compact [note]`                       | Prepare an OMC-safe manual handoff telling the user to run bare `/compact [note]`. Deprecated: removed in the next major, see [MIGRATION](MIGRATION.md)              |
 | `/oh-my-claudecode:debug`                                | Diagnose the current OMC session or repository state                                          |
 | `/deep-interview <idea>`                                 | Socratic interview with ambiguity scoring before execution                                    |
 | `/oh-my-claudecode:deepinit [path]`                      | Index codebase with hierarchical AGENTS.md files                                              |
@@ -2645,13 +2645,10 @@ stopomc
 
 | Tool               | Status                          | Description |
 | ------------------ | ------------------------------- | ----------- |
-| `sandbox_snapshot` | ✅ Implemented (off by default) | Take a checkpoint of the working tree and return its snapshot id. |
-| `sandbox_fork`     | ✅ Implemented (off by default) | Fork a snapshot into a detached worktree under `.omc/sandboxes/`. |
 | `sandbox_destroy`  | ✅ Implemented (off by default) | Remove a branch worktree and release its hold on the snapshot. |
-| `sandbox_release`  | ✅ Implemented (off by default) | Drop the parent's hold on a snapshot. |
 | `sandbox_list`     | ✅ Implemented (off by default) | List this repository's snapshots and branches. |
 
-> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with uncommitted changes is refused as `submodule_dirty`, a nested Git repository that is not a declared submodule is refused as `embedded_repository`, a branch path that resolves outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location`, a branch containing another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
+> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). Snapshot, fork and release are `omc sandbox snapshot`, `omc sandbox fork` and `omc sandbox release` commands that need `OMC_SANDBOX=1`. A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with uncommitted changes is refused as `submodule_dirty`, a nested Git repository that is not a declared submodule is refused as `embedded_repository`, a branch path that resolves outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location`, a branch containing another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
 
 ### CodeGraph Tool (opt-in)
 
@@ -2708,6 +2705,8 @@ A saving row in `savings.jsonl` names the rule in its `rule` field, for example 
 ---
 
 ## Profiles (`omc profile`)
+
+> Deprecated: `omc profile` and `--profile` are removed in the next major; see [MIGRATION.md](MIGRATION.md).
 
 A profile is a config directory used as `CLAUDE_CONFIG_DIR`, with its own settings, memory, skills and sessions. Profiles live under `$XDG_CONFIG_HOME/claude-omc/profiles` (default `~/.config/claude-omc/profiles`); `OMC_PROFILES_DIR` sets another root. A profile is not a sandbox: the Claude Console login without an API key is stored outside the config directory, so profiles do not separate it.
 

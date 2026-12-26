@@ -515,7 +515,7 @@ When a handoff needs to reference a large artifact, prefer a descriptor/handle o
 
 The notepad survives context compaction. Content written to it persists even after the context window is reset.
 
-Notes can be saved using the `notepad_write_manual` MCP tool or the `notepad_write_priority` tool for persistent notes.
+Notes can be saved using the `notepad_write_priority` tool for persistent notes. `notepad_write_manual` is deprecated; see `docs/MIGRATION.md`.
 
 **MCP Tools:**
 
@@ -524,7 +524,7 @@ Notes can be saved using the `notepad_write_manual` MCP tool or the `notepad_wri
 | `notepad_read` | Read notepad contents |
 | `notepad_write_priority` | Write high-priority memo (permanent retention) |
 | `notepad_write_working` | Write working memo |
-| `notepad_write_manual` | Write manual memo |
+| `notepad_write_manual` | Write manual memo (deprecated) |
 | `notepad_prune` | Clean up old memos |
 | `notepad_stats` | View notepad statistics |
 

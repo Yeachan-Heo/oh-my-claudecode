@@ -61,11 +61,8 @@
     "native"
   ],
   "scripts": {
-    "prompt-ssot:build": "tsx scripts/build-prompt-ssot.ts",
-    "prompt-ssot:check": "tsx scripts/build-prompt-ssot.ts --check",
     "native-guidance:build": "tsx scripts/build-native-guidance.ts",
     "native-guidance:check": "tsx scripts/build-native-guidance.ts --check",
-    "prompt-ssot:measure": "tsx scripts/measure-prompt-ssot.ts",
     "jev-points:build": "node scripts/build-jev-points-docs.mjs",
     "jev-points:check": "node scripts/build-jev-points-docs.mjs --check",
     "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && node scripts/build-runtime-record-schemas.mjs && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-memory-recall-bridge.mjs && node scripts/build-memory-utility-bridge.mjs && node scripts/build-mcp-server.mjs && node scripts/build-repo-map-refresh.mjs && node scripts/build-lsp-daemon.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:session-coordinator && npm run build:channel-server && npm run build:cli && npm run build:python-bridge",

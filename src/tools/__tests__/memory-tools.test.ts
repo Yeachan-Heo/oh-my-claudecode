@@ -5,7 +5,6 @@ import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import {
   projectMemoryAddDirectiveTool,
   projectMemoryReadTool,
-  projectMemoryRemoveDirectiveTool,
   projectMemoryWriteTool,
 } from '../memory-tools.js';
 
@@ -283,39 +282,6 @@ describe('memory-tools payload validation', () => {
     expect(first[0].id).toMatch(/^dir-[0-9a-f]{8}$/);
     expect(first[1]).toMatchObject({ directive: 'Expired rule', active: false });
     expect(second[0].id).toBe(first[0].id);
-  });
-
-  it('removes a directive by id and reports an unknown id', async () => {
-    writeBaseMemory();
-    await projectMemoryAddDirectiveTool.handler({ directive: 'Keep me', workingDirectory: TEST_DIR });
-    await projectMemoryAddDirectiveTool.handler({ directive: 'Drop me', workingDirectory: TEST_DIR });
-    const [, drop] = await readDirectiveSection();
-
-    const removed = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
-    expect(removed.isError).toBeUndefined();
-    expect(await readDirectiveSection()).toHaveLength(1);
-
-    const again = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
-    expect(again.content[0].text).toContain('directive not found');
-  });
-
-  it('reports a failed save instead of reporting directive removal', async () => {
-    const memoryPath = writeBaseMemory();
-    await projectMemoryAddDirectiveTool.handler({ directive: 'Keep me', workingDirectory: TEST_DIR });
-    await projectMemoryAddDirectiveTool.handler({ directive: 'Drop me', workingDirectory: TEST_DIR });
-    const [, drop] = await readDirectiveSection();
-
-    const storage = await import('../../hooks/project-memory/storage.js');
-    const saveSpy = vi.spyOn(storage, 'saveProjectMemory').mockRejectedValueOnce(new Error('disk full'));
-    try {
-      const removed = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
-      expect(removed.content[0].text).toContain('Error removing directive: disk full');
-      expect(removed.content[0].text).not.toContain('Removed directive');
-      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), expect.anything(), { throwOnError: true });
-      expect(JSON.parse(readFileSync(memoryPath, 'utf-8')).userDirectives).toHaveLength(2);
-    } finally {
-      saveSpy.mockRestore();
-    }
   });
 
   it('should allow normal-sized memory writes', async () => {

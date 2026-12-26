@@ -101,7 +101,6 @@ const BUDGET_BYTES: Record<string, number> = {
   debug: 3800,
   patch: 1700,
   encoding: 2000,
-  'memory-directives': 700,
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
@@ -205,18 +204,6 @@ describe('default registry', () => {
     expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
 
-  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
-    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
-    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
-    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
-    expect(removal?.category).toBe('memory-directives');
-  });
-
-  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
-    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
-    expect(names).not.toContain('project_memory_remove_directive');
-  });
-
   it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
     expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
     const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
@@ -274,7 +261,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, voice, channels, custom, code, mem, compress, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts, music',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, voice, channels, custom, code, mem, compress, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts, music',
     );
   });
 
@@ -351,7 +338,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('lists every registered gated group under ALL_GATES, so a forgotten switch fails here', () => {
     const index = optInInstructions(buildAllTools(ALL_GATES)) ?? '';
-    for (const group of ['acp', 'binary', 'memory-directives', 'artifact', 'conflict', 'meetings']) {
+    for (const group of ['acp', 'binary', 'sandbox', 'artifact', 'conflict', 'meetings']) {
       expect(index, group).toContain(group);
     }
   });
