@@ -207,6 +207,8 @@ Fires immediately before Claude uses a tool.
 | `budget-gate.mjs` | Run budget, subagent step limit and repeated-call action (see [budget-gate](#budget-gate-budget-gatemjs)) | 5s |
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
+
+Automatic checkpoints are taken from this hook too: before the first write tool of each turn and agent. They are on in a git repository by default, and `OMC_AUTO_CHECKPOINT=0` turns them off. Outside git they need `OMC_AUTO_CHECKPOINT=1`. See [REFERENCE.md](REFERENCE.md#omc-checkpoint).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash, Monitor (when it carries a command) and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
