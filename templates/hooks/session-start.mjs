@@ -1193,6 +1193,10 @@ async function main() {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
+    if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
+    }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);

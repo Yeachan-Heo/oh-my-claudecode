@@ -1682,7 +1682,24 @@ function isCodexPreToolUse(input) {
     Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
 }
 
+// OpenClaw wake (OMC_OPENCLAW=1 only; not awaited), sent after the verdict: a denied call or continue:false sends nothing.
+// The project path is the session cwd only; a tool's own cwd can point into another repository.
+function wakeOpenClawAfterVerdict(output, input) {
+  if (process.env.OMC_OPENCLAW !== '1' || !input || output?.continue === false) return;
+  if (output?.hookSpecificOutput?.permissionDecision === 'deny' || output?.decision === 'block') return;
+  const sessionId = input.session_id || input.sessionId || input.sessionid || '';
+  if (!sessionId) return;
+  const projectPath = input.cwd || input.directory || process.cwd();
+  const toolName = input.tool_name || input.toolName || '';
+  const toolInput = input.tool_input || input.toolInput;
+  const wake = toolName === 'AskUserQuestion'
+    ? ['ask-user-question', { sessionId, projectPath, question: (toolInput?.questions || []).map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }]
+    : ['pre-tool-use', { sessionId, projectPath, toolName, toolInput }];
+  import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook(...wake), () => {});
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
+  wakeOpenClawAfterVerdict(output, input);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;

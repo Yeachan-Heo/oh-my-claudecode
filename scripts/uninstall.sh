@@ -81,6 +81,14 @@ remove_if_bundled() {
   fi
 }
 
+# The installer writes hooks/lib/openclaw-wake.mjs as a generated bridge (it points at the package copy), not a byte copy.
+# Recognize only that marker; any other file with this name belongs to the user.
+is_openclaw_wake_bridge() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  grep -Fq 'OMC openclaw-wake bridge' "$file"
+}
+
 # The installer writes hooks/lib/state-lock.mjs as a generated bridge (its paths vary per install), not a byte copy.
 # Recognize that generated structure; any other file with this name belongs to the user.
 is_state_lock_bridge() {
@@ -311,7 +319,7 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
-    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs conflict-scan.mjs context-text-sanitize.mjs discipline.mjs edit-apply.mjs edit-file-targets.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs patch-targets.mjs precompact-publisher.mjs precompact-restore.mjs private-tags.mjs regular-file.mjs research-gate.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs skill-state-gates.mjs skill-states.mjs state-root.mjs stdin.mjs tool-groups.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs wishlist.mjs; do
+    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs conflict-scan.mjs context-text-sanitize.mjs discipline.mjs edit-apply.mjs edit-file-targets.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs off-record-gate.mjs patch-targets.mjs precompact-publisher.mjs precompact-restore.mjs private-tags.mjs regular-file.mjs research-gate.mjs secret-literals.mjs secret-mask.mjs secret-store.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs skill-state-gates.mjs skill-states.mjs state-root.mjs stdin.mjs tool-groups.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs wishlist.mjs; do
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
     done
     # Retired: an earlier standalone install copied it (RETIRED_STANDALONE_HOOK_LIB_FILES).
@@ -321,6 +329,9 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
       rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
     else
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs" "$SCRIPT_DIR/lib/state-lock.mjs"
+    fi
+    if is_openclaw_wake_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/openclaw-wake.mjs"; then
+      rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/openclaw-wake.mjs"
     fi
     rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
   fi
