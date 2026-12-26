@@ -1,0 +1,506 @@
+/**
+ * The diagnosis of one feature of `omc features`: why it is on, off or does not work, and what the user can do about it. It reads
+ * the same sources as the panel and writes nothing. A program is started only here, only to read its version: at most 3 s, then it
+ * is killed. When an answer is missing the finding is `unknown`.
+ *
+ * A finding names variables, files, keys and hooks. It never contains a value read from a settings or config file: a key is
+ * reported as set or not set.
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { readConfigKey } from './config-store.js';
+import { checkMet, missingNeeds, type NeedContext } from './needs.js';
+import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
+import { variableOf } from './registry.js';
+import type {
+  CheckName,
+  ConfigFile,
+  DiagnoseFeature,
+  Finding,
+  FeatureEntry,
+  FeatureView,
+  Need,
+  PanelModel,
+  Source,
+} from './types.js';
+
+type DiagnoseContext = Parameters<DiagnoseFeature>[1];
+
+const PROBE_TIMEOUT_MS = 3_000;
+const PROBE_MAX_CHARS = 4_096;
+const LOCAL_SETTINGS = '.claude/settings.local.json';
+const SHARED_SETTINGS = '.claude/settings.json';
+const USER_SETTINGS = 'settings.json';
+const HOOKS_FILE = fileURLToPath(new URL('../../../hooks/hooks.json', import.meta.url));
+const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
+const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global'];
+
+const SOURCE_TEXT: Record<Source, string> = {
+  default: 'the code default applies',
+  settings: 'set in settings.json',
+  project: 'set in a project settings file',
+  shell: 'set in the shell',
+  'config-file': 'set in the omc config file',
+  'other-file': 'set in another file',
+  registration: 'set in the Claude config',
+};
+
+type JsonObject = Record<string, unknown>;
+
+/** The settings files of one diagnosis, read once. `project` is in precedence order: the local file first. */
+interface Files {
+  shell: NodeJS.ProcessEnv;
+  project: { label: string; obj: JsonObject | undefined }[];
+  user: JsonObject | undefined;
+}
+
+interface Found {
+  value: unknown;
+  source: Source;
+  /** The project file that holds the variable, for `project`. */
+  file?: string;
+}
+
+interface Run {
+  deps: PanelDeps;
+  entry: FeatureEntry;
+  view: FeatureView;
+  model: PanelModel;
+  files: Files;
+  ctx: DiagnoseContext;
+}
+
+function ok(message: string, nextStep?: string): Finding {
+  return nextStep === undefined ? { status: 'ok', message } : { status: 'ok', message, nextStep };
+}
+
+function problem(message: string, nextStep: string): Finding {
+  return { status: 'problem', message, nextStep };
+}
+
+function unknown(message: string, nextStep?: string): Finding {
+  return nextStep === undefined ? { status: 'unknown', message } : { status: 'unknown', message, nextStep };
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The top-level object of a settings file, or undefined when it is missing or unreadable. The readability check reports the rest. */
+function jsonObject(path: string): JsonObject | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function envOf(obj: JsonObject | undefined): JsonObject {
+  const env = obj?.env;
+  return isObject(env) ? env : {};
+}
+
+function readFiles(deps: PanelDeps): Files {
+  return {
+    shell: deps.env,
+    project: [
+      { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
+      { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
+    ],
+    user: jsonObject(join(getClaudeConfigDir(), USER_SETTINGS)),
+  };
+}
+
+function userFound(files: Files, name: string): Found | undefined {
+  const user = envOf(files.user);
+  return Object.hasOwn(user, name) ? { value: user[name], source: 'settings' } : undefined;
+}
+
+/** The value a variable has in the first layer that sets it: the shell, the project files, then settings.json. */
+function lookupOf(files: Files, name: string): Found | undefined {
+  if (Object.hasOwn(files.shell, name)) return { value: files.shell[name], source: 'shell' };
+  for (const layer of files.project) {
+    const env = envOf(layer.obj);
+    if (Object.hasOwn(env, name)) return { value: env[name], source: 'project', file: layer.label };
+  }
+  return userFound(files, name);
+}
+
+/** Where a found value is set, in words that name no value. */
+function whereOf(found: Found): string {
+  if (found.source === 'shell') return 'the shell';
+  return found.file ?? USER_SETTINGS;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function needContextOf(run: Run): NeedContext {
+  return {
+    valueOf(name) {
+      const found = lookupOf(run.files, name);
+      return found !== undefined && typeof found.value === 'string' ? found.value : undefined;
+    },
+    processEnv: run.deps.env,
+    featureOn: (id) => run.model.features.some((feature) => feature.id === id && feature.state === 'on'),
+    config: (file, path) => readConfigKey(file, path),
+  };
+}
+
+/** The variables a feature names: its switch, and the names of its settings that are environment variables. */
+function envNamesOf(run: Run): string[] {
+  const names = [variableOf(run.entry.switch), ...run.view.settings.map((setting) => setting.name)];
+  return [...new Set(names.filter((name): name is string => name !== undefined && ENV_NAME.test(name)))];
+}
+
+/** The state of the switch, with the place its value comes from. */
+function stateFindings(run: Run): Finding[] {
+  const { entry, view } = run;
+  const name = variableOf(entry.switch);
+  const found = name === undefined ? undefined : lookupOf(run.files, name);
+  const origin =
+    view.source === 'project' && found?.file !== undefined ? `set in ${found.file}` : SOURCE_TEXT[view.source];
+  const mode = view.mode === undefined ? '' : `, mode ${view.mode}`;
+  switch (view.state) {
+    case 'on':
+    case 'off': {
+      const findings = [ok(`${entry.title} is ${view.state}; ${origin}${mode}.`)];
+      if (view.note !== undefined) findings.push(ok(view.note));
+      return findings;
+    }
+    case 'custom':
+      return [problem(view.note ?? `${entry.title} holds a value the registry does not know; ${origin}.`, customStep(run))];
+    case 'depends':
+      return [unknown(`${entry.title}: the state depends on other settings.`)];
+  }
+}
+
+/** The next step for a switch whose value the registry does not know, or that the panel cannot read. */
+function customStep(run: Run): string {
+  const { entry, view } = run;
+  if (entry.switch.kind === 'command' && entry.switch.adapter === 'browser') {
+    return `Run \`omc features enable ${entry.id} --force\`; the saved browser profile stays. If the Claude config file cannot be read, fix its JSON first.`;
+  }
+  if (view.howTo !== undefined) return view.howTo;
+  if (!view.canToggle) return `Fix the file that holds the switch, then run: omc features list.`;
+  return `Turn it on or off to replace the value: omc features enable|disable ${entry.id} --force.`;
+}
+
+/** Overrides and runtime checks for one variable: a shell or project value that differs from settings.json, and a process that loaded another value. */
+function conflictFindings(run: Run, name: string): Finding[] {
+  const { files, ctx } = run;
+  const found = lookupOf(files, name);
+  const user = userFound(files, name);
+  const out: Finding[] = [];
+  if (found !== undefined && found.source !== 'settings' && user !== undefined && !sameValue(found.value, user.value)) {
+    const where = whereOf(found);
+    out.push(
+      problem(
+        `${name} is set in ${where} and overrides a different value in settings.json.`,
+        `Remove ${name} from ${where}, or set the same value there.`,
+      ),
+    );
+  }
+  const loaded = ctx.loadedFromSettings.get(name);
+  if (loaded !== undefined && (found === undefined || found.source === 'settings')) {
+    const current = typeof user?.value === 'string' ? user.value : undefined;
+    if (current !== loaded) {
+      out.push(
+        problem(
+          `The running omc process loaded ${name} from settings.json, and the file has changed since.`,
+          'Start Claude Code again so omc loads settings.json.',
+        ),
+      );
+    }
+  }
+  return out;
+}
+
+/** Hooks that are switched off: by DISABLE_OMC, by OMC_SKIP_HOOKS or by disableAllHooks; and a missing hooks file. */
+function hookFindings(run: Run): Finding[] {
+  const hooks = run.entry.hooks ?? [];
+  if (hooks.length === 0) return [];
+  const { files } = run;
+  const out: Finding[] = [];
+  const names = hooks.join(', ');
+
+  const disable = lookupOf(files, 'DISABLE_OMC');
+  if (disable !== undefined && (disable.value === '1' || disable.value === 'true')) {
+    out.push(
+      problem(
+        `DISABLE_OMC turns off every OMC hook, so these hooks do not run: ${names}.`,
+        `Unset DISABLE_OMC in ${whereOf(disable)}.`,
+      ),
+    );
+  }
+
+  const skip = lookupOf(files, 'OMC_SKIP_HOOKS');
+  if (skip !== undefined && typeof skip.value === 'string') {
+    const tokens = skip.value.split(',').map((token) => token.trim());
+    const matched = hooks.filter((hook) => tokens.includes(hook));
+    if (matched.length > 0) {
+      const list = matched.join(', ');
+      out.push(
+        problem(
+          `OMC_SKIP_HOOKS turns off these hooks of this feature: ${list}.`,
+          `Remove ${list} from OMC_SKIP_HOOKS in ${whereOf(skip)}.`,
+        ),
+      );
+    }
+  }
+
+  const layers: { label: string; obj: JsonObject | undefined }[] = [...files.project, { label: USER_SETTINGS, obj: files.user }];
+  const all = layers.find((layer) => layer.obj?.disableAllHooks === true);
+  if (all !== undefined) {
+    out.push(
+      problem(
+        `disableAllHooks is true in ${all.label}, so these hooks do not run: ${names}.`,
+        `Set disableAllHooks to false, or remove it, in ${all.label}.`,
+      ),
+    );
+  }
+
+  if (!existsSync(HOOKS_FILE)) {
+    out.push(
+      problem(
+        `The hook file hooks/hooks.json is missing, so these hooks do not run: ${names}.`,
+        'Reinstall the OMC plugin so that hooks/hooks.json is in place.',
+      ),
+    );
+  }
+  return out;
+}
+
+/** A tool group that OMC_DISABLE_TOOLS turns off. */
+function disableToolsFindings(run: Run): Finding[] {
+  const sw = run.entry.switch;
+  if (sw.kind !== 'list' || sw.env !== 'OMC_ENABLE_TOOLS') return [];
+  const disabled = lookupOf(run.files, 'OMC_DISABLE_TOOLS');
+  if (disabled === undefined || typeof disabled.value !== 'string') return [];
+  if (!disabled.value.split(',').map((item) => item.trim()).includes(sw.item)) return [];
+  const where = whereOf(disabled);
+  return [problem(`${sw.item} is turned off by OMC_DISABLE_TOOLS in ${where}.`, `Remove ${sw.item} from OMC_DISABLE_TOOLS in ${where}.`)];
+}
+
+function atLeast(version: string, minimum: string): boolean {
+  const have = version.split('.').map(Number);
+  const want = minimum.split('.').map(Number);
+  for (let index = 0; index < Math.max(have.length, want.length); index += 1) {
+    const a = have[index] ?? 0;
+    const b = want[index] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/** Kills the program and every process in its group. A program that has already exited is left alone. */
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    if (process.platform === 'win32') child.kill('SIGKILL');
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    // The program has already exited.
+  }
+}
+
+/** The first version number the program prints, or undefined when it does not answer within 3 s or fails. The program is killed either way. */
+function probeVersion(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const child = spawn(path, ['--version'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+    let output = '';
+    let settled = false;
+    const finish = (version: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killTree(child);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve(version);
+    };
+    const timer = setTimeout(() => finish(undefined), PROBE_TIMEOUT_MS);
+    const collect = (chunk: Buffer): void => {
+      if (output.length < PROBE_MAX_CHARS) output += chunk.toString('utf8');
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    child.on('error', () => finish(undefined));
+    child.on('close', (code) => finish(code === 0 ? /\d+(?:\.\d+)+/.exec(output)?.[0] : undefined));
+  });
+}
+
+/** Each program the feature needs: on PATH, and at the minimum version when one is set. */
+async function programFindings(run: Run): Promise<Finding[]> {
+  const out: Finding[] = [];
+  for (const need of run.entry.needs) {
+    if (need.kind !== 'program') continue;
+    let hit: { name: string; path: string } | undefined;
+    for (const name of need.anyOf) {
+      const path = findOnPath(name, run.deps.env) as string | null;
+      if (path !== null) {
+        hit = { name, path };
+        break;
+      }
+    }
+    if (hit === undefined) {
+      const names = need.anyOf.join(' or ');
+      out.push(problem(`${names} is not on PATH.`, `Install ${names} and put it on PATH.`));
+      continue;
+    }
+    if (need.minVersion === undefined) {
+      out.push(ok(`${hit.name} is on PATH.`));
+      continue;
+    }
+    const version = await probeVersion(hit.path, run.deps.env);
+    if (version === undefined) {
+      out.push(unknown(`The version of ${hit.name} did not answer within 3 seconds.`, `Run \`${hit.name} --version\` in a terminal.`));
+    } else if (atLeast(version, need.minVersion)) {
+      out.push(ok(`${hit.name} ${version} is ${need.minVersion} or newer.`));
+    } else {
+      out.push(problem(`${hit.name} ${version} is older than ${need.minVersion}.`, `Update ${hit.name} to ${need.minVersion} or newer.`));
+    }
+  }
+  return out;
+}
+
+/** What to do for a need that is not met, by its kind. */
+function stepOf(need: Extract<Need, { kind: 'env' | 'feature' | 'listed' | 'config' | 'platform' | 'node' }>): string {
+  switch (need.kind) {
+    case 'env':
+      return `Set ${need.anyOf.join(' or ')} in the shell or in settings.json.`;
+    case 'feature':
+      return `Turn on ${need.anyOf.join(' or ')} first: omc features enable ${need.anyOf[0]}.`;
+    case 'listed':
+      return `Add ${need.item} to ${need.env} in the shell or in settings.json.`;
+    case 'config':
+      return `Check the config file, then set ${need.path}.`;
+    case 'platform':
+      return `Use this feature only on ${need.os.join(' or ')}.`;
+    case 'node':
+      return `Install Node.js ${need.major} or newer.`;
+  }
+}
+
+/** A check that the panel can read: missing is a problem, not checked is unknown. A check that holds gives no line. */
+function checkFindings(run: Run, name: CheckName): Finding[] {
+  const sentences = missingNeeds([{ kind: 'check', name }], needContextOf(run));
+  const met = checkMet(name);
+  if (met === true) return [];
+  if (met === false) return [problem(sentences[0], sentences[0])];
+  return [unknown(sentences[0])];
+}
+
+/** Needs that are not programs: a command the panel cannot see, a check, another feature, a variable, a config key, a platform or Node. */
+function needFindings(run: Run): Finding[] {
+  const out: Finding[] = [];
+  for (const need of run.entry.needs) {
+    switch (need.kind) {
+      case 'program':
+        break;
+      case 'command':
+        out.push(unknown(`Run \`${need.run}\`; the panel cannot see whether it is running.`, `Run \`${need.run}\`.`));
+        if (need.check !== undefined) out.push(...checkFindings(run, need.check));
+        break;
+      case 'check':
+        out.push(...checkFindings(run, need.name));
+        break;
+      default:
+        for (const sentence of missingNeeds([need], needContextOf(run))) {
+          out.push(problem(sentence, stepOf(need)));
+        }
+    }
+  }
+  return out;
+}
+
+/** The variable of a setting that is a value (a key the user types). A config key is read, never printed. */
+function valueFindings(run: Run, name: string): Finding[] {
+  if (ENV_NAME.test(name)) {
+    const found = lookupOf(run.files, name);
+    if (found === undefined) return [ok(`${name}: not set.`)];
+    if (found.source === 'settings' && run.entry.surface === 'cli') {
+      return [
+        problem(
+          `${name} is set in settings.json only; omc commands read the shell, not settings.json.`,
+          `Set ${name} in your shell, for example in your shell profile.`,
+        ),
+      ];
+    }
+    return [ok(`${name}: set in ${whereOf(found)}.`)];
+  }
+  const colon = name.indexOf(':');
+  const file = name.slice(0, colon);
+  if (colon > 0 && CONFIG_FILES.includes(file as ConfigFile)) {
+    const read = readConfigKey(file as ConfigFile, name.slice(colon + 1));
+    if (!read.ok) return [unknown(`${name} cannot be read.`)];
+    return [ok(`${name}: ${read.present ? 'set' : 'not set'}.`)];
+  }
+  return [unknown(`${name}: not checked by the panel.`)];
+}
+
+function settingFindings(run: Run): Finding[] {
+  const out: Finding[] = [];
+  for (const setting of run.view.settings) {
+    if (setting.kind === 'option') {
+      const state = setting.control?.state;
+      if (state === 'custom') {
+        out.push(
+          problem(
+            `${setting.name} holds a value the registry does not know.`,
+            `Set ${setting.name} in the shell or in settings.json to a value listed in ${run.entry.docs}.`,
+          ),
+        );
+      } else if (state !== undefined) {
+        out.push(ok(`${setting.title ?? setting.name}: ${state}.`));
+      }
+    } else {
+      out.push(...valueFindings(run, setting.name));
+    }
+  }
+  return out;
+}
+
+/** The diagnosis of one feature. Starts a program only for its version (3 s at most); never writes a file. */
+export async function diagnoseFeatureWith(deps: PanelDeps, id: string, ctx: DiagnoseContext): Promise<Finding[]> {
+  const entry = deps.registry.features.find((candidate) => candidate.id === id);
+  if (entry === undefined) return [problem(`unknown feature: ${id}`, 'List the features with: omc features list.')];
+
+  const model = loadPanelWith(deps);
+  if (model.problem !== undefined) {
+    return [
+      problem(
+        'A settings file cannot be read, so the feature cannot be diagnosed yet.',
+        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json are valid JSON.',
+      ),
+    ];
+  }
+  const view = model.features.find((candidate) => candidate.id === id);
+  if (view === undefined) return [unknown(`${id}: no state could be read.`)];
+
+  const run: Run = { deps, entry, view, model, files: readFiles(deps), ctx };
+  const findings: Finding[] = [...stateFindings(run)];
+  for (const name of envNamesOf(run)) findings.push(...conflictFindings(run, name));
+  findings.push(...hookFindings(run));
+  findings.push(...disableToolsFindings(run));
+  findings.push(...(await programFindings(run)));
+  findings.push(...settingFindings(run));
+  findings.push(...needFindings(run));
+  return findings;
+}
+
+/** Diagnoses one feature of the real install. The caller passes the variables that omc loaded from settings.json. */
+export const diagnoseFeature: DiagnoseFeature = (id, ctx) => diagnoseFeatureWith(defaultDeps(), id, ctx);
