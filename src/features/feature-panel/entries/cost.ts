@@ -18,10 +18,12 @@ const file: GroupFile = {
         env: 'OMC_BUDGET_ENFORCE',
         on: 'hard',
         off: 'off',
-        modes: [{ value: 'shadow', label: 'logs only' }],
+        modes: [
+          { value: 'hard', label: 'deny tool calls at 100% of the run budget' },
+          { value: 'shadow', label: 'logs only' },
+        ],
       },
       whenUnset: { state: 'depends', note: 'Does nothing without a run budget. With a budget from the environment it only logs; a run limit file makes it hard.' },
-      reader: 'BUDGET_ENFORCE',
       effects: [
         {
           kind: 'blocks',
@@ -122,7 +124,10 @@ const file: GroupFile = {
         env: 'OMC_COMPRESS_OUTPUT',
         on: '1',
         off: '0',
-        modes: [{ value: 'shadow', label: 'shadow' }],
+        modes: [
+          { value: '1', label: 'cut long Bash output (default)' },
+          { value: 'shadow', label: 'shadow' },
+        ],
       },
       whenUnset: { state: 'on' },
       effects: [
@@ -320,7 +325,10 @@ const file: GroupFile = {
         env: 'OMC_TOOLPRUNE',
         on: 'apply',
         off: 'off',
-        modes: [{ value: 'propose', label: 'propose only' }],
+        modes: [
+          { value: 'apply', label: 'write deny rules at session start' },
+          { value: 'propose', label: 'propose only' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [

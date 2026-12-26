@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import type { Effect, FeatureEntry, GroupFile, SettingEntry } from '../types.js';
+import type { Effect, FeatureEntry, GroupFile, SettingEntry, Switch } from '../types.js';
 import { ENTRY_FILES, type EntryFile } from './feature-names.js';
 import {
   NAME_KINDS,
@@ -63,6 +63,34 @@ describe('feature coverage', () => {
 
   it('keeps the entries well formed: ids, effects, lengths, docs and needs', () => {
     expect(entryProblems(loaded, { complete, docExists: (doc) => existsSync(join(REPO_ROOT, doc)) })).toEqual([]);
+  });
+
+  it('lists the on value and every effect mode among the modes of each switch', () => {
+    const problems: string[] = [];
+    for (const [file, group] of loaded) {
+      const owners: { label: string; switch: Switch; effects: Effect[] }[] = [
+        ...group.features.map((feature) => ({ label: `${file}: feature ${feature.id}`, switch: feature.switch, effects: feature.effects })),
+        ...group.settings.flatMap((setting) =>
+          setting.kind === 'option' ? [{ label: `${file}: option ${setting.name}`, switch: setting.switch, effects: setting.effects }] : [],
+        ),
+      ];
+      for (const owner of owners) {
+        const sw = owner.switch;
+        const modes = sw.kind === 'env' ? sw.modes : undefined;
+        if (modes === undefined) {
+          for (const effect of owner.effects) {
+            if (effect.mode !== undefined) problems.push(`${owner.label}: effect mode ${effect.mode} with no modes list`);
+          }
+          continue;
+        }
+        const listed = modes.map((mode) => mode.value);
+        if (sw.kind === 'env' && !listed.includes(sw.on)) problems.push(`${owner.label}: on value ${sw.on} is not in modes`);
+        for (const effect of owner.effects) {
+          if (effect.mode !== undefined && !listed.includes(effect.mode)) problems.push(`${owner.label}: effect mode ${effect.mode} is not in modes`);
+        }
+      }
+    }
+    expect(problems).toEqual([]);
   });
 });
 

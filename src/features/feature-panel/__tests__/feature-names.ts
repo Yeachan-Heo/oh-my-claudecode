@@ -379,7 +379,6 @@ export const CONFIG_COMMAND_ROWS: readonly { group: GroupId; id: string }[] = [
 export const COMMAND_IDS: readonly string[] = [
   'browser',
   'guard-set',
-  'policy',
   'mobile',
   'gui',
   'telemetry',

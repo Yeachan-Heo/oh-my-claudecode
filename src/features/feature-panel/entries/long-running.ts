@@ -53,7 +53,7 @@ const features: FeatureEntry[] = [
     id: 'finalize',
     group: 'long-running',
     title: 'Completion checks before stop',
-    summary: 'Block a completion claim until the finalize commands pass for the current commit.',
+    summary: 'Block completion claims until finalize commands pass; requirePr and requireReview are set in the project file.',
     switch: { kind: 'env', env: 'OMC_FINALIZE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -211,7 +211,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-boundary-review',
     group: 'long-running',
     title: 'Lock the ultragoal review records',
-    summary: 'Only the SubagentStop hook may write the ultragoal review records file.',
+    summary: 'Require reviewer records at every ultragoal checkpoint, not only the final; guards review-records.jsonl.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_BOUNDARY_REVIEW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -251,7 +251,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-strict-gate',
     group: 'long-running',
     title: 'Strict ultragoal review gate',
-    summary: 'Require review records before the final ultragoal checkpoint; only SubagentStop writes them.',
+    summary: 'Require reviewer records at the final ultragoal checkpoint; also turns on the review-records write guard.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_STRICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -279,25 +279,25 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-ask-guard',
     group: 'long-running',
     title: 'Ultragoal question guard',
-    summary: 'Refuse questions to the user during an ultragoal run unless a blocker is recorded.',
+    summary: 'In an active ultragoal run, log the agent questions to the user; refuse them with OMC_JEV_STOP_PROGRESS.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_ASK_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'AskUserQuestion is refused during an active run unless a blocker was recorded.',
+        text: 'With OMC_JEV_STOP_PROGRESS=1, AskUserQuestion is refused during an active run unless a blocker was recorded.',
       },
     ],
     surface: 'session',
-    needs: [{ kind: 'env', anyOf: ['OMC_JEV_STOP_PROGRESS'] }],
+    needs: [],
     docs: 'docs/HOOKS.md',
   },
   {
     id: 'ultragoal-append-guard',
     group: 'long-running',
     title: 'Refuse goals after a complete plan',
-    summary: 'Refuse a new goal in a plan that aggregate reconciliation already marked complete.',
+    summary: 'Refuse adding a goal to a plan that aggregate reconciliation already marked complete.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -315,14 +315,14 @@ const features: FeatureEntry[] = [
     id: 'stop-primary',
     group: 'long-running',
     title: 'One Stop instruction per turn',
-    summary: 'Run the Stop hooks through one dispatcher; only the first by priority speaks in a turn.',
+    summary: 'Run the Stop hooks through one dispatcher that joins their answers, the highest-priority block first.',
     switch: { kind: 'env', env: 'OMC_STOP_PRIMARY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'less-context',
         when: 'on',
-        text: 'Stop instructions of the lower-priority hooks are held back for the turn; Claude sees only their names.',
+        text: 'With a budget or context stop, the persistent-mode reason is replaced by its name in a deferred line.',
       },
     ],
     surface: 'session',
@@ -333,14 +333,14 @@ const features: FeatureEntry[] = [
     id: 'stop-gate-fallthrough',
     group: 'long-running',
     title: 'Fall through finished modes at Stop',
-    summary: 'Check the lower-priority modes first when a mode is inactive or finished.',
+    summary: 'Let a finished autoresearch state pass the Stop while lower-priority modes can still block it.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_INACTIVE_FALLTHROUGH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'removes-protection',
         when: 'on',
-        text: 'A finished autoresearch mission can release the Stop gate when no lower mode blocks.',
+        text: 'Complete and canceled autoresearch states no longer hold the Stop alone; lower-priority modes still can.',
       },
     ],
     surface: 'session',
@@ -351,14 +351,14 @@ const features: FeatureEntry[] = [
     id: 'stop-gate-strict-critic',
     group: 'long-running',
     title: 'Strict critic match at Stop',
-    summary: 'Count only a plain critic command as the review; a critic run inside a chain does not count.',
+    summary: 'Count a Codex critic run as the review only when the command is a single plain call.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_STRICT_CRITIC_MATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A critic run written inside a chain no longer counts as the review, so the Stop gate keeps blocking.',
+        text: 'A critic run inside a chain, such as with && or a pipe, no longer counts, so the Stop gate keeps blocking.',
       },
     ],
     surface: 'session',
@@ -369,7 +369,7 @@ const features: FeatureEntry[] = [
     id: 'reward-guard',
     group: 'long-running',
     title: 'Guard the human reward record',
-    summary: 'Refuse agent writes to the human reward record and agent runs of reward apply.',
+    summary: 'Refuse agent writes to decisions.jsonl and agent runs of omc ultragoal reward apply.',
     switch: { kind: 'env', env: 'OMC_REWARD_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -403,13 +403,18 @@ const features: FeatureEntry[] = [
         { value: 'stop', label: 'Refuse the call and end the turn' },
       ],
     },
-    whenUnset: { state: 'off' },
+    whenUnset: { state: 'depends', note: 'Also on when OMC_LOOP_GUARD_AGENTS is set.' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
         mode: 'stop',
         text: 'The call that reaches the stop count is refused and the turn ends.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Per-session counters of repeated calls are kept under the OMC state folder.',
       },
       {
         kind: 'removes-protection',
@@ -437,7 +442,7 @@ const features: FeatureEntry[] = [
     id: 'graph-when',
     group: 'long-running',
     title: 'Conditional graph nodes',
-    summary: 'Allow when conditions and skip routes on graph nodes. Without it such graphs are refused.',
+    summary: 'Allow when conditions and skip routes on graph nodes; without it such graphs are refused.',
     switch: { kind: 'env', env: 'OMC_GRAPH_WHEN', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -449,7 +454,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [],
-    docs: 'docs/HOOKS.md',
+    docs: 'docs/HOOKS.md#graph-run-switches',
   },
   {
     id: 'graph-waits',
@@ -462,12 +467,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Gate checks read the state of GitHub runs and pull requests through gh.',
+        text: 'Gate checks of GitHub run and pull request gates read their state through the gh command.',
       },
       {
-        kind: 'sends-data',
+        kind: 'writes-files',
         when: 'on',
-        text: 'A human-ask question is sent as a notification.',
+        text: 'A human-ask gate writes its pending question file in the run directory until it is answered.',
       },
     ],
     surface: 'cli',
@@ -478,14 +483,14 @@ const features: FeatureEntry[] = [
     id: 'graph-targets',
     group: 'long-running',
     title: 'Graph steps in containers',
-    summary: 'Run graph command steps in docker, podman or Kubernetes targets.',
+    summary: 'Run graph command steps in Docker, Podman or Kubernetes targets, from a clean git tree.',
     switch: { kind: 'env', env: 'OMC_GRAPH_TARGETS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'sends-data',
         when: 'on',
-        text: 'On a Kubernetes target the committed source is streamed into a pod of the cluster.',
+        text: 'On a Kubernetes target the committed source is streamed into a pod of the cluster through kubectl.',
       },
       {
         kind: 'writes-files',
@@ -495,13 +500,13 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] }],
-    docs: 'docs/HOOKS.md',
+    docs: 'docs/HOOKS.md#graph-run-switches',
   },
   {
     id: 'graph-gc',
     group: 'long-running',
     title: 'Remove expired graph runs',
-    summary: 'Delete finished graph runs older than the retention days. It is a dry run unless switched on.',
+    summary: 'Delete finished graph runs past the retention days; without the switch it only reports them.',
     switch: { kind: 'env', env: 'OMC_GRAPH_GC', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -519,16 +524,10 @@ const features: FeatureEntry[] = [
     id: 'graph-output-route',
     group: 'long-running',
     title: 'Route from the first output line',
-    summary: 'Take a graph route from the ROUTE or SCORE line that a command node prints first.',
+    summary: 'Route a succeeded command node by its first ROUTE: or SCORE: stdout line, if the named edge exists.',
     switch: { kind: 'env', env: 'OMC_GRAPH_OUTPUT_ROUTE', on: 'on', off: 'off' },
     whenUnset: { state: 'off' },
-    effects: [
-      {
-        kind: 'removes-protection',
-        when: 'on',
-        text: 'A command node with no route is no longer refused; the ROUTE or SCORE line of its stdout picks the route.',
-      },
-    ],
+    effects: [],
     surface: 'cli',
     needs: [],
     docs: 'docs/HOOKS.md',
@@ -554,6 +553,11 @@ const features: FeatureEntry[] = [
     whenUnset: { state: 'off' },
     effects: [
       {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Requests covered by a valid omc consent grant are allowed without a prompt.',
+      },
+      {
         kind: 'blocks',
         when: 'on',
         text: 'Writes to the consent log and consent grant commands are refused for the agent.',
@@ -565,7 +569,7 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'session',
-    needs: [],
+    needs: [{ kind: 'command', run: 'omc consent grant' }],
     docs: 'docs/HOOKS.md',
   },
   {
@@ -618,7 +622,7 @@ const features: FeatureEntry[] = [
     id: 'event-watch',
     group: 'long-running',
     title: 'Watch git, GitHub and tmux events',
-    summary: 'Send a notification for each change in git repositories, GitHub and tmux panes.',
+    summary: 'Send a notification for each git or tmux change, and for GitHub changes with --gh.',
     switch: { kind: 'env', env: 'OMC_EVENT_WATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -642,6 +646,7 @@ const features: FeatureEntry[] = [
     needs: [
       { kind: 'program', anyOf: ['git'] },
       { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
+      { kind: 'env', anyOf: ['OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK'] },
     ],
     docs: 'docs/EVENT-WATCH.md',
   },
@@ -705,14 +710,14 @@ const features: FeatureEntry[] = [
     id: 'restricted-surface',
     group: 'safety',
     title: 'Restricted surface for side runs',
-    summary: 'Switch off MCP servers, web search and native subagents in omc ask and team runs.',
+    summary: 'Switch off MCP servers, web search and subagents in read-only team workers and omc ask --read-only runs.',
     switch: { kind: 'env', env: 'OMC_RESTRICTED_SURFACE', on: '1', off: '0' },
-    whenUnset: { state: 'depends', note: 'Off for omc ask, on for team workers.' },
+    whenUnset: { state: 'depends', note: 'Off for omc ask --read-only, on for read-only team workers.' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Web search, native subagents and the MCP servers of the Codex home are switched off for the run.',
+        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; Claude runs lose their MCP servers.',
       },
       {
         kind: 'removes-protection',
@@ -833,6 +838,7 @@ const settings: SettingEntry[] = [
     whenUnset: { state: 'off' },
     effects: [],
   },
+  { kind: 'value', name: 'OMC_ULTRAGOAL_STRICT_REVIEWERS', feature: 'ultragoal-strict-gate' },
   { kind: 'value', name: 'OMC_RUN_BUDGET_TOKENS', feature: 'budget-enforce' },
   { kind: 'value', name: 'OMC_RUN_BUDGET_USD', feature: 'budget-enforce' },
   { kind: 'value', name: 'OMC_SERVE_TOKEN', feature: 'acp' },

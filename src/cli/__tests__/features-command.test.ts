@@ -110,6 +110,7 @@ describe('omc features', () => {
     vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
       stderr.push(args.join(' '));
     });
+    vi.mocked(diagnoseFeature).mockClear();
     vi.mocked(diagnoseFeature).mockResolvedValue([]);
     vi.mocked(applyChangesWith).mockClear();
     (loadedFromSettings as Map<string, string>).clear();
@@ -136,7 +137,7 @@ describe('omc features', () => {
    * preview comes before the first call of applyChangesWith, by invocation order.
    */
   function expectPreviewBeforeSave(): void {
-    const preview = logSpy.mock.calls.findIndex((args) => String(args[0]).startsWith('Before saving:'));
+    const preview = logSpy.mock.calls.findIndex((args) => String(args[0]).startsWith('Before it is saved:'));
     expect(preview, 'a preview is printed').toBeGreaterThanOrEqual(0);
     const text = String(logSpy.mock.calls[preview][0]);
     expect(text).toContain('Effects');
@@ -283,6 +284,46 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(2);
       expectPreviewBeforeSave();
       expect(output()).not.toContain(TOKEN);
+    });
+  });
+
+  describe('effects of a mode', () => {
+    it('enable without --mode shows the effects of each mode, each with the mode it belongs to', async () => {
+      const entry = featureEntry('budget-enforce');
+      const modeEffect = entry.effects.find((effect) => effect.mode !== undefined && effect.when === 'on');
+      if (modeEffect === undefined) throw new Error('budget-enforce is expected to have an effect of a mode');
+      await run('enable', 'budget-enforce');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain(modeEffect.text);
+      expect(text).toContain(`mode ${modeEffect.mode}`);
+    });
+  });
+
+  describe('a saved change that another source still decides', () => {
+    it('reports a saved disable that the shell still decides, names the shell and the variable, and exits 0', async () => {
+      process.env.OMC_TELEGRAM = '1';
+      await run('disable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
+      const text = stdout.join('\n');
+      expect(text).toContain('saved to settings.json, but the shell still decides it: on (OMC_TELEGRAM)');
+      expect(text).toContain('omc commands use the shell value');
+    });
+
+    it('reports an enable of a tool group that OMC_DISABLE_TOOLS names in the shell, and exits 0', async () => {
+      process.env.OMC_DISABLE_TOOLS = 'telegram';
+      await run('enable', 'tools-telegram');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain('saved to settings.json, but the shell still decides it: off');
+      expect(text).toContain('Turned off by OMC_DISABLE_TOOLS.');
+    });
+
+    it('says nothing when the saved value is the one that decides', async () => {
+      await run('enable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(stdout.join('\n')).not.toContain('still decides it');
     });
   });
 

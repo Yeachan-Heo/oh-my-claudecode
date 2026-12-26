@@ -14,8 +14,16 @@ const memory: GroupFile = {
       switch: { kind: 'env', env: 'OMC_MEMORY_BACKUP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'writes-files', when: 'on', text: 'Writes memory snapshots under the OMC state directory.' },
-        { kind: 'runs-program', when: 'on', text: 'Starts a background process that takes the snapshot.' },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes memory snapshots under the OMC state directory and deletes the oldest beyond OMC_MEMORY_BACKUP_RETAIN.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'At session start, starts a detached child that takes a snapshot at most once per interval.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -165,7 +173,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With a judge or reranker URL set, the question is sent to that endpoint.',
+          text: 'With a judge or reranker URL set, or OMC_MEMORY_EXTERNAL_CONFIG naming a claude-mem provider, the question is sent there.',
         },
         {
           kind: 'writes-files',
@@ -579,7 +587,7 @@ const memory: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'Unattended chained sessions also load your user settings and hooks.',
+          text: 'Unattended chained sessions and ralph runs also load your user settings and hooks, which are off by default.',
         },
       ],
       surface: 'session',
@@ -697,7 +705,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_PUBLISH_GBRAIN',
       feature: 'memory-publish',
       title: 'Publish to gbrain',
-      summary: 'Send stored pages to the gbrain command, which decides where they are kept.',
+      summary: 'Send stored pages to the gbrain command on your PATH, which decides where they are kept.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PUBLISH_GBRAIN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -714,10 +722,16 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_PUBLISH_NOTION',
       feature: 'memory-publish',
       title: 'Publish to Notion',
-      summary: 'Send stored pages to Notion. Needs a Notion integration token and a database ID.',
+      summary: 'Send stored pages to Notion. Needs OMC_NOTION_TOKEN and OMC_NOTION_DATABASE_ID.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PUBLISH_NOTION', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Pages are sent to the Notion API.' }],
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Pages are sent to the Notion API, and missing database properties are added unless OMC_NOTION_AUTO_CREATE_PROPERTIES=false.',
+        },
+      ],
     },
     { kind: 'value', name: 'OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', feature: 'memory-publish' },
     { kind: 'value', name: 'OMC_MEMORY_PUBLISH_EXCLUDE', feature: 'memory-publish' },

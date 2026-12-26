@@ -29,7 +29,7 @@ export interface Group {
 }
 
 /** Checks that `needs` and the diagnosis name. */
-export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider';
+export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider' | 'browser-found';
 
 /** Names of the readers that give a second source for a switch (see `FeatureEntry.reader`). */
 export type ReaderName =
@@ -38,8 +38,6 @@ export type ReaderName =
   | 'AUTO_CHECK'
   | 'AUTO_CHECKPOINT'
   | 'REPLY_ENABLED'
-  | 'BUDGET_ENFORCE'
-  | 'GIT_GUARDRAILS'
   | 'HOMEASSISTANT';
 
 /** A value the panel may print: its name and label come from the registry. */

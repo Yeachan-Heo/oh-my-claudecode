@@ -1,26 +1,20 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { defaultRequirementMet } from '../../whats-new/index.js';
-import { diagnoseFeature, diagnoseFeatureWith } from '../diagnose.js';
-import { defaultDeps, type PanelDeps } from '../panel.js';
+import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
+import { defaultDeps } from '../panel.js';
 import { FEATURE_REGISTRY } from '../registry.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
 
-const SAVED_KEYS = [
-  'CLAUDE_CONFIG_DIR',
-  'OMC_CLAUDE_CONFIG_DIR',
-  'HOME',
-  'OMC_TELEGRAM_BOT_TOKEN',
-  'OMC_TELEGRAM_CHAT_ID',
-] as const;
+const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME'] as const;
 
 let root: string;
 let project: string;
 let configDir: string;
 let bin: string;
+let pluginRoot: string;
 const saved = new Map<string, string | undefined>();
 
 beforeEach(() => {
@@ -28,15 +22,13 @@ beforeEach(() => {
   project = join(root, 'project');
   configDir = join(root, 'claude-config');
   bin = join(root, 'bin');
-  mkdirSync(project, { recursive: true });
-  mkdirSync(configDir, { recursive: true });
-  mkdirSync(bin, { recursive: true });
+  pluginRoot = join(root, 'plugin');
+  for (const dir of [project, configDir, bin, join(pluginRoot, 'hooks')]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(pluginRoot, 'hooks', 'hooks.json'), '{}\n');
   for (const key of SAVED_KEYS) saved.set(key, process.env[key]);
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.HOME = root;
   delete process.env.OMC_CLAUDE_CONFIG_DIR;
-  delete process.env.OMC_TELEGRAM_BOT_TOKEN;
-  delete process.env.OMC_TELEGRAM_CHAT_ID;
 });
 
 afterEach(() => {
@@ -81,8 +73,15 @@ function registryOf(features: FeatureEntry[], settings: SettingEntry[] = []): Re
   return { features, settings, internal: [] };
 }
 
-function depsWith(overrides: Partial<PanelDeps> = {}): PanelDeps {
-  return { ...defaultDeps(), env: { PATH: process.env.PATH ?? '' }, cwd: project, home: root, ...overrides };
+function depsWith(overrides: Partial<DiagnoseDeps> = {}): DiagnoseDeps {
+  return {
+    ...defaultDeps(),
+    env: { PATH: process.env.PATH ?? '' },
+    cwd: project,
+    home: root,
+    pluginRoot,
+    ...overrides,
+  };
 }
 
 function ctxWith(loaded: Record<string, string> = {}): { loadedFromSettings: ReadonlyMap<string, string> } {
@@ -93,12 +92,17 @@ function problems(findings: Finding[]): Finding[] {
   return findings.filter((finding) => finding.status === 'problem');
 }
 
+/** Whether a process runs. A killed process that nothing has reaped yet is a zombie, and counts as gone. */
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
+  }
+  try {
+    return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return true;
   }
 }
 
@@ -114,6 +118,11 @@ describe('diagnoseFeature', () => {
   it('answers an unknown id the same way through the injected registry', async () => {
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'known' })]) }), 'unknown', ctxWith());
     expect(findings).toEqual([expect.objectContaining({ status: 'problem', message: 'unknown feature: unknown' })]);
+  });
+
+  it('uses the package root of the running install for the hook file', () => {
+    expect(existsSync(join(diagnoseDeps().pluginRoot, 'hooks', 'hooks.json'))).toBe(true);
+    expect(diagnoseDeps().pluginRoot).toBe(getRuntimePackageRoot());
   });
 });
 
@@ -137,11 +146,13 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('profil-tajny-42');
   });
 
-  it('gives unknown for a program that does not answer, and kills it after 3 seconds', async () => {
+  it('gives unknown for a program that does not answer in 3 seconds, and kills it and the child it started', async () => {
     if (process.platform === 'win32') return;
-    const pidFile = join(root, 'slow.pid');
+    const shellPid = join(root, 'shell.pid');
+    const sleepPid = join(root, 'sleep.pid');
     const program = join(bin, 'omc-test-slow');
-    writeFileSync(program, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`);
+    // The program starts a child that sleeps and waits for it. Absolute paths: the probe runs with PATH set to the test bin only.
+    writeFileSync(program, `#!/bin/sh\necho $$ > "${shellPid}"\n/bin/sleep 30 &\necho $! > "${sleepPid}"\nwait\n`);
     chmodSync(program, 0o755);
     const slow = feature({
       id: 'slow',
@@ -156,15 +167,25 @@ describe('diagnoseFeatureWith', () => {
       ctxWith(),
     );
     const elapsed = Date.now() - started;
+    const pids = [shellPid, sleepPid].map((file) => Number(readFileSync(file, 'utf8').trim()));
 
-    expect(findings.find((finding) => finding.message.includes('omc-test-slow'))?.status).toBe('unknown');
-    expect(elapsed).toBeGreaterThanOrEqual(2_500);
-    expect(elapsed).toBeLessThan(10_000);
-
-    const pid = Number(readFileSync(pidFile, 'utf8').trim());
-    const deadline = Date.now() + 2_000;
-    while (isAlive(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(isAlive(pid)).toBe(false);
+    try {
+      expect(findings.find((finding) => finding.message.includes('omc-test-slow'))?.status).toBe('unknown');
+      // The limit is 3 s: the answer comes after the limit, not at once, and well before a hang.
+      expect(elapsed).toBeGreaterThanOrEqual(2_900);
+      expect(elapsed).toBeLessThan(8_000);
+      const deadline = Date.now() + 2_000;
+      while (pids.some(isAlive) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(pids.map(isAlive)).toEqual([false, false]);
+    } finally {
+      for (const pid of pids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
   }, 20_000);
 
   it('reports a version older than the minimum as a problem, with a step', async () => {
@@ -190,12 +211,10 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
-  it('gives the same missing Telegram token as whats-new', async () => {
-    expect(defaultRequirementMet('telegram-token')).toBe(false);
+  it('reports a missing Telegram token as a problem with a step, and does not throw', async () => {
     const reply = feature({ id: 'reply', needs: [{ kind: 'check', name: 'telegram-token' }] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([reply]) }), 'reply', ctxWith());
-    const missing = problems(findings);
-    expect(missing).toEqual([
+    expect(problems(findings)).toEqual([
       expect.objectContaining({
         message: 'Add a Telegram bot token to the notification settings.',
         nextStep: 'Add a Telegram bot token to the notification settings.',
@@ -219,6 +238,17 @@ describe('diagnoseFeatureWith', () => {
     expect(findings.some((finding) => finding.message.includes('overrides'))).toBe(false);
   });
 
+  it('reads a value that omc loaded from settings.json as settings.json, not as the shell', async () => {
+    userSettings({ env: { OMC_TEST_SWITCH: '1' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1' }, registry: registryOf([feature({ id: 'loaded-same' })]) }),
+      'loaded-same',
+      ctxWith({ OMC_TEST_SWITCH: '1' }),
+    );
+    expect(findings[0].message).toContain('settings.json');
+    expect(JSON.stringify(findings)).not.toContain('the shell');
+  });
+
   it('says a running omc loaded another value from settings.json, and not the values', async () => {
     userSettings({ env: { OMC_TEST_SWITCH: '1' } });
     const findings = await diagnoseFeatureWith(
@@ -227,7 +257,8 @@ describe('diagnoseFeatureWith', () => {
       ctxWith({ OMC_TEST_SWITCH: '0' }),
     );
     const stale = problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'));
-    expect(stale?.nextStep).toBe('Start Claude Code again so omc loads settings.json.');
+    expect(stale?.nextStep).toBe('Run the command again; omc reads settings.json only when it starts.');
+    expect(JSON.stringify(findings)).not.toContain('"0"');
   });
 
   it('is quiet about a loaded value that still matches settings.json', async () => {
@@ -240,36 +271,113 @@ describe('diagnoseFeatureWith', () => {
     expect(findings.some((finding) => finding.message.includes('loaded'))).toBe(false);
   });
 
-  it('names the hooks that DISABLE_OMC switches off', async () => {
-    const hooked = feature({ id: 'hooked', hooks: ['code-pointers', 'top-of-mind'] });
+  it('names a shell value that a project file holds too as the project file', async () => {
+    projectSettings('settings.json', { env: { OMC_TEST_SWITCH: '1' } });
     const findings = await diagnoseFeatureWith(
-      depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([hooked]) }),
-      'hooked',
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1' }, registry: registryOf([feature({ id: 'proj' })]) }),
+      'proj',
       ctxWith(),
     );
-    const disabled = problems(findings).find((finding) => finding.message.includes('DISABLE_OMC'));
-    expect(disabled?.message).toContain('code-pointers, top-of-mind');
-    expect(disabled?.nextStep).toContain('DISABLE_OMC');
+    expect(findings[0].message).toContain('.claude/settings.json');
+    expect(JSON.stringify(findings)).not.toContain('the shell');
   });
 
-  it('names only the hooks that OMC_SKIP_HOOKS switches off', async () => {
-    const hooked = feature({ id: 'skipped', hooks: ['code-pointers', 'top-of-mind'] });
+  it('tells a shell value that overrides settings.json to start a new session, and names the shell', async () => {
+    userSettings({ env: { OMC_TEST_SWITCH: '0' } });
     const findings = await diagnoseFeatureWith(
-      depsWith({ env: { PATH: '', OMC_SKIP_HOOKS: 'top-of-mind,unrelated' }, registry: registryOf([hooked]) }),
-      'skipped',
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1' }, registry: registryOf([feature({ id: 'shell-over' })]) }),
+      'shell-over',
       ctxWith(),
     );
-    const skipped = problems(findings).find((finding) => finding.message.includes('OMC_SKIP_HOOKS'));
-    expect(skipped?.message).toBe('OMC_SKIP_HOOKS turns off these hooks of this feature: top-of-mind.');
-    expect(JSON.stringify(findings)).not.toContain('unrelated');
+    const override = problems(findings).find((finding) => finding.message.includes('overrides'));
+    expect(override?.message).toBe('OMC_TEST_SWITCH is set in the shell and overrides a different value in settings.json.');
+    expect(override?.nextStep).toContain('Remove OMC_TEST_SWITCH from the shell');
+    expect(override?.nextStep).toContain('start a new terminal');
+  });
+
+  it('does not read a project file for a command-line feature', async () => {
+    userSettings({ env: { OMC_TEST_SWITCH: '0' } });
+    projectSettings('settings.local.json', { env: { OMC_TEST_SWITCH: '1' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ registry: registryOf([feature({ id: 'cli-switch', surface: 'cli' })]) }),
+      'cli-switch',
+      ctxWith(),
+    );
+    expect(findings.some((finding) => finding.message.includes('overrides'))).toBe(false);
+  });
+
+  it('reads the hook file from the plugin root it is given, and names it when it is missing', async () => {
+    const hooked = feature({ id: 'hooked-file', hooks: ['code-pointers'] });
+    const empty = join(root, 'empty-plugin');
+    mkdirSync(empty, { recursive: true });
+    const missing = await diagnoseFeatureWith(depsWith({ pluginRoot: empty, registry: registryOf([hooked]) }), 'hooked-file', ctxWith());
+    expect(problems(missing)).toEqual([
+      expect.objectContaining({ message: 'The hook file hooks/hooks.json is missing, so code-pointers do not run.' }),
+    ]);
+    const present = await diagnoseFeatureWith(depsWith({ registry: registryOf([hooked]) }), 'hooked-file', ctxWith());
+    expect(present.some((finding) => finding.message.includes('hooks/hooks.json'))).toBe(false);
+  });
+
+  it('says the hooks of a feature do not run under DISABLE_OMC, as unknown with the step to undo it', async () => {
+    const session = feature({ id: 'session-disabled' });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([session]) }),
+      'session-disabled',
+      ctxWith(),
+    );
+    const off = findings.find((finding) => finding.message.includes('DISABLE_OMC'));
+    expect(off?.status).toBe('unknown');
+    expect(off?.message).toContain('its hooks do not run');
+    expect(off?.message).toContain('will not work');
+    expect(off?.nextStep).toBe('Unset DISABLE_OMC in the shell.');
+  });
+
+  it('names only the hooks that DISABLE_OMC switches off, and keeps git-guardrails', async () => {
+    const hooked = feature({ id: 'kept', hooks: ['git-guardrails', 'code-pointers'] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([hooked]) }),
+      'kept',
+      ctxWith(),
+    );
+    const off = findings.find((finding) => finding.message.includes('DISABLE_OMC'));
+    expect(off?.message).toContain('the hooks code-pointers do not run');
+    expect(off?.message).not.toContain('git-guardrails');
+  });
+
+  it('gives no hook finding for a command-line feature', async () => {
+    const cli = feature({ id: 'cli-tools', surface: 'cli', hooks: ['code-pointers'] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([cli]) }),
+      'cli-tools',
+      ctxWith(),
+    );
+    expect(findings.some((finding) => finding.message.includes('do not run'))).toBe(false);
   });
 
   it('names the hooks that disableAllHooks switches off in settings.json', async () => {
     userSettings({ disableAllHooks: true });
     const hooked = feature({ id: 'all', hooks: ['code-pointers'] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([hooked]) }), 'all', ctxWith());
-    const all = problems(findings).find((finding) => finding.message.includes('disableAllHooks'));
-    expect(all?.message).toBe('disableAllHooks is true in settings.json, so these hooks do not run: code-pointers.');
+    const all = findings.find((finding) => finding.message.includes('disableAllHooks'));
+    expect(all?.status).toBe('unknown');
+    expect(all?.message).toBe(
+      'disableAllHooks is true in settings.json, so the hooks code-pointers do not run. The part of all that runs in hooks will not work.',
+    );
+    expect(all?.nextStep).toBe('Set disableAllHooks to false, or remove it, in settings.json.');
+  });
+
+  it('names the hooks that OMC_SKIP_HOOKS switches off, and no other', async () => {
+    const hooked = feature({ id: 'skipped', hooks: ['code-pointers', 'top-of-mind'] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_SKIP_HOOKS: 'top-of-mind,unrelated' }, registry: registryOf([hooked]) }),
+      'skipped',
+      ctxWith(),
+    );
+    const skipped = findings.find((finding) => finding.message.includes('OMC_SKIP_HOOKS'));
+    expect(skipped?.status).toBe('unknown');
+    expect(skipped?.message).toContain('the hooks top-of-mind do not run');
+    expect(skipped?.nextStep).toBe('Remove top-of-mind from OMC_SKIP_HOOKS in the shell.');
+    expect(JSON.stringify(findings)).not.toContain('unrelated');
   });
 
   it('names a tool group that OMC_DISABLE_TOOLS turns off', async () => {
@@ -294,6 +402,29 @@ describe('diagnoseFeatureWith', () => {
     const commanded = feature({ id: 'commanded', needs: [{ kind: 'command', run: 'omc test-run' }] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([commanded]) }), 'commanded', ctxWith());
     expect(findings).toContainEqual(expect.objectContaining({ status: 'unknown', message: expect.stringContaining('omc test-run') }));
+  });
+
+  it('names a feature that needs a variable that only a project file sets, for a command-line feature', async () => {
+    projectSettings('settings.local.json', { env: { OMC_TEST_KEY: 'secret-value-project-11' } });
+    const cli = feature({ id: 'cli-needs', surface: 'cli', needs: [{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([cli]) }), 'cli-needs', ctxWith());
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ message: 'Set OMC_TEST_KEY.', nextStep: 'Set OMC_TEST_KEY in your shell, for example in your shell profile.' }),
+    ]);
+  });
+
+  it('does not count a variable that only settings.json sets, for a command-line feature with a need', async () => {
+    userSettings({ env: { OMC_TEST_KEY: 'secret-value-user-22' } });
+    const cli = feature({ id: 'cli-user', surface: 'cli', needs: [{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([cli]) }), 'cli-user', ctxWith());
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: 'Set OMC_TEST_KEY.' })]);
+  });
+
+  it('counts a variable of settings.json for a session feature', async () => {
+    userSettings({ env: { OMC_TEST_KEY: 'secret-value-user-33' } });
+    const session = feature({ id: 'session-needs', needs: [{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([session]) }), 'session-needs', ctxWith());
+    expect(problems(findings)).toEqual([]);
   });
 
   it('reports a settings file that is not valid JSON, without its text', async () => {
@@ -352,13 +483,4 @@ describe('diagnoseFeatureWith', () => {
       }
     }
   }, 120_000);
-});
-
-describe('hook file', () => {
-  it('is present in this install, so no hook finding names it', async () => {
-    expect(existsSync(fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url)))).toBe(true);
-    const hooked = feature({ id: 'present', hooks: ['code-pointers'] });
-    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([hooked]) }), 'present', ctxWith());
-    expect(findings.some((finding) => finding.message.includes('hooks/hooks.json'))).toBe(false);
-  });
 });

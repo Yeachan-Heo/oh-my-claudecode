@@ -1116,7 +1116,6 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          mode: 'blocking',
           text: 'A blocking gate that returns BLOCK sends the stage back for changes.',
         },
       ],

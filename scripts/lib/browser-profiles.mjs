@@ -12,7 +12,10 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
-import { detectBrowser, findOnPath, isExecutableFile } from './browser-detect.mjs';
+import { findOnPath } from './browser-detect.mjs';
+
+// Moved to browser-detect.mjs, which the launcher and the feature panel import; re-exported for the other importers.
+export { findPlaywrightFirefox, profileExecutable } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -113,7 +116,7 @@ function normalizeProfile(name, raw, source) {
  * normalizeProfile. The text is read with stripJsoncComments from agent-model-config.mjs (comments and trailing commas), so
  * the launcher needs no npm package to read a profile. A config that does not mention browser is not read at all.
  */
-export async function loadBrowserProfiles(text, source = 'user') {
+export function loadBrowserProfilesSync(text, source = 'user') {
   const profiles = new Map();
   if (!/\bbrowser\b/.test(text)) return profiles;
   let config;
@@ -126,6 +129,10 @@ export async function loadBrowserProfiles(text, source = 'user') {
     profiles.set(name, normalizeProfile(name, raw, source));
   }
   return profiles;
+}
+
+export async function loadBrowserProfiles(text, source = 'user') {
+  return loadBrowserProfilesSync(text, source);
 }
 
 /** The user config directory, the one src/utils/paths.ts getConfigDir returns. */
@@ -142,13 +149,17 @@ function readConfigText(path) {
  * The profiles visible in the project at `cwd`. The default profile DEFAULT_PROFILE_NAME always exists (managed,
  * headless) unless a config redefines it. A profile of the user config replaces one of the project with the same name.
  */
-export async function readBrowserProfiles(cwd, env = process.env) {
+export function readBrowserProfilesSync(cwd, env = process.env) {
   const profiles = new Map([[DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}, 'user')]]);
-  const project = await loadBrowserProfiles(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
-  const user = await loadBrowserProfiles(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
+  const project = loadBrowserProfilesSync(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
+  const user = loadBrowserProfilesSync(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
   for (const [name, profile] of project) profiles.set(name, profile);
   for (const [name, profile] of user) profiles.set(name, profile);
   return profiles;
+}
+
+export async function readBrowserProfiles(cwd, env = process.env) {
+  return readBrowserProfilesSync(cwd, env);
 }
 
 export function selectProfile(profiles, name) {
@@ -193,27 +204,6 @@ export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_
   }
   if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
-}
-
-/**
- * The folder of Playwright's own Firefox build (`firefox-<number>`, written by `install-browser firefox`), or null when none is
- * there. PLAYWRIGHT_BROWSERS_PATH names the cache when it is set; otherwise it is Playwright's default folder for the platform.
- */
-export function findPlaywrightFirefox({ env = process.env, platform = process.platform, home = homedir() } = {}) {
-  const pathMod = platform === 'win32' ? win32 : posix;
-  let root;
-  if (env.PLAYWRIGHT_BROWSERS_PATH) root = env.PLAYWRIGHT_BROWSERS_PATH;
-  else if (platform === 'darwin') root = pathMod.join(home, 'Library', 'Caches', 'ms-playwright');
-  else if (platform === 'win32') root = pathMod.join(env.LOCALAPPDATA || pathMod.join(home, 'AppData', 'Local'), 'ms-playwright');
-  else root = pathMod.join(env.XDG_CACHE_HOME || pathMod.join(home, '.cache'), 'ms-playwright');
-  let names;
-  try {
-    names = readdirSync(root);
-  } catch {
-    return null;
-  }
-  const folder = names.find((name) => /^firefox-\d+$/.test(name));
-  return folder === undefined ? null : pathMod.join(root, folder);
 }
 
 /** Chrome arguments for a managed profile. --no-sandbox is added only for root, which Chrome refuses to run without it. */
@@ -427,16 +417,6 @@ export async function findFreePort({
     if (!exclude.has(port) && (await isPortFree(port, host))) return port;
   }
   throw new Error(`no free port in ${start}-${start + count - 1}`);
-}
-
-/**
- * The browser a managed profile starts, as { name, path }: its executablePath when it names one, otherwise the one
- * detectBrowser finds. Throws when that file is not executable or no browser is found.
- */
-export function profileExecutable(profile, env = process.env) {
-  if (profile.executablePath === undefined) return detectBrowser({ env });
-  if (!isExecutableFile(profile.executablePath)) throw new Error(`executablePath is not an executable file: ${profile.executablePath}`);
-  return { name: 'executablePath', path: profile.executablePath };
 }
 
 /** Warnings that do not block a run. */

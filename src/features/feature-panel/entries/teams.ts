@@ -584,7 +584,10 @@ const features: FeatureEntry[] = [
       env: 'OMC_TEAM_EXECUTION_BACKEND',
       on: 'docker',
       off: 'host',
-      modes: [{ value: 'podman', label: 'Podman' }],
+      modes: [
+        { value: 'docker', label: 'Docker containers' },
+        { value: 'podman', label: 'Podman' },
+      ],
     },
     whenUnset: { state: 'off' },
     effects: [
@@ -1222,7 +1225,10 @@ const settings: SettingEntry[] = [
       env: 'OMC_TEAM_WORKER_PERMISSIONS',
       on: 'guarded',
       off: 'bypass',
-      modes: [{ value: 'probe', label: 'Probe' }],
+      modes: [
+        { value: 'guarded', label: 'guarded: the read guard judges shell and edit calls' },
+        { value: 'probe', label: 'Probe' },
+      ],
     },
     whenUnset: { state: 'off' },
     effects: [

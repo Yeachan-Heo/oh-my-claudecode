@@ -1,7 +1,7 @@
 /**
  * The diagnosis of one feature of `omc features`: why it is on, off or does not work, and what the user can do about it. It reads
  * the same sources as the panel and writes nothing. A program is started only here, only to read its version: at most 3 s, then it
- * is killed. When an answer is missing the finding is `unknown`.
+ * and its child processes are killed. An answer that is missing gives `unknown`.
  *
  * A finding names variables, files, keys and hooks. It never contains a value read from a settings or config file: a key is
  * reported as set or not set.
@@ -10,35 +10,49 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
+import { getRuntimePackageRoot } from '../../installer/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
-import { checkMet, missingNeeds, type NeedContext } from './needs.js';
+import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
 import { variableOf } from './registry.js';
 import type {
   CheckName,
   ConfigFile,
   DiagnoseFeature,
-  Finding,
   FeatureEntry,
   FeatureView,
+  Finding,
   Need,
   PanelModel,
+  Registry,
   Source,
 } from './types.js';
 
 type DiagnoseContext = Parameters<DiagnoseFeature>[1];
+
+/** The deps of a diagnosis: the panel's deps, and the package root that holds hooks/hooks.json. */
+export interface DiagnoseDeps extends PanelDeps {
+  pluginRoot: string;
+}
+
+/** The deps of the real install. */
+export function diagnoseDeps(): DiagnoseDeps {
+  return { ...defaultDeps(), pluginRoot: getRuntimePackageRoot() };
+}
 
 const PROBE_TIMEOUT_MS = 3_000;
 const PROBE_MAX_CHARS = 4_096;
 const LOCAL_SETTINGS = '.claude/settings.local.json';
 const SHARED_SETTINGS = '.claude/settings.json';
 const USER_SETTINGS = 'settings.json';
-const HOOKS_FILE = fileURLToPath(new URL('../../../hooks/hooks.json', import.meta.url));
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global'];
+/** Hooks that keep running under DISABLE_OMC (scripts/run.cjs, disableOmcPreCheck). */
+const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
+/** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */
+const JEV_POOL_RELEASE_HOOKS = ['subagent-tracker', 'post-tool-use-failure'];
 
 const SOURCE_TEXT: Record<Source, string> = {
   default: 'the code default applies',
@@ -62,12 +76,12 @@ interface Files {
 interface Found {
   value: unknown;
   source: Source;
-  /** The project file that holds the variable, for `project`. */
+  /** The project file that holds the value, for `project`. */
   file?: string;
 }
 
 interface Run {
-  deps: PanelDeps;
+  deps: DiagnoseDeps;
   entry: FeatureEntry;
   view: FeatureView;
   model: PanelModel;
@@ -107,13 +121,29 @@ function envOf(obj: JsonObject | undefined): JsonObject {
   return isObject(env) ? env : {};
 }
 
-function readFiles(deps: PanelDeps): Files {
+/**
+ * The shell values, without the switches that omc loaded from settings.json: a loaded value is a value of the file, not of the
+ * shell. The same rule as `commandDeps` in features.ts.
+ */
+function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): NodeJS.ProcessEnv {
+  const shell: NodeJS.ProcessEnv = { ...env };
+  for (const [name, value] of loaded) {
+    if (shell[name] === value) delete shell[name];
+  }
+  return shell;
+}
+
+/** The project files are read only for a feature that the session uses: omc commands read the shell and settings.json, not them. */
+function readFiles(deps: DiagnoseDeps, shell: NodeJS.ProcessEnv, surface: FeatureEntry['surface']): Files {
   return {
-    shell: deps.env,
-    project: [
-      { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
-      { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
-    ],
+    shell,
+    project:
+      surface === 'cli'
+        ? []
+        : [
+            { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
+            { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
+          ],
     user: jsonObject(join(getClaudeConfigDir(), USER_SETTINGS)),
   };
 }
@@ -123,9 +153,23 @@ function userFound(files: Files, name: string): Found | undefined {
   return Object.hasOwn(user, name) ? { value: user[name], source: 'settings' } : undefined;
 }
 
-/** The value a variable has in the first layer that sets it: the shell, the project files, then settings.json. */
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * The value a variable has in the first layer that sets it: the shell, the project files, then settings.json. A shell value that a
+ * project file holds too is reported as the project's, because the file is the place to change it.
+ */
 function lookupOf(files: Files, name: string): Found | undefined {
-  if (Object.hasOwn(files.shell, name)) return { value: files.shell[name], source: 'shell' };
+  if (Object.hasOwn(files.shell, name)) {
+    const value = files.shell[name];
+    const layer = files.project.find((candidate) => {
+      const env = envOf(candidate.obj);
+      return Object.hasOwn(env, name) && sameValue(env[name], value);
+    });
+    return layer === undefined ? { value, source: 'shell' } : { value, source: 'project', file: layer.label };
+  }
   for (const layer of files.project) {
     const env = envOf(layer.obj);
     if (Object.hasOwn(env, name)) return { value: env[name], source: 'project', file: layer.label };
@@ -139,17 +183,38 @@ function whereOf(found: Found): string {
   return found.file ?? USER_SETTINGS;
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+/** The origin of a found value, for a sentence about a variable. */
+function originOf(found: Found): string {
+  switch (found.source) {
+    case 'shell':
+      return 'set in the shell';
+    case 'project':
+      return `set in ${found.file ?? 'a project settings file'}`;
+    default:
+      return `set in ${USER_SETTINGS}`;
+  }
+}
+
+/** Variables that omc loads from settings.json itself: the switches of the command-line and both features, and their settings. */
+function loadedBySettings(registry: Registry, name: string): boolean {
+  const cliOrBoth = (id: string): boolean => registry.features.some((feature) => feature.id === id && feature.surface !== 'session');
+  return (
+    registry.features.some((feature) => feature.surface !== 'session' && variableOf(feature.switch) === name) ||
+    registry.settings.some((setting) => setting.kind === 'option' && setting.name === name && cliOrBoth(setting.feature))
+  );
 }
 
 function needContextOf(run: Run): NeedContext {
   return {
     valueOf(name) {
       const found = lookupOf(run.files, name);
-      return found !== undefined && typeof found.value === 'string' ? found.value : undefined;
+      if (found === undefined || typeof found.value !== 'string') return undefined;
+      // A command-line feature reads only the shell and the switches that omc loads: a value of another setting in settings.json is not seen.
+      if (found.source === 'settings' && run.entry.surface === 'cli' && !loadedBySettings(run.deps.registry, name)) return undefined;
+      return found.value;
     },
     processEnv: run.deps.env,
+    cwd: run.deps.cwd,
     featureOn: (id) => run.model.features.some((feature) => feature.id === id && feature.state === 'on'),
     config: (file, path) => readConfigKey(file, path),
   };
@@ -166,8 +231,7 @@ function stateFindings(run: Run): Finding[] {
   const { entry, view } = run;
   const name = variableOf(entry.switch);
   const found = name === undefined ? undefined : lookupOf(run.files, name);
-  const origin =
-    view.source === 'project' && found?.file !== undefined ? `set in ${found.file}` : SOURCE_TEXT[view.source];
+  const origin = found === undefined ? SOURCE_TEXT[view.source] : originOf(found);
   const mode = view.mode === undefined ? '' : `, mode ${view.mode}`;
   switch (view.state) {
     case 'on':
@@ -190,24 +254,33 @@ function customStep(run: Run): string {
     return `Run \`omc features enable ${entry.id} --force\`; the saved browser profile stays. If the Claude config file cannot be read, fix its JSON first.`;
   }
   if (view.howTo !== undefined) return view.howTo;
-  if (!view.canToggle) return `Fix the file that holds the switch, then run: omc features list.`;
+  if (!view.canToggle) return 'Fix the file that holds the switch, then run: omc features list.';
   return `Turn it on or off to replace the value: omc features enable|disable ${entry.id} --force.`;
 }
 
-/** Overrides and runtime checks for one variable: a shell or project value that differs from settings.json, and a process that loaded another value. */
+/** A value that another layer overrides, and a value that omc loaded at start and that the file has changed since. */
 function conflictFindings(run: Run, name: string): Finding[] {
   const { files, ctx } = run;
   const found = lookupOf(files, name);
   const user = userFound(files, name);
   const out: Finding[] = [];
   if (found !== undefined && found.source !== 'settings' && user !== undefined && !sameValue(found.value, user.value)) {
-    const where = whereOf(found);
-    out.push(
-      problem(
-        `${name} is set in ${where} and overrides a different value in settings.json.`,
-        `Remove ${name} from ${where}, or set the same value there.`,
-      ),
-    );
+    if (found.source === 'shell') {
+      out.push(
+        problem(
+          `${name} is set in the shell and overrides a different value in settings.json.`,
+          `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`,
+        ),
+      );
+    } else {
+      const where = whereOf(found);
+      out.push(
+        problem(
+          `${name} is set in ${where} and overrides a different value in settings.json.`,
+          `Remove ${name} from ${where}, or set the same value there.`,
+        ),
+      );
+    }
   }
   const loaded = ctx.loadedFromSettings.get(name);
   if (loaded !== undefined && (found === undefined || found.source === 'settings')) {
@@ -215,8 +288,8 @@ function conflictFindings(run: Run, name: string): Finding[] {
     if (current !== loaded) {
       out.push(
         problem(
-          `The running omc process loaded ${name} from settings.json, and the file has changed since.`,
-          'Start Claude Code again so omc loads settings.json.',
+          `The omc process loaded ${name} from settings.json, and the file has changed since.`,
+          'Run the command again; omc reads settings.json only when it starts.',
         ),
       );
     }
@@ -224,54 +297,67 @@ function conflictFindings(run: Run, name: string): Finding[] {
   return out;
 }
 
-/** Hooks that are switched off: by DISABLE_OMC, by OMC_SKIP_HOOKS or by disableAllHooks; and a missing hooks file. */
+/** Whether a hook keeps running under DISABLE_OMC. */
+function keptUnderDisableOmc(hook: string, files: Files): boolean {
+  if (KEPT_UNDER_DISABLE_OMC.includes(hook)) return true;
+  const pool = lookupOf(files, 'OMC_JEV_POOL');
+  return JEV_POOL_RELEASE_HOOKS.includes(hook) && typeof pool?.value === 'string' && pool.value.trim() === '1';
+}
+
+/** One unknown finding for hooks that are switched off: the part of the feature that runs in hooks will not work. */
+function hookOff(entry: FeatureEntry, names: readonly string[], cause: string, step: string): Finding {
+  const which = names.length > 0 ? `the hooks ${names.join(', ')}` : 'its hooks';
+  return unknown(`${cause}, so ${which} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
+}
+
+/**
+ * Hooks that are switched off, by DISABLE_OMC, disableAllHooks or OMC_SKIP_HOOKS, and a missing hook file. A command-line feature has
+ * no hooks. A feature that is not on the command line gets `unknown`, because its part that runs in hooks does not run.
+ */
 function hookFindings(run: Run): Finding[] {
-  const hooks = run.entry.hooks ?? [];
-  if (hooks.length === 0) return [];
-  const { files } = run;
+  const { entry, files } = run;
+  if (entry.surface === 'cli') return [];
+  const hooks = entry.hooks ?? [];
   const out: Finding[] = [];
-  const names = hooks.join(', ');
 
   const disable = lookupOf(files, 'DISABLE_OMC');
   if (disable !== undefined && (disable.value === '1' || disable.value === 'true')) {
+    const off = hooks.filter((hook) => !keptUnderDisableOmc(hook, files));
+    if (hooks.length === 0 || off.length > 0) {
+      const where = whereOf(disable);
+      out.push(hookOff(entry, off, `DISABLE_OMC is set in ${where}`, `Unset DISABLE_OMC in ${where}.`));
+    }
+  }
+
+  const layers = [...files.project, { label: USER_SETTINGS, obj: files.user }];
+  const all = layers.find((layer) => layer.obj?.disableAllHooks === true);
+  if (all !== undefined) {
     out.push(
-      problem(
-        `DISABLE_OMC turns off every OMC hook, so these hooks do not run: ${names}.`,
-        `Unset DISABLE_OMC in ${whereOf(disable)}.`,
-      ),
+      hookOff(entry, hooks, `disableAllHooks is true in ${all.label}`, `Set disableAllHooks to false, or remove it, in ${all.label}.`),
     );
   }
 
   const skip = lookupOf(files, 'OMC_SKIP_HOOKS');
-  if (skip !== undefined && typeof skip.value === 'string') {
+  if (skip !== undefined && typeof skip.value === 'string' && hooks.length > 0) {
     const tokens = skip.value.split(',').map((token) => token.trim());
     const matched = hooks.filter((hook) => tokens.includes(hook));
     if (matched.length > 0) {
-      const list = matched.join(', ');
+      const where = whereOf(skip);
       out.push(
-        problem(
-          `OMC_SKIP_HOOKS turns off these hooks of this feature: ${list}.`,
-          `Remove ${list} from OMC_SKIP_HOOKS in ${whereOf(skip)}.`,
+        hookOff(
+          entry,
+          matched,
+          `OMC_SKIP_HOOKS in ${where} lists them`,
+          `Remove ${matched.join(', ')} from OMC_SKIP_HOOKS in ${where}.`,
         ),
       );
     }
   }
 
-  const layers: { label: string; obj: JsonObject | undefined }[] = [...files.project, { label: USER_SETTINGS, obj: files.user }];
-  const all = layers.find((layer) => layer.obj?.disableAllHooks === true);
-  if (all !== undefined) {
+  if (hooks.length > 0 && !existsSync(join(run.deps.pluginRoot, 'hooks', 'hooks.json'))) {
     out.push(
       problem(
-        `disableAllHooks is true in ${all.label}, so these hooks do not run: ${names}.`,
-        `Set disableAllHooks to false, or remove it, in ${all.label}.`,
-      ),
-    );
-  }
-
-  if (!existsSync(HOOKS_FILE)) {
-    out.push(
-      problem(
-        `The hook file hooks/hooks.json is missing, so these hooks do not run: ${names}.`,
+        `The hook file hooks/hooks.json is missing, so ${hooks.join(', ')} do not run.`,
         'Reinstall the OMC plugin so that hooks/hooks.json is in place.',
       ),
     );
@@ -377,11 +463,13 @@ async function programFindings(run: Run): Promise<Finding[]> {
   return out;
 }
 
-/** What to do for a need that is not met, by its kind. */
-function stepOf(need: Extract<Need, { kind: 'env' | 'feature' | 'listed' | 'config' | 'platform' | 'node' }>): string {
+/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here. */
+function stepOf(need: Need, surface: FeatureEntry['surface']): string {
   switch (need.kind) {
     case 'env':
-      return `Set ${need.anyOf.join(' or ')} in the shell or in settings.json.`;
+      return surface === 'cli'
+        ? `Set ${need.anyOf.join(' or ')} in your shell, for example in your shell profile.`
+        : `Set ${need.anyOf.join(' or ')} in your shell or in settings.json.`;
     case 'feature':
       return `Turn on ${need.anyOf.join(' or ')} first: omc features enable ${need.anyOf[0]}.`;
     case 'listed':
@@ -392,47 +480,46 @@ function stepOf(need: Extract<Need, { kind: 'env' | 'feature' | 'listed' | 'conf
       return `Use this feature only on ${need.os.join(' or ')}.`;
     case 'node':
       return `Install Node.js ${need.major} or newer.`;
+    default:
+      throw new Error(`internal: no step for need ${need.kind}`);
   }
 }
 
 /** A check that the panel can read: missing is a problem, not checked is unknown. A check that holds gives no line. */
 function checkFindings(run: Run, name: CheckName): Finding[] {
-  const sentences = missingNeeds([{ kind: 'check', name }], needContextOf(run));
-  const met = checkMet(name);
-  if (met === true) return [];
-  if (met === false) return [problem(sentences[0], sentences[0])];
-  return [unknown(sentences[0])];
+  const result = checkResult(name, needContextOf(run));
+  if (result.met === true) return [];
+  if (result.met === false) return [problem(result.text, result.text)];
+  return [unknown(`Not checked by the panel: ${result.text}`)];
 }
 
 /** Needs that are not programs: a command the panel cannot see, a check, another feature, a variable, a config key, a platform or Node. */
 function needFindings(run: Run): Finding[] {
   const out: Finding[] = [];
   for (const need of run.entry.needs) {
-    switch (need.kind) {
-      case 'program':
-        break;
-      case 'command':
-        out.push(unknown(`Run \`${need.run}\`; the panel cannot see whether it is running.`, `Run \`${need.run}\`.`));
-        if (need.check !== undefined) out.push(...checkFindings(run, need.check));
-        break;
-      case 'check':
-        out.push(...checkFindings(run, need.name));
-        break;
-      default:
-        for (const sentence of missingNeeds([need], needContextOf(run))) {
-          out.push(problem(sentence, stepOf(need)));
-        }
+    if (need.kind === 'program') continue;
+    if (need.kind === 'check') {
+      out.push(...checkFindings(run, need.name));
+      continue;
+    }
+    if (need.kind === 'command') {
+      out.push(unknown(`Run \`${need.run}\`; the panel cannot see whether it is running.`, `Run \`${need.run}\`.`));
+      if (need.check !== undefined) out.push(...checkFindings(run, need.check));
+      continue;
+    }
+    for (const sentence of missingNeeds([need], needContextOf(run))) {
+      out.push(problem(sentence, stepOf(need, run.entry.surface)));
     }
   }
   return out;
 }
 
-/** The variable of a setting that is a value (a key the user types). A config key is read, never printed. */
+/** A setting that is a value the user types: a variable, or a key of a config file. A config key is read, never printed. */
 function valueFindings(run: Run, name: string): Finding[] {
   if (ENV_NAME.test(name)) {
     const found = lookupOf(run.files, name);
     if (found === undefined) return [ok(`${name}: not set.`)];
-    if (found.source === 'settings' && run.entry.surface === 'cli') {
+    if (found.source === 'settings' && run.entry.surface === 'cli' && !loadedBySettings(run.deps.registry, name)) {
       return [
         problem(
           `${name} is set in settings.json only; omc commands read the shell, not settings.json.`,
@@ -440,7 +527,7 @@ function valueFindings(run: Run, name: string): Finding[] {
         ),
       ];
     }
-    return [ok(`${name}: set in ${whereOf(found)}.`)];
+    return [ok(`${name}: ${originOf(found)}.`)];
   }
   const colon = name.indexOf(':');
   const file = name.slice(0, colon);
@@ -475,11 +562,12 @@ function settingFindings(run: Run): Finding[] {
 }
 
 /** The diagnosis of one feature. Starts a program only for its version (3 s at most); never writes a file. */
-export async function diagnoseFeatureWith(deps: PanelDeps, id: string, ctx: DiagnoseContext): Promise<Finding[]> {
+export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: DiagnoseContext): Promise<Finding[]> {
   const entry = deps.registry.features.find((candidate) => candidate.id === id);
   if (entry === undefined) return [problem(`unknown feature: ${id}`, 'List the features with: omc features list.')];
 
-  const model = loadPanelWith(deps);
+  const shell = shellOf(deps.env, ctx.loadedFromSettings);
+  const model = loadPanelWith({ ...deps, env: shell });
   if (model.problem !== undefined) {
     return [
       problem(
@@ -491,7 +579,7 @@ export async function diagnoseFeatureWith(deps: PanelDeps, id: string, ctx: Diag
   const view = model.features.find((candidate) => candidate.id === id);
   if (view === undefined) return [unknown(`${id}: no state could be read.`)];
 
-  const run: Run = { deps, entry, view, model, files: readFiles(deps), ctx };
+  const run: Run = { deps, entry, view, model, files: readFiles(deps, shell, entry.surface), ctx };
   const findings: Finding[] = [...stateFindings(run)];
   for (const name of envNamesOf(run)) findings.push(...conflictFindings(run, name));
   findings.push(...hookFindings(run));
@@ -503,4 +591,4 @@ export async function diagnoseFeatureWith(deps: PanelDeps, id: string, ctx: Diag
 }
 
 /** Diagnoses one feature of the real install. The caller passes the variables that omc loaded from settings.json. */
-export const diagnoseFeature: DiagnoseFeature = (id, ctx) => diagnoseFeatureWith(defaultDeps(), id, ctx);
+export const diagnoseFeature: DiagnoseFeature = (id, ctx) => diagnoseFeatureWith(diagnoseDeps(), id, ctx);

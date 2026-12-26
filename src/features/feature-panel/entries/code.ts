@@ -42,7 +42,12 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Rewrites the edited file with the formatter; some formatters also run the project config.',
+          text: 'Rewrites the edited file with the formatter.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts the formatter program for each edit; some formatters run the project config as code.',
         },
       ],
       surface: 'session',
@@ -66,6 +71,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'The Stop hook blocks a completion claim up to three times for each edit.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Counts each edit and passing check in a state file in the session folder.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -81,7 +91,10 @@ const file: GroupFile = {
         env: 'OMC_FRESH_TEST',
         on: '1',
         off: '0',
-        modes: [{ value: 'shadow', label: 'log only, no reminder' }],
+        modes: [
+          { value: '1', label: 'one reminder per stale completion' },
+          { value: 'shadow', label: 'log only, no reminder' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -102,7 +115,18 @@ const file: GroupFile = {
       summary: 'Add pointers to the code index to a task prompt, and optionally to subagent prompts.',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Before each prompt, runs git and parses changed source files, for at most 2.5 seconds.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The code index that the pointers read is kept in the OMC state folder.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -166,7 +190,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Edits AGENTS.md or CLAUDE.md on a branch of the repository.',
+          text: 'Edits AGENTS.md or CLAUDE.md on a branch of the repository; install-workflow writes a GitHub workflow file.',
         },
         {
           kind: 'git-or-github',
@@ -179,7 +203,7 @@ const file: GroupFile = {
         { kind: 'program', anyOf: ['git'] },
         { kind: 'program', anyOf: ['gh'] },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/REFERENCE.md#omc-instructions',
     },
     {
       id: 'lsp-tools',
@@ -350,6 +374,7 @@ const file: GroupFile = {
         on: '1',
         off: '0',
         modes: [
+          { value: '1', label: 'refuse source writes after the tdd skill runs' },
           { value: 'strict', label: 'strict: a red test run is needed' },
           { value: 'always', label: 'always on, without the tdd skill' },
           { value: 'always-strict', label: 'always on, with a red test run' },
@@ -361,6 +386,11 @@ const file: GroupFile = {
           kind: 'blocks',
           when: 'on',
           text: 'A source write is refused until the needed test step is recorded; with 1 or strict only after a tdd Skill call.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Records test edits and test runs in the session state folder, which the guard reads.',
         },
       ],
       surface: 'session',
@@ -415,7 +445,10 @@ const file: GroupFile = {
         env: 'OMC_TEMP_CLEANUP',
         on: 'track',
         off: 'off',
-        modes: [{ value: 'clean', label: 'track and delete' }],
+        modes: [
+          { value: 'track', label: 'track files, delete nothing' },
+          { value: 'clean', label: 'track and delete' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -457,7 +490,18 @@ const file: GroupFile = {
       summary: 'Also add the code index pointers to prompts that start a subagent.',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS_AGENTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'For each Agent or Task call, computes the pointer block, which runs git and parses changed source files.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps the code index that the block reads in the OMC state folder.',
+        },
+      ],
     },
     {
       kind: 'option',
@@ -467,7 +511,13 @@ const file: GroupFile = {
       summary: 'Also add the callers and callees of those functions from the CodeGraph index.',
       switch: { kind: 'env', env: 'OMC_GREP_GRAPH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the codegraph CLI for the callers and callees of each grep hit, within a time budget.',
+        },
+      ],
     },
     {
       kind: 'option',
@@ -535,6 +585,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'The change to the guarded file is sent to the model provider.',
         },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'A DENY answer from the model refuses the write.',
+        },
       ],
     },
     {
@@ -563,6 +618,11 @@ const file: GroupFile = {
       name: 'OMC_TERM_CONTEXT_WINDOW',
       feature: 'term-prompt',
     },
+    {
+      kind: 'value',
+      name: 'OMC_TERM_SESSION',
+      feature: 'term-prompt',
+    },
   ],
   internal: [
     {
@@ -574,12 +634,8 @@ const file: GroupFile = {
       reason: 'Set by session-start for its detached curator child; the user does not set it.',
     },
     {
-      name: 'OMC_TERM_SESSION',
-      reason: 'Exported by the shell code of `omc term init` to name the session; `--name` is the choice the user makes.',
-    },
-    {
       name: 'OMC_THINKING_VALIDATOR_CURRENT_FAMILIES',
-      reason: 'Read only by the thinking-block validator library in src/hooks/index.ts; no plugin hook, script or session calls that validator.',
+      reason: 'Read only by isExtendedThinkingModel in src/hooks/thinking-block-validator/index.ts; src/hooks/index.ts re-exports it, and no hook, script or session calls it outside tests.',
     },
     {
       name: 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE',
@@ -587,7 +643,7 @@ const file: GroupFile = {
     },
     {
       name: 'OMC_TEST_FLOCK_AVAILABLE',
-      reason: 'Test hook: read only when NODE_ENV is test, to force the file lock to report it is unavailable.',
+      reason: 'Test hook: forces the file lock to report it is unavailable. Outside tests it also turns off the named workflow runtime (src/hooks/autopilot/named-workflow-resume-validator.ts:98), so do not set it.',
     },
     {
       name: 'OMC_TEST_NODE_SQLITE_LOAD_FAILURE',

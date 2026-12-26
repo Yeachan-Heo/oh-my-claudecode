@@ -642,7 +642,10 @@ const file: GroupFile = {
         on: '1',
         off: '0',
         onAlso: ['native'],
-        modes: [{ value: 'native', label: 'Name the host task tool' }],
+        modes: [
+          { value: '1', label: 'ask for the plan, with OMC_TASK_LIST=1' },
+          { value: 'native', label: 'Name the host task tool' },
+        ],
       },
       whenUnset: { state: 'off' },
       effects: [],

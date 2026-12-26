@@ -3475,7 +3475,7 @@ function worktreePathOf(target) {
  * The mode of OMC_GIT_GUARDRAILS: 'on' (1) blocks every destructive command, 'off' (0) lets them run, and any other value,
  * unset included, blocks only in an unattended run. Pure: starts no process.
  */
-export function guardModeOf(value) {
+function guardModeOf(value) {
   if (value === '1') return 'on';
   return value === '0' ? 'off' : 'unattended';
 }

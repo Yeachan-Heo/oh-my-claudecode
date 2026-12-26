@@ -332,6 +332,8 @@ function show(id: string, options: { json?: boolean }): void {
 interface Intent {
   /** Printed in the messages: a feature id, or the name of a setting. */
   label: string;
+  /** The variable that the switch writes, named when another source still decides the state. */
+  variable: string;
   target: Change['target'];
   /** The view the change is made on: the feature, or the switch of a setting. */
   view: SwitchView;
@@ -348,7 +350,9 @@ function effectsOf(intent: Intent): Effect[] {
   const states: Array<'on' | 'off'> =
     intent.to === 'reset' ? (whenUnset.state === 'depends' ? ['on', 'off'] : [whenUnset.state]) : [intent.to];
   return intent.view.effects.filter(
-    (effect) => states.includes(effect.when) && (effect.mode === undefined || effect.mode === intent.mode),
+    // Without --mode every mode's effects are shown; effectLines says which mode each one belongs to.
+    (effect) =>
+      states.includes(effect.when) && (effect.mode === undefined || intent.mode === undefined || effect.mode === intent.mode),
   );
 }
 
@@ -381,9 +385,32 @@ function reportResult(result: ChangeResult, intent: Intent): void {
 }
 
 /** Prints the effects and what is missing, then saves the change and reports its result. */
+/** The switch of a change as it is now: read again after the save, so that a source that still decides shows. */
+function switchAfter(deps: PanelDeps, target: Change['target']): SwitchView | undefined {
+  const model = loadPanelWith(deps);
+  if ('feature' in target) return model.features.find((view) => view.id === target.feature);
+  return model.features.flatMap((view) => view.settings).find((setting) => setting.name === target.option)?.control;
+}
+
+/**
+ * Says when a change was saved, but another source still decides the state: the shell, the project files or OMC_DISABLE_TOOLS.
+ * The exit code stays that of the saved change.
+ */
+function reportLeftover(intent: Intent, after: SwitchView | undefined): void {
+  if (after === undefined) return;
+  const holds = intent.to === 'reset' ? after.source === 'default' : after.state === intent.to;
+  if (holds) return;
+  const note = after.note === undefined ? '' : ` ${after.note}`;
+  say(
+    `${intent.label}: saved to settings.json, but ${SOURCE_TEXT[after.source]} still decides it: ${stateWord(after)} (${intent.variable}).${note}`,
+  );
+}
+
+/** Prints the effects and what is missing, saves the change, reports its result, and reports a source that still decides. */
 async function change(intent: Intent): Promise<void> {
   say(previewLines(intent).join('\n'));
-  const [result] = await applyChangesWith(commandDeps(), [
+  const deps = commandDeps();
+  const [result] = await applyChangesWith(deps, [
     {
       target: intent.target,
       to: intent.to,
@@ -393,6 +420,9 @@ async function change(intent: Intent): Promise<void> {
     },
   ]);
   reportResult(result, intent);
+  if (result.status === 'changed' || result.status === 'unchanged') {
+    reportLeftover(intent, switchAfter(deps, intent.target));
+  }
 }
 
 interface FeatureChangeOptions {
@@ -407,6 +437,7 @@ async function switchFeature(id: string, to: Change['to'], options: FeatureChang
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
   await change({
     label: id,
+    variable: switchLabelOf(id),
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
@@ -418,6 +449,13 @@ async function switchFeature(id: string, to: Change['to'], options: FeatureChang
 }
 
 /** The switch of a setting of the feature. Prints an error and returns undefined for a value or an unknown name. */
+/** The variable that a setting writes, for the messages. */
+function variableOfOption(name: string): string {
+  const setting = REGISTRY.settings.find((candidate) => candidate.kind === 'option' && candidate.name === name);
+  if (setting === undefined || setting.kind !== 'option') throw new Error(`internal: no registry option for ${name}`);
+  return switchLabel(setting.switch);
+}
+
 function switchOfSetting(view: FeatureView, name: string): SwitchView | undefined {
   const setting = view.settings.find((candidate) => candidate.name === name);
   if (setting === undefined) {
@@ -453,6 +491,7 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
+    variable: variableOfOption(name),
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
@@ -472,6 +511,7 @@ async function unsetSetting(id: string, name: string, options: { force?: boolean
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
+    variable: variableOfOption(name),
     to: 'reset',
     force: options.force === true,
   });
