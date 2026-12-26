@@ -459,7 +459,6 @@ export async function startMergeOrchestrator(
       // Without Git's files the rebase still resolves; its base stays unknown.
     }
     entry.rebase = { originalSha, onto };
-    if (!onto) entry.baseSha = undefined;
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
@@ -889,7 +888,9 @@ export async function startMergeOrchestrator(
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         if (rebaseDir) {
-          // A rebase paused across the registration keeps its resolution and the commits after it.
+          // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
+          // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
+          if (freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           adoptRebase(entry, rebaseDir);
         } else {
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);

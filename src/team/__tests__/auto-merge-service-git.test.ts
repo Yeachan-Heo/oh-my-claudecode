@@ -141,6 +141,40 @@ describe('auto-merge service with real git', () => {
     expect(status()).toMatchObject({ state: 'drained', unmerged: [] });
   });
 
+  it('merges the commits after a rebase aborted across the registration', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-ams-abort-'));
+    dirs.push(base);
+    const team = 'abort-team';
+    const worker = 'worker-1';
+    const { repo, worktree } = createTeamRepo(base, team, worker);
+    writeFileSync(join(repo, 'f'), 'leader\n');
+    git(repo, 'commit', '-qam', 'leader');
+    writeFileSync(join(worktree, 'f'), 'worker\n');
+    git(worktree, 'commit', '-qam', 'worker');
+    expect(() => git(worktree, 'rebase', 'lead')).toThrow();
+
+    const handle = await startMergeOrchestrator({ teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo });
+    await handle.registerWorker(worker, workerWorktreeBaseCommit(repo, team, worker));
+
+    // The worker aborts the rebase, merges the leader, resolves the conflict, and makes one more commit.
+    git(worktree, 'rebase', '--abort');
+    expect(() => git(worktree, 'merge', '--no-edit', 'lead')).toThrow();
+    writeFileSync(join(worktree, 'f'), 'resolved\n');
+    git(worktree, 'add', 'f');
+    git(worktree, 'commit', '-qm', 'resolve');
+    const resolved = git(worktree, 'rev-parse', 'HEAD');
+    writeFileSync(join(worktree, 'later.txt'), 'later\n');
+    git(worktree, 'add', 'later.txt');
+    git(worktree, 'commit', '-qm', 'later');
+    const later = git(worktree, 'rev-parse', 'HEAD');
+
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(isOnLeader(repo, resolved)).toBe(true);
+    expect(isOnLeader(repo, later)).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
   it('adopts a rebase paused across the registration, so its resolution and the commit after it merge', async () => {
     const base = mkdtempSync(join(tmpdir(), 'omc-ams-rebase-'));
     dirs.push(base);
