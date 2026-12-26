@@ -105,7 +105,7 @@ const file: GroupFile = {
       effects: [],
       surface: 'session',
       needs: [],
-      docs: 'docs/HOOKS.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'repo-map',
@@ -147,7 +147,7 @@ const file: GroupFile = {
       id: 'hashline',
       group: 'code',
       title: 'Path and tag line on file reads',
-      summary: 'Puts a path and tag line before each Read result. No tool checks the tag yet.',
+      summary: 'Puts a path and tag line before each Read result; the edit_file tool refuses a stale tag.',
       switch: { kind: 'env', env: 'OMC_HASHLINE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -301,7 +301,7 @@ const file: GroupFile = {
       effects: [],
       surface: 'session',
       needs: [],
-      docs: 'docs/HOOKS.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'state-migrate-refuse-symlink-ancestors',
@@ -319,20 +319,20 @@ const file: GroupFile = {
       ],
       surface: 'both',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'state-tmp-roots-sensitive',
       group: 'safety',
       title: 'Treat /tmp folders as sensitive',
-      summary: 'Refuse OMC state folders under /tmp, which other users on the machine can write to.',
+      summary: 'Refuse non-git OMC state in /tmp subfolders; it changes nothing when TMPDIR is /tmp.',
       switch: { kind: 'env', env: 'OMC_STATE_TMP_ROOTS_SENSITIVE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Folders under /tmp and /private/tmp are refused as OMC state roots.',
+          text: 'A non-git folder under /tmp or /private/tmp is not used as a state root by the CLI and MCP server.',
         },
       ],
       surface: 'both',
@@ -343,7 +343,7 @@ const file: GroupFile = {
       id: 'tdd-guard',
       group: 'code',
       title: 'Failing test before source edits',
-      summary: 'Refuse source edits until the test step has come first, as the mode sets.',
+      summary: 'Refuse source edits until the test step comes first; modes 1 and strict start after the tdd skill runs.',
       switch: {
         kind: 'env',
         env: 'OMC_TDD_GUARD',
@@ -360,7 +360,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A source write is refused until the test step the mode needs is recorded.',
+          text: 'A source write is refused until the needed test step is recorded; with 1 or strict only after a tdd Skill call.',
         },
       ],
       surface: 'session',
@@ -394,24 +394,6 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
-      id: 'thinking-validator-current-families',
-      group: 'models',
-      title: 'Thinking blocks for newer Claude models',
-      summary: 'Treat Claude 4 and later sonnet, opus, haiku and fable models as extended-thinking models.',
-      switch: { kind: 'env', env: 'OMC_THINKING_VALIDATOR_CURRENT_FAMILIES', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'on',
-          text: 'An assistant message without a leading thinking block gets a placeholder one, so the model reads a changed history.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/HOOKS.md',
-    },
-    {
       id: 'adapt',
       group: 'code',
       title: 'Adapter capability reports',
@@ -421,13 +403,13 @@ const file: GroupFile = {
       effects: [],
       surface: 'cli',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md',
     },
     {
       id: 'temp-cleanup',
       group: 'code',
       title: 'Track and clean temp files',
-      summary: 'Track the temp and test files the agent creates, and delete them when their session ends.',
+      summary: 'Track test and temp files the agent creates under the system temp folder; clean mode also deletes them.',
       switch: {
         kind: 'env',
         env: 'OMC_TEMP_CLEANUP',
@@ -440,8 +422,13 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
+          text: 'Keeps a list of the tracked files in each session folder under the OMC state folder.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
           mode: 'clean',
-          text: 'Deletes the temp and test files it tracked when their session ends.',
+          text: 'At session end, deletes the tracked files under the system temp folder.',
         },
       ],
       surface: 'session',
@@ -458,7 +445,7 @@ const file: GroupFile = {
       effects: [],
       surface: 'cli',
       needs: [],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md',
     },
   ],
   settings: [
@@ -589,6 +576,10 @@ const file: GroupFile = {
     {
       name: 'OMC_TERM_SESSION',
       reason: 'Exported by the shell code of `omc term init` to name the session; `--name` is the choice the user makes.',
+    },
+    {
+      name: 'OMC_THINKING_VALIDATOR_CURRENT_FAMILIES',
+      reason: 'Read only by the thinking-block validator library in src/hooks/index.ts; no plugin hook, script or session calls that validator.',
     },
     {
       name: 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE',

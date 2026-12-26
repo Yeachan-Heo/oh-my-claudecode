@@ -42,7 +42,7 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md#omc-ci-evidence',
     },
     {
       id: 'enable-review-submit',
@@ -60,7 +60,7 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['gh'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/HOOKS.md',
     },
     {
       id: 'enable-verify-pr',
@@ -78,7 +78,7 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['docker', 'podman'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'skills/verify-pr/SKILL.md',
     },
     {
       id: 'integration-branch',
@@ -96,7 +96,7 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['git'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'pr-authority-gate',
@@ -142,25 +142,25 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'skills/pr/attachments.md',
     },
     {
       id: 'pr-reviewers',
       group: 'git',
       title: 'Suggest reviewers for a pull request',
-      summary: 'Suggest reviewers for a pull request from its history; --execute also requests them.',
+      summary: 'Suggest reviewers for a pull request from its history; request --execute asks one of them.',
       switch: { kind: 'env', env: 'OMC_PR_REVIEWERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Reads the pull request through gh, and with --execute requests the reviewers on GitHub.',
+          text: 'Reads the pull request through gh; request --execute requests one reviewer, and posts a comment that mentions them when GitHub answers 403 or 404.',
         },
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['gh'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'skills/pr-reviewers/SKILL.md',
     },
     {
       id: 'pr-watch',
@@ -225,7 +225,7 @@ const file: GroupFile = {
         { kind: 'env', anyOf: ['CLOUDFLARE_ACCOUNT_ID', 'CF_ACCOUNT_ID'] },
         { kind: 'env', anyOf: ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN'] },
       ],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md#publish-a-session-opt-in',
     },
     {
       id: 'review-notify',
@@ -240,9 +240,22 @@ const file: GroupFile = {
           when: 'on',
           text: 'The mention is sent to the Lark or Feishu chat of the team.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the before_send command, when review-notify.json sets one, before each message.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes each decision to review-notify/ledger.jsonl under the OMC state directory.',
+        },
       ],
       surface: 'cli',
-      needs: [],
+      needs: [
+        { kind: 'program', anyOf: ['gh'] },
+        { kind: 'env', anyOf: ['OMC_FEISHU_APP_ID', 'OMC_FEISHU_STEWARD_APP_ID'] },
+      ],
       docs: 'docs/NOTIFICATIONS.md',
     },
     {
@@ -285,14 +298,14 @@ const file: GroupFile = {
       id: 'trace-events',
       group: 'sessions',
       title: 'Record tool events for replay',
-      summary: 'Record each failed tool call as an event in the session replay.',
+      summary: 'Record every tool call, failed or not, in the session replay, and time every hook run.',
       switch: { kind: 'env', env: 'OMC_TRACE_EVENTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the events to the session replay under the OMC state directory.',
+          text: 'Writes one event per tool call to the session replay under the OMC state directory, and one row per hook run to hook-timing.jsonl in the Jev log directory (~/.omc/state/jev unless OMC_JEV_LOG_DIR is set).',
         },
       ],
       surface: 'session',
@@ -320,7 +333,7 @@ const file: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['gh'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md#omc-tracker',
     },
     {
       id: 'trust-project-skills',
@@ -362,7 +375,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'tuner',
@@ -398,7 +411,7 @@ const file: GroupFile = {
       ],
       surface: 'both',
       needs: [{ kind: 'program', anyOf: ['claude'] }],
-      docs: 'docs/FEATURES.md',
+      docs: 'skills/tune/SKILL.md',
     },
     {
       id: 'video-provider',
@@ -446,7 +459,7 @@ const file: GroupFile = {
         { kind: 'program', anyOf: ['tmux'] },
         { kind: 'command', run: 'omc watch comments --pane <pane id>' },
       ],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'tools-http',
@@ -485,6 +498,11 @@ const file: GroupFile = {
       switch: { kind: 'env', env: 'OMC_AUTO_COMMIT_DIRTY', on: 'on', off: 'off' },
       whenUnset: { state: 'on' },
       effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Saves your uncommitted tracked files in a commit of their own before the agent first writes in a turn.',
+        },
         {
           kind: 'git-or-github',
           when: 'off',
