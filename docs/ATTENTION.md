@@ -9,6 +9,7 @@
 - A blocked mission is listed while the host lists its session. A session that has ended drops out of the queue: its own `mission-state.json` is removed at its SessionEnd only with `OMC_ATTENTION=1`; without the switch the file stays, and its missions stay in `omc mission-board`. While the host does not answer, the blocked missions of the current directory stay listed, with a note that the liveness of their session was not checked; the output names the host status.
 - Interrupted sessions come from the recovery records (`OMC_RECOVER=1`, see `omc recover`): a session whose turn was running and whose claude host is gone, in a restart or a crash. A session whose turn ended (Stop) is not listed. Without `OMC_RECOVER=1` no records are written, so none are listed.
 - `--all` keeps the host sessions of every directory. OMC items stay those of the current directory.
+- Open questions of the agents (`ask_later`, see TOOLS.md) come in a `questions` list with `OMC_WISHLIST=1`. The list does not change the queue.
 - Sorted by severity (high, medium, low), then by start time.
 
 ## Recommended action

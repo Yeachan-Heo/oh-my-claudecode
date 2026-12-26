@@ -26,7 +26,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [Wish List](#wish-list) — Notes for a person, recorded with `OMC_WISHLIST=1`
+- [Wish List](#wish-list) — Notes for a person and questions the agents ask (`ask_later`), recorded with `OMC_WISHLIST=1`
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
@@ -1159,6 +1159,18 @@ wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", ev
 ```
 
 `omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
+
+#### `ask_later`
+
+Records a question for the user with the working assumption the work goes on with: `question` and `assumption`, up to 300 characters each. The call returns at once with an `ask_id`; the work does not wait for the answer. The answer reaches the session or agent that asked through the hooks: the next tool call of the asking agent (PostToolUse), or the next prompt of the asking session (UserPromptSubmit). An agent that has already ended gets its answer through its parent session, marked as such. Before an irreversible action, the agent uses the ordinary question tool and waits. At most 100 asks are open; the reply status is `accepted` or `ask_list_full`.
+
+```
+ask_later(question="Keep the old API?", assumption="Keep it; the change is additive")
+```
+
+The owner of an ask (its session and agent) is written by the PostToolUse hook of the `ask_later` call, not by the tool: the model cannot name another session. Without that hook the ask is listed while it is open, and its answer is never handed over.
+
+`omc answer` lists the open questions with their ids. `omc answer <ask_id> <text>` stores the answer of the user, once, up to 1000 characters; it refuses a command that the host runs for an agent (the host sets `CLAUDE_CODE_SESSION_ID` in its Bash commands), so an agent cannot answer through its own Bash. The hand-over quotes the question as the asker's data and labels the answer as the answer of the user of this computer. The Stop of the asking session names its open questions once, in a system message; a Stop never blocks for them. With `OMC_WISHLIST=1`, `omc attention` lists them in a `questions` section that does not change the queue.
 
 ---
 
@@ -2443,7 +2455,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
-| `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
+| `wish` | `wish_capture`, `ask_later` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
 | `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
