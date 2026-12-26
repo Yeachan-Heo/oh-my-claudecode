@@ -17,7 +17,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Each plan that ExitPlanMode names or a Write or Edit saves is noted in plan-pointer.jsonl in the project state.',
+          text: 'A plan that ExitPlanMode names, or a Write or Edit to a plan file, is noted in plan-pointer.jsonl in the project state.',
         },
       ],
       surface: 'session',
@@ -28,14 +28,14 @@ const file: GroupFile = {
       id: 'plan-turn-guard',
       group: 'planning',
       title: 'Plan-mode turns must end cleanly',
-      summary: 'In plan mode, a turn that ends without a question or a plan is sent back, at most twice per prompt.',
+      summary: 'In plan mode, a turn with no question tool or plan is sent back twice at most; a prompt ending in ? is exempt.',
       switch: { kind: 'env', env: 'OMC_PLAN_TURN_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A Stop that ends a plan-mode turn without a question or a plan is blocked up to two times per prompt.',
+          text: 'A Stop that ends a plan-mode turn without AskUserQuestion or ExitPlanMode is blocked up to two times per prompt.',
         },
         {
           kind: 'writes-files',
@@ -72,7 +72,13 @@ const file: GroupFile = {
       summary: 'A mode keyword inside a question, such as "does ralph fix this?", no longer starts that mode.',
       switch: { kind: 'env', env: 'OMC_KEYWORD_QUESTION_GATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'A question that contains a mode keyword gets no instructions of that mode for the prompt.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/HOOKS.md#userpromptsubmit',
@@ -87,7 +93,7 @@ const file: GroupFile = {
       effects: [],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md#replan-hints-omc_replan_hints-keyword-detectormjs',
     },
     {
       id: 'stage-hints',
@@ -118,7 +124,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'The wishes are written to .omc/state/wishes.jsonl in the project.',
+          text: 'Wishes go to state/wishes.jsonl and questions for you to the state/asks folder of the project.',
         },
       ],
       surface: 'both',
@@ -152,14 +158,14 @@ const file: GroupFile = {
       id: 'planner-write-guard',
       group: 'planning',
       title: 'Planner writes only to the plans folder',
-      summary: 'A planner agent may write only Markdown files in its plans folder; other writes are refused.',
+      summary: 'Refuse file-tool writes by the planner agent outside its plans folder; Bash writes are not checked.',
       switch: { kind: 'env', env: 'OMC_PLANNER_WRITE_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A write by a planner agent outside the plans folder, or through a link that leaves it, is refused.',
+          text: 'A file-tool write by a planner agent outside the plans folder, or through a link that leaves it, is refused.',
         },
         {
           kind: 'writes-files',
@@ -169,7 +175,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md#plan-write-guard-pre-tool-enforcermjs',
     },
     {
       id: 'plan-phase-write-guard',
@@ -192,7 +198,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md#plan-phase-write-guard-pre-tool-enforcermjs',
     },
     {
       id: 'beads-detect',
@@ -203,7 +209,7 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['bd'] }],
+      needs: [],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -241,19 +247,32 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Messages of the allowed chats go to the model, and accepting a commitment sends a confirmation to its chat.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each omc commitments scan makes a claude call, which uses your account.',
+        },
+        {
           kind: 'writes-files',
           when: 'on',
           text: 'Commitments are kept in a global state file, and the messages of the allowed chats are read for them.',
         },
       ],
       surface: 'both',
-      needs: [{ kind: 'config', file: 'omc-config', path: 'notifications.followThrough.sources' }],
-      docs: 'docs/REFERENCE.md',
+      needs: [
+        { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.ownerId' },
+        { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.sources' },
+      ],
+      docs: 'skills/follow-through/SKILL.md',
     },
     {
       id: 'ralplan-intent',
       group: 'planning',
-      title: 'Add an intent stage to ralplan',
+      title: 'Allow the intent stage in ralplan',
       summary: 'Allow the intent phase of ralplan, which the default flow never enters.',
       switch: { kind: 'env', env: 'OMC_RALPLAN_INTENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -266,7 +285,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'skills/ralplan/SKILL.md',
     },
     {
       id: 'task-list',
@@ -327,6 +346,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'feature', anyOf: ['task-list'] },
         { kind: 'env', anyOf: ['AZURE_DEVOPS_URL', 'AZURE_DEVOPS_ORG'] },
+        { kind: 'env', anyOf: ['AZURE_DEVOPS_PROJECT', 'AZURE_DEVOPS_PROJECTS'] },
       ],
       docs: 'docs/HOOKS.md',
     },
@@ -401,13 +421,13 @@ const file: GroupFile = {
           kind: 'less-context',
           when: 'on',
           mode: '1',
-          text: 'After Bash, Edit, Write, Read, Grep and Glob calls Claude gets no OMC hint, and OMC workflow alias warnings are not shown.',
+          text: 'After Bash, Edit, Write, Read, Grep and Glob calls Claude gets no OMC hint, and workflow alias warnings are not shown.',
         },
         {
           kind: 'less-context',
           when: 'on',
           mode: '2',
-          text: 'Claude also gets no hints about agent launches, task calls or agent result summaries.',
+          text: 'Claude also gets no hints about agent launches, task calls, TodoWrite or agent result summaries.',
         },
       ],
       surface: 'session',
@@ -421,8 +441,7 @@ const file: GroupFile = {
       summary: 'Write one line per tool call to a file you name, describing the shape of its result, to check the host.',
       switch: {
         kind: 'manual',
-        env: 'OMC_PROBE_TOOL_RESPONSE',
-        howTo: 'Set it to a file path before you start Claude Code. Unset, nothing is written. The answers of the hooks do not change.',
+        howTo: 'Set OMC_PROBE_TOOL_RESPONSE to a file path before you start Claude Code. Unset, nothing is written.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -457,7 +476,7 @@ const file: GroupFile = {
       title: 'Limit full reads of large files',
       summary: 'Warn about a full read of a large file, and refuse the next full read of the same file.',
       switch: { kind: 'env', env: 'OMC_READ_BUDGET', on: '1', off: 'off' },
-      whenUnset: { state: 'on' },
+      whenUnset: { state: 'depends', note: 'On unless context.readBudget.enabled is false in the OMC config.' },
       effects: [
         {
           kind: 'blocks',
@@ -509,7 +528,13 @@ const file: GroupFile = {
       summary: 'Quote the saved observations of a file in the read budget warning, so the agent sees its history.',
       switch: { kind: 'env', env: 'OMC_READ_GATE_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Each file whose timeline was added to a session is marked in read-history-shown.json in the session state folder.',
+        },
+      ],
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
@@ -521,19 +546,19 @@ const file: GroupFile = {
       id: 'read-skeleton',
       group: 'code',
       title: 'Read large source files as a skeleton',
-      summary: 'Give a full read of a large source file its outline instead of a warning or a refusal.',
+      summary: 'Give a full read of a large TS, JS or Python file its outline instead of a warning or a refusal.',
       switch: { kind: 'env', env: 'OMC_READ_SKELETON', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'The outline of each file that is read is written into the OMC state folder.',
+          text: 'The outline of each large file shown as a skeleton is written into the OMC state folder.',
         },
         {
           kind: 'less-context',
           when: 'on',
-          text: 'A full read of a large source file gets its outline, with long function bodies left out, instead of the full text.',
+          text: 'A full read of a large TS, JS or Python file gets its outline, with long function bodies left out, instead of the full text.',
         },
       ],
       surface: 'session',
@@ -561,6 +586,27 @@ const file: GroupFile = {
       needs: [],
       docs: 'docs/REFERENCE.md#profiles-omc-profile',
     },
+    {
+      id: 'keyword-routing',
+      group: 'planning',
+      title: 'Skills that keywords do not start',
+      summary: 'Stop keywords from starting chosen skills, by listing them in keywordDetector.disabled of the OMC config.',
+      switch: {
+        kind: 'manual',
+        howTo: 'List skill names under keywordDetector.disabled in .claude/omc.jsonc or the user config.jsonc. cancel cannot be listed.',
+      },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'A keyword that names a listed skill no longer loads that skill for the prompt.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/settings-schema.md#keyworddetectordisabled',
+    },
   ],
   settings: [
     {
@@ -585,9 +631,21 @@ const file: GroupFile = {
       ],
     },
     {
-      kind: 'value',
+      kind: 'option',
       name: 'OMC_TASK_LIST_EAGER',
       feature: 'task-list',
+      title: 'Ask for the plan in the task list',
+      summary: 'In the first prompt of a session, ask for the plan in the task list; native names the host task tool.',
+      switch: {
+        kind: 'env',
+        env: 'OMC_TASK_LIST_EAGER',
+        on: '1',
+        off: '0',
+        onAlso: ['native'],
+        modes: [{ value: 'native', label: 'Name the host task tool' }],
+      },
+      whenUnset: { state: 'off' },
+      effects: [],
     },
     {
       kind: 'value',
@@ -612,7 +670,7 @@ const file: GroupFile = {
     {
       kind: 'value',
       name: 'OMC_RESEARCH_MIN_RUNS',
-      feature: 'research-gate',
+      feature: 'tools-research',
     },
     {
       kind: 'value',
@@ -628,6 +686,11 @@ const file: GroupFile = {
       kind: 'value',
       name: 'OMC_PLUGIN_ROOT',
       feature: 'plugin-dir',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_PROBE_TOOL_RESPONSE',
+      feature: 'tool-response-probe',
     },
     {
       kind: 'value',
@@ -647,7 +710,7 @@ const file: GroupFile = {
     {
       kind: 'value',
       name: 'omc-jsonc:keywordDetector.disabled',
-      feature: 'keyword-question-gate',
+      feature: 'keyword-routing',
     },
   ],
   internal: [
