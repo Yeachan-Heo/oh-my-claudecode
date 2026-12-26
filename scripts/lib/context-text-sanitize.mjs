@@ -34,7 +34,7 @@ const STRUCTURE_MARKER = /<(?=\/(?:notepad-context|session-restore|project-memor
 
 const ENVELOPE_END = '[end of untrusted data]';
 const ENVELOPE_END_ESCAPED = '[end of untrusted data, escaped]';
-const ENVELOPE_SOURCES = new Set(['process-output', 'transcript-text', 'file-content', 'channel-message']);
+const ENVELOPE_SOURCES = new Set(['process-output', 'transcript-text', 'file-content', 'mail', 'channel-message']);
 
 // null and undefined become the empty string; everything else goes through String(). An object whose conversion to
 // text throws (for example Object.create(null)) yields the empty string.
@@ -316,7 +316,7 @@ export function fitLines(value, max) {
 }
 
 // Wraps untrusted text in a four-line envelope that says plainly that the text is data, not instructions. The source is
-// one of process-output, transcript-text or file-content; any other value is reported as unknown. The text is cleaned and a
+// one of process-output, transcript-text, file-content, mail or channel-message; any other value is reported as unknown. The text is cleaned and a
 // closing marker inside it is escaped (see untrustedEnvelopeAround).
 export function untrustedEnvelope(value, source) {
   return untrustedEnvelopeAround(value, source);

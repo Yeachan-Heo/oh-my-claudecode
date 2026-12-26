@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (195 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (196 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 197 entries: 195 canonical skills (including memory-review from this branch) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(197);
+      // 198 entries: 196 canonical skills (including agent-mailbox from this branch) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(198);
       expect(skills.map((skill) => skill.name)).toContain('webchat');
     });
 
@@ -129,6 +129,7 @@ describe('Builtin Skills', () => {
         'actions-audit',
         'adversarial-qa',
         'agent-doc-discipline',
+        'agent-mailbox',
         'agent-quality',
         'agent-reproduce-align',
         'agent-reproduce-feature',
@@ -1104,8 +1105,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 195 canonical skills: the 194 from dev plus memory-review
-      expect(names).toHaveLength(195);
+      // 196 canonical skills: the 195 from dev plus agent-mailbox
+      expect(names).toHaveLength(196);
       expect(names).toContain('webchat');
       expect(names).toContain('tune');
       expect(names).toContain('ai-slop-cleaner');
@@ -1150,8 +1151,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // 197 entries: the 194 canonical skills from dev plus memory-review and the 2 aliases (cancel-ralph, psm)
-      expect(names).toHaveLength(197); // 195 canonical + 2 aliases
+      // 198 entries: the 195 canonical skills from dev plus agent-mailbox and the 2 aliases (cancel-ralph, psm)
+      expect(names).toHaveLength(198); // 196 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

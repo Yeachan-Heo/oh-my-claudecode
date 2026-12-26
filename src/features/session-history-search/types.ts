@@ -3,6 +3,8 @@ export interface SessionHistorySearchOptions {
   limit?: number;
   since?: string;
   sessionId?: string;
+  /** Restrict matches to these session ids (used by `--pr`). */
+  allowedSessionIds?: ReadonlySet<string>;
   project?: string;
   /** Confine discovery to the active Git worktree, without parent or legacy fallback. */
   workspaceOnly?: boolean;

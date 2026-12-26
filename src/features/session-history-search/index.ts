@@ -251,6 +251,15 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
+/** Roots a current-project search covers. `session search --pr` reads session bindings from the same roots. */
+export function resolveCurrentSearchRoots(options: { workingDirectory?: string; workspaceOnly?: boolean }): string[] {
+  const workspace = options.workspaceOnly ? resolveWorkspaceScope(options.workingDirectory) : undefined;
+  if (workspace) return [workspace.root];
+  const workingDirectory = validateWorkingDirectory(options.workingDirectory);
+  const literalWorkingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : workingDirectory;
+  return currentProjectRootsOf(resolveToWorktreeRoot(workingDirectory), literalWorkingDirectory);
+}
+
 export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
@@ -584,6 +593,7 @@ async function collectMatchesFromFile(
     contextChars: number;
     sinceEpoch?: number;
     sessionId?: string;
+    allowedSessionIds?: ReadonlySet<string>;
     projectFilter?: string;
     projectRoots?: string[];
     workspace?: WorkspaceScope;
@@ -604,6 +614,7 @@ async function collectMatchesFromFile(
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) return;
       if (options.isLeftOut?.(entry.sessionId)) return;
       if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
@@ -656,6 +667,7 @@ async function collectMatchesFromFile(
       if (!entry) continue;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) continue;
       if (options.isLeftOut?.(entry.sessionId)) continue;
       if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
@@ -758,6 +770,7 @@ export async function searchSessionHistory(
         contextChars,
         sinceEpoch,
         sessionId: rawOptions.sessionId,
+        allowedSessionIds: rawOptions.allowedSessionIds,
         projectFilter,
         projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
         workspace,
