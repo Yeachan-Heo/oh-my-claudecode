@@ -1297,6 +1297,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     rawLength = 0,
     structuredWriteSuccess = false,
     structuredWriteFailure = false,
+    agentStatus = '',
     toolInput = {},
   } = options;
   let message = '';
@@ -1323,11 +1324,14 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     case 'TaskCreate':
     case 'TaskUpdate': {
       const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
-      if (detectWriteFailure(toolOutput)) {
+      // A launched or completed record echoes the prompt and may carry the agent's report, so failure phrases in it say nothing about the delegation.
+      const launched = ['async_launched', 'remote_launched', 'teammate_spawned'].includes(agentStatus) || detectAnnouncedBackgroundLaunch(toolOutput);
+      const completed = agentStatus === 'completed';
+      if (!launched && !completed && detectWriteFailure(toolOutput)) {
         message = 'Task delegation failed. Verify agent name and parameters.';
       } else if (
         QUIET_LEVEL < 2 &&
-        (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
+        (launched || (!completed && isBackgroundToolInvocation(toolInput)))
       ) {
         message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
       } else if (QUIET_LEVEL < 2 && toolCount > 5) {
@@ -2152,6 +2156,7 @@ async function main() {
         rawLength: rawOutput.length,
         structuredWriteSuccess,
         structuredWriteFailure,
+        agentStatus: isAgentDelegationTool(toolName) ? rawResponse?.status : '',
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),

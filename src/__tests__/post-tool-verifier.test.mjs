@@ -1720,6 +1720,81 @@ describe('Agent is handled like Task', () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
   });
 
+  // Longer than the quoted span that detectWriteFailure ignores, as real briefs are.
+  const LONG_BRIEF = `Read-only review. ${'Check every changed file against the spec. '.repeat(20)}`;
+
+  it.each(['Task', 'Agent'])('%s launch record that echoes a prompt with failure phrases reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: {
+        isAsync: true,
+        status: 'async_launched',
+        agentId: 'a8de3dd',
+        description: 'review',
+        prompt: LONG_BRIEF,
+      },
+      session_id: `agent-prompt-echo-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    expect(out.hookSpecificOutput?.additionalContext).not.toContain('Task delegation failed');
+  });
+
+  it.each(['Task', 'Agent'])('%s completed record with failure phrases in its report is not a delegation failure', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: {
+        status: 'completed',
+        prompt: LONG_BRIEF,
+        content: [{ type: 'text', text: `The build failed to start. ${LONG_BRIEF}` }],
+      },
+      session_id: `agent-completed-echo-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('Task delegation failed');
+  });
+
+  it.each(['Task', 'Agent'])('%s announced launch that echoes a prompt with failure phrases reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: `Async agent launched successfully\nagentId: a8de3dd\n${LONG_BRIEF}`,
+      session_id: `agent-announce-echo-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each([
+    ['Task', 'remote_launched'],
+    ['Agent', 'remote_launched'],
+    ['Task', 'teammate_spawned'],
+    ['Agent', 'teammate_spawned'],
+  ])('%s %s record that echoes a prompt with failure phrases reports the launch', (toolName, status) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: { status, description: 'review', prompt: LONG_BRIEF },
+      session_id: `agent-${status}-echo-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    expect(out.hookSpecificOutput?.additionalContext).not.toContain('Task delegation failed');
+  });
+
+  it.each(['Task', 'agent'])('%s structured record with a failed status reports delegation failure', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: { status: 'failed', prompt: LONG_BRIEF },
+      session_id: `agent-failed-status-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Task delegation failed');
+  });
+
   it.each(['Task', 'Agent'])('%s error output reports delegation failure', (toolName) => {
     const out = runPostToolVerifier({
       tool_name: toolName,
