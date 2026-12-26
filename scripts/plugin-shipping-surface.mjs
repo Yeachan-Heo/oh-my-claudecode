@@ -37,11 +37,14 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/memory-capture/capture.js',
   'dist/hooks/memory-recall-bridge.cjs',
   'dist/hooks/memory-utility-bridge.cjs',
+  'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
   'dist/lib/presence.js',
   'dist/notifications/outbox.js',
+  'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',
   'dist/tools/oc-path/oc-path.js',
+  'dist/tools/wiki-root.js',
 ]);
 
 function fail(message) {
