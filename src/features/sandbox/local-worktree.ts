@@ -35,6 +35,9 @@ import {
   type SnapshotRequest,
 } from './spi.js';
 
+/** Claude Code's checkouts, relative to the repository root. They are other worktrees, never sandbox content. */
+export const CLAUDE_WORKTREES = '.claude/worktrees';
+
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** Bound on one git call: a checkout hook that blocks must fail the sandbox command, not stall the server. */
 const GIT_TIMEOUT_MS = 60_000;
@@ -125,10 +128,10 @@ function isInsideResolved(parent: string, path: string): boolean {
   return isInside(resolvedParent, resolveThroughExisting(path));
 }
 
-function git(
+export function git(
   cwd: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string; raw?: boolean } = {},
 ): string {
   const timeoutMs = activeGitTimeoutMs;
   // The error names the subcommand the caller asked for, not the `--git-dir` argument that precedes it.
@@ -159,7 +162,8 @@ function git(
     const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${reason}`);
   }
-  return (result.stdout ?? '').trim();
+  // A raw result keeps its bytes: trim() would cut the last line of a patch or the last NUL-separated record.
+  return options.raw ? (result.stdout ?? '') : (result.stdout ?? '').trim();
 }
 
 /**
@@ -171,11 +175,11 @@ function gitInDir(gitDir: string, args: readonly string[]): string {
 }
 
 /** The common git directory of the repository `root` belongs to: shared by every checkout and kept after each is removed. */
-function commonGitDir(root: string): string {
+export function commonGitDir(root: string): string {
   return canonicalPath(resolve(root, git(root, ['rev-parse', '--git-common-dir'])));
 }
 
-function repoToplevel(cwd: string): string {
+export function repoToplevel(cwd: string): string {
   const toplevel = git(cwd, ['rev-parse', '--show-toplevel']);
   if (!toplevel) throw new SandboxError('git_failed', 'not inside a git repository');
   return toplevel;
@@ -203,7 +207,7 @@ function exclusionPath(root: string, path: string): string {
 }
 
 /** The resolved form of a path, or its lexical form when it does not exist (yet). */
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   try {
     return realpathSync(path);
   } catch {
@@ -737,6 +741,15 @@ function checkedOutSubmodules(location: string): string[] {
     .filter((path) => existsSync(join(location, path, '.git')));
 }
 
+/** Linked worktrees of the repository other than the main one. One inside the tree is a nested repository a snapshot cannot record. */
+function linkedWorktrees(root: string): string[] {
+  return git(root, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length).replace(/\r$/, ''))
+    .filter((path) => canonicalPath(path) !== canonicalPath(root));
+}
+
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
   const gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   const root = withGitTimeout(gitTimeoutMs, () => repoToplevel(cwd));
@@ -747,11 +760,20 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   const repoGitDir = withGitTimeout(gitTimeoutMs, () => moduleStore(root));
   const gitCommonDir = withGitTimeout(gitTimeoutMs, () => commonGitDir(root));
-  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. A path below a
-  // symlinked state directory is excluded at the symlink, which git accepts and a path below it would not.
+  // The sandbox's own files, and the checkouts under .claude/worktrees, must not enter a snapshot: a fork would restore
+  // them into the branch, and a nested checkout cannot be captured. A path below a symlinked state directory is excluded
+  // at the symlink, which git accepts and a path below it would not.
   const ownPaths = [
     ...new Set(
-      [sandboxesRoot, dirname(registryPath)]
+      [
+        sandboxesRoot,
+        dirname(registryPath),
+        ...linkedWorktrees(root),
+        // A symlinked .claude is kept in snapshots and forks as on dev: excluding .claude/worktrees would exclude the link.
+        ...(lstatSync(join(root, '.claude'), { throwIfNoEntry: false })?.isSymbolicLink()
+          ? []
+          : [join(root, CLAUDE_WORKTREES)]),
+      ]
         .filter((path) => isInside(root, path))
         .map((path) => exclusionPath(root, relative(root, path).split(sep).join('/'))),
     ),
