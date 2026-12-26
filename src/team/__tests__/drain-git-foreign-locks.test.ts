@@ -99,6 +99,8 @@ describe('Team drain foreign loose ref locks', () => {
     const lock = join(common, 'refs/tags/packed-tag.lock');
     const packedLock = join(common, 'packed-refs.lock');
     const ready = join(repoRoot, 'packed-tag.ready');
+    // The deletion runs nested in a drain-owned index update, as in the test above.
+    installGitHook('post-index-change', ['git tag -d packed-tag || :', 'sleep 60'].join('\n'));
     // Hang only the first deletion: the later force update must not block here.
     installGitHook('reference-transaction', [
       '[ "$1" = prepared ] || exit 0',
@@ -110,7 +112,7 @@ describe('Team drain foreign loose ref locks', () => {
     ].join('\n'));
     const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
     try {
-      await expect(runner.git(merger, 'tag', '-d', 'packed-tag')).rejects.toBeInstanceOf(DrainTimeout);
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
     } finally {
       await runner.dispose();
     }
