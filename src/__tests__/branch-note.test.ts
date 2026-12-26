@@ -6,7 +6,8 @@ import { join } from "path";
 import { fileURLToPath } from "url";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
-const STOP = join(REPO_ROOT, "scripts", "branch-note-stop.mjs");
+// The note is saved by the Stop hook workflow-drift-guard.mjs, which runs on every Stop.
+const STOP = join(REPO_ROOT, "scripts", "workflow-drift-guard.mjs");
 const SESSION_START = join(REPO_ROOT, "scripts", "session-start.mjs");
 const NODE = process.execPath;
 const HOST_PID = "4242";
@@ -90,6 +91,15 @@ describe("per-branch note of the last turn", () => {
     const fx = makeFixture();
     stop(fx, "s-1", "Work on feat/a.");
     expect(start(fx, "s-1")).not.toMatch(NOTE_BLOCK);
+    rmSync(fx.root, { recursive: true, force: true });
+  }, 60000);
+
+  it("a note that cannot be written leaves the Stop answer unchanged", () => {
+    const fx = makeFixture();
+    mkdirSync(join(fx.project, ".omc", "state"), { recursive: true });
+    writeFileSync(join(fx.project, NOTE_DIR), "not a directory");
+    const out = runHook(STOP, { session_id: "s-1", cwd: fx.project, hook_event_name: "Stop", last_assistant_message: "Work on feat/a." }, fx.home, { OMC_HANDOFF: "1" });
+    expect(JSON.parse(out)).toEqual({ suppressOutput: true });
     rmSync(fx.root, { recursive: true, force: true });
   }, 60000);
 

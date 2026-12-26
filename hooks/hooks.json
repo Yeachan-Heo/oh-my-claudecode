@@ -549,15 +549,6 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
               "stop"
             ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/branch-note-stop.mjs"
-            ]
           }
         ]
       }

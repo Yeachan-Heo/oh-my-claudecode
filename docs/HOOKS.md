@@ -240,7 +240,7 @@ Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOF
 
 ### Branch note (`scripts/lib/branch-note.mjs`)
 
-Opt-in with `OMC_HANDOFF=1`, the switch of the on-request handoff. The Stop hook `scripts/branch-note-stop.mjs` saves the last assistant message of each turn, masked, as `<state root>/state/branch-notes/<sha256 of the branch name>.json`: one file per git branch, the newest turn wins. Nothing is written on a detached HEAD or outside a repository, and no model or network is used. The runner (`scripts/run.cjs`) stops the hook before its script starts unless `OMC_HANDOFF=1`.
+Opt-in with `OMC_HANDOFF=1`, the switch of the on-request handoff. The Stop hook `scripts/workflow-drift-guard.mjs` (it runs on every Stop) saves the last assistant message of each turn, masked, as `<state root>/state/branch-notes/<sha256 of the branch name>.json`: one file per git branch, the newest turn wins. Nothing is written on a detached HEAD or outside a repository, and no model or network is used. No process is added for it: the note modules load only with `OMC_HANDOFF=1`, and a failed write is ignored, so the hook's decision never depends on it.
 
 A SessionStart with source `startup` or `clear` on the same branch offers the note once per session, as a `<branch-note>` block framed as data, not instructions. The note must be at most 24 hours old and written by another session. It is offered only when neither the plan block nor the handoff block is in the same start context, so one next step is never shown twice.
 
@@ -528,7 +528,6 @@ Fires when Claude finishes a response.
 | `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code. A Stop that continues another Stop hook (`stop_hook_active` is true) is let through, so the guard checks the first Stop of a turn only | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `auto-commit.mjs` | Commits the files the turn changed (opt-in, `OMC_AUTO_COMMIT=1`; see `docs/REFERENCE.md`) | 10s |
-| `branch-note-stop.mjs` | Saves the last assistant message as the note of the current git branch (opt-in, `OMC_HANDOFF=1`; see [Branch note](#branch-note-scriptslibbranch-notemjs)) | 5s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
 The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard blocks at most twice per session and allows Stop at 95% usage or higher to avoid a compaction deadlock.

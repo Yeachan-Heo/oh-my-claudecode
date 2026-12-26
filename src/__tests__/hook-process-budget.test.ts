@@ -30,7 +30,6 @@ interface RunnerExports {
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
-  branchNotePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -68,7 +67,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; branch-note-stop.mjs stops in run.cjs unless OMC_HANDOFF=1 (1 process)
+  Stop: 17, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 3,
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
@@ -87,7 +86,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 25, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; branch-note-stop.mjs stops in run.cjs unless OMC_HANDOFF=1 (1 process)
+  Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 4,
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
@@ -241,14 +240,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '0' })).toBe(0);
     expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '1' })).toBeNull();
     expect(runner.visionBridgePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
-  });
-
-  it('the branch note stop hook stops in run.cjs unless OMC_HANDOFF is 1', () => {
-    const note = join(REPO_ROOT, 'scripts', 'branch-note-stop.mjs');
-    expect(runner.branchNotePreCheck(note, {})).toBe(0);
-    expect(runner.branchNotePreCheck(note, { OMC_HANDOFF: '0' })).toBe(0);
-    expect(runner.branchNotePreCheck(note, { OMC_HANDOFF: '1' })).toBeNull();
-    expect(runner.branchNotePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
   it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
