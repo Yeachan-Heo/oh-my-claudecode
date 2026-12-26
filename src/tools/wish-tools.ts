@@ -16,6 +16,7 @@ import {
   WishInputError,
   captureAsk,
   captureWish,
+  sharedProjectDir,
 } from '../../scripts/lib/wishlist.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
@@ -50,12 +51,14 @@ export const askLaterTool: ToolDefinition<typeof askSchema> = {
     'The call returns at once with the ask_id; the answer reaches this session or agent later through the hooks. ' +
     'Use it only for a question whose answer can change a later step, not for anything the code or the docs settle. ' +
     'Before an irreversible action (delete, force push, deploy, send, payment), use the ordinary question tool and wait for its answer instead. ' +
-    'At most 100 asks may be open. The reply status is accepted or ask_list_full.',
+    'A subagent cannot use the question tool: it ends with its NEED line, as subagent-need describes, and does not act. ' +
+    'At most 100 asks may be open; an ask older than 14 days does not count. The reply status is accepted or ask_list_full.',
   category: TOOL_CATEGORIES.WISH,
   schema: askSchema,
   handler: async (args) => {
     try {
-      const omcRoot = getOmcRoot(validateWorkingDirectory(args.workingDirectory));
+      // one root for every worktree of the repository: the hooks and omc answer read the same questions
+      const omcRoot = getOmcRoot(sharedProjectDir(validateWorkingDirectory(args.workingDirectory)));
       const result = captureAsk(omcRoot, { question: args.question, assumption: args.assumption });
       if (result.status === 'ask_list_full') {
         return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ status: result.status }) }] };

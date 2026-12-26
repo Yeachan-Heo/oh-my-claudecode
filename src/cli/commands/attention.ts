@@ -11,6 +11,7 @@ import {
   type AttentionItem,
   type AttentionResult,
 } from '../../features/attention/index.js';
+import { plainAskText } from '../../../scripts/lib/wishlist.mjs';
 import { loadAllMappings } from '../../notifications/session-registry.js';
 
 export interface AttentionArgs {
@@ -74,7 +75,7 @@ export function renderAttentionText(result: AttentionResult): string {
   }
   if (result.asks.length > 0) {
     lines.push(`questions for you (${result.asks.length} open, answer with \`omc answer <ask_id> <text>\`)`);
-    for (const ask of result.asks) lines.push(`  ${ask.ask_id}: ${ask.question}`);
+    for (const ask of result.asks) lines.push(`  ${ask.ask_id}: ${plainAskText(ask.question)}`);
   }
   return lines.join('\n');
 }

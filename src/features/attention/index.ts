@@ -17,7 +17,7 @@ import {
 } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
-import { openAsks, openWishes, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
+import { openAsks, openWishes, sharedProjectDir, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { type RecoverCandidate, scanRecoverableSessions } from '../session-recovery/scan.js';
 import {
@@ -438,7 +438,8 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
       // the omc root of the project, not of the subdirectory `cwd` (same root as `omc wish`)
       const worktreeRoot = (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
       wishes = openWishes(getOmcRoot(worktreeRoot, env));
-      asks = openAsks(getOmcRoot(worktreeRoot, env));
+      // the questions live under the shared root of the repository, not under the worktree's own
+      asks = openAsks(getOmcRoot(sharedProjectDir(cwd), env));
     } catch {
       // an unreadable wish or ask file adds nothing; the queue stays as collected
     }

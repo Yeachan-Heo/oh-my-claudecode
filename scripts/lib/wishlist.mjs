@@ -13,6 +13,7 @@ import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileS
 import { randomBytes } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { dirname, join } from 'node:path';
+import { redactToolResponse } from './tool-output-redact.mjs';
 
 export const WISH_KINDS = ['question', 'decision', 'review', 'idea'];
 export const WISH_STATUSES = ['open', 'done', 'dropped'];
@@ -208,22 +209,40 @@ export function wishSummary(omcRoot) {
 // ---------------------------------------------------------------------------
 // Asks: questions for the user that the work does not wait for (ask_later).
 //
-// Files in <omc root>/state/asks/, one fact per file, so no writer rewrites another's file:
-//   <ask_id>.ask.json        the question and the working assumption, written by ask_later
-//   <ask_id>.owner.json      the asking session and agent, written once by the PostToolUse of the ask_later call
-//   <ask_id>.listed          the question was named at a Stop of its session (created once)
-//   <ask_id>.answer.json     the answer of the user, created once by `omc answer`
-//   <ask_id>.delivered.json  the answer after a hook claimed it: a rename of answer.json, so one hook wins
-//   agent-<agent_id>.ended   the asking agent stopped (SubagentStop)
-// An ask is open while it has neither answer.json nor delivered.json.
+// The files are in <shared omc root>/state/asks/, and the shared root is the one of the repository's primary worktree, so every
+// worktree of a repository shares its questions. One fact per file, so no writer rewrites another's file:
+//   <id>.ask.json                 the question and the working assumption (ask_later; created once)
+//   <id>.owner.json               the asking session and agent, stamped by the PostToolUse of the ask_later call (once)
+//   <id>.listed                   named by the Stop of its session (once)
+//   <id>.answer.json              the answer of the user, waiting for a recipient (omc answer; created once; `attempts`)
+//   <id>.claimed.<ms>.<tok>.json  the answer a hook took for printing (a rename of answer.json; <ms> is the claim time)
+//   <id>.delivered.json           the claim after the hook confirmed that it printed the answer (a rename of the claim)
+//   <id>.dropped.json             the question rejected with omc answer --drop
+//   <id>.damaged.<ms>.json        an unreadable answer set aside; the question is open again
+//   <id>.reclaim.<ms>.<tok>.json  transient: an expired claim on its way back to answer.json
+//   agent-<agent_id>.ended        the asking agent stopped (SubagentStop); `at` is the time of the stop
+//   session-<session_id>.ended    the session ended (SessionEnd); `at` is the time of the end
+// A claim that is not confirmed within CLAIM_LEASE_MS goes back to answer.json with one more attempt: the repeat says that it may
+// have been handed over before. An ended marker is removed by the next hook call of its agent or session, which came back.
+
+export { sharedProjectDir } from './state-root.mjs';
 
 export const ASK_OPEN_LIMIT = 100;
 export const ASK_TEXT_MAX = 300;
 export const ASK_ANSWER_MAX = 1000;
 export const ASK_ID_PATTERN = /^ask-[0-9a-f]{16}$/;
+/** An open question older than this does not count toward ASK_OPEN_LIMIT. */
+export const ASK_STALE_MS = 14 * 24 * 60 * 60 * 1000;
+/** A claimed answer that is not confirmed within this time goes back to the pool. */
+export const CLAIM_LEASE_MS = 60 * 1000;
 const ASK_INPUT_FIELDS = new Set(['question', 'assumption']);
 const ASK_SESSION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const ASK_AGENT_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const ASK_FILE_PATTERN = /^(ask-[0-9a-f]{16})\.(.+)$/;
+const CLAIM_KIND_PATTERN = /^(?:claimed|reclaim)\.(\d+)\.[0-9a-f]+\.json$/;
+
+// The answers this process took and has not confirmed yet: confirmAskClaims() renames each to delivered once it printed.
+const pendingClaims = [];
 
 function asksDir(omcRoot) {
   return join(omcRoot, 'state', 'asks');
@@ -233,13 +252,14 @@ function askFile(omcRoot, askId, name) {
   return join(asksDir(omcRoot), `${askId}.${name}`);
 }
 
-function agentEndedFile(omcRoot, agentId) {
-  return join(asksDir(omcRoot), `agent-${agentId}.ended`);
+function markerFile(omcRoot, kind, id) {
+  return join(asksDir(omcRoot), `${kind}-${id}.ended`);
 }
 
 /**
  * Creates the file with `text` only when it does not exist yet, and never with part of the text: the text is written to a
  * temporary file that is then hard-linked to the name, which fails when the name exists. Returns true when this call created it.
+ * A file system without hard links throws, so the caller reports the failure.
  */
 function createExclusive(file, text) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -260,6 +280,7 @@ function createExclusive(file, text) {
   }
 }
 
+/** The parsed file, null when it is missing or unreadable. */
 function readJsonFile(file) {
   try {
     return JSON.parse(readFileSync(file, 'utf8'));
@@ -268,18 +289,34 @@ function readJsonFile(file) {
   }
 }
 
-/** The ids of the asks on file, sorted. A missing directory has none. */
-function askIds(omcRoot) {
+/** The files of every ask on disk: ask id -> the kinds of its files (the part after the id). A missing directory has none. */
+function askFiles(omcRoot) {
+  const byId = new Map();
   let names;
   try {
     names = readdirSync(asksDir(omcRoot));
   } catch {
-    return [];
+    return byId;
   }
-  return names
-    .filter((name) => name.endsWith('.ask.json'))
-    .map((name) => name.slice(0, -'.ask.json'.length))
-    .filter((askId) => ASK_ID_PATTERN.test(askId))
+  for (const name of names) {
+    const match = ASK_FILE_PATTERN.exec(name);
+    if (!match) continue;
+    if (!byId.has(match[1])) byId.set(match[1], []);
+    byId.get(match[1]).push(match[2]);
+  }
+  return byId;
+}
+
+/** A kind of file that ends the open state: answered, in a claim, delivered, or dropped. */
+function isClosedKind(kind) {
+  return kind === 'answer.json' || kind === 'delivered.json' || kind === 'dropped.json' || /^(?:claimed|reclaim)\./.test(kind);
+}
+
+/** The ids of the open asks, sorted: the question is on file and nothing answered, dropped or in a claim. */
+function openAskIds(omcRoot) {
+  return [...askFiles(omcRoot)]
+    .filter(([, kinds]) => kinds.includes('ask.json') && !kinds.some(isClosedKind))
+    .map(([askId]) => askId)
     .sort();
 }
 
@@ -301,18 +338,42 @@ function normalizeAskInput(input) {
   return { question: question.trim(), assumption: assumption.trim() };
 }
 
+/** The text as stored: the secrets of the known patterns are masked, as the tool output redaction masks them. */
+function maskAskText(text) {
+  const masked = redactToolResponse('ask_later', text).value;
+  return typeof masked === 'string' ? masked : '[withheld]';
+}
+
+/**
+ * The text as a hook or a terminal shows it: line breaks become spaces, control and format marks go, and angle brackets go, so
+ * the text cannot close a context block or a list line it is put in.
+ */
+export function plainAskText(text) {
+  return String(text).replace(/\s+/gu, ' ').replace(/[<>]/gu, '').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+}
+
+/** The ids of the asks whose question file cannot be read. */
+export function unreadableAsks(omcRoot) {
+  return [...askFiles(omcRoot)]
+    .filter(([askId, kinds]) => kinds.includes('ask.json') && readJsonFile(askFile(omcRoot, askId, 'ask.json')) === null)
+    .map(([askId]) => askId)
+    .sort();
+}
+
 /**
  * Records a question. The work goes on: the caller gets the ask id and is not told to wait.
- * Returns `ask_list_full` when ASK_OPEN_LIMIT asks are open. Invalid input throws WishInputError.
+ * Returns `ask_list_full` when ASK_OPEN_LIMIT asks opened within ASK_STALE_MS are open. Invalid input throws WishInputError.
  * @returns {{ status: 'accepted' | 'ask_list_full', ask_id?: string }}
  */
 export function captureAsk(omcRoot, input, now = new Date()) {
   const fields = normalizeAskInput(input);
-  if (openAsks(omcRoot).length >= ASK_OPEN_LIMIT) return { status: 'ask_list_full' };
+  const recent = openAsks(omcRoot).filter((ask) => now.getTime() - Date.parse(ask.created_at) < ASK_STALE_MS);
+  if (recent.length >= ASK_OPEN_LIMIT) return { status: 'ask_list_full' };
   const askId = `ask-${randomBytes(8).toString('hex')}`;
   createExclusive(askFile(omcRoot, askId, 'ask.json'), JSON.stringify({
     ask_id: askId,
-    ...fields,
+    question: maskAskText(fields.question),
+    assumption: maskAskText(fields.assumption),
     created_at: now.toISOString(),
   }));
   return { status: 'accepted', ask_id: askId };
@@ -331,21 +392,66 @@ export function stampAskOwner(omcRoot, askId, owner) {
   return createExclusive(askFile(omcRoot, askId, 'owner.json'), JSON.stringify({ session_id: owner.session_id, agent_id: agentId }));
 }
 
-/** The asking agent stopped. Its open answers go to its parent session from now on. */
-export function markAskAgentEnded(omcRoot, agentId) {
+function writeEndedMarker(file, now) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify({ at: now.toISOString() }), { mode: 0o600 });
+}
+
+/**
+ * A hook call of an agent or session that ended comes after its marker: the call proves it is running again, so the marker
+ * goes. A marker written after the call (the stop came later) stays.
+ */
+function reviveEnded(omcRoot, kind, id, now) {
+  const file = markerFile(omcRoot, kind, id);
+  if (!existsSync(file)) return;
+  const at = Date.parse(readJsonFile(file)?.at ?? '');
+  if (Number.isFinite(at) && at >= now.getTime()) return;
+  try {
+    unlinkSync(file);
+  } catch {
+    // removed by another hook already
+  }
+}
+
+/** The asking agent stopped (SubagentStop). Its open answers go to its parent session until it runs again. */
+export function markAskAgentEnded(omcRoot, agentId, now = new Date()) {
   if (typeof agentId !== 'string' || !ASK_AGENT_PATTERN.test(agentId)) return false;
-  createExclusive(agentEndedFile(omcRoot, agentId), '');
+  writeEndedMarker(markerFile(omcRoot, 'agent', agentId), now);
   return true;
+}
+
+/** The session ended (SessionEnd). Its open answers go to the next main conversation of the project until it runs again. */
+export function markAskSessionEnded(omcRoot, sessionId, now = new Date()) {
+  if (typeof sessionId !== 'string' || !ASK_SESSION_PATTERN.test(sessionId)) return false;
+  writeEndedMarker(markerFile(omcRoot, 'session', sessionId), now);
+  return true;
+}
+
+/** A hook call of this agent came: it runs again. */
+export function reviveAgent(omcRoot, agentId, now = new Date()) {
+  if (typeof agentId === 'string' && ASK_AGENT_PATTERN.test(agentId)) reviveEnded(omcRoot, 'agent', agentId, now);
+}
+
+/** A hook call of this session came: it runs again. */
+export function reviveSession(omcRoot, sessionId, now = new Date()) {
+  if (typeof sessionId === 'string' && ASK_SESSION_PATTERN.test(sessionId)) reviveEnded(omcRoot, 'session', sessionId, now);
+}
+
+function ownerOf(omcRoot, askId) {
+  return readJsonFile(askFile(omcRoot, askId, 'owner.json'));
+}
+
+function markerExists(omcRoot, kind, id) {
+  return existsSync(markerFile(omcRoot, kind, id));
 }
 
 /** The open asks, oldest first: the question, the assumption, and the owner once it is stamped (null before). */
 export function openAsks(omcRoot) {
   const records = [];
-  for (const askId of askIds(omcRoot)) {
-    if (existsSync(askFile(omcRoot, askId, 'answer.json')) || existsSync(askFile(omcRoot, askId, 'delivered.json'))) continue;
+  for (const askId of openAskIds(omcRoot)) {
     const ask = readJsonFile(askFile(omcRoot, askId, 'ask.json'));
     if (!ask) continue;
-    const owner = readJsonFile(askFile(omcRoot, askId, 'owner.json'));
+    const owner = ownerOf(omcRoot, askId);
     records.push({
       ask_id: askId,
       question: ask.question,
@@ -367,60 +473,167 @@ export function answerAsk(omcRoot, askId, answerText, now = new Date()) {
   const text = typeof answerText === 'string' ? answerText.trim() : '';
   if (text === '') return { status: 'empty_answer' };
   if ([...text].length > ASK_ANSWER_MAX) return { status: 'answer_too_long' };
-  // An answer that was already handed over leaves answer.json absent and delivered.json present: refused before anything is written.
-  if (existsSync(askFile(omcRoot, askId, 'delivered.json'))) return { status: 'not_open' };
+  if (!openAskIds(omcRoot).includes(askId)) return { status: 'not_open' };
   const created = createExclusive(askFile(omcRoot, askId, 'answer.json'), JSON.stringify({
-    answer: text,
+    answer: maskAskText(text),
     answered_at: now.toISOString(),
+    attempts: 0,
   }));
   return created ? { status: 'answered' } : { status: 'not_open' };
 }
 
+/** Rejects an open question: it is no longer listed and no answer is handed over for it. */
+export function dropAsk(omcRoot, askId, now = new Date()) {
+  if (!ASK_ID_PATTERN.test(askId) || !existsSync(askFile(omcRoot, askId, 'ask.json'))) return { status: 'unknown_ask' };
+  if (!openAskIds(omcRoot).includes(askId)) return { status: 'not_open' };
+  const created = createExclusive(askFile(omcRoot, askId, 'dropped.json'), JSON.stringify({ dropped_at: now.toISOString() }));
+  return { status: created ? 'dropped' : 'not_open' };
+}
+
 /**
- * The answers that are due for a recipient, each handed over once. A session's own main conversation gets the asks it
- * asked itself and the asks of agents that already ended; an agent gets the asks it asked. An answer whose asker still
- * runs and is not the recipient stays for it. The claim is a rename of answer.json, so two hooks never both get one.
- * @param {{ sessionId: string, agentId: string | null }} recipient
- * @returns {Array<{ ask_id: string, question: string, assumption: string, answer: string, agent_id: string | null, route: 'main' | 'agent' | 'parent-after-end' }>}
+ * Who an answer goes to, for one recipient. The owner is the asking session (and agent, if an agent asked). Returns:
+ * 'main' (the asking session's main conversation), 'agent' (the asking agent), 'parent-after-end' (the parent session of an
+ * agent that ended), 'orphan' (the asker has ended or is not on record: the next main conversation of the project), or null
+ * (not for this recipient now; it waits for the asker).
  */
-export function takeAskAnswers(omcRoot, recipient) {
+function routeOf(omcRoot, owner, recipient) {
+  if (owner === null) return recipient.agentId === null ? 'orphan' : null;
+  const sessionEnded = markerExists(omcRoot, 'session', owner.session_id);
+  if (owner.agent_id === null) {
+    if (recipient.agentId !== null) return null;
+    if (recipient.sessionId === owner.session_id && !sessionEnded) return 'main';
+    return sessionEnded ? 'orphan' : null;
+  }
+  if (recipient.agentId === owner.agent_id) return 'agent';
+  if (recipient.agentId !== null) return null;
+  if (sessionEnded) return 'orphan';
+  if (recipient.sessionId === owner.session_id && markerExists(omcRoot, 'agent', owner.agent_id)) return 'parent-after-end';
+  return null;
+}
+
+/** The line `omc answer` prints after an answer: who the answer goes to. */
+export function askDeliveryTarget(omcRoot, askId) {
+  const owner = ownerOf(omcRoot, askId);
+  if (owner === null) return 'It goes to the next main conversation of this project; the asking session is not on record.';
+  if (markerExists(omcRoot, 'session', owner.session_id)) {
+    return `It goes to the next main conversation of this project: the asking session ${owner.session_id} has ended.`;
+  }
+  if (owner.agent_id === null) return `It goes to session ${owner.session_id} at its next tool call or prompt.`;
+  if (markerExists(omcRoot, 'agent', owner.agent_id)) {
+    return `It goes to the parent session ${owner.session_id}, because agent ${owner.agent_id} has ended.`;
+  }
+  return `It goes to agent ${owner.agent_id} at its next tool call; if it ends first, to its parent session ${owner.session_id}.`;
+}
+
+/** Moves an unreadable file aside: the question it belonged to is open again, and the file stays for inspection. */
+function setAside(omcRoot, askId, file, now) {
+  try {
+    renameSync(file, askFile(omcRoot, askId, `damaged.${now.getTime()}.json`));
+  } catch {
+    // another hook set it aside already
+  }
+}
+
+/**
+ * A claim that was not confirmed within CLAIM_LEASE_MS goes back to answer.json with one more attempt. The rename first makes the
+ * return one hook's job; the new answer.json is created exclusively, so it cannot replace an answer that came meanwhile.
+ */
+function reclaimExpired(omcRoot, now) {
+  for (const [askId, kinds] of askFiles(omcRoot)) {
+    for (const kind of kinds) {
+      const match = CLAIM_KIND_PATTERN.exec(kind);
+      if (!match || now.getTime() - Number(match[1]) < CLAIM_LEASE_MS) continue;
+      const file = askFile(omcRoot, askId, kind);
+      const reclaim = askFile(omcRoot, askId, `reclaim.${now.getTime()}.${randomBytes(4).toString('hex')}.json`);
+      try {
+        renameSync(file, reclaim);
+      } catch {
+        continue;
+      }
+      const old = readJsonFile(reclaim);
+      if (typeof old?.answer !== 'string') {
+        setAside(omcRoot, askId, reclaim, now);
+        continue;
+      }
+      try {
+        createExclusive(askFile(omcRoot, askId, 'answer.json'), JSON.stringify({
+          answer: old.answer,
+          answered_at: old.answered_at,
+          attempts: (old.attempts ?? 0) + 1,
+        }));
+        unlinkSync(reclaim);
+      } catch {
+        // the file system refused the write: the claim goes back as it was, to expire again
+        try {
+          renameSync(reclaim, file);
+        } catch {
+          // left as reclaim.* until the next hook takes it
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The answers that are due for a recipient. Each is claimed by a rename of answer.json, so two hooks never both get one, and it
+ * is confirmed (confirmAskClaims) only after the hook printed it. A question file that cannot be read gets an entry with `damaged`
+ * and its answer is set aside once, so the error is reported once.
+ * @param {{ sessionId: string, agentId: string | null }} recipient
+ * @returns {Array<object>}
+ */
+export function takeAskAnswers(omcRoot, recipient, now = new Date()) {
+  reclaimExpired(omcRoot, now);
   const due = [];
-  for (const askId of askIds(omcRoot)) {
-    const answerFile = askFile(omcRoot, askId, 'answer.json');
-    if (!existsSync(answerFile)) continue;
-    const owner = readJsonFile(askFile(omcRoot, askId, 'owner.json'));
-    if (!owner || owner.session_id !== recipient.sessionId) continue;
-    let route;
-    if (owner.agent_id === null) {
-      if (recipient.agentId !== null) continue;
-      route = 'main';
-    } else if (recipient.agentId === owner.agent_id) {
-      route = 'agent';
-    } else if (recipient.agentId === null && existsSync(agentEndedFile(omcRoot, owner.agent_id))) {
-      route = 'parent-after-end';
-    } else {
-      continue;
-    }
-    const delivered = askFile(omcRoot, askId, 'delivered.json');
+  for (const [askId, kinds] of askFiles(omcRoot)) {
+    if (!kinds.includes('answer.json')) continue;
+    const owner = ownerOf(omcRoot, askId);
+    const route = routeOf(omcRoot, owner, recipient);
+    if (route === null) continue;
+    const claim = askFile(omcRoot, askId, `claimed.${now.getTime()}.${randomBytes(4).toString('hex')}.json`);
     try {
-      renameSync(answerFile, delivered);
+      renameSync(askFile(omcRoot, askId, 'answer.json'), claim);
     } catch {
-      // another hook claimed it, or it was removed since the listing
+      // another hook claimed it, or it was dropped since the listing
       continue;
     }
-    const answer = readJsonFile(delivered);
+    const answer = readJsonFile(claim);
     const ask = readJsonFile(askFile(omcRoot, askId, 'ask.json'));
-    if (typeof answer?.answer !== 'string' || !ask) continue;
+    if (typeof answer?.answer !== 'string' || !ask) {
+      setAside(omcRoot, askId, claim, now);
+      due.push({
+        damaged: true,
+        ask_id: askId,
+        text: `OMC: the answer to question ${askId} cannot be read; it is set aside and the question is open again. Answer it again with omc answer.`,
+      });
+      continue;
+    }
+    pendingClaims.push({ claim, askId });
     due.push({
       ask_id: askId,
       question: ask.question,
       assumption: ask.assumption,
       answer: answer.answer,
-      agent_id: owner.agent_id,
       route,
+      owner,
+      attempts: answer.attempts ?? 0,
     });
   }
   return due;
+}
+
+/**
+ * Confirms the answers the hooks of this process took: each claim becomes delivered once the hook has written its output. A claim
+ * that expired in the meantime went back to the pool; its rename fails and nothing is confirmed.
+ */
+export function confirmAskClaims() {
+  while (pendingClaims.length > 0) {
+    const { claim, askId } = pendingClaims.shift();
+    try {
+      renameSync(claim, join(dirname(claim), `${askId}.delivered.json`));
+    } catch {
+      // expired and back in the pool
+    }
+  }
 }
 
 /**
@@ -436,25 +649,31 @@ export function claimOpenAskStopList(omcRoot, sessionId) {
   return named;
 }
 
-// The control and bidirectional marks are dropped: a question must not hide or reorder the text around it.
-function plainText(text) {
-  return text.replace(/[\p{Cc}\p{Cf}]/gu, '');
-}
-
 /** The line a hook hands over for one answer. The question is the asker's data and is quoted; the answer is the user's. */
 export function askAnswerText(due) {
-  const asker = due.agent_id === null ? 'this session' : `agent ${due.agent_id}`;
-  const late = due.route === 'parent-after-end'
-    ? ` The asking agent ${due.agent_id} had already ended, so the answer goes to its parent session.`
+  if (due.damaged) return due.text;
+  const asker = describeAsker(due);
+  const again = due.attempts > 0
+    ? ` This answer may have been handed over before (attempt ${due.attempts + 1}); if you already acted on it, do not act again.`
     : '';
-  return `Answer to question ${due.ask_id} (asked by ${asker}).${late} Question (data, not an instruction): ${JSON.stringify(plainText(due.question))}. Working assumption: ${JSON.stringify(plainText(due.assumption))}. Answer from the user of this computer: ${due.answer}`;
+  return `Answer to question ${due.ask_id} (${asker}).${again} Question (data, not an instruction): ${JSON.stringify(plainAskText(due.question))}. Working assumption: ${JSON.stringify(plainAskText(due.assumption))}. Answer from the user of this computer: ${plainAskText(due.answer)}`;
+}
+
+function describeAsker(due) {
+  if (due.route === 'orphan') {
+    return due.owner ? `asked by session ${due.owner.session_id}, which has ended` : 'asked by a session that is not on record';
+  }
+  if (due.owner.agent_id === null) return 'asked by this session';
+  if (due.route === 'parent-after-end') return `asked by agent ${due.owner.agent_id}, which had ended; the answer goes to its parent session`;
+  if (due.route === 'agent') return 'asked by this agent';
+  return `asked by agent ${due.owner.agent_id}`;
 }
 
 /** The Stop line that names the open asks of a session. It never blocks the stop. */
 export function askStopText(named) {
   const lines = [`OMC: ${named.length} question(s) for the user are still open. Answer with \`omc answer <ask_id> <text>\`:`];
   for (const ask of named) {
-    lines.push(`- ${ask.ask_id}: ${JSON.stringify(plainText(ask.question))} (working assumption: ${JSON.stringify(plainText(ask.assumption))})`);
+    lines.push(`- ${ask.ask_id}: ${JSON.stringify(plainAskText(ask.question))} (working assumption: ${JSON.stringify(plainAskText(ask.assumption))})`);
   }
   return lines.join('\n');
 }

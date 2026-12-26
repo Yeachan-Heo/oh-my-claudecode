@@ -2205,7 +2205,8 @@ async function main() {
     recoveryRoot = omcRoot;
     if (process.env.OMC_WISHLIST === "1" && hasValidSessionId) {
       // The raw id: the asks are owned by the session id the PostToolUse hook saw, which sanitizing could change.
-      askStop = { omcRoot, sessionId: sessionIdRaw, wishlist: await import("./lib/wishlist.mjs") };
+      const wishlist = await import("./lib/wishlist.mjs");
+      askStop = { omcRoot: await resolveOmcStateRoot(wishlist.sharedProjectDir(directory)), sessionId: sessionIdRaw, wishlist };
     }
     const stateDir = join(omcRoot, "state");
     const globalStateDir = join(homedir(), ".omc", "state");

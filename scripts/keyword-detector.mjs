@@ -2538,16 +2538,27 @@ async function answerSkipped(fallback) {
 }
 
 // Main
-// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation, each once.
-// Loaded only with the switch on; a failure leaves the prompt without the answers.
-async function askAnswerNotice(omcRoot, sessionId) {
+// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation. Each is
+// confirmed once this hook wrote its output (printHookOutput). Loaded only with the switch on.
+let askConfirm = null;
+
+function printHookOutput(text) {
+  if (askConfirm === null) console.log(text);
+  else process.stdout.write(`${text}\n`, () => askConfirm());
+}
+
+async function askAnswerNotice(directory, sessionId) {
   if (process.env.OMC_WISHLIST !== '1' || !sessionId) return '';
   try {
-    const { askAnswerText, takeAskAnswers } = await import('./lib/wishlist.mjs');
-    const due = takeAskAnswers(omcRoot, { sessionId, agentId: null });
-    return due.length > 0 ? `[OMC ANSWERS]\n${due.map(askAnswerText).join('\n')}\n\n` : '';
-  } catch {
-    return '';
+    const wishlist = await import('./lib/wishlist.mjs');
+    const omcRoot = await resolveOmcStateRoot(wishlist.sharedProjectDir(directory));
+    wishlist.reviveSession(omcRoot, sessionId);
+    const due = wishlist.takeAskAnswers(omcRoot, { sessionId, agentId: null });
+    if (due.length === 0) return '';
+    askConfirm = () => wishlist.confirmAskClaims();
+    return `[OMC ANSWERS]\n${due.map(wishlist.askAnswerText).join('\n')}\n\n`;
+  } catch (error) {
+    return `[OMC ANSWERS]\nOMC: the questions cannot be read or handed over (${error?.message ?? error}).\n\n`;
   }
 }
 
@@ -3234,10 +3245,10 @@ async function main() {
         }
       }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
-      const idleAskNotes = await askAnswerNotice(omcRoot, sessionId);
+      const idleAskNotes = await askAnswerNotice(directory, sessionId);
       const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, idleAskNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
+      printHookOutput(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       idleQuota?.commit();
@@ -3298,7 +3309,7 @@ async function main() {
 
     // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const askNotes = await askAnswerNotice(omcRoot, sessionId);
+    const askNotes = await askAnswerNotice(directory, sessionId);
     const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, askNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
@@ -3312,7 +3323,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();
@@ -3345,7 +3356,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
-      console.log(JSON.stringify(fresh.length > 0
+      printHookOutput(JSON.stringify(fresh.length > 0
         ? createHookOutput(fresh.join(''))
         : { continue: true, suppressOutput: true }));
       quota?.commit();

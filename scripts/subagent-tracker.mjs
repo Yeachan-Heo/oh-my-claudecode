@@ -242,8 +242,8 @@ async function main() {
     if (action === 'stop' && result?.decision !== 'block' && data.agent_id && process.env.OMC_WISHLIST === '1') {
       try {
         const { markAskAgentEnded } = await import('./lib/wishlist.mjs');
-        const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
-        markAskAgentEnded(await resolveOmcStateRoot(data.cwd || process.cwd()), data.agent_id);
+        const { resolveOmcStateRoot, sharedProjectDir } = await import('./lib/state-root.mjs');
+        markAskAgentEnded(await resolveOmcStateRoot(sharedProjectDir(data.cwd || process.cwd())), data.agent_id);
       } catch {
         // Best-effort: without the marker the answer waits for the agent's own next hook.
       }
