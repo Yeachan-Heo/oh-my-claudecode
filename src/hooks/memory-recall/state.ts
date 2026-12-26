@@ -4,9 +4,9 @@
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { dirname } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getSessionStateDir } from '../../lib/worktree-paths.js';
+import { resolveSessionStatePaths, type SessionStatePaths } from '../../lib/worktree-paths.js';
 
 /** Items injected in the last this many turns are not injected again. */
 export const DEDUPE_TURNS = 8;
@@ -39,14 +39,18 @@ export function emptyState(): RecallState {
   return { turn: 0, injected: {}, freeInjected: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
 }
 
-/** The state file of a session. The session id is validated by getSessionStateDir. */
+function sessionStatePaths(root: string, sessionId: string): SessionStatePaths {
+  return resolveSessionStatePaths('memory-recall', sessionId, root, { fileName: 'memory-recall.json' });
+}
+
+/** The session-scoped state file of a session. */
 export function statePath(root: string, sessionId: string): string {
-  return join(getSessionStateDir(sessionId, root), 'memory-recall.json');
+  return sessionStatePaths(root, sessionId).effectiveWrite;
 }
 
 /** The stored state, or an empty one when the file is missing or unreadable. */
 export function readState(root: string, sessionId: string): RecallState {
-  const path = statePath(root, sessionId);
+  const path = sessionStatePaths(root, sessionId).effectiveRead;
   if (!existsSync(path)) return emptyState();
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<RecallState>;
@@ -57,8 +61,8 @@ export function readState(root: string, sessionId: string): RecallState {
 }
 
 export function writeState(root: string, sessionId: string, state: RecallState): void {
-  const path = statePath(root, sessionId);
-  mkdirSync(join(path, '..'), { recursive: true });
+  const path = sessionStatePaths(root, sessionId).effectiveWrite;
+  mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, JSON.stringify(state));
 }
 
@@ -67,7 +71,7 @@ export function writeState(root: string, sessionId: string, state: RecallState):
  * window. They stay, so a later change or removal of such an item is still reported, and the summary still lists it.
  */
 export function expireDedupe(root: string, sessionId: string): void {
-  if (!existsSync(statePath(root, sessionId))) return;
+  if (!existsSync(sessionStatePaths(root, sessionId).effectiveRead)) return;
   const state = readState(root, sessionId);
   const expire = (records: Record<string, InjectedRecord>): Record<string, InjectedRecord> =>
     Object.fromEntries(Object.entries(records).map(([id, record]) => [id, { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }]));

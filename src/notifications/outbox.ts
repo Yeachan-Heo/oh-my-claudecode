@@ -191,12 +191,17 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
  * Arguments of the flush child for the module at moduleUrl. In the CLI bundle
  * (bridge/cli.cjs) the child runs `relay flush` on that file: importing the bundle
  * would run the whole CLI, and without a subcommand its default action launches
- * Claude Code. Elsewhere (the dist build) the child imports the module and drains it.
+ * Claude Code. In the MCP bundle (bridge/mcp-server.cjs) it runs `relay flush` on
+ * the sibling CLI bundle, since importing that bundle would start another MCP
+ * server without exporting drainOutbox. Elsewhere (the dist build) the child
+ * imports the module and drains it.
  */
 export function flushChildArgs(moduleUrl: string): string[] {
   const file = fileURLToPath(moduleUrl);
-  if (basename(file) === "cli.cjs" && basename(dirname(file)) === "bridge") {
-    return [file, "relay", "flush"];
+  const base = basename(file);
+  if (basename(dirname(file)) === "bridge" && (base === "cli.cjs" || base === "mcp-server.cjs")) {
+    const cli = base === "cli.cjs" ? file : join(dirname(file), "cli.cjs");
+    return [cli, "relay", "flush"];
   }
   return ["-e", `import(${JSON.stringify(moduleUrl)}).then((m) => m.drainOutbox()).catch(() => {});`];
 }

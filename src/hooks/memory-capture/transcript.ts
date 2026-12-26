@@ -52,6 +52,8 @@ export interface TranscriptChunk {
   starts: number[];
   /** The byte offset after the last complete line; the next run starts here. */
   offset: number;
+  /** True when the backlog exceeded maxBytes and the lines before the returned chunk were skipped. */
+  truncated: boolean;
 }
 
 /**
@@ -65,7 +67,7 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
   const capped = size - start > maxBytes;
   if (capped) start = size - maxBytes;
   const length = size - start;
-  if (length === 0) return { lines: [], starts: [], offset: start };
+  if (length === 0) return { lines: [], starts: [], offset: start, truncated: false };
 
   const buffer = Buffer.alloc(length);
   const fd = openSync(path, 'r');
@@ -84,12 +86,12 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
   let base = start;
   if (capped) {
     const first = text.indexOf(0x0a);
-    if (first === -1) return { lines: [], starts: [], offset: start + read };
+    if (first === -1) return { lines: [], starts: [], offset: start + read, truncated: true };
     text = text.subarray(first + 1);
     base = start + first + 1;
   }
   const lastNewline = text.lastIndexOf(0x0a);
-  if (lastNewline === -1) return { lines: [], starts: [], offset: base };
+  if (lastNewline === -1) return { lines: [], starts: [], offset: base, truncated: capped };
   const complete = text.subarray(0, lastNewline + 1);
   const lines: string[] = [];
   const starts: number[] = [];
@@ -102,7 +104,7 @@ export function readTranscriptLines(path: string, offset: number, maxBytes: numb
     }
     cursor = end + 1;
   }
-  return { lines, starts, offset: base + lastNewline + 1 };
+  return { lines, starts, offset: base + lastNewline + 1, truncated: capped };
 }
 
 /** The text parts of a message content: a string, or the text blocks of a content array. */

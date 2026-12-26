@@ -8,6 +8,7 @@ import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { deletePage, serializePage, writePage } from '../../wiki/storage.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { globalWikiDir } from '../../wiki/memory-index.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
@@ -678,6 +679,21 @@ describe('judge and reranker addresses and requests', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+describe('session state paths', () => {
+  it('reads legacy recall state and writes the session-scoped file', async () => {
+    const legacy = path.join(getOmcRoot(root), 'state', 'memory-recall.json');
+    await fsp.mkdir(path.dirname(legacy), { recursive: true });
+    await fsp.writeFile(legacy, JSON.stringify({ ...emptyState(), turn: 7 }));
+
+    expect(readState(root, SESSION).turn).toBe(7);
+    writeState(root, SESSION, { ...emptyState(), turn: 8 });
+
+    const sessionState = path.join(getOmcRoot(root), 'state', 'sessions', SESSION, 'memory-recall.json');
+    expect(JSON.parse(await fsp.readFile(sessionState, 'utf-8')).turn).toBe(8);
+    expect(JSON.parse(await fsp.readFile(legacy, 'utf-8')).turn).toBe(7);
   });
 });
 

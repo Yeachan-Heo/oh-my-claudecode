@@ -6,7 +6,7 @@ import os from 'os';
 import path from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { wikiClaimTool, wikiClaimsTool, wikiEvidenceTool } from '../../../tools/wiki-claims-tools.js';
-import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { emptyState, writeState as writeRecallState } from '../../memory-recall/state.js';
 import { writePage } from '../../wiki/storage.js';
@@ -321,5 +321,19 @@ describe('owner feedback', () => {
 
     expect(loadProjection(root)?.subjects).toHaveLength(1);
     expect(utilityEffects(root).get('wiki:deploy')?.attenuated).toBe(true);
+  });
+});
+
+describe('session state paths', () => {
+  it('reads legacy utility state and writes the session-scoped file', async () => {
+    const legacy = path.join(getOmcRoot(root), 'state', 'memory-utility.json');
+    mkdirSync(path.dirname(legacy), { recursive: true });
+    writeFileSync(legacy, JSON.stringify({ turn: 4, recallTurn: 0, failing: [], recalled: [] }));
+
+    await recordPostTool(root, root, { sessionId: SESSION, toolName: 'Bash', toolInput: {}, responseText: '', bashOutcome: 'failed' });
+
+    const sessionState = path.join(getOmcRoot(root), 'state', 'sessions', SESSION, 'memory-utility.json');
+    expect(JSON.parse(await fsp.readFile(sessionState, 'utf-8')).turn).toBe(5);
+    expect(JSON.parse(await fsp.readFile(legacy, 'utf-8')).turn).toBe(4);
   });
 });

@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -125,17 +125,21 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
   const root = resolveProjectMemoryRoot(input.cwd);
   const everyTurns = captureEveryTurns();
   return withInboxLock(root, () => {
-    const statePath = resolveOmcPath(`state/sessions/${input.sessionId}/memory-capture.json`, root);
-    const state = readState(statePath);
+    const statePaths = resolveSessionStatePaths('memory-capture', input.sessionId, root, { fileName: 'memory-capture.json' });
+    const state = readState(statePaths.effectiveRead);
     const turns = state.turns + 1;
     // An off-record session keeps nothing. Its new lines are passed over, so they do not come back after `omc: on-record`.
     const marked = offRecordMarkedSync(input.sessionId);
     if (!marked && turns % everyTurns !== 0) {
-      writeState(statePath, { ...state, turns });
+      writeState(statePaths.effectiveWrite, { ...state, turns });
       return { added: 0 };
     }
 
     const chunk = readTranscriptLines(transcript, state.offset);
+    // A capped read skips the lines between state.offset and the first returned line. The recording switch is a user
+    // command that skipped prefix can hold, so fail closed: messages in the returned chunk stay off-record until an
+    // `omc: on-record` visible there proves the session is on record again.
+    const skippedPrefix = chunk.truncated || (chunk.starts.length > 0 && chunk.starts[0] !== state.offset);
     // The first line of the chunk is the line the state starts at, unless a capped backlog began somewhere else.
     const firstSkip = chunk.starts[0] === state.offset ? state.skip : 0;
     const triggers = captureTriggerPatterns(configuredTriggers(root));
@@ -147,7 +151,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     // it, so a turn that never reached its Stop hook (interrupted, API error) stays off-record. The run starts from the
     // switch stored at the offset.
     const recording = offRecordSwitchOn();
-    let off = state.offRecord;
+    let off = state.offRecord || skippedPrefix;
     // The next run starts at the first candidate this run did not examine. A candidate that was added, skipped as known
     // or held a secret counts as examined, so an accepted or rejected candidate never comes back.
     let offset = chunk.offset;
@@ -191,7 +195,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
 
     // The rows go in before the offset moves on: a run that stops between the two adds nothing twice.
     appendInboxRows(root, rows);
-    writeState(statePath, { offset, skip, turns, offRecord: off });
+    writeState(statePaths.effectiveWrite, { offset, skip, turns, offRecord: off });
     return { added: rows.length };
   });
 }

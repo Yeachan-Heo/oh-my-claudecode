@@ -704,6 +704,41 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
   return migrated;
 }
 
+function addWebhookSecretEnvNames(config: unknown, names: Set<string>): void {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return;
+  const notificationConfig = config as Partial<NotificationConfig>;
+  const add = (webhook: unknown): void => {
+    if (!webhook || typeof webhook !== "object" || Array.isArray(webhook)) return;
+    const secretEnv = (webhook as { secretEnv?: unknown }).secretEnv;
+    if (typeof secretEnv === "string" && secretEnv.trim() !== "") names.add(secretEnv);
+  };
+  add(notificationConfig.webhook);
+  for (const eventConfig of Object.values(notificationConfig.events ?? {})) {
+    if (eventConfig && typeof eventConfig === "object") add((eventConfig as EventNotificationConfig).webhook);
+  }
+}
+
+/**
+ * The environment variables the active notification profile names as webhook signing secrets (the top-level webhook
+ * and its per-event overrides). The session-end worker and runner forward these names only, so sendWebhook() can sign.
+ */
+export function webhookSecretEnvNames(): string[] {
+  const raw = readRawConfig();
+  if (!raw) return [];
+  const names = new Set<string>();
+  const profile = process.env.OMC_NOTIFY_PROFILE;
+  const profiles = raw.notificationProfiles;
+  if (profile && profiles && typeof profiles === "object" && !Array.isArray(profiles)) {
+    const profileConfig = (profiles as Record<string, unknown>)[profile];
+    if (profileConfig) {
+      addWebhookSecretEnvNames(profileConfig, names);
+      return [...names];
+    }
+  }
+  addWebhookSecretEnvNames(raw.notifications, names);
+  return [...names];
+}
+
 /**
  * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
  * Validation and defaults live in escalation.ts (getEscalationSettings).
