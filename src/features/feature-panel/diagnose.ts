@@ -7,10 +7,11 @@
  * reported as set or not set.
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
+import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
 import { getRuntimePackageRoot } from '../../installer/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
@@ -32,14 +33,18 @@ import type {
 
 type DiagnoseContext = Parameters<DiagnoseFeature>[1];
 
-/** The deps of a diagnosis: the panel's deps, and the package root that holds hooks/hooks.json. */
+/** The deps of a diagnosis: the panel's deps, the package root that holds hooks/hooks.json, and how programs are looked for and started. */
 export interface DiagnoseDeps extends PanelDeps {
   pluginRoot: string;
+  /** The platform that programs are looked for and started on. */
+  platform: NodeJS.Platform;
+  /** Starts a program. A test passes its own, to make a start fail. */
+  spawnProgram: (file: string, args: string[], options: SpawnOptions) => ChildProcess;
 }
 
 /** The deps of the real install. */
 export function diagnoseDeps(): DiagnoseDeps {
-  return { ...defaultDeps(), pluginRoot: getRuntimePackageRoot() };
+  return { ...defaultDeps(), pluginRoot: getRuntimePackageRoot(), platform: process.platform, spawnProgram: spawn };
 }
 
 const PROBE_TIMEOUT_MS = 3_000;
@@ -388,44 +393,62 @@ function atLeast(version: string, minimum: string): boolean {
 }
 
 /** Kills the program and every process in its group. A program that has already exited is left alone. */
-function killTree(child: ChildProcess): void {
+function killTree(child: ChildProcess, platform: NodeJS.Platform): void {
   if (child.pid === undefined) return;
   try {
-    if (process.platform === 'win32') child.kill('SIGKILL');
+    if (platform === 'win32') child.kill('SIGKILL');
     else process.kill(-child.pid, 'SIGKILL');
   } catch {
     // The program has already exited.
   }
 }
 
-/** The first version number the program prints, or undefined when it does not answer within 3 s or fails. The program is killed either way. */
-function probeVersion(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+/** What the `--version` probe gave: a version, no answer within 3 s (or no version number), or a start that failed. */
+type ProbeResult = { status: 'version'; version: string } | { status: 'no-answer' } | { status: 'not-started' };
+
+/**
+ * Runs `<program> --version`. A .cmd or .bat file starts through cmd.exe, as every command file starts on Windows
+ * (scripts/lib/windows-shim.mjs). A start that fails, synchronously or later, gives `not-started`. A program that does not finish within 3 s, or prints no version
+ * number, gives `no-answer`. The program and its children are killed in every case.
+ */
+function probeVersion(path: string, deps: DiagnoseDeps): Promise<ProbeResult> {
   return new Promise((resolve) => {
-    const child = spawn(path, ['--version'], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-    });
+    let child: ChildProcess;
+    try {
+      const start = commandInvocation(path, ['--version'], { platform: deps.platform });
+      child = deps.spawnProgram(start.file, start.args, {
+        env: deps.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        windowsVerbatimArguments: start.windowsVerbatimArguments,
+        detached: deps.platform !== 'win32',
+      });
+    } catch {
+      resolve({ status: 'not-started' });
+      return;
+    }
     let output = '';
     let settled = false;
-    const finish = (version: string | undefined): void => {
+    const finish = (result: ProbeResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      killTree(child);
-      child.stdout.destroy();
-      child.stderr.destroy();
-      resolve(version);
+      killTree(child, deps.platform);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      resolve(result);
     };
-    const timer = setTimeout(() => finish(undefined), PROBE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish({ status: 'no-answer' }), PROBE_TIMEOUT_MS);
     const collect = (chunk: Buffer): void => {
       if (output.length < PROBE_MAX_CHARS) output += chunk.toString('utf8');
     };
-    child.stdout.on('data', collect);
-    child.stderr.on('data', collect);
-    child.on('error', () => finish(undefined));
-    child.on('close', (code) => finish(code === 0 ? /\d+(?:\.\d+)+/.exec(output)?.[0] : undefined));
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    child.on('error', () => finish({ status: 'not-started' }));
+    child.on('close', (code) => {
+      const version = code === 0 ? /\d+(?:\.\d+)+/.exec(output)?.[0] : undefined;
+      finish(version === undefined ? { status: 'no-answer' } : { status: 'version', version });
+    });
   });
 }
 
@@ -436,7 +459,7 @@ async function programFindings(run: Run): Promise<Finding[]> {
     if (need.kind !== 'program') continue;
     let hit: { name: string; path: string } | undefined;
     for (const name of need.anyOf) {
-      const path = findOnPath(name, run.deps.env) as string | null;
+      const path = findOnPath(name, run.deps.env, run.deps.platform) as string | null;
       if (path !== null) {
         hit = { name, path };
         break;
@@ -451,13 +474,16 @@ async function programFindings(run: Run): Promise<Finding[]> {
       out.push(ok(`${hit.name} is on PATH.`));
       continue;
     }
-    const version = await probeVersion(hit.path, run.deps.env);
-    if (version === undefined) {
-      out.push(unknown(`The version of ${hit.name} did not answer within 3 seconds.`, `Run \`${hit.name} --version\` in a terminal.`));
-    } else if (atLeast(version, need.minVersion)) {
-      out.push(ok(`${hit.name} ${version} is ${need.minVersion} or newer.`));
+    const probe = await probeVersion(hit.path, run.deps);
+    const step = `Run \`${hit.name} --version\` in a terminal.`;
+    if (probe.status === 'not-started') {
+      out.push(unknown(`The version of ${hit.name} could not be started.`, step));
+    } else if (probe.status === 'no-answer') {
+      out.push(unknown(`The version of ${hit.name} did not answer within 3 seconds.`, step));
+    } else if (atLeast(probe.version, need.minVersion)) {
+      out.push(ok(`${hit.name} ${probe.version} is ${need.minVersion} or newer.`));
     } else {
-      out.push(problem(`${hit.name} ${version} is older than ${need.minVersion}.`, `Update ${hit.name} to ${need.minVersion} or newer.`));
+      out.push(problem(`${hit.name} ${probe.version} is older than ${need.minVersion}.`, `Update ${hit.name} to ${need.minVersion} or newer.`));
     }
   }
   return out;

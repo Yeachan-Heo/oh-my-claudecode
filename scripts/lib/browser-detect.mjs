@@ -26,12 +26,23 @@ export function isExecutableFile(path) {
 }
 
 /**
+ * The value of an environment variable. Windows reads variable names without regard to case, and a copy of the environment keeps
+ * the case of each key (`{ ...process.env }` gives `Path`, not `PATH`), so on Windows the key is found by its upper-case name.
+ * Other platforms match the name exactly.
+ */
+function envValueOf(env, name, platform) {
+  if (platform !== 'win32' || env[name] !== undefined) return env[name];
+  const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === name.toUpperCase());
+  return key === undefined ? undefined : env[key];
+}
+
+/**
  * The suffixes a name is tried with on PATH. On Windows these are the PATHEXT extensions (`.COM;.EXE;.BAT;.CMD` when unset),
  * unless the name already ends with one of them. Other platforms try the name as it is.
  */
 function suffixesOf(name, env, platform) {
   if (platform !== 'win32') return [''];
-  const extensions = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').map((ext) => ext.trim()).filter((ext) => ext !== '');
+  const extensions = (envValueOf(env, 'PATHEXT', platform) || '.COM;.EXE;.BAT;.CMD').split(';').map((ext) => ext.trim()).filter((ext) => ext !== '');
   const lower = name.toLowerCase();
   if (extensions.some((ext) => lower.endsWith(ext.toLowerCase()))) return [''];
   return extensions;
@@ -41,7 +52,7 @@ function suffixesOf(name, env, platform) {
 export function findOnPath(name, env = process.env, platform = process.platform) {
   const separator = platform === 'win32' ? ';' : ':';
   const suffixes = suffixesOf(name, env, platform);
-  for (const dir of (env.PATH ?? '').split(separator)) {
+  for (const dir of (envValueOf(env, 'PATH', platform) ?? '').split(separator)) {
     if (!dir) continue;
     for (const suffix of suffixes) {
       const candidate = join(dir, name + suffix);
