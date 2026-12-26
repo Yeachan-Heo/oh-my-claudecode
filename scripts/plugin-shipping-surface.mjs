@@ -37,6 +37,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/memory-utility-bridge.cjs',
   'dist/lib/code-index/pointers.js',
   'dist/lib/presence.js',
+  'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',
 ]);
 

@@ -775,6 +775,32 @@ export function shouldSendIdleNotification(
   return true;
 }
 
+function repoStateCooldownFields(repoState?: IdleNotificationRepoState | null): IdleNotificationCooldownRecord {
+  return repoState ? { repoSignature: repoState.signature, backlogZero: repoState.backlogZero } : {};
+}
+
+/**
+ * Merge the given fields into the cooldown record of the session and, when the repo state has a zero backlog, into the
+ * global record too. Stored fields the caller does not set are kept, so a write of one kind never drops the other.
+ */
+function writeIdleNotificationCooldownFields(
+  stateDir: string,
+  sessionId: string | undefined,
+  fields: IdleNotificationCooldownRecord,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
+  const globalPath = getGlobalIdleNotificationCooldownPath(stateDir);
+  try {
+    atomicWriteJsonSync(cooldownPath, { ...readIdleNotificationCooldownRecord(cooldownPath), ...fields });
+    if (repoState?.backlogZero && cooldownPath !== globalPath) {
+      atomicWriteJsonSync(globalPath, { ...readIdleNotificationCooldownRecord(globalPath), ...fields });
+    }
+  } catch {
+    // ignore write errors
+  }
+}
+
 /**
  * Record that the session-idle notification was sent at the current timestamp.
  */
@@ -783,22 +809,24 @@ export function recordIdleNotificationSent(
   sessionId?: string,
   repoState?: IdleNotificationRepoState | null,
 ): void {
-  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
-  try {
-    const record: IdleNotificationCooldownRecord = {
-      lastSentAt: new Date().toISOString(),
-    };
-    if (repoState) {
-      record.repoSignature = repoState.signature;
-      record.backlogZero = repoState.backlogZero;
-    }
-    atomicWriteJsonSync(cooldownPath, record);
-    if (repoState?.backlogZero && cooldownPath !== getGlobalIdleNotificationCooldownPath(stateDir)) {
-      atomicWriteJsonSync(getGlobalIdleNotificationCooldownPath(stateDir), record);
-    }
-  } catch {
-    // ignore write errors
-  }
+  writeIdleNotificationCooldownFields(
+    stateDir,
+    sessionId,
+    { lastSentAt: new Date().toISOString(), ...repoStateCooldownFields(repoState) },
+    repoState,
+  );
+}
+
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export function recordRepoStateSent(
+  stateDir: string,
+  sessionId?: string,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  if (!repoState) return;
+  writeIdleNotificationCooldownFields(stateDir, sessionId, repoStateCooldownFields(repoState), repoState);
 }
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
