@@ -795,6 +795,60 @@ function clearSessionOwnedStateCandidates(
   );
 }
 
+// Compares project roots by their real location, so a symlinked project_path names the directory it points at.
+function canonicalProjectRoot(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+// A ralph state of this session can live under another project root: the converged copy under ~/.omc names that root in
+// project_path. isStateCandidateForProject hides such a copy from this root, so the roots are read from the same-session
+// copies before that filter applies.
+function collectRalphSessionProjectRoots(sessionCopies: StateFileDiscovery[], root: string): string[] {
+  const current = canonicalProjectRoot(root);
+  const roots = new Set<string>();
+  for (const copy of sessionCopies) {
+    const projectPath = copy.state.project_path;
+    if (typeof projectPath !== 'string' || projectPath.trim().length === 0) continue;
+    const projectRoot = canonicalProjectRoot(projectPath);
+    if (projectRoot === current) continue;
+    if (probeGitTopLevel(projectRoot).status !== 'ok') continue;
+    roots.add(projectRoot);
+  }
+  return [...roots];
+}
+
+// Clears this session's ralph copies under each foreign project root. A copy is removed only while it is still the snapshot
+// that was read and still owned by this session, so another session's state is never touched.
+function clearRalphSessionStateInProjectRoots(
+  projectRoots: string[],
+  sessionId: string,
+): { cleared: number; hadFailure: boolean } {
+  let cleared = 0;
+  let hadFailure = false;
+  for (const projectRoot of projectRoots) {
+    const copies = discoverStatePaths(getConvergedStateCandidates('ralph', projectRoot, sessionId), 'ralph')
+      .filter((copy) => getStateSessionOwner(copy.state) === sessionId &&
+        typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === projectRoot);
+    if (copies.length === 0) continue;
+    const signalSource = copies.find((copy) => copy.path === getSessionStatePath('ralph', projectRoot, sessionId)) ?? copies[0];
+    try { writeSessionCancelSignal(projectRoot, sessionId, 'ralph', signalSource); } catch { /* clearing still proceeds */ }
+    for (const copy of copies) {
+      const outcome = clearStateFileLockedIf(
+        copy.path,
+        (current) => JSON.stringify(current) === copy.snapshot && getStateSessionOwner(current) === sessionId,
+      );
+      if (outcome === 'cleared') cleared += 1;
+      else if (existsSync(copy.path)) hadFailure = true;
+    }
+  }
+  return { cleared, hadFailure };
+}
+
 function clearCompletedSessionStateCandidates(
   mode: StateToolMode,
   root: string,
@@ -1383,6 +1437,8 @@ export const stateWriteTool: ToolDefinition<{
         }
       }
 
+      // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
+      if (mode === 'ralph' && typeof builtState.project_path !== 'string') builtState.project_path = resolve(root);
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
       }
@@ -1678,6 +1734,20 @@ export const stateClearTool: ToolDefinition<{
         ].map((candidate) => [candidate.path, candidate])).values()];
         const directStatePath = getSessionStatePath(mode, root, sessionId);
         const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
+        // Foreign project roots are cleared before any state under this root: if that fails, the local state stays as it was.
+        const foreignRalphProjectRoots = mode === 'ralph'
+          ? collectRalphSessionProjectRoots(
+            discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode)
+              .filter((candidate) => getStateSessionOwner(candidate.state) === sessionId),
+            root,
+          )
+          : [];
+        const crossProjectCleanup = foreignRalphProjectRoots.length > 0
+          ? clearRalphSessionStateInProjectRoots(foreignRalphProjectRoots, sessionId)
+          : { cleared: 0, hadFailure: false };
+        if (crossProjectCleanup.hadFailure) {
+          throw new Error(`ralph state under another project root could not be cleared for session ${sessionId}; state under ${root} was left unchanged`);
+        }
         const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
         const namedPrimaryPaths = new Set(namedPrimaries.map((candidate) => candidate.path));
         let directCleared = 0;
@@ -1816,7 +1886,7 @@ export const stateClearTool: ToolDefinition<{
           runtimeCleanup.cleared,
           ownerSessionId,
         );
-        const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
+        const clearedStateOrArtifacts = directCleared + crossProjectCleanup.cleared + completedSessionCleanup.cleared +
           sessionCleanup.cleared +
           legacyCleanup.cleared +
           convergedCleanup.cleared +
