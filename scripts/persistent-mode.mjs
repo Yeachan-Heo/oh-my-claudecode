@@ -222,6 +222,8 @@ function keepsUsageLedger() {
 // Declared before the safety timer can fire: the top-level awaits below let a timer run while the module is still loading.
 let herdrStopInput = null;
 let stopBlocking = false;
+// Set by the autopilot step when autopilot.maxIterations is reached. The release that ends this Stop (emit, below) names it; a block does not.
+let autopilotCapNote = null;
 let herdrStopReported = false;
 async function reportHerdrStop() {
   if (herdrStopReported || process.env.OMC_HERDR_BRIDGE !== '1') return;
@@ -464,6 +466,26 @@ function getOmcUserConfigDir() {
     return process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
   }
   return process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+}
+
+// autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
+// built-in cap of 20 then applies unchanged). The project file (<directory>/.claude/omc.jsonc) wins over the user file, and the
+// first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
+function autopilotIterationCap(directory) {
+  const paths = [
+    join(directory, ".claude", "omc.jsonc"),
+    join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
+  ];
+  for (const p of paths) {
+    try {
+      if (!existsSync(p)) continue;
+      const raw = JSON.parse(stripJsoncComments(readFileSync(p, "utf-8")))?.autopilot?.maxIterations;
+      if (Number.isSafeInteger(raw) && raw >= 1) return raw < 20 ? raw : null;
+    } catch {
+      // unreadable or unparsable: this file sets nothing
+    }
+  }
+  return null;
 }
 
 // Mirrors src/utils/jsonc.ts:stripJsoncComments (strips a leading BOM, comments AND trailing commas)
@@ -2273,6 +2295,9 @@ function askStopMessage() {
 function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
+  if (turnEnds && autopilotCapNote && !stopBlocking && output?.continue === true) {
+    output = { ...output, systemMessage: [output.systemMessage, autopilotCapNote].filter(Boolean).join("\n") };
+  }
   if (turnEnds && !stopBlocking) {
     const askLine = askStopMessage();
     if (askLine) output = { ...(output ?? {}), systemMessage: [output?.systemMessage, askLine].filter(Boolean).join("\n") };
@@ -3173,11 +3198,24 @@ async function main() {
           const releaseOnly = isJevLoopReleaseOnly();
           const currentCount = autopilot.state.reinforcement_count || 0;
           const reinforcementLimitReached = currentCount >= 20;
+          // autopilot.maxIterations (1 to 19): at the cap this Stop does not block for autopilot, does not ask Jev and does not count.
+          // It falls through to the other modes (autoresearch, team, OMC Teams), which may still block; the release that ends this
+          // Stop carries autopilotCapNote. The state stays for resume; its heartbeat is refreshed under the same snapshot check.
+          const userCap = autopilotIterationCap(directory);
+          const capReached = userCap !== null && currentCount >= userCap;
+          if (capReached) {
+            withStateFileLockSync(autopilot.path, () => {
+              const current = readJsonFile(autopilot.path);
+              if (!current || JSON.stringify(current) !== loadedSnapshot) return;
+              writeJsonFile(autopilot.path, { ...autopilot.state, last_checked_at: new Date().toISOString() });
+            });
+            autopilotCapNote = `[AUTOPILOT] autopilot.maxIterations reached (${userCap} resumptions). The autopilot state is kept. Raise or remove autopilot.maxIterations in the config to continue.`;
+          }
           // Release-only still asks Jev at the cap without advancing the bounded fallback counter.
           // The capped fallback releases; only a valid active answer refreshes the heartbeat (after the request).
           const newCount = releaseOnly ? Math.min(currentCount + 1, 20) : currentCount + 1;
           let notifyStop = false;
-          if (newCount <= 20) {
+          if (!capReached && newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
@@ -3201,7 +3239,8 @@ async function main() {
             const cancelGuidance = hasValidSessionId && autopilot.state.session_id === sessionId
               ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
               : "";
-            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${cancelGuidance}`;
+            const iterationNote = userCap === null ? "" : ` Iteration ${newCount} of ${userCap} (autopilot.maxIterations).`;
+            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${iterationNote}${cancelGuidance}`;
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
@@ -3246,7 +3285,7 @@ async function main() {
 
             if (!reinforcementLimitReached || refreshed) {
               if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
-              if (notifyStop) dispatchSessionStop("autopilot", newCount, 20, sessionId, directory);
+              if (notifyStop) dispatchSessionStop("autopilot", newCount, userCap ?? 20, sessionId, directory);
               emit({
                 decision: "block",
                 reason: reason,

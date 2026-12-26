@@ -369,6 +369,26 @@ function getOmcUserConfigDir() {
   return process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
 }
 
+// autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
+// built-in cap of 20 then applies unchanged). The project file (<directory>/.claude/omc.jsonc) wins over the user file, and the
+// first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
+function autopilotIterationCap(directory) {
+  const paths = [
+    join(directory, ".claude", "omc.jsonc"),
+    join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
+  ];
+  for (const p of paths) {
+    try {
+      if (!existsSync(p)) continue;
+      const raw = JSON.parse(stripJsoncComments(readFileSync(p, "utf-8")))?.autopilot?.maxIterations;
+      if (Number.isSafeInteger(raw) && raw >= 1) return raw < 20 ? raw : null;
+    } catch {
+      // unreadable or unparsable: this file sets nothing
+    }
+  }
+  return null;
+}
+
 // Mirrors src/utils/jsonc.ts:stripJsoncComments (strips a leading BOM, comments AND trailing commas)
 function stripJsoncComments(content) {
   return stripTrailingCommas(stripComments(stripLeadingUtf8Bom(content)));
@@ -1846,6 +1866,13 @@ async function main() {
       }
     }
 
+    // Set by the autopilot step when autopilot.maxIterations is reached. withAutopilotCapNote adds it to the releases below that
+    // end this Stop; a block keeps its output, as scripts/persistent-mode.mjs does.
+    let autopilotCapNote = null;
+    const withAutopilotCapNote = (out) => (autopilotCapNote && out.continue === true && out.decision !== "block"
+      ? { ...out, systemMessage: [out.systemMessage, autopilotCapNote].filter(Boolean).join("\n") }
+      : out);
+
     // Priority 2: Autopilot (high-level orchestration)
     if (
       autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
@@ -1912,8 +1939,22 @@ async function main() {
         const phase = autopilot.state.phase || "unspecified";
         if (phase !== "complete") {
           const loadedSnapshot = JSON.stringify(autopilot.state);
-          const newCount = (autopilot.state.reinforcement_count || 0) + 1;
-          if (newCount <= 20) {
+          const currentCount = autopilot.state.reinforcement_count || 0;
+          // autopilot.maxIterations (1 to 19): at the cap this Stop does not block for autopilot and does not count. It falls through
+          // to the other modes, which may still block; the release that ends this Stop carries autopilotCapNote. The state stays for
+          // resume; its heartbeat is refreshed under the same snapshot check.
+          const userCap = autopilotIterationCap(directory);
+          const capReached = userCap !== null && currentCount >= userCap;
+          if (capReached) {
+            withStateFileLockSync(autopilot.path, () => {
+              const current = readJsonFile(autopilot.path);
+              if (!current || JSON.stringify(current) !== loadedSnapshot) return;
+              writeJsonFile(autopilot.path, { ...autopilot.state, last_checked_at: new Date().toISOString() });
+            });
+            autopilotCapNote = `[AUTOPILOT] autopilot.maxIterations reached (${userCap} resumptions). The autopilot state is kept. Raise or remove autopilot.maxIterations in the config to continue.`;
+          }
+          const newCount = currentCount + 1;
+          if (!capReached && newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString() };
@@ -1933,7 +1974,8 @@ async function main() {
             const cancelGuidance = hasValidSessionId && autopilot.state.session_id === sessionId
               ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
               : "";
-            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${cancelGuidance}`;
+            const iterationNote = userCap === null ? "" : ` Iteration ${newCount} of ${userCap} (autopilot.maxIterations).`;
+            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${iterationNote}${cancelGuidance}`;
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
@@ -1953,7 +1995,7 @@ async function main() {
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
     if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
-      console.log(JSON.stringify(autoresearch));
+      console.log(JSON.stringify(withAutopilotCapNote(autoresearch)));
       return;
     }
 
@@ -2016,7 +2058,7 @@ async function main() {
 
         if (count < maxReinforcements) {
           if (getActiveSubagentCount(subagentTrackingPath) > 0) {
-            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            console.log(JSON.stringify(withAutopilotCapNote({ continue: true, suppressOutput: true })));
             return;
           }
 
@@ -2027,7 +2069,7 @@ async function main() {
           skillState.state.last_checked_at = new Date().toISOString();
           // Block only once the count is saved: if the write fails, the next Stop would block again past the limit.
           if (!writeJsonFile(skillState.path, skillState.state)) {
-            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            console.log(JSON.stringify(withAutopilotCapNote({ continue: true, suppressOutput: true })));
             return;
           }
 
@@ -2086,6 +2128,7 @@ async function main() {
     const systemMessage = [
       release.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+      autopilotCapNote,
     ].filter(Boolean).join("\n");
     console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
   } catch (error) {
