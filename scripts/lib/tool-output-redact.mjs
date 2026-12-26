@@ -13,8 +13,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
-import { maskStoredSecretsWith } from './secret-literals.mjs';
-import { SECRET_MASK, maskSecretLiterals, secretLiteralParts } from './secret-mask.mjs';
+import { SECRET_MASK, maskSecretLiterals, maskStoredSecretsWith, secretLiteralParts } from './secret-mask.mjs';
 
 export const REDACT_BUDGET_MS = 3000;
 export const WITHHELD_MARKER = `[output withheld: masking time budget (${REDACT_BUDGET_MS / 1000} s) ran out before this part was scanned]`;

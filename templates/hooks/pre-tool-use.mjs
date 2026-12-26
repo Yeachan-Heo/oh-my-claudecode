@@ -1699,13 +1699,16 @@ async function loadSecretHook() {
 }
 
 // The stored secret literals of the write check, read the way the PostToolUse hook reads them: none while the secrets group is off. A
-// module that cannot be loaded is reported as an unreadable store when OMC_ENABLE_TOOLS is set, so the check refuses what it cannot match.
+// module that cannot be loaded is reported as an unreadable store while the group is on, so the check refuses what it cannot match.
 async function loadWriteSecrets() {
+  if (!process.env.OMC_ENABLE_TOOLS) return { literals: [], notice: '' };
   try {
+    const { isToolGroupEnabled } = await import(pathToFileURL(path.join(__dirname, 'lib', 'tool-groups.mjs')).href);
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return { literals: [], notice: '' };
     const { loadSecretLiterals } = await import(pathToFileURL(path.join(__dirname, 'lib', 'secret-literals.mjs')).href);
     return loadSecretLiterals();
   } catch {
-    return { literals: [], notice: process.env.OMC_ENABLE_TOOLS ? 'the secret store cannot be read' : '' };
+    return { literals: [], notice: 'the secret store cannot be read' };
   }
 }
 

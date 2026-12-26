@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { maskStoredSecretsWith } from '../../scripts/lib/secret-literals.mjs';
+import { maskStoredSecretsWith } from '../../scripts/lib/secret-mask.mjs';
 
 const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
