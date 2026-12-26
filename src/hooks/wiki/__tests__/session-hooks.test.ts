@@ -9,7 +9,7 @@ import path from 'path';
 import os from 'os';
 import { execFileSync } from 'child_process';
 import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
-import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
+import { ensureWikiDir, getWikiDir } from '../storage.js';
 import { onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
