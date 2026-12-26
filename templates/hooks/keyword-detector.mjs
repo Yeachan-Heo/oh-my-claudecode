@@ -811,11 +811,11 @@ function hasRussianActivation(context, keyword, offset) {
   const escaped = escapeRegExp((keyword || '').trim());
 
   // A Russian activation verb before an English mode name («запусти ralph»,
-  // «включи autopilot»); a negated verb («не запускай ralph») does not count.
+  // «включи autopilot», «запусти $ralph»); a negated verb («не запускай ralph») does not count.
   const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       // A wrapped condition or negated modal is not an affirmative request.
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
-      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?\\$?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
       `(?![ \\t]+(?:нельзя|запрещено|(?:пока[ \\t]+)?не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем|запустить|запускать|включить|включать|врубить|активировать|подключить|использовать))(?![\\p{L}\\p{N}_]))`, 'giu');
   // Preserve offsets before the target. Unwrap only the target itself so
   // its suffix remains adjacent (e.g. "autopilot".mjs is still a file).

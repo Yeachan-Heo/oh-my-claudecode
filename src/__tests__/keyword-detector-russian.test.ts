@@ -551,6 +551,8 @@ describe('keyword detector: Russian activation verbs', () => {
 
   it.each([
     ['запусти ralph и почини логин в src/auth.ts', 'RALPH'],
+    ['запусти $ralph и почини логин в src/auth.ts', 'RALPH'],
+    ['давай $ralph, почини сборку в src/auth.ts', 'RALPH'],
     ['включи ralph на этой задаче в src/auth.ts', 'RALPH'],
     ['давай ralph, почини сборку в src/auth.ts', 'RALPH'],
     ['запусти autopilot вместо ralph', 'AUTOPILOT'],
@@ -561,6 +563,8 @@ describe('keyword detector: Russian activation verbs', () => {
 
   it.each([
     'не запускай ralph на этой задаче',
+    'не запускай $ralph на этой задаче',
+    'не надо запускать $ralph на этой задаче',
     'не надо запускать ralph на этой задаче',
     'не хочу включать ralph на этой задаче',
   ])('a negated activation verb does not start the mode: %s', (prompt) => {
@@ -572,6 +576,12 @@ describe('keyword detector: Russian activation verbs', () => {
 const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   // Quotes: a whole-line quotation masks its content; a stray mark or an apostrophe before a digit does not.
   ['The “ key is broken.\ncancelomc\nAlso the ” key.', ['CANCEL'], ['CANCEL']],
+  ['запусти $ralph', ['RALPLAN'], ['RALPH']],
+  ['запусти $ralph и почини тесты', ['RALPLAN'], ['RALPH']],
+  ['не надо запускать $ralph', [], []],
+  ['не запускай $ralph', [], []],
+  ['как запустить $ralph?', [], []],
+  ['что делает $ralph?', [], []],
   ['Stray “ here\nstopomc\nand ” there', ['CANCEL'], ['CANCEL']],
   ['Font has ‘ glyph issues.\ncancelomc\nCheck ’ too.', ['CANCEL'], ['CANCEL']],
   ['Font has “ glyph issues.\nralph fix it\nCheck ” too.', ['RALPLAN'], ['RALPH']],
