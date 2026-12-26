@@ -8,10 +8,10 @@
  * `omc budget usd <amount>` (run limit file under the state root) or by OMC_RUN_BUDGET_TOKENS and
  * OMC_RUN_BUDGET_USD under OMC_BUDGET_ENFORCE=hard:
  *   90% of the limit    additionalContext once per run (the model sees it) and a systemMessage (the user sees it)
- *   100% of the limit   every tool is denied except Read, Glob, Grep, Skill cancel, state_write, state_clear,
- *                       AskUserQuestion, and writes under the state root (budget report, progress, mode state),
- *                       except the files the budget judgment reads: run limit file, budget plan, budget gate state,
- *                       usage ledger and ultragoal ledgers
+ *   100% of the limit   every tool is denied except Read, Glob, Grep, Skill cancel, state_clear, AskUserQuestion,
+ *                       state_write with active false (the run ends), and, under the state root, Write or Edit of
+ *                       the budget report and of a prd.json or progress.txt (outside usage/ and state/budget-gate/).
+ *                       Every other write under the state root, mode state and run files included, is denied
  *   a plan (omc budget) that stops the running goal denies the same way
  * The spend counts from the start of the run, for the session and its subagents. The Stop hook
  * (scripts/persistent-mode.mjs) gives a run at its limit one reminder to write the report, then releases it.
@@ -40,14 +40,13 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { dirname, join, relative, resolve, sep } from 'path';
+import { dirname, resolve, sep } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
-import { sessionKey, usageDir } from './lib/usage-ledger.mjs';
-import { budgetPlanPath } from './lib/budget-plan.mjs';
+import { sessionKey } from './lib/usage-ledger.mjs';
 import { noteToolCall } from './lib/unattended-mode.mjs';
-import { assessRun, budgetEnv, budgetGateStatePath, claimOnce, positiveNumber, reached, runLimitsOf } from './lib/run-budget.mjs';
+import { assessRun, budgetEnv, budgetGateStatePath, budgetReportPath, claimOnce, positiveNumber, reached, runLimitsOf } from './lib/run-budget.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
 const REASON_LIMIT_BYTES = 400;
@@ -100,37 +99,34 @@ async function loopAction(payload) {
   return `The same ${toolName} call has repeated ${state.loopCount} times in a row without a change. Change the approach or stop and report.`;
 }
 
-/**
- * The files the budget judgment reads or keeps under the state root: the run limit file, the budget plan, the gate state
- * (state/budget-gate/), the usage ledger (usage/: rows and cursors) and the ultragoal ledgers whose goal windows attribute
- * the spend (ultragoal/ledger.jsonl and ultragoal/plans/<plan>/ledger.jsonl). Both paths are lower-cased by the caller.
- */
-function isJudgedFile(root, file) {
-  if (file === join(root, 'state', 'run-limit.json')) return true;
-  if (file === budgetPlanPath(root)) return true;
-  if (file.startsWith(join(root, 'state', 'budget-gate') + sep)) return true;
-  if (file.startsWith(usageDir(root) + sep)) return true;
-  const ledger = relative(join(root, 'ultragoal'), file).split(sep);
-  if (ledger.length === 1) return ledger[0] === 'ledger.jsonl';
-  return ledger.length === 3 && ledger[0] === 'plans' && ledger[2] === 'ledger.jsonl';
-}
+const SESSION_FILE_NAMES = new Set(['prd.json', 'progress.txt']);
 
 /**
- * At the limit, these calls still go through: reading, cancelling the run, the state tools, and asking the user (who may
- * raise the limit). Write and Edit pass only under the state root and only for files the budget judgment does not read
- * (isJudgedFile); the report, notes, mode state and session files there keep passing. Letter case is ignored in the
- * comparison, as on macOS and Windows.
+ * At the limit, these calls still go through: reading, cancelling the run (Skill cancel), state_clear, asking the user (who
+ * may raise the limit), and state_write with active false, which ends the run. Write and Edit pass only for the budget
+ * report (its exact path) and for a prd.json or progress.txt under the state root; a file under usage/ or state/budget-gate/
+ * is not one of them, since those hold the budget's own ledger and gate state. Every other write under the state root is
+ * denied, mode state and run files included: a state_write with active true can set a new started_at, and a write to
+ * run-limit.json or the plan can raise the limit. Paths are compared as resolved, with the letter case kept. The two
+ * excluded directories are matched without regard to letter case, so a case-insensitive file system cannot reach them.
  */
 function isAllowedAtLimit(payload, stateRoot) {
   const name = String(payload.tool_name ?? '');
   if (name === 'Skill' && /cancel/i.test(String(payload.tool_input?.skill ?? ''))) return true;
-  if (/(^|__)state_(write|clear)$/.test(name) || name === 'AskUserQuestion') return true;
+  if (/(^|__)state_clear$/.test(name) || name === 'AskUserQuestion') return true;
+  if (/(^|__)state_write$/.test(name)) return payload.tool_input?.active === false;
   if (name !== 'Write' && name !== 'Edit') return false;
   const target = payload.tool_input?.file_path;
   if (typeof target !== 'string') return false;
-  const root = resolve(stateRoot).toLowerCase();
-  const file = resolve(payload.cwd ?? process.cwd(), target).toLowerCase();
-  return file.startsWith(root + sep) && !isJudgedFile(root, file);
+  const root = resolve(stateRoot);
+  const file = resolve(payload.cwd ?? process.cwd(), target);
+  if (file === budgetReportPath(root)) return true;
+  if (!file.startsWith(root + sep)) return false;
+  const parts = file.slice(root.length + 1).split(sep);
+  if (!SESSION_FILE_NAMES.has(parts.at(-1))) return false;
+  const top = parts[0].toLowerCase();
+  const second = (parts[1] ?? '').toLowerCase();
+  return top !== 'usage' && !(top === 'state' && second === 'budget-gate');
 }
 
 async function main() {
