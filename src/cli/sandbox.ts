@@ -7,6 +7,7 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
+import { mergeIntoMainTree } from '../features/sandbox/merge.js';
 import { SandboxError } from '../features/sandbox/spi.js';
 import { terminalText } from '../lib/terminal-text.js';
 
@@ -40,6 +41,7 @@ function run(action: () => void): void {
  *   omc sandbox fork <snapshot-id>
  *   omc sandbox destroy <branch-id>
  *   omc sandbox release <snapshot-id>
+ *   omc sandbox merge <branch-id|worktree-path>
  *   omc sandbox list
  */
 export function sandboxCommand(): Command {
@@ -105,6 +107,32 @@ export function sandboxCommand(): Command {
         for (const branch of branches) {
           console.log(`branch ${terminalText(branch.branch_isolation_id)}  from ${terminalText(branch.snapshot_id)}  ${terminalText(branch.location)}`);
         }
+      });
+    });
+
+  command
+    .command('merge <source>')
+    .description(
+      'Merge a branch or worktree into the main working tree: its change from its base, applied with git apply --3way',
+    )
+    .action((source: string) => {
+      run(() => {
+        const result = mergeIntoMainTree(process.cwd(), source);
+        if (result.outcome === 'nothing') {
+          console.log(`Nothing to merge: ${terminalText(result.source)} has no change from its base.`);
+          return;
+        }
+        if (result.outcome === 'merged') {
+          console.log(`Merged ${result.files.length} path(s) from ${terminalText(result.source)} into the main tree, unstaged.`);
+          console.log(`Snapshot of the main tree before the merge: ${result.snapshot_id} (omc sandbox fork ${result.snapshot_id} restores it).`);
+          return;
+        }
+        console.error(chalk.red(`Conflict in ${result.conflicts.length} path(s); the main tree keeps the conflict markers:`));
+        for (const file of result.conflicts) console.error(`  ${terminalText(file)}`);
+        console.error(`The source worktree ${terminalText(result.source)} is kept, with its own copy of each file.`);
+        console.error('To return to the state before the merge: git reset -q -- <paths above>, then git checkout -- <paths that exist in HEAD>; delete the paths new to the merge.');
+        console.error(`Snapshot of the main tree before the merge: ${result.snapshot_id} (omc sandbox fork ${result.snapshot_id}).`);
+        process.exitCode = 1;
       });
     });
 

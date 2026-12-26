@@ -57,7 +57,10 @@ export type SandboxErrorCode =
   | 'branch_has_descendants'
   | 'branch_has_snapshots'
   | 'submodule_dirty'
-  | 'embedded_repository';
+  | 'embedded_repository'
+  | 'merge_source_unknown'
+  | 'merge_dirty_overlap'
+  | 'merge_unsupported_change';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
