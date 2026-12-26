@@ -97,6 +97,12 @@ function truncate(text: string): string {
   return text.length > SUMMARY_LIMIT ? text.slice(0, SUMMARY_LIMIT) : text;
 }
 
+/** Spend of a graph run: agent nodes stop starting once it is exhausted; each SDK result adds its total_cost_usd. */
+export interface AgentSpend {
+  exhausted(): boolean;
+  add(usd: number): void;
+}
+
 export class AgentNodeExecutor implements NodeExecutor {
   readonly kinds = ["agent"] as const;
 
@@ -107,12 +113,22 @@ export class AgentNodeExecutor implements NodeExecutor {
   constructor(
     private readonly queryImpl?: AgentQueryImpl,
     private readonly cwd: string = process.cwd(),
+    private readonly spend?: AgentSpend,
   ) {}
+
+  /** Adds the USD cost of an SDK result message to the run's spend. A timed-out or aborted query sends no result. */
+  private recordCost(message: unknown): void {
+    if (!isRecord(message) || message.type !== "result") return;
+    if (typeof message.total_cost_usd === "number") this.spend?.add(message.total_cost_usd);
+  }
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const node = context.node;
     if (node.kind !== "agent") {
       return failed(context, `unsupported node kind ${node.kind}`);
+    }
+    if (this.spend?.exhausted()) {
+      return failed(context, "run budget reached: no new agent node is started");
     }
     if (node.effect_policy.policy === "reconcile") {
       return failed(context, "reconcile policy requires a custom executor");
@@ -177,6 +193,7 @@ export class AgentNodeExecutor implements NodeExecutor {
         if (timeoutTriggered) stopQuery(activeQuery);
         if (!isAsyncIterable(returned)) {
           const value = await returned;
+          this.recordCost(value);
           const final = sdkResult(value);
           if (final) {
             if (!final.ok) throw new AgentRunError(`sdk result error: ${final.reason}`);
@@ -188,6 +205,7 @@ export class AgentNodeExecutor implements NodeExecutor {
         // land their full output in output_summary, not just the last chunk.
         const parts: string[] = [];
         for await (const message of returned) {
+          this.recordCost(message);
           const final = sdkResult(message);
           if (final) {
             if (!final.ok) throw new AgentRunError(`sdk result error: ${final.reason}`);

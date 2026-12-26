@@ -647,9 +647,12 @@ function shouldSendIdleNotification(stateDir) {
   return true;
 }
 
+// Keeps the fields this write does not change (repoSignature, backlogZero, written by the OpenClaw stop wake).
 function recordIdleNotificationSent(stateDir) {
   const cooldownPath = join(stateDir, "idle-notif-cooldown.json");
-  writeJsonFile(cooldownPath, { lastSentAt: new Date().toISOString() });
+  const stored = readJsonFile(cooldownPath);
+  const kept = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
 }
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
@@ -2218,6 +2221,15 @@ async function main() {
     }
     const { readPath: subagentTrackingPath } = await resolveSessionStatePathsForHook(directory, "subagent-tracking", stateSessionId);
 
+    // A run at its cost limit gets one Stop reminder to write its report; the next Stop of that run is released, so the loop ends.
+    const { stopVerdict } = await import("./lib/run-budget.mjs");
+    const runBudget = await stopVerdict({ stateRoot: omcRoot, sessionId: stateSessionId, transcriptPath: data.transcript_path });
+    if (runBudget !== null) {
+      if (runBudget.remind) emit({ decision: "block", reason: runBudget.reason });
+      else emit({ continue: true });
+      return;
+    }
+
     // CRITICAL: Never block context-limit stops.
     // Blocking these causes a deadlock where Claude Code cannot compact.
     // See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
@@ -3123,6 +3135,9 @@ async function main() {
     }
 
     // No blocking needed. A finalize or research release keeps its system message; the idle notification and the learner hint still go out.
+    // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). The bridge rule runs in the
+    // sender, so the idle cooldown below does not gate it.
+    if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);

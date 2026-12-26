@@ -36,6 +36,7 @@ import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { referenceMentionNotes } from './lib/references.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { clearToolActivity } from './lib/unattended-mode.mjs';
 import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2971,6 +2972,8 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
+    // OpenClaw wake for every prompt (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('keyword-detector', { sessionId, projectPath: directory, prompt: process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(data.prompt) : data.prompt }), () => {});
     if (process.env.OMC_KEEP_AWAKE === '1') {
       try {
         const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
@@ -2979,6 +2982,8 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
     const omcRoot = await resolveOmcStateRoot(directory);
+    // A new prompt starts a new turn: a run that was kept live by tool calls of the last turn is live only by its state now.
+    clearToolActivity(omcRoot, sessionId || undefined);
     // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
     if (process.env.OMC_WISHLIST === '1') {
       try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
