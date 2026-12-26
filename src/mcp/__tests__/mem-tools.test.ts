@@ -214,12 +214,13 @@ describe('mem_search layer argument', () => {
 });
 
 describe('mem-search skill', () => {
-  it('ships the three-step rule and the three tool names', () => {
+  it('answers through session_search, excluding the current session, and never through the mem tools', () => {
     const skill = readFileSync(join(PROJECT_ROOT, 'skills', 'mem-search', 'SKILL.md'), 'utf-8');
     expect(skill).toMatch(/^name: mem-search$/m);
-    for (const name of MEM_NAMES) expect(skill).toContain(`\`${name}\``);
-    expect(skill).toMatch(/1\. .*search/is);
-    expect(skill).toMatch(/2\. .*timeline/is);
-    expect(skill).toMatch(/3\. .*get/is);
+    expect(skill).toMatch(/^context: fork$/m);
+    expect(skill).toMatch(/^background: false$/m);
+    expect(skill).toContain('`session_search`');
+    expect(skill).toContain('${CLAUDE_SESSION_ID}');
+    for (const name of MEM_NAMES) expect(skill).not.toContain(`\`${name}\``);
   });
 });
