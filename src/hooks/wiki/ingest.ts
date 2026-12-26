@@ -23,7 +23,7 @@ import {
   extractWikiLinkNames,
 } from './storage.js';
 import { addRelations, checkRelations, readGraphSchema } from './relations.js';
-import { fileSourcePath, isProjectFile, recordFileSources } from './wiki-evidence.js';
+import { mergeStoredSources, recordFileSources, unhashedFilePaths } from './wiki-evidence.js';
 
 /**
  * Ingest knowledge into the wiki.
@@ -38,7 +38,7 @@ import { fileSourcePath, isProjectFile, recordFileSources } from './wiki-evidenc
  */
 export function ingestKnowledge(root: string, input: WikiIngestInput): WikiIngestResult {
   const now = new Date().toISOString();
-  const result: WikiIngestResult = { created: [], updated: [], totalAffected: 0, unhashed: [] };
+  const result: WikiIngestResult = { created: [], updated: [], totalAffected: 0, unhashed: [], removed: [], missing: [] };
 
   withWikiLock(root, () => {
     const slug = resolvePageFilename(root, input.title);
@@ -49,10 +49,16 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     }
 
     const recorded = recordFileSources(root, input.sources ?? []);
-    result.unhashed = recorded.unhashed;
-    // Merge into an existing page, or create a new one
+    // Merge into an existing page, or create a new one. Only a merge takes sources off a page (removeSources).
+    const merged = existing ? mergeStoredSources(root, existing.frontmatter.sources, recorded.sources, input.removeSources ?? []) : null;
+    if (merged) {
+      result.removed = merged.removed;
+      result.missing = merged.missing;
+    }
+    // Only a file source of this ingest that is stored without a hash is reported; a stored hash survives a missing file.
+    result.unhashed = unhashedFilePaths(merged?.sources ?? recorded.sources).filter(path => recorded.unhashed.includes(path));
     const page = existing
-      ? mergePage(root, existing, input, links, now, recorded.sources)
+      ? mergePage(existing, input, links, now, merged?.sources ?? recorded.sources)
       : createPage(slug, input, links, now, recorded.sources);
     recordRelations(root, page, input, result);
     writePageUnsafe(root, page, { op: 'ingest' });
@@ -145,9 +151,8 @@ function normalizeAliases(aliases: readonly string[]): string[] {
  * - Confidence: keep higher level
  * - Content: append as new timestamped section
  */
-function mergePage(root: string, existing: WikiPage, input: WikiIngestInput, links: string[], now: string, sources: string[]): WikiPage {
+function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], now: string, sources: string[]): WikiPage {
   const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
-  const mergedSources = mergeSources(root, existing.frontmatter.sources, sources);
   const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
   const mergedAliases = normalizeAliases([...(existing.frontmatter.aliases ?? []), ...(input.aliases ?? [])]);
 
@@ -167,30 +172,13 @@ function mergePage(root: string, existing: WikiPage, input: WikiIngestInput, lin
       ...existing.frontmatter,
       tags: mergedTags,
       updated: now,
-      sources: mergedSources,
+      sources,
       links: mergedLinks,
       confidence: mergedConfidence,
       ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
     },
     content: appendedContent,
   };
-}
-
-/**
- * The existing sources, then the new ones once each. A new file source replaces the existing entry for the same file.
- * When new file sources are given, an existing file source whose file is gone is dropped: its line would repeat on every
- * read, and the ingest that names new files is the place to take it out.
- */
-function mergeSources(root: string, existing: readonly string[], incoming: readonly string[]): string[] {
-  const incomingFiles = new Set(incoming.map(fileSourcePath).filter((path): path is string => path !== undefined));
-  const dropGone = incomingFiles.size > 0;
-  const kept = existing.filter(source => {
-    const path = fileSourcePath(source);
-    if (path === undefined) return true;
-    if (incomingFiles.has(path)) return false;
-    return !dropGone || isProjectFile(root, path);
-  });
-  return [...new Set([...kept, ...incoming])];
 }
 
 /** Get the filenames of the [[wiki-link]] references in content. */

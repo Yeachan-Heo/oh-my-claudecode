@@ -264,6 +264,8 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
 // from the file with CRLF read as LF, so a line-ending change alone is not a change. No copy of the file is made.
 
 const FILE_SOURCE = 'file:';
+/** The prefix is matched without regard to case: `File:src/a.ts` is the same source as `file:src/a.ts`. */
+const FILE_PREFIX = /^file:/i;
 const SOURCE_HASH = '#sha256:';
 const CR = 0x0d;
 const LF = 0x0a;
@@ -280,7 +282,7 @@ interface FileSource {
 }
 
 function parseFileSource(source: string): FileSource | null {
-  if (!source.startsWith(FILE_SOURCE)) return null;
+  if (!FILE_PREFIX.test(source)) return null;
   const mark = source.lastIndexOf(SOURCE_HASH);
   const hash = mark === -1 ? '' : source.slice(mark + SOURCE_HASH.length);
   return /^[0-9a-f]{64}$/.test(hash)
@@ -381,6 +383,74 @@ function digestOfSource(root: string, path: string): string | undefined {
   }
 }
 
+/** The stored form of a file source: the normalized path, then the hash when there is one. */
+function fileForm(path: string, sha256?: string): string {
+  return `${FILE_SOURCE}${path}${sha256 === undefined ? '' : `${SOURCE_HASH}${sha256}`}`;
+}
+
+/** The identity of a source: a file source is its normalized path, any other source is itself. */
+export function sourceKey(root: string, source: string): string {
+  const file = parseFileSource(source);
+  return file ? fileForm(normalizeFileSourcePath(root, file.path)) : source;
+}
+
+/**
+ * The sources a page keeps after a merge. Existing entries are kept (a file source in its normalized form, with its stored
+ * hash), so an entry does not disappear because its file is gone. Only a source named in `removeSources` is taken off.
+ * An incoming file source with a hash replaces the stored one for the same file; an incoming one without a hash does not
+ * replace a stored hash. `removed` lists the sources taken off; `missing` lists the kept file sources whose file is not a
+ * project file now.
+ */
+export function mergeStoredSources(
+  root: string,
+  existing: readonly string[],
+  incoming: readonly string[],
+  removeSources: readonly string[],
+): { sources: string[]; removed: string[]; missing: string[] } {
+  const removeKeys = new Set(removeSources.map(source => sourceKey(root, source)));
+  const stored = new Map<string, string>();
+  const removed: string[] = [];
+  for (const source of existing) {
+    const key = sourceKey(root, source);
+    if (key === FILE_SOURCE) continue;
+    if (removeKeys.has(key)) {
+      removed.push(keyLabel(key));
+      continue;
+    }
+    const file = parseFileSource(source);
+    const value = file ? fileForm(keyLabel(key), file.sha256) : source;
+    // Of two stored entries for one file, the one with a hash is kept
+    const old = stored.get(key);
+    if (old === undefined || (parseFileSource(old)?.sha256 === undefined && file?.sha256 !== undefined)) {
+      stored.set(key, value);
+    }
+  }
+  for (const source of incoming) {
+    const key = sourceKey(root, source);
+    const file = parseFileSource(source);
+    if (file && file.sha256 === undefined && stored.has(key)) continue;
+    stored.set(key, source);
+  }
+  const missing: string[] = [];
+  for (const key of stored.keys()) {
+    if (key.startsWith(FILE_SOURCE) && !isProjectFile(root, keyLabel(key))) missing.push(keyLabel(key));
+  }
+  return { sources: [...stored.values()], removed: [...new Set(removed)], missing };
+}
+
+/** The paths of the file sources in `sources` that are stored without a hash. */
+export function unhashedFilePaths(sources: readonly string[]): string[] {
+  return sources.flatMap(source => {
+    const file = parseFileSource(source);
+    return file && file.sha256 === undefined ? [file.path] : [];
+  });
+}
+
+/** The path part of a file source key (for a key that is not a file source, the key itself). */
+function keyLabel(key: string): string {
+  return key.startsWith(FILE_SOURCE) ? key.slice(FILE_SOURCE.length) : key;
+}
+
 /**
  * The file sources as a page stores them: each names its file by the normalized path and carries the current hash of that
  * file. A file that cannot be read (missing, outside the project, not a regular file) is stored without a hash and listed
@@ -455,11 +525,20 @@ export function pageStaleLines(page: WikiPage, check: SourceCheck): string[] {
   return page.frontmatter.lifecycle === 'withdrawn' ? [] : check(page.frontmatter.sources);
 }
 
-/** The check lines of a wiki page read as a file. Only a path `<root>/.omc/wiki/<page>` gives lines; any other path gives none. */
-export function staleLinesForPageFile(pageFile: string): string[] {
-  const wikiDir = dirname(pageFile);
-  const root = dirname(dirname(wikiDir));
-  if (getWikiDir(root) !== wikiDir) return [];
+/**
+ * The check lines of a wiki page read as a file. Only a page file in the wiki directory of `root` gives lines (the directory
+ * follows OMC_STATE_DIR); any other path gives none.
+ */
+export function staleLinesForPageFile(root: string, pageFile: string): string[] {
+  if (realPath(dirname(pageFile)) !== realPath(getWikiDir(root))) return [];
   const page = readPage(root, basename(pageFile));
   return page ? pageStaleLines(page, staleSourceChecker(root)) : [];
+}
+
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }

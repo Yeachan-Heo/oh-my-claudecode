@@ -82,9 +82,16 @@ function checkPageFile(root: string, filename: string, check: SourceCheck): stri
   return page ? checkLines(page, check) : [];
 }
 
-/** A note that the ingest stored some file sources without a hash, so they are not checked on read. */
-function unhashedLine(paths: readonly string[]): string {
-  return paths.length === 0 ? '' : `\n- File sources not checked (missing, outside the project or not a regular file): ${paths.join(', ')}`;
+/** Lines for the file sources of an ingest: stored without a hash, taken off the page, or kept while their file is not found. */
+function sourceLines(result: WikiIngestResult): string {
+  const lines: string[] = [];
+  if (result.unhashed.length > 0) {
+    lines.push(`- File sources not checked (missing, outside the project or not a regular file): ${result.unhashed.join(', ')}`);
+  }
+  if (result.removed.length > 0) lines.push(`- Removed sources: ${result.removed.join(', ')}`);
+  const notFound = result.missing.filter(path => !result.unhashed.includes(path));
+  if (notFound.length > 0) lines.push(`- Kept, file not found: ${notFound.join(', ')}`);
+  return lines.map(line => `\n${line}`).join('');
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -164,6 +171,7 @@ export const wikiIngestTool: ToolDefinition<{
     tags: z.array(z.string().max(50)).max(20).describe('Searchable tags (max 20 tags, 50 chars each)'),
     category: z.enum(WIKI_CATEGORIES).describe('Page category'),
     sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs). `file:<path from the project root>`, e.g. file:src/a.ts, is checked: a read reports when that file changes or is gone'),
+    removeSources: z.array(z.string().max(100)).max(10).optional().describe('Sources to take off this page, as stored (e.g. file:src/gone.ts). Nothing else is removed by an ingest.'),
     confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level (default: medium)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -199,6 +207,7 @@ export const wikiIngestTool: ToolDefinition<{
         tags: args.tags,
         category: args.category as WikiCategory,
         sources: args.sources,
+        removeSources: args.removeSources,
         confidence: args.confidence as 'high' | 'medium' | 'low' | undefined,
         relations: args.relations,
         aliases: args.aliases,
@@ -208,7 +217,7 @@ export const wikiIngestTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${unhashedLine(result.unhashed)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -233,6 +242,7 @@ type WikiIngestToolArgs = {
   confidence?: 'high' | 'medium' | 'low';
   relations?: WikiRelationInput[];
   aliases?: string[];
+  removeSources?: string[];
   workingDirectory?: string;
 };
 
