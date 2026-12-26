@@ -14,6 +14,7 @@ export type NotificationEvent =
   | "session-start"
   | "session-end"
   | "session-idle"
+  | "session-stop"
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
@@ -145,6 +146,11 @@ export interface WebhookNotificationConfig {
   /** Optional HTTP method override (default: POST) */
   method?: "POST" | "PUT";
   /**
+   * Request body as a JSON object. Its strings take the event's variables, for example {{projectName}} or
+   * {{#if reason}}...{{/if}}; numbers and booleans stay as written. Without it the body is the fixed field set.
+   */
+  bodyTemplate?: Record<string, unknown>;
+  /**
    * Name of the environment variable that holds the HMAC secret for the
    * X-Hub-Signature-256 header (OMC_NOTIFY_OUTBOX=1 only). The secret itself is never stored in the config.
    */
@@ -215,7 +221,7 @@ export interface NotificationConfig {
   /** Per-event configuration */
   events?: {
     "session-start"?: EventNotificationConfig;
-    /** Legacy key: no runtime path emits this event; still read to start the reply listener */
+    /** Sent only when explicitly enabled: the session continues after a Stop hook. */
     "session-stop"?: EventNotificationConfig;
     "session-end"?: EventNotificationConfig;
     "session-idle"?: EventNotificationConfig;

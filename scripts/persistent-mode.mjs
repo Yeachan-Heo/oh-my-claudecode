@@ -660,32 +660,24 @@ function recordIdleNotificationSent(stateDir) {
   writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
 }
 
-function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
+// Hands one notification to a detached child that loads the built notification module and calls notify(event).
+// The payload travels on stdin, never in the child's argv, so a secret in it cannot be read from process arguments
+// before notify() redacts it.
+function dispatchNotificationInBackground(event, payload) {
   if (process.env.OMC_NOTIFY === "0") return false;
   // An off-record session sends nothing out; the built notification module this child loads does not check it.
-  if (offRecordMarkedSync(sessionId)) return false;
+  if (offRecordMarkedSync(payload.sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
 
   const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
-  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
-  const payload = {
-    sessionId,
-    projectPath: directory,
-    profileName: process.env.OMC_NOTIFY_PROFILE,
-    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
-      ? boundLastAssistantMessage(lastMessage) ?? undefined
-      : undefined,
-  };
-  // The payload (including the reply) travels on stdin, never in the detached child's argv, so a secret in the
-  // reply cannot be read from process arguments before notify() redacts it.
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
     `  .then(async ({ notify }) => {\n` +
     `    let raw = "";\n` +
     `    process.stdin.setEncoding("utf8");\n` +
     `    for await (const chunk of process.stdin) raw += chunk;\n` +
-    `    await notify("session-idle", JSON.parse(raw));\n` +
+    `    await notify(${JSON.stringify(event)}, JSON.parse(raw));\n` +
     `  })\n` +
     `  .catch(() => {});`;
 
@@ -706,6 +698,39 @@ function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage)
   } catch {
     return false;
   }
+}
+
+function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
+  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
+  return dispatchNotificationInBackground("session-idle", {
+    sessionId,
+    projectPath: directory,
+    profileName: process.env.OMC_NOTIFY_PROFILE,
+    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
+      ? boundLastAssistantMessage(lastMessage) ?? undefined
+      : undefined,
+  });
+}
+
+function dispatchSessionStop(mode, iteration, maxIterations, sessionId, directory) {
+  return dispatchNotificationInBackground("session-stop", {
+    sessionId,
+    projectPath: directory,
+    profileName: process.env.OMC_NOTIFY_PROFILE,
+    activeMode: mode,
+    iteration,
+    maxIterations,
+  });
+}
+
+// The mark is written by the Stop that sends the message, into the mode state it already writes. A mark older than the
+// start of the current run comes from an earlier run: a new autopilot state is merged over the old one and keeps its mark.
+function stopNotifiedThisRun(state) {
+  if (!state?.stop_notified_at) return false;
+  const started = parseTimestamp(state.started_at);
+  if (started === null) return true;
+  const marked = parseTimestamp(state.stop_notified_at);
+  return marked !== null && marked >= started;
 }
 
 /**
@@ -2554,6 +2579,8 @@ async function main() {
           }
           const cadence = cadenceHintEnabled() ? cadenceStep(ralph.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
           if (cadence) ralph.state.cadence = cadence;
+          const notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(ralph.state);
+          if (notifyStop) ralph.state.stop_notified_at = new Date().toISOString();
           writeJsonFile(ralph.path, ralph.state);
 
           // The imperative line always goes out in full; only the exit sentence follows the delta (OMC_CONTEXT_DELTA).
@@ -2597,6 +2624,7 @@ async function main() {
           }
 
           if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
+          if (notifyStop) dispatchSessionStop("ralph", ralph.state.iteration, maxIter, sessionId, directory);
           emit({
             decision: "block",
             reason: reason,
@@ -2965,12 +2993,14 @@ async function main() {
           // Release-only still asks Jev at the cap without advancing the bounded fallback counter.
           // The capped fallback releases; only a valid active answer refreshes the heartbeat (after the request).
           const newCount = releaseOnly ? Math.min(currentCount + 1, 20) : currentCount + 1;
+          let notifyStop = false;
           if (newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
             if (!reinforcementLimitReached) {
-              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(autopilot.state);
+              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}), ...(notifyStop ? { stop_notified_at: new Date().toISOString() } : {}) };
               let committed = false;
               const locked = withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
@@ -3033,6 +3063,7 @@ async function main() {
 
             if (!reinforcementLimitReached || refreshed) {
               if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
+              if (notifyStop) dispatchSessionStop("autopilot", newCount, 20, sessionId, directory);
               emit({
                 decision: "block",
                 reason: reason,

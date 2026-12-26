@@ -551,6 +551,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "cron-output",
   // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
   "agent-stuck",
+  // Like agent-stuck: sent only when the session-stop event is explicitly enabled, so it is never dropped by verbosity.
+  "session-stop",
   // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
   "script-message",
 ]);
@@ -865,8 +867,7 @@ export function getEnabledPlatforms(
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
-// "session-stop" is a legacy config key only: it is read here, never emitted.
-const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
+const REPLY_PLATFORM_EVENTS: NotificationEvent[] = [
   "session-start",
   "ask-user-question",
   "session-stop",
