@@ -886,29 +886,47 @@ type TranscriptContentBlock = {
   content?: unknown;
 };
 
+/** Who sent a message that arrived on its own, as Claude Code stamps it. */
+type TranscriptMessageOrigin = {
+  handback?: boolean;
+  senderTaskId?: string;
+  handbackReportText?: string;
+  handbackNote?: string;
+  flagged?: unknown;
+};
+
 type TranscriptApprovalEntry = {
   timestamp?: string;
   message?: {
     content?: TranscriptContentBlock[] | string;
   };
+  toolUseResult?: {
+    agentId?: string;
+    handback?: string;
+  };
+  origin?: TranscriptMessageOrigin;
+  attachment?: {
+    origin?: TranscriptMessageOrigin;
+  };
 };
 
 type ReviewerApprovalPath = 'architect' | 'critic' | 'codex';
 
-/** One reviewer-authored tool result, with the transcript time it landed. */
+/** One reviewer-authored tool result or hand-back, with when its reviewer was spawned. */
 type ReviewerOutput = {
   text: string;
-  at: number | null;
+  spawnedAt: number | null;
 };
 
 const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, or the tool_result that answers one; everything
- * else in a multi-megabyte transcript is skipped without parsing.
+ * tool_use, a codex command, the tool_result that answers one, or the message
+ * that hands a subagent's report back; everything else in a multi-megabyte
+ * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
 
 function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | null {
   if (typeof subagentType !== 'string') {
@@ -1053,12 +1071,11 @@ function matchesVerificationReviewerPath(
 }
 
 /**
- * Reviewer-authored tool results in the scanned window, in transcript order.
- *
- * Approval and rejection both have to be attributed to the reviewer that the
- * current verification request spawned — a stale verdict left anywhere else in
- * the transcript must not decide the current story. Attribution lives here so
- * the two callers cannot drift apart.
+ * Reviewer-authored tool results and hand-backs in the scanned window, in
+ * transcript order. Each output carries the time its reviewer was spawned, so a
+ * caller can tell which request the reviewer answers. A stale verdict left
+ * anywhere else in the transcript must not decide the current story. Attribution
+ * lives here so the two callers cannot drift apart.
  */
 function collectReviewerOutputs(
   transcriptPath: string,
@@ -1076,7 +1093,10 @@ function collectReviewerOutputs(
     return [];
   }
 
-  const reviewerToolUses = new Map<string, ReviewerApprovalPath>();
+  // tool_use id -> spawn time of the reviewer it started (null when untimed).
+  const reviewerToolUses = new Map<string, number | null>();
+  // reviewer agent id -> spawn time of that reviewer.
+  const reviewerAgentIds = new Map<string, number | null>();
   const outputs: ReviewerOutput[] = [];
 
   for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
@@ -1091,20 +1111,40 @@ function collectReviewerOutputs(
       continue;
     }
 
+    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    const at = Number.isFinite(parsedAt) ? parsedAt : null;
+
+    // A hand-back arrives as its own message, whose origin Claude Code stamps.
+    // A flag or a note there means its safety review did not pass the report.
+    // It only counts when a reviewer this transcript spawned sent it. Approval
+    // is then bound by the request-id tag; rejection by the caller's spawn time.
+    const origin = entry.attachment?.origin ?? entry.origin;
+    if (origin?.handback === true) {
+      const text = origin.handbackReportText;
+      const spawnedAt = origin.senderTaskId ? reviewerAgentIds.get(origin.senderTaskId) : undefined;
+      if (
+        !('flagged' in origin) &&
+        !origin.handbackNote &&
+        spawnedAt !== undefined &&
+        verificationState?.request_id &&
+        typeof text === 'string'
+      ) {
+        outputs.push({ text, spawnedAt });
+      }
+      continue;
+    }
+
     const blocks = entry.message?.content;
     if (!Array.isArray(blocks)) {
       continue;
     }
-
-    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-    const at = Number.isFinite(parsedAt) ? parsedAt : null;
 
     for (const block of blocks) {
       if (block?.type === 'tool_use' && block.id && block.name) {
         if (REVIEWER_TASK_TOOL_NAMES.has(block.name)) {
           const reviewerPath = normalizeReviewerPath((block.input as Record<string, unknown> | undefined)?.subagent_type);
           if (reviewerPath && matchesVerificationReviewerPath(reviewerPath, verificationState)) {
-            reviewerToolUses.set(block.id, reviewerPath);
+            reviewerToolUses.set(block.id, at);
           }
           continue;
         }
@@ -1112,7 +1152,7 @@ function collectReviewerOutputs(
         if (REVIEWER_COMMAND_TOOL_NAMES.has(block.name)) {
           const command = (block.input as Record<string, unknown> | undefined)?.command;
           if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
-            reviewerToolUses.set(block.id, 'codex');
+            reviewerToolUses.set(block.id, at);
           }
         }
 
@@ -1123,13 +1163,22 @@ function collectReviewerOutputs(
         continue;
       }
 
-      if (!reviewerToolUses.has(block.tool_use_id)) {
+      const spawnedAt = reviewerToolUses.get(block.tool_use_id);
+      if (spawnedAt === undefined) {
+        continue;
+      }
+
+      if (entry.toolUseResult?.agentId) {
+        reviewerAgentIds.set(entry.toolUseResult.agentId, spawnedAt);
+      }
+      // Handed back: read from its own message above, never from this result.
+      if (entry.toolUseResult?.handback) {
         continue;
       }
 
       const text = extractTranscriptText(block.content);
       if (text) {
-        outputs.push({ text, at });
+        outputs.push({ text, spawnedAt });
       }
     }
   }
@@ -1292,8 +1341,9 @@ function checkArchitectApprovalInTranscript(
 /**
  * Check for architect rejection in session transcript.
  *
- * A rejection is only accepted from the reviewer that the active verification
- * request spawned, and only from a turn at or after that request was created.
+ * A rejection is only accepted from a reviewer that the active verification
+ * request spawned, meaning one spawned at or after that request was created.
+ * Hand-backs are matched the same way; their wording never names the request.
  * `detectArchitectRejection()` matches loose wording without any correlation,
  * so reading raw transcript text would let a previous story's rejection mark
  * the story now under review as incomplete.
@@ -1342,9 +1392,10 @@ function checkArchitectRejectionInTranscript(
         (content) => hasRejectionSignal(content),
       );
       for (const output of outputs) {
-        // An output with no timestamp cannot be placed relative to the request,
-        // so it is not treated as this request's verdict.
-        if (sinceMs !== null && (output.at === null || output.at < sinceMs)) {
+        // Only a reviewer spawned at or after this request was created can answer
+        // it. A reviewer spawned earlier answered an older request, and a spawn
+        // without a timestamp cannot be placed, so neither decides this one.
+        if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
           continue;
         }
         const result = detectArchitectRejection(output.text);
