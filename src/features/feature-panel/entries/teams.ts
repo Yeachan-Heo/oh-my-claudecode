@@ -51,7 +51,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'both',
     needs: [{ kind: 'env', anyOf: ['OMC_A2A_PEERS'] }],
-    docs: 'docs/FEATURES.md',
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'acp',
@@ -87,7 +87,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Full agent results are written to the OMC state directory.',
+        text: 'Full agent results are written to the OMC state directory, and deleted after the retention period at session end.',
       },
     ],
     surface: 'session',
@@ -166,6 +166,11 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'The task and the context files are sent to every provider in the roster.',
       },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Each seat starts the CLI of its provider (codex, gemini or claude) as a child process.',
+      },
     ],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['codex', 'gemini', 'claude'] }],
@@ -210,10 +215,15 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'Batch tasks call providers and use up the budget set for them.',
       },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Every batch task and its state are kept in the batch ledger under the OMC state directory.',
+      },
     ],
     surface: 'both',
     needs: [],
-    docs: 'docs/FEATURES.md',
+    docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
     id: 'team-report',
@@ -264,12 +274,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'A worker pushes its branch omc-team/<team>/<worker> to origin.',
+        text: 'Each worker is asked to push its branch omc-team/<team>/<worker> to origin and open a pull request with gh.',
       },
     ],
     surface: 'session',
     needs: [{ kind: 'program', anyOf: ['git'] }],
-    docs: 'docs/PROVIDER-WORKERS.md',
+    docs: 'docs/TEAM-WORKTREE-MODE.md',
   },
   {
     id: 'team-phase-guard',
@@ -287,7 +297,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'session',
     needs: [],
-    docs: 'docs/TEAM-MULTIPLEXER.md',
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'team-read-guard',
@@ -341,7 +351,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [{ kind: 'config', file: 'omc-jsonc', path: 'team.customProviders' }],
-    docs: 'docs/PROVIDER-WORKERS.md',
+    docs: 'docs/REFERENCE.md#team-custom-providers',
   },
   {
     id: 'teams-auto-merge',
@@ -377,7 +387,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['git'] }],
-    docs: 'docs/TEAM-WORKTREE-MODE.md',
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'file-locks',
@@ -407,7 +417,7 @@ const features: FeatureEntry[] = [
     effects: [],
     surface: 'session',
     needs: [],
-    docs: 'docs/HOOKS.md',
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'subagent-stop-gate',
@@ -452,6 +462,11 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'At each session event the herdr program is run, or its socket is written to, to report the pane state.',
       },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Writes a sequence file and one record per pane under adapters/herdr in the OMC state directory.',
+      },
     ],
     surface: 'session',
     needs: [
@@ -476,7 +491,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [],
-    docs: 'docs/FEATURES.md',
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'conflict-hint',
@@ -506,7 +521,7 @@ const features: FeatureEntry[] = [
     ],
     surface: 'session',
     needs: [],
-    docs: 'docs/FEATURES.md',
+    docs: 'docs/HOOKS.md',
   },
   {
     id: 'coordinator-mcp-mutations',
@@ -584,19 +599,7 @@ const features: FeatureEntry[] = [
       { kind: 'program', anyOf: ['docker', 'podman'] },
       { kind: 'env', anyOf: ['OMC_TEAM_CONTAINER_IMAGE'] },
     ],
-    docs: 'docs/TEAM-MULTIPLEXER.md',
-  },
-  {
-    id: 'parallel-execution',
-    group: 'teams',
-    title: 'Parallel execution flag',
-    summary: 'Shows a parallel execution flag in omc status; it does not change how tasks run.',
-    switch: { kind: 'env', env: 'OMC_PARALLEL_EXECUTION', on: 'true', off: 'false' },
-    whenUnset: { state: 'depends', note: 'Uses the configuration default when the variable is not set.' },
-    effects: [],
-    surface: 'both',
-    needs: [],
-    docs: 'docs/FEATURES.md',
+    docs: 'docs/HOOKS.md',
   },
   {
     id: 'team-routing',
@@ -706,12 +709,15 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_A2A_PEERS',
     feature: 'a2a',
-    title: 'Peer list and knocks',
-    summary: 'Allow adding peers, sending them a knock and listing them.',
+    title: 'Peer commands',
+    summary: 'Allow the peer commands: show your card, add and accept peers, knock, and serve messages from accepted peers.',
     switch: { kind: 'env', env: 'OMC_A2A_PEERS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
-      { kind: 'sends-data', when: 'on', text: 'Adding a peer or sending a knock contacts that peer over the network.' },
+      { kind: 'sends-data', when: 'on', text: 'A knock sends your card to the address you give, and serve sends replies to accepted peers.' },
+      { kind: 'runs-program', when: 'on', text: 'omc a2a serve listens on loopback and runs one claude -p for each message of an accepted peer.' },
+      { kind: 'costs-money', when: 'on', text: 'Each of those runs uses model usage.' },
+      { kind: 'writes-files', when: 'on', text: 'Writes the identity, trust and task files under the OMC state directory.' },
     ],
   },
   {
@@ -719,14 +725,14 @@ const settings: SettingEntry[] = [
     name: 'OMC_A2A_REQUIRE_CARD_SIGNATURE',
     feature: 'a2a',
     title: 'Require a signed agent card',
-    summary: 'Refuse a peer card that has no signature when trusted signers are set.',
+    summary: 'Refuse an A2A agent card that has no signature when trusted signers are set.',
     switch: { kind: 'env', env: 'OMC_A2A_REQUIRE_CARD_SIGNATURE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A peer card with no signature is refused. Without trusted signers set, the check fails with an error.',
+        text: 'A registry or discovered agent card with no signature is refused; without trusted signers the card check fails. omc-a2a:// peer cards are not checked.',
       },
     ],
   },
@@ -932,7 +938,7 @@ const settings: SettingEntry[] = [
     whenUnset: { state: 'on' },
     effects: [
       {
-        kind: 'sends-data',
+        kind: 'removes-protection',
         when: 'off',
         text: 'The IRC connection is plain text: messages and the server password are not encrypted.',
       },
@@ -1201,6 +1207,11 @@ const settings: SettingEntry[] = [
     feature: 'team-runtime',
   },
   {
+    kind: 'value',
+    name: 'OMC_TEAM_RESUME_BRANCH',
+    feature: 'team-runtime',
+  },
+  {
     kind: 'option',
     name: 'OMC_TEAM_WORKER_PERMISSIONS',
     feature: 'team-read-guard',
@@ -1253,7 +1264,7 @@ const settings: SettingEntry[] = [
     name: 'omc-jsonc:team.workerAllow',
     feature: 'team-read-guard',
   },
-  ...['costMode', 'defaultAgentType', 'maxAgents', 'monitorIntervalMs', 'multiplexer', 'shutdownTimeoutMs', 'worktreeMode'].map(
+  ...['defaultAgentType', 'multiplexer', 'worktreeMode'].map(
     (key): SettingEntry => configValue(`team.ops.${key}`, 'team-runtime'),
   ),
   ...providerBilling,
@@ -1288,10 +1299,6 @@ const internal: GroupFile['internal'] = [
     reason: 'Set to 1 by the container launch for workers inside a container; the worktree paths read it.',
   },
   {
-    name: 'OMC_TEAM_RESUME_BRANCH',
-    reason: 'Set by the team resume path for a worker; read by the runtime when a team is resumed.',
-  },
-  {
     name: 'OMC_TEAM_ROLE',
     reason: 'Set by the team launch for each worker; the read guard reads it to pick the worker role.',
   },
@@ -1306,6 +1313,26 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_TEAM_WORKTREE_PATH',
     reason: 'Set by the team launch for each worker to its worktree; the advisor and the provider settings read it.',
+  },
+  {
+    name: 'OMC_PARALLEL_EXECUTION',
+    reason: 'Copied into config.features.parallelExecution; only the status line of omc reads that flag, so setting the variable changes no run.',
+  },
+  {
+    name: 'omc-jsonc:team.ops.costMode',
+    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:team.ops.maxAgents',
+    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:team.ops.monitorIntervalMs',
+    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
+  },
+  {
+    name: 'omc-jsonc:team.ops.shutdownTimeoutMs',
+    reason: 'Declared in the type of team.ops, but no code reads it, so setting it changes nothing.',
   },
 ];
 
