@@ -55,6 +55,16 @@ describe('M6: restart recovery', () => {
     return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
   }
 
+  function configureSigning() {
+    const { repoRoot } = config;
+    const key = join(repoRoot, '.git', 'fixture-key');
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key], { stdio: 'pipe' });
+    writeFileSync(key + '.allowed', `test@example.com ${readFileSync(key + '.pub', 'utf8')}`);
+    git(repoRoot, 'config', 'gpg.format', 'ssh');
+    git(repoRoot, 'config', 'user.signingKey', key);
+    git(repoRoot, 'config', 'gpg.ssh.allowedSignersFile', key + '.allowed');
+  }
+
   function commit(cwd: string, path: string, content: string): string {
     writeFileSync(join(cwd, path), content);
     git(cwd, 'add', '--', path);
@@ -649,6 +659,37 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
+  it('rejects an unsigned worker under leader branch verification even when merge commits are signed', async () => {
+    const { repoRoot, leaderBranch } = config;
+    configureSigning();
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--verify-signatures');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    git(repoRoot, 'config', 'commit.gpgSign', 'true');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('publishes a manually signed worker without requiring a signed merge commit', async () => {
+    const { repoRoot } = config;
+    configureSigning();
+    git(repoRoot, 'config', 'merge.verifySignatures', 'true');
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'verify-commit', sha);
+
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'result.txt'), 'utf8')).toBe('worker');
+  });
+
   it('skips candidate hooks and notifies the leader once per blocker until recovery', async () => {
     const { repoRoot } = config;
     const handle = await start();
@@ -726,6 +767,9 @@ describe('M6: restart recovery', () => {
 
     await handle.pollOnce();
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    const inbox = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md');
+    expect(readFileSync(inbox, 'utf8').includes('Auto-merge blocked')).toBe(change === 'switch');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
     expect(ancestryStatus(sha)).toBe(1);
     expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
     expect(git(repoRoot, 'branch', '--show-current')).toBe(change === 'switch' ? 'other' : leaderBranch);

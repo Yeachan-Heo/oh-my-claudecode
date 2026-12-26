@@ -177,6 +177,8 @@ export function checkMergeConflicts(
 interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
+  mergeOptions?: string;
+  verifySignatures?: string;
   canMerge: () => boolean;
 }
 
@@ -249,9 +251,11 @@ export function mergeWorkerBranch(
       }
     }
 
-    // Attempt merge
+    const mergeConfig: string[] = [];
+    if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
+    if (target?.verifySignatures) mergeConfig.push('-c', `merge.verifySignatures=${target.verifySignatures}`);
     mergeStarted = true;
-    execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
+    execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
 

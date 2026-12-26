@@ -731,6 +731,8 @@ export async function startMergeOrchestrator(
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
+          mergeOptions: gitOutput(config.repoRoot, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
+          verifySignatures: gitOutput(config.repoRoot, 'config', '--bool', '--default', 'false', '--get', 'merge.verifySignatures'),
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),
@@ -755,10 +757,13 @@ export async function startMergeOrchestrator(
         try {
           const blocker = leaderBlocker(config.repoRoot, leaderBranchName);
           if (blocker) return reportBlocked(entry, blocker);
-          if (!tipsMatch(entry, tips)) return reportBlocked(entry, 'Leader or worker tip changed. The next attempt will use the new tips.');
+          if (!tipsMatch(entry, tips)) {
+            await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
+            return 'worker-base-unknown';
+          }
           if (rebaseStateDir(wtPath) || isHookPaused(wtPath)) return 'rebase-in-progress';
           if (!canProcess(entry, deadline)) return 'drain-timeout';
-          gitOutput(config.repoRoot, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', candidate);
+          gitOutput(config.repoRoot, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', candidate);
         } catch (err) {
           const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
           return reportBlocked(entry, stderr || (err instanceof Error ? err.message : String(err)));
