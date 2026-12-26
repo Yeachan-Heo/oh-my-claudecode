@@ -12,7 +12,18 @@ import { stripPrivate } from './private-tags.mjs';
 import { providerLib } from './provider-lib.mjs';
 
 const require = createRequire(import.meta.url);
-const { mask } = providerLib('redact.cjs');
+let maskText = null;
+
+// The redaction library is loaded on first use, not at import: a plugin bundle runs alone with no scripts/provider/lib
+// beside it, and loading it anyway would fail every start of the bundle. Storing text still fails closed without it.
+function redact(text) {
+  if (maskText === null) {
+    const redactor = providerLib('redact.cjs');
+    if (typeof redactor?.mask !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no mask');
+    maskText = redactor.mask;
+  }
+  return maskText(text);
+}
 
 export const EVENTS_FILE = 'events.db';
 export const DEFAULT_MAX_CALLS = 10;
@@ -146,7 +157,7 @@ export function closeEvents(db) {
 
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text) {
-  return mask(stripPrivate(String(text ?? '')));
+  return redact(stripPrivate(String(text ?? '')));
 }
 
 /** Stores one captured tool event. */

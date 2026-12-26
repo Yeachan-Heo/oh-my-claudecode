@@ -43,6 +43,44 @@ function forceReleaseSocket(socket) {
   }
 }
 
+/** Destroys a transport socket captured from the WebSocket upgrade. */
+function destroyTransport(socket) {
+  if (socket === null || socket === undefined || typeof socket.destroy !== 'function') return;
+  try {
+    if (typeof socket.unref === 'function') socket.unref();
+    socket.destroy();
+  } catch {
+    // Best effort: the caller may also terminate the launcher after cleanup.
+  }
+}
+
+/**
+ * A dispatcher for the global WebSocket that remembers the TCP socket of the upgrade. Node.js 24 keeps the undici WebSocket
+ * state in private fields, so the socket cannot be reached through the object after the peer stops answering close frames.
+ * Returns null when the global dispatcher is unavailable, and the caller falls back to forceReleaseSocket.
+ */
+function captureUpgradeSocket(onSocket) {
+  const base = globalThis[Symbol.for('undici.globalDispatcher.1')];
+  if (!base || typeof base.dispatch !== 'function') return null;
+  return {
+    dispatch(opts, handler) {
+      const wrapped = new Proxy(handler, {
+        get(target, prop) {
+          if (prop === 'onUpgrade') {
+            return (statusCode, rawHeaders, socket, ...rest) => {
+              onSocket(socket);
+              return target.onUpgrade?.(statusCode, rawHeaders, socket, ...rest);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      return base.dispatch(opts, wrapped);
+    },
+  };
+}
+
 /**
  * The global WebSocket of Node.js 22 and later. The launcher refuses older runtimes before a guard starts (browser-mcp.mjs),
  * so this error is only reachable when the guard is used on its own.
@@ -71,7 +109,9 @@ export async function startDialogGuard({
 }) {
   const Socket = WebSocketImpl ?? socketClass();
   return new Promise((resolveStart, rejectStart) => {
-    const socket = new Socket(wsUrl);
+    let transportSocket = null;
+    const dispatcher = WebSocketImpl === undefined ? captureUpgradeSocket((socket) => { transportSocket = socket; }) : null;
+    const socket = dispatcher === null ? new Socket(wsUrl) : new Socket(wsUrl, { dispatcher });
     const timers = new Map();
     let nextId = 1;
     let attachId = null;
@@ -127,6 +167,7 @@ export async function startDialogGuard({
         };
         cancelCloseTimer = schedule(() => {
           forceReleaseSocket(socket);
+          destroyTransport(transportSocket);
           finish();
         }, closeTimeoutMs);
         onClosed = finish;
