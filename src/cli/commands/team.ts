@@ -189,24 +189,6 @@ const BULLETED_LINE_RE = /^\s*[-*•]\s+(.+)$/;
 // Conjunction split: "fix auth AND fix login AND fix logout" or "fix auth, fix login, and fix logout"
 const CONJUNCTION_SPLIT_RE = /\s+(?:and|,\s*and|,)\s+/i;
 
-/** Signals that a task is atomic (contains file refs, code symbols, or parallel keywords) */
-const PARALLELIZATION_KEYWORDS_RE =
-  /\b(?:parallel|concurrently|simultaneously|at the same time|independently)\b/i;
-const FILE_REF_RE = /\b\S+\.\w{1,6}\b/g;
-const CODE_SYMBOL_RE = /`[^`]+`/g;
-
-/**
- * Count atomic parallelization signals in a task string.
- * Returns true when the task should NOT be decomposed (it's already atomic or tightly coupled).
- */
-export function hasAtomicParallelizationSignals(task: string, _size: string): boolean {
-  const fileRefs = (task.match(FILE_REF_RE) || []).length;
-  const codeSymbols = (task.match(CODE_SYMBOL_RE) || []).length;
-  const parallelKw = PARALLELIZATION_KEYWORDS_RE.test(task);
-  // Treat as atomic when many specific file/symbol refs present (tightly coupled)
-  return fileRefs >= 3 || codeSymbols >= 3 || parallelKw;
-}
-
 /**
  * Resolve the effective worker count fanout limit for decomposed tasks.
  * Caps worker count to the number of discovered subtasks when decomposition produces fewer items.

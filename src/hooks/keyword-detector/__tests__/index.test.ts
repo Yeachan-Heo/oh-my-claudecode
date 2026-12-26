@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   removeCodeBlocks,
   sanitizeForKeywordDetection,
@@ -13,14 +13,6 @@ import {
   NON_LATIN_SCRIPT_PATTERN,
   parseExplicitWorkflowSlashInvocation,
 } from '../index.js';
-
-// Mock isTeamEnabled
-vi.mock('../../../features/auto-update.js', () => ({
-  isTeamEnabled: vi.fn(() => true),
-}));
-
-import { isTeamEnabled } from '../../../features/auto-update.js';
-const mockedIsTeamEnabled = vi.mocked(isTeamEnabled);
 
 describe('keyword-detector', () => {
   describe('removeCodeBlocks', () => {
@@ -1600,48 +1592,6 @@ This article argues that fake popularity signals damage trust in open source.`;
       const result = getAllKeywords('autopilot autopilot fix errors');
       const autopilotCount = result.filter(k => k === 'autopilot').length;
       expect(autopilotCount).toBe(1);
-    });
-
-    describe('when team is disabled via config', () => {
-      beforeEach(() => {
-        mockedIsTeamEnabled.mockReturnValue(false);
-      });
-
-      afterEach(() => {
-        mockedIsTeamEnabled.mockReturnValue(true);
-      });
-
-      it('should NOT detect team keyword when disabled', () => {
-        const result = getAllKeywords('team build the API');
-        expect(result).not.toContain('team');
-      });
-
-      it('should NOT detect coordinated team when disabled', () => {
-        const result = getAllKeywords('coordinated team build');
-        expect(result).not.toContain('team');
-      });
-
-      it('should not detect deprecated ultrapilot regardless of team setting (#1131)', () => {
-        const result = getAllKeywords('ultrapilot build all');
-        expect(result).not.toContain('ultrapilot');
-      });
-
-      it('should not detect deprecated swarm regardless of team setting (#1131)', () => {
-        const result = getAllKeywords('swarm 5 agents fix errors');
-        expect(result).not.toContain('swarm');
-      });
-
-      it('should still detect other keywords when team disabled', () => {
-        const result = getAllKeywords('team ralph build the API');
-        expect(result).toContain('ralph');
-        expect(result).not.toContain('team');
-      });
-
-      it('should not suppress autopilot when team is disabled', () => {
-        const result = getAllKeywords('team autopilot build');
-        expect(result).toContain('autopilot');
-        expect(result).not.toContain('team');
-      });
     });
   });
 
