@@ -32,6 +32,7 @@ import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
@@ -64,6 +65,7 @@ import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { evaluateSecretSubagentCall, isCodexPreToolUse, loadSecretCommandRules, secretDenyOutput, secretSandboxDeny, withSecretCommand } from './lib/secret-hook.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -2905,14 +2907,6 @@ async function recordToolInvocation(data, directory) {
   } catch { /* best-effort, never block tool execution */ }
 }
 
-// Codex identifies plugin hooks with PLUGIN_ROOT and does not accept the
-// common continue/suppressOutput fields on PreToolUse. Its updatedInput shape
-// also requires an explicit allow decision.
-function isCodexPreToolUse(input) {
-  return Boolean(process.env.PLUGIN_ROOT) ||
-    Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
-}
-
 // The file writers reach the opt-in shell checks whatever their path field says: a relative path (read from the cwd of the input) or a symbolic link can name /dev.
 function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName) || isEditFileTool(toolName);
@@ -3368,67 +3362,6 @@ function withPendingMemoryAsk(output) {
 
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
 let secretCommandRules = null;
-async function loadSecretCommandRules() {
-  if (!process.env.OMC_ENABLE_TOOLS) return null;
-  const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
-  if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
-  return import('./lib/secret-substitute.mjs');
-}
-
-// The secret markers of a Bash command (secret-substitute.mjs), the last transform before the output. A command the model wrote
-// with `omc secret get` or `omc secret proxy` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
-// marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
-// model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
-// The shell tools the secrets group reads: the model's wrapper and nonce commands are refused in all of them, a marker is replaced in Bash only.
-const SECRET_SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
-function withSecretCommand(output, input) {
-  if (!secretCommandRules || !input || typeof input !== 'object') return output;
-  const toolName = input.tool_name ?? input.toolName;
-  if (!SECRET_SHELL_TOOLS.has(toolName)) return output;
-  const toolInput = input.tool_input ?? input.toolInput ?? {};
-  const original = typeof toolInput.command === 'string' ? toolInput.command : '';
-  if (!original) return output;
-  const modelRead = secretCommandRules.denyModelSecretGet(original);
-  if (modelRead) return secretDenyOutput(modelRead);
-  if (toolName !== 'Bash') {
-    return secretCommandRules.hasSecretMarker(original)
-      ? secretDenyOutput('[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call')
-      : output;
-  }
-  if (isCodexPreToolUse(input) && secretCommandRules.hasSecretMarker(original)) {
-    return secretDenyOutput('[SECRETS] secret markers run in Claude Code only: Codex would allow the whole rewritten command without asking. Write the command without the marker.');
-  }
-  const hookOutput = output?.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : null;
-  if (hookOutput?.permissionDecision === 'deny') return output;
-  const sourceInput = hookOutput?.updatedInput && typeof hookOutput.updatedInput === 'object' ? hookOutput.updatedInput : toolInput;
-  const written = typeof sourceInput.command === 'string' ? sourceInput.command : original;
-  let rewritten;
-  try {
-    rewritten = secretCommandRules.rewriteSecretCommand(written);
-  } catch (error) {
-    return secretDenyOutput(`[SECRETS] the secret store cannot be read: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (rewritten === null) return output;
-  if (rewritten.deny) return secretDenyOutput(rewritten.deny);
-  const reason = `[SECRETS] this command uses stored secret values. Approve it only if it is what you expect. Command as written: ${written}`;
-  return {
-    ...output,
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      ...(hookOutput ?? {}),
-      permissionDecision: 'ask',
-      permissionDecisionReason: hookOutput?.permissionDecisionReason ? `${hookOutput.permissionDecisionReason}\n${reason}` : reason,
-      updatedInput: { ...sourceInput, command: rewritten.command },
-    },
-  };
-}
-
-function secretDenyOutput(reason) {
-  return {
-    continue: true,
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
-  };
-}
 
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
@@ -3446,7 +3379,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
   // the switch off the output is written as it is.
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
-  output = withSecretCommand(output, input);
+  output = withSecretCommand(output, input, secretCommandRules);
   flushJevRouting(output);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
@@ -4444,26 +4377,6 @@ function evaluateRewardRecordGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
-// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
-// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
-// standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
-const SECRET_REQUEST_TOOL = /^mcp__.*__secret_request$/;
-async function evaluateSecretSubagentCall(toolName, data) {
-  if (!SECRET_REQUEST_TOOL.test(toolName)) return null;
-  const agentId = typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '';
-  if (!agentId) return null;
-  const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
-  if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
-  return {
-    continue: true,
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: '[SECRETS] secret_request is for the main session only: a subagent cannot ask for a secret. Ask the main session to request it.',
-    },
-  };
-}
-
 async function main() {
   // DISABLE_OMC=1 switches the whole hook off, the off-record refusal included.
   if (process.env.DISABLE_OMC === '1') {
@@ -4575,15 +4488,12 @@ async function main() {
           }, data);
           return;
         }
-        // Opt-in secrets group: a run is read as a shell command, for the store and for the model's get and proxy commands. A marker
-        // is replaced in Bash only, so a run that holds one is refused.
-        const secretRunDeny = secretCommandRules && (secretCommandRules.secretStoreDenial('Bash', { command }, { cwd: sandboxCwd })
-          ?? secretCommandRules.denyModelSecretGet(command)
-          ?? (secretCommandRules.hasSecretMarker(command) ? '[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call' : null));
-        if (secretRunDeny) {
-          emitPreToolUseOutput(secretDenyOutput(secretRunDeny), data);
-          return;
-        }
+      }
+      // Opt-in secrets group: the runs are read as shell commands for the store and the model's get and proxy commands (secret-hook.mjs).
+      const secretRunDeny = secretSandboxDeny(secretCommandRules, toolName, data.tool_input ?? data.toolInput, sandboxCwd);
+      if (secretRunDeny) {
+        emitPreToolUseOutput(secretDenyOutput(secretRunDeny), data);
+        return;
       }
     }
 
@@ -4603,6 +4513,13 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
+    const maskedRefusal = maskedLineWriteRefusal(data.tool_name || data.toolName || '', data.tool_input || data.toolInput || {});
+    if (maskedRefusal) {
+      emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
+      return;
+    }
 
     // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): an Edit, MultiEdit or Write of a tracked temp file is marked for the PostToolUse of this call.
     if (process.env.OMC_TEMP_CLEANUP && sessionId) {

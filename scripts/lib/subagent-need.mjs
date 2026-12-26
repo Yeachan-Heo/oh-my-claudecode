@@ -43,7 +43,7 @@ function plainText(text) {
 // credential cut in half no longer matches the masking rules.
 function redact(value) {
   const text = String(value);
-  return process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(text) : text;
+  return process.env.OMC_REDACT_TOOL_OUTPUT !== '0' ? maskHighConfidenceSecrets(text) : text;
 }
 
 function byteLength(text) {

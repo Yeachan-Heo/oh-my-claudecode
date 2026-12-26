@@ -78,7 +78,8 @@ afterAll(() => {
 
 const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
   for (const name of SWITCHES) delete process.env[name];
-  Object.assign(process.env, env);
+  // The masking switch is off unless a test names it.
+  Object.assign(process.env, { OMC_REDACT_TOOL_OUTPUT: '0' }, env);
   try {
     return fn();
   } finally {
@@ -105,7 +106,7 @@ const runHook = (input: Record<string, unknown>, env: Record<string, string> = {
       CLAUDE_PLUGIN_ROOT: '',
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
-      OMC_REDACT_TOOL_OUTPUT: '',
+      OMC_REDACT_TOOL_OUTPUT: '0',
       OMC_COMPRESS_OUTPUT: '',
       OMC_COMPRESS_TOOLS: '',
       ...env,
@@ -309,7 +310,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 'sess-budget', tool_response: bashResult(bigLog()) }, '', { stateRoot, budgetMs: 0 }),
     );
-    expect(out.updatedToolOutput.stdout).toBe('[output withheld: not scanned]');
+    expect(out.updatedToolOutput.stdout).toBe('[output withheld: masking time budget (3 s) ran out before this part was scanned]');
     expect(out.rows).toEqual([expect.objectContaining({ tool_name: 'Bash', reason: 'budget' })]);
   });
 
