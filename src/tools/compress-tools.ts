@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
-import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
+import { loadSecretLiterals } from '../../scripts/lib/secret-literals.mjs';
 import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
@@ -84,11 +84,12 @@ function compressText(label: string, raw: string): Reply {
   const stateRoot = getOmcRoot(validateWorkingDirectory());
   const session = sessionOfCall() ?? UNKNOWN_SESSION;
 
-  // Masking comes first, stored secret literals before the credential patterns: the reply and the stored original hold only
-  // masked text. A secret store that cannot be read leaves the text neither kept nor answered.
+  // Masking comes first, the stored secret literals and the credential patterns found on the same text and their union
+  // masked: the reply and the stored original hold only masked text. A secret store that cannot be read leaves the text
+  // neither kept nor answered.
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '') return reply(`ctx_compress: ${UNMASKABLE_REFUSAL}`, true);
-  const masked = redactToolResponse('ctx_compress', maskStoredSecretsIn(raw, secrets.literals), { budgetMs: REDACT_BUDGET_MS });
+  const masked = redactToolResponse('ctx_compress', raw, { budgetMs: REDACT_BUDGET_MS, literals: secrets.literals });
   if (masked.unscanned > 0) return reply('ctx_compress: the text could not be masked in time; nothing was compressed', true);
   const original = masked.value as string;
   if (Buffer.byteLength(original, 'utf8') > COMPRESS_MAX_INPUT_BYTES) {

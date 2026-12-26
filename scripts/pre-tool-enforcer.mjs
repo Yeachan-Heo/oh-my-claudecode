@@ -4333,7 +4333,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -5370,6 +5370,7 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: writeDeckEntry masks credential patterns and the stored secret literals in the question text.
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',

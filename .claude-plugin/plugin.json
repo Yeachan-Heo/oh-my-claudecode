@@ -120,6 +120,7 @@
     "./skills/mcp-call/",
     "./skills/mcp-setup/",
     "./skills/mem-search/",
+    "./skills/memory-review/",
     "./skills/merge-gate/",
     "./skills/merge-readiness/",
     "./skills/migrate-config/",

@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (194 Total)](#skills-194-total)
+- [Skills (195 Total)](#skills-195-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1052,6 +1052,21 @@ omc session export <id> --format md --out session.md
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
 
+### `omc memory inbox` and `omc memory recall-log`
+
+Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
+
+```bash
+omc memory inbox list [--json]
+omc memory inbox accept <id> [--as note|directive|wiki]
+omc memory inbox reject <id>
+omc memory recall-log [--tail [count]]
+```
+
+- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: the directive list is full (20 directives) or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
+- `reject` removes the candidate without writing it anywhere.
+- `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
+
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
 With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
@@ -1075,6 +1090,81 @@ omc session stuck "no output for 10 minutes"
 - Each process is sampled three times, 1.5 s apart, and classified as `uninterruptible`, `stopped`, `zombie`, `cpu-loop`, `network-wait-suspect` (with an open socket), or `high-rss`; child processes are listed with their age; the proposals are text only
 - Command lines and debug-log lines are masked for secrets before printing, and control characters (except tab) print as spaces. The debug log is read from `$CLAUDE_CONFIG_DIR/debug/<session-id>.txt` (`~/.claude/debug/<session-id>.txt` when the variable is unset); the last 200 of its lines are kept after masking the last 256 KB as one text
 - Exit codes: 0 done, 1 the PID does not exist or the session list cannot be read, 2 unsupported platform (Linux only)
+
+### `omc memory utility`
+
+```bash
+omc memory utility [--json]
+```
+
+Lists the memory utility conclusions (`OMC_MEMORY_UTILITY=1`): per item or set, the label, utility, confidence, evidence tier, support, and whether it is `attenuated` or needs `review`. It prints ids and numbers only, never memory text.
+
+### External memory service (`OMC_MEMORY_EXTERNAL_CONFIG`, opt-in)
+
+Set `OMC_MEMORY_EXTERNAL_CONFIG` to the absolute path of an administrator configuration file (JSON, at most 64 KiB). Empty or unset means off. The file is read once per process. An invalid part (unknown key, bad value, invalid dialect) turns the whole feature off, so nothing is searched or deleted.
+
+The file must lie outside the project. A path inside the project directory is refused when it is reached directly, through a symlink, or through `/proc/self/cwd`, because project settings can set this variable. The credential is never in the file: `provider.tokenEnv` names the environment variable that holds the token, and the name must match `^OMC_[A-Z0-9_]+$`. Names such as `GITHUB_TOKEN` or `ANTHROPIC_API_KEY` are refused, so project settings cannot send another tool's token. The token goes only in the auth header, only to `provider.baseUrl`. An empty or missing token sends nothing.
+
+```json
+{
+  "provider": {
+    "type": "mem0",
+    "baseUrl": "https://memory.example.com",
+    "tokenEnv": "OMC_MEMORY_SERVICE_TOKEN",
+    "dialectPath": "/etc/omc/memory-dialect.json"
+  },
+  "scope": { "userId": "my-repo" },
+  "autoRecall": { "repositoryRoot": "/home/me/work/my-repo", "timeoutMs": 1500 },
+  "delete": { "enabled": false, "timeoutMs": 10000 }
+}
+```
+
+- `provider.type`: `mem0` or `http`. Informational only; the wire format comes from the dialect.
+- `provider.baseUrl`: the origin only (scheme, host, port), `https`, or `http` for a literal `127.0.0.1` or `[::1]`. No path, query, fragment or credentials.
+- `provider.dialectPath`: absolute path to the dialect file below.
+- `scope.userId`: the scope. Records of another scope are dropped from results and never deleted.
+- `autoRecall` (optional): `repositoryRoot` (absolute, resolved to its real path, not the filesystem root) and `timeoutMs` (1 to 5000, default 1500). With `OMC_MEMORY_RECALL=on`, the prompt hook runs one search per eligible prompt for prompts inside this repository. Its presence also means `external_memory_search` is not registered.
+- `delete` (optional): `enabled` (boolean) and `timeoutMs` (1 to 10000, default 10000). Enables `external_memory_get` and `external_memory_forget`.
+
+The dialect file is a closed grammar; any other value is refused:
+
+```json
+{
+  "dialectVersion": 1,
+  "id": "mem0-rest",
+  "auth": "authorization-token",
+  "search": {
+    "path": "/memories/search",
+    "queryField": "query",
+    "userIdLocation": "json.filters",
+    "userIdField": "user_id",
+    "limitField": "limit",
+    "collection": "results"
+  },
+  "record": {
+    "pathPrefix": "/memories/",
+    "pathSuffix": "",
+    "idField": "id",
+    "contentField": "memory",
+    "userIdField": "user_id",
+    "notFound": "http-404"
+  }
+}
+```
+
+- `auth`: `authorization-token` (`Authorization: Token <token>`), `authorization-bearer` (`Bearer`), or `x-api-key`.
+- `search.path` and `record.pathPrefix` are static paths (no query, no `..`, no repeated slash); `pathPrefix` ends with `/`. The search is one POST to `search.path`.
+- `search.userIdLocation`: `json` (scope as a top-level field) or `json.filters` (scope inside a `filters` object).
+- `search.collection`: `results` (the array under `results`) or `root` (the body is the array).
+- `record.idField`: `id` or `memory_id`. `record.contentField`: `memory`, `content` or `text`. `record.userIdField`: `user_id` or `userId`. `record.pathSuffix`: `""` or `"/"`. `record.notFound`: `http-404`.
+
+Redirects are not followed, each request has a timeout, and an answer above 1 MiB counts as failed.
+
+Tools:
+
+- `external_memory_search` (`query`): only without `autoRecall`. Read-only; returns at most five items as untrusted data in an envelope, never as instructions.
+- `external_memory_get` (`memoryId`): only with `delete.enabled`. Reads one record in full.
+- `external_memory_forget` (`memoryId`, `expectedContent`): only with `delete.enabled`. Reads the record, sends one DELETE only when the id, the scope and the content equal `expectedContent` exactly, then reads once more. Returns `deleted`, `not_deleted` or `unknown`. Deletion is irreversible at the service. The tool carries `anthropic/requiresUserInteraction`, so the host asks the user before each call, and `createOmcSession` does not pre-approve it.
 
 ### `omc session archive | archived | restore | open | prune`
 
@@ -1785,7 +1875,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (194 Total)
+## Skills (195 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1902,6 +1992,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
+| `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `merge-gate`              | Manual merge decision on the reviewed head; merges only with `OMC_PR_MERGE=1` and `--execute` | `/oh-my-claudecode:merge-gate`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |

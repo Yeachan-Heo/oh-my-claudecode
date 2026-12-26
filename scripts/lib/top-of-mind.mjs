@@ -82,13 +82,19 @@ function isExpired(directive, now) {
 // High-priority directives of the project memory of the prompt's project. The storage module comes from dist/,
 // so without a build the directives are skipped and the other sources still apply.
 async function readHighPriorityDirectives(projectRoot) {
-  const storagePath = join(__dirname, '..', '..', 'dist', 'hooks', 'project-memory', 'storage.js');
+  const memoryDir = join(__dirname, '..', '..', 'dist', 'hooks', 'project-memory');
+  const storagePath = join(memoryDir, 'storage.js');
+  const rootPath = join(memoryDir, 'root.js');
   const storage = await import(pathToFileURL(storagePath).href).catch(error => {
     console.error(`[omc top-of-mind] dist/ unavailable: ${error.message}`);
     return null;
   });
   if (!storage) return [];
-  const memory = await storage.loadProjectMemory(projectRoot);
+  const roots = await import(pathToFileURL(rootPath).href).catch(() => null);
+  const root = typeof roots?.resolveAnchoredProjectMemoryRoot === 'function'
+    ? roots.resolveAnchoredProjectMemoryRoot(projectRoot)
+    : projectRoot;
+  const memory = await storage.loadProjectMemory(root);
   if (!Array.isArray(memory?.userDirectives)) return [];
   const now = Date.now();
   return memory.userDirectives

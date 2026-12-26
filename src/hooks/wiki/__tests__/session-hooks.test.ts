@@ -51,6 +51,19 @@ describe('Wiki session start notice for note conflicts', () => {
 
     expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
   });
+
+  it('reports a conflict between two notes in the repository root when the session starts from a subdirectory', async () => {
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
+
+    expect(onSessionStart({ cwd: sub }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
 });
 
 describe('Wiki Session Hooks', () => {
@@ -231,6 +244,26 @@ describe('feedProjectMemory (environment.md)', () => {
 
     const env = readPage(tempDir, 'environment.md');
     expect(env!.content).toContain('**Frameworks:** React, Express');
+  });
+
+  it('creates environment.md from the repository root project-memory when the session starts from a subdirectory', () => {
+    const root = fs.realpathSync(tempDir);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    ensureWikiDir(root);
+    writeProjectMemory({
+      lastScanned: '2026-01-01T00:00:00.000Z',
+      projectRoot: root,
+      techStack: { languages: ['TypeScript'] },
+    });
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
+
+    onSessionStart({ cwd: sub });
+
+    const env = readPage(root, 'environment.md');
+    expect(env).not.toBeNull();
+    expect(env!.content).toContain('**Languages:** TypeScript');
   });
 
   it('updates environment.md when project-memory is newer', () => {

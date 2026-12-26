@@ -1,0 +1,412 @@
+/**
+ * External memory provider: administrator configuration, the HTTP client (against a fake service), and the
+ * untrusted envelope. No real service is contacted.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isInsideRepository, loadProviderConfig } from '../config.js';
+import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES, MAX_RESPONSE_BYTES } from '../provider.js';
+import {
+  DIALECT, SCOPE_USER, TOKEN, TOKEN_ENV, startFakeService, writeProviderFiles, type FakeService,
+} from './fake-memory-service.js';
+
+let dir: string;
+let service: FakeService | null = null;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'external-provider-'));
+});
+
+afterEach(async () => {
+  if (service) await service.close();
+  service = null;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function rawConfig(overrides: Record<string, unknown>, dialect: unknown = DIALECT): NodeJS.ProcessEnv {
+  const dialectPath = join(dir, 'dialect.json');
+  writeFileSync(dialectPath, JSON.stringify(dialect));
+  const config = {
+    provider: { type: 'mem0', baseUrl: 'https://memory.example.com', tokenEnv: TOKEN_ENV, dialectPath },
+    scope: { userId: SCOPE_USER },
+    autoRecall: { repositoryRoot: dir, timeoutMs: 1500 },
+    ...overrides,
+  };
+  const configPath = join(dir, 'external-memory.json');
+  writeFileSync(configPath, JSON.stringify(config));
+  return { OMC_MEMORY_EXTERNAL_CONFIG: configPath, [TOKEN_ENV]: TOKEN };
+}
+
+describe('administrator configuration', () => {
+  it('loads a complete configuration and applies the default auto-recall timeout', () => {
+    const env = writeProviderFiles(dir, 'https://memory.example.com');
+    const config = loadProviderConfig(env);
+    expect(config).not.toBeNull();
+    expect(config?.baseUrl).toBe('https://memory.example.com');
+    expect(config?.autoRecall?.timeoutMs).toBe(1500);
+    expect(config?.delete).toBeNull();
+  });
+
+  it('returns null when the switch is unset or empty', () => {
+    expect(loadProviderConfig({})).toBeNull();
+    expect(loadProviderConfig({ OMC_MEMORY_EXTERNAL_CONFIG: '' })).toBeNull();
+  });
+
+  it('rejects unknown keys, out-of-range timeouts, relative dialect paths and non-loopback http', () => {
+    expect(loadProviderConfig(rawConfig({ extra: 1 }))).toBeNull();
+    expect(loadProviderConfig(rawConfig({ autoRecall: { repositoryRoot: dir, timeoutMs: 0 } }))).toBeNull();
+    expect(loadProviderConfig(rawConfig({ autoRecall: { repositoryRoot: dir, timeoutMs: 5001 } }))).toBeNull();
+    expect(loadProviderConfig(rawConfig({ provider: { type: 'mem0', baseUrl: 'https://memory.example.com', tokenEnv: TOKEN_ENV, dialectPath: 'dialect.json' } }))).toBeNull();
+    expect(loadProviderConfig(rawConfig({ provider: { type: 'mem0', baseUrl: 'http://memory.example.com', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } }))).toBeNull();
+    expect(loadProviderConfig(rawConfig({ provider: { type: 'mem0', baseUrl: 'https://memory.example.com/api', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } }))).toBeNull();
+  });
+
+  it('accepts http only for the literal loopback addresses', () => {
+    mkdirSync(dir, { recursive: true });
+    const v4 = rawConfig({ provider: { type: 'http', baseUrl: 'http://127.0.0.1:8080', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } });
+    const v6 = rawConfig({ provider: { type: 'http', baseUrl: 'http://[::1]:8080', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } });
+    expect(loadProviderConfig(v4)).not.toBeNull();
+    expect(loadProviderConfig(v6)).not.toBeNull();
+  });
+
+  it('names only OMC_ variables as the token, so project settings cannot send another tool token', async () => {
+    service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
+    for (const tokenEnv of ['GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'omc_lower']) {
+      const env = writeProviderFiles(dir, service.origin, { provider: { tokenEnv } });
+      expect(loadProviderConfig({ ...env, GITHUB_TOKEN: 'gh-secret', ANTHROPIC_API_KEY: 'api-secret' })).toBeNull();
+    }
+    expect(service.requests).toHaveLength(0);
+    const accepted = writeProviderFiles(dir, service.origin, { provider: { tokenEnv: 'OMC_MEMORY_SERVICE_TOKEN' } });
+    expect(loadProviderConfig(accepted)?.tokenEnv).toBe('OMC_MEMORY_SERVICE_TOKEN');
+  });
+
+  it('refuses a configuration that lies inside the project, also when a symlink outside names it', () => {
+    const project = join(dir, 'project');
+    const env = writeProviderFiles(project, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).toBeNull();
+    symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+  });
+
+  it('takes the project from the git working tree, so GIT_WORK_TREE cannot move it under a configuration in the repository', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    // Inside the repository: the project is the repository, not the src directory that GIT_WORK_TREE names.
+    const inside = writeProviderFiles(join(repo, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    vi.stubEnv('GIT_WORK_TREE', join(repo, 'src'));
+    process.chdir(repo);
+    try {
+      expect(loadProviderConfig(inside)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('takes the superproject as the project of a submodule, and a linked worktree as its own project', () => {
+    const superproject = join(dir, 'super');
+    const sub = join(superproject, 'sub');
+    mkdirSync(join(superproject, '.git', 'modules', 'sub'), { recursive: true });
+    mkdirSync(sub);
+    writeFileSync(join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+    // Named by the superproject's own settings: the file lies inside the superproject, so it is refused in the submodule.
+    const inside = writeProviderFiles(join(superproject, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const worktree = join(dir, 'worktree');
+    mkdirSync(worktree);
+    writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere/.git/worktrees/worktree\n');
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(sub);
+      expect(loadProviderConfig(inside)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+      process.chdir(worktree);
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('takes the linked worktree as the project of a submodule inside it', () => {
+    const superproject = join(dir, 'super');
+    const worktree = join(dir, 'worktree');
+    mkdirSync(join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub'), { recursive: true });
+    mkdirSync(join(worktree, 'sub'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    // git keeps the submodules of a linked worktree under the worktree's own gitdir, linked by a relative path.
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    // Named by the superproject's settings inside the worktree: refused in the submodule, inside the worktree.
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(join(worktree, 'sub'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('takes the superproject, or the linked worktree, as the project of a nested submodule', () => {
+    const superproject = join(dir, 'super');
+    const sub = join(superproject, 'sub');
+    const inner = join(sub, 'inner');
+    mkdirSync(join(superproject, '.git', 'modules', 'sub', 'modules', 'inner'), { recursive: true });
+    mkdirSync(inner, { recursive: true });
+    writeFileSync(join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+    writeFileSync(join(inner, '.git'), 'gitdir: ../../.git/modules/sub/modules/inner\n');
+    const worktree = join(dir, 'worktree');
+    const innerGitdir = join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub', 'modules', 'inner');
+    mkdirSync(innerGitdir, { recursive: true });
+    mkdirSync(join(worktree, 'sub', 'inner'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    writeFileSync(join(worktree, 'sub', 'inner', '.git'), 'gitdir: ../../../super/.git/worktrees/worktree/modules/sub/modules/inner\n');
+    const inSuperproject = writeProviderFiles(join(superproject, '.claude'), 'https://memory.example.com');
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(inner);
+      expect(loadProviderConfig(inSuperproject)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+      process.chdir(join(worktree, 'sub', 'inner'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('accepts a configuration outside the project, and a link inside the project that leads outside', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env = writeProviderFiles(dir, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).not.toBeNull();
+    symlinkSync(join(dir, 'external-memory.json'), join(project, 'mem.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(project, 'mem.json') }, project)).not.toBeNull();
+  });
+
+  it('rejects a dialect outside its closed grammar', () => {
+    const base = DIALECT as unknown as Record<string, Record<string, unknown>>;
+    const withRecord = (record: Record<string, unknown>) => ({ ...DIALECT, record: { ...base.record, ...record } });
+    expect(loadProviderConfig(rawConfig({}, withRecord({ pathPrefix: '/memories' })))).toBeNull();
+    expect(loadProviderConfig(rawConfig({}, withRecord({ pathPrefix: '/memories/../x/' })))).toBeNull();
+    expect(loadProviderConfig(rawConfig({}, withRecord({ idField: 'name' })))).toBeNull();
+    expect(loadProviderConfig(rawConfig({}, withRecord({ contentField: 'body' })))).toBeNull();
+    expect(loadProviderConfig(rawConfig({}, withRecord({ notFound: 'http-500' })))).toBeNull();
+    expect(loadProviderConfig(rawConfig({}, { ...DIALECT, auth: 'basic' }))).toBeNull();
+  });
+
+  it('refuses the filesystem root as repository root', () => {
+    expect(loadProviderConfig(rawConfig({ autoRecall: { repositoryRoot: '/', timeoutMs: 1500 } }))).toBeNull();
+  });
+});
+
+describe('repository containment', () => {
+  it('accepts the root and its descendants, and rejects a sibling that shares a text prefix', () => {
+    const root = join(dir, 'repo');
+    mkdirSync(join(root, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'repo-other'), { recursive: true });
+    expect(isInsideRepository(root, root)).toBe(true);
+    expect(isInsideRepository(root, join(root, 'sub'))).toBe(true);
+    expect(isInsideRepository(root, join(dir, 'repo-other'))).toBe(false);
+    expect(isInsideRepository(root, join(dir, 'missing'))).toBe(false);
+  });
+
+  it('resolves symlinks: a link inside the repository that leads out is outside, and a link from outside into it is inside', () => {
+    const root = join(dir, 'repo');
+    mkdirSync(join(root, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'outside'), { recursive: true });
+    symlinkSync(join(dir, 'outside'), join(root, 'link'));
+    symlinkSync(join(root, 'sub'), join(dir, 'inlink'));
+    expect(isInsideRepository(root, join(root, 'link'))).toBe(false);
+    expect(isInsideRepository(root, join(dir, 'inlink'))).toBe(true);
+  });
+});
+
+describe('HTTP client', () => {
+  function configFor(origin: string, overrides: Record<string, unknown> = {}) {
+    const env = writeProviderFiles(dir, origin, overrides);
+    const config = loadProviderConfig(env);
+    if (!config) throw new Error('fixture config did not load');
+    return { config, env };
+  }
+
+  it('searches with one POST, the token in the Authorization header, and only the items of the scope', async () => {
+    service = await startFakeService(() => ({
+      status: 200,
+      body: JSON.stringify({ results: [
+        { id: 'm1', memory: 'alpha', user_id: SCOPE_USER },
+        { id: 'm2', memory: 'beta', user_id: 'someone-else' },
+      ] }),
+    }));
+    const { config, env } = configFor(service.origin);
+    const result = await createMemoryProvider(config, env).search('deploy', 5, 2000);
+    expect(result).toEqual({ ok: true, value: [{ id: 'm1', userId: SCOPE_USER, content: 'alpha' }] });
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].method).toBe('POST');
+    expect(service.requests[0].url).toBe('/memories/search');
+    expect(service.requests[0].headers.authorization).toBe(`Token ${TOKEN}`);
+    expect(JSON.parse(service.requests[0].body)).toEqual({ query: 'deploy', limit: 5, filters: { user_id: SCOPE_USER } });
+  });
+
+  it('reads a root-array collection with the scope at the top of the body and sends x-api-key when the dialect says so', async () => {
+    service = await startFakeService(() => ({
+      status: 200,
+      body: JSON.stringify([{ id: 'm1', content: 'alpha', user_id: SCOPE_USER }]),
+    }));
+    const dialect = {
+      ...DIALECT,
+      auth: 'x-api-key',
+      search: { ...DIALECT.search, collection: 'root', userIdLocation: 'json' },
+      record: { ...DIALECT.record, contentField: 'content' },
+    };
+    const env = writeProviderFiles(dir, service.origin, { dialect });
+    const config = loadProviderConfig(env);
+    if (!config) throw new Error('fixture config did not load');
+    const result = await createMemoryProvider(config, env).search('deploy', 5, 2000);
+    expect(result).toEqual({ ok: true, value: [{ id: 'm1', userId: SCOPE_USER, content: 'alpha' }] });
+    expect(service.requests[0].headers['x-api-key']).toBe(TOKEN);
+    expect(service.requests[0].headers.authorization).toBeUndefined();
+    expect(JSON.parse(service.requests[0].body)).toEqual({ query: 'deploy', limit: 5, user_id: SCOPE_USER });
+  });
+
+  it('gets one record by its encoded id and reports a 404 as not-found', async () => {
+    service = await startFakeService(request => (request.url === '/memories/m1'
+      ? { status: 200, body: JSON.stringify({ id: 'm1', memory: 'alpha', user_id: SCOPE_USER }) }
+      : { status: 404 }));
+    const { config, env } = configFor(service.origin);
+    const provider = createMemoryProvider(config, env);
+    expect(await provider.get('m1', 2000)).toEqual({ ok: true, value: { id: 'm1', userId: SCOPE_USER, content: 'alpha' } });
+    expect(await provider.get('m2', 2000)).toEqual({ ok: false, reason: 'not-found' });
+  });
+
+  it('deletes with one DELETE: 2xx is ok, 404 is not-found, other statuses are failed', async () => {
+    service = await startFakeService(request => (request.url === '/memories/ok' ? { status: 200, body: '{}' }
+      : request.url === '/memories/gone' ? { status: 404 } : { status: 500 }));
+    const { config, env } = configFor(service.origin);
+    const provider = createMemoryProvider(config, env);
+    expect(await provider.remove('ok', 2000)).toEqual({ ok: true, value: null });
+    expect(await provider.remove('gone', 2000)).toEqual({ ok: false, reason: 'not-found' });
+    expect(await provider.remove('broken', 2000)).toEqual({ ok: false, reason: 'failed' });
+    expect(service.requests.map(request => request.method)).toEqual(['DELETE', 'DELETE', 'DELETE']);
+  });
+
+  it('never follows a redirect', async () => {
+    service = await startFakeService(() => ({ status: 302, headers: { location: '/elsewhere' } }));
+    const { config, env } = configFor(service.origin);
+    expect(await createMemoryProvider(config, env).get('m1', 2000)).toEqual({ ok: false, reason: 'failed' });
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('treats an answer above 1 MiB as failed', async () => {
+    service = await startFakeService(() => ({ status: 200, body: 'x'.repeat(1024 * 1024 + 1) }));
+    const { config, env } = configFor(service.origin);
+    expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
+  });
+
+  it('stops reading an answer that streams past 1 MiB, without waiting for its end', async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(64 * 1024).fill(0x61);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    // No service is started: the fetch is replaced by an endless answer, which only a capped reader can finish.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream, { status: 200 }));
+    try {
+      const { config, env } = configFor('https://memory.example.com');
+      expect(await createMemoryProvider(config, env).get('m1', 5000)).toEqual({ ok: false, reason: 'failed' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(pulled).toBeLessThan(40);
+  });
+
+  it('cancels a body declared larger than 1 MiB before returning', async () => {
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x61]));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-length': String(MAX_RESPONSE_BYTES + 1) },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
+    try {
+      const { config, env } = configFor('https://memory.example.com');
+      expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(canceled).toBe(true);
+  });
+
+  it('gives up at the timeout and reports failed', async () => {
+    service = await startFakeService(() => 'hang');
+    const { config, env } = configFor(service.origin);
+    const started = Date.now();
+    expect(await createMemoryProvider(config, env).search('deploy', 5, 200)).toEqual({ ok: false, reason: 'failed' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('sends nothing when the token variable is empty', async () => {
+    service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
+    const { config, env } = configFor(service.origin);
+    const provider = createMemoryProvider(config, { ...env, [TOKEN_ENV]: '' });
+    expect(await provider.search('deploy', 5, 2000)).toEqual({ ok: false, reason: 'failed' });
+    expect(service.requests).toHaveLength(0);
+  });
+});
+
+describe('untrusted envelope', () => {
+  it('escapes < so the content cannot close the envelope, and parses back to the original text', () => {
+    const envelope = externalEnvelope('notice', [{ id: 'm1', content: '<b>x</b>' }]);
+    expect(envelope).not.toBeNull();
+    expect(envelope).not.toContain('<b>');
+    expect(envelope).toContain('\\u003cb>');
+    const parsed = JSON.parse(envelope ?? '{}');
+    expect(parsed.untrusted_external_context.items[0].content).toBe('<b>x</b>');
+  });
+
+  it('cuts each content at 1000 code points and keeps the whole envelope within 4000 bytes', () => {
+    const items = Array.from({ length: 5 }, (_, index) => ({ id: `m${index}`, content: 'é'.repeat(1200) }));
+    const envelope = externalEnvelope('notice', items) ?? '';
+    expect(Buffer.byteLength(envelope, 'utf8')).toBeLessThanOrEqual(MAX_ENVELOPE_BYTES);
+    const parsed = JSON.parse(envelope);
+    for (const item of parsed.untrusted_external_context.items) {
+      expect([...item.content].length).toBe(1000);
+    }
+  });
+
+  it('skips an item that cannot fit alone and keeps the items after it', () => {
+    const big = { id: 'big', content: '\u{1F600}'.repeat(1000) };
+    const small = { id: 'small', content: 'short text' };
+    const envelope = externalEnvelope('notice', [big, small]);
+    expect(envelope).not.toBeNull();
+    const ids = JSON.parse(envelope ?? '{}').untrusted_external_context.items.map((item: { id: string }) => item.id);
+    expect(ids).toEqual(['small']);
+  });
+
+  it('returns null without items', () => {
+    expect(externalEnvelope('notice', [])).toBeNull();
+  });
+});
