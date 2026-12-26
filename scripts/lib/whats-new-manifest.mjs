@@ -16,7 +16,7 @@ export const WHATS_NEW_MANIFEST = Object.freeze([
     env: 'OMC_REPLY_ENABLED',
     value: 'true',
     since: '5.13.0',
-    summary: 'Reply to notifications from Telegram (needs the bot token).',
+    summary: 'Type your chat replies to notifications into the session (Telegram, Discord, Slack, Feishu and others).',
     decision: 'required',
     requires: 'telegram-token',
   }),
