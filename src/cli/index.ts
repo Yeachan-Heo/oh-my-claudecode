@@ -2072,7 +2072,7 @@ memoryInboxCmd
 
 memoryCmd
   .command('rebuild')
-  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs the switch: omc-setup or OMC_AUTO_MEMORY=1)')
   .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
   .action((options: { limit?: string }) => {
     const args = ['--rebuild'];
