@@ -1530,7 +1530,7 @@ export function readUnifiedMcpRegistryRawStrict(): Record<string, unknown> {
 export function writeUnifiedMcpRegistry(registry: Record<string, unknown>): void {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  atomicWriteJsonSync(registryPath, registry);
+  atomicWriteJsonSync(registryPath, registry, undefined, undefined, true);
 }
 
 /**
