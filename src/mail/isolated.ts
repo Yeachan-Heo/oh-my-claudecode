@@ -50,14 +50,19 @@ export function mailPrompt(envelope: string): string {
   ].join('\n');
 }
 
+/** The file that holds the reply of the run for one dedupe key. */
+export function replyPath(outDir: string, key: string): string {
+  return join(outDir, `${key.replace(/[^A-Za-z0-9._-]/g, '_')}.md`);
+}
+
 /**
- * Runs claude once with the prompt on stdin and writes its reply to `<outDir>/<key>.md`. Resolves with the file path.
+ * Runs claude once with the prompt on stdin and writes its reply to the reply file of the key. Resolves with the file path.
  * A failed run rejects and writes nothing.
  */
 export async function runIsolated(input: { key: string; prompt: string; outDir: string }): Promise<string> {
   const reply = await claudeReply(input.prompt);
   mkdirSync(input.outDir, { recursive: true, mode: 0o700 });
-  const file = join(input.outDir, `${input.key.replace(/[^A-Za-z0-9._-]/g, '_')}.md`);
+  const file = replyPath(input.outDir, input.key);
   writeFileSync(file, reply, { mode: 0o600 });
   return file;
 }

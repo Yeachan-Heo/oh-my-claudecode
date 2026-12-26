@@ -15,6 +15,18 @@ export interface MailCursor {
   lastUid: number;
   /** Keys of the latest handled mail, newest last. Keeps a repeated mail from running twice. */
   seen: string[];
+  /**
+   * Admitted mail that the channel gate refused. The cursor moves past it, so later mail is not held back, and each poll
+   * retries it until it is delivered or it ages out. Absent when empty.
+   */
+  deferred?: DeferredMail[];
+}
+
+export interface DeferredMail {
+  uid: number;
+  key: string;
+  /** When the gate first refused the mail, in epoch milliseconds. */
+  since: number;
 }
 
 export interface FreshMail {
@@ -73,7 +85,18 @@ export function readCursor(file: string): MailCursor | undefined {
     throw new Error(`${file} has no valid lastUid`);
   }
   const seen = Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
-  return { uidValidity: parsed.uidValidity as number, lastUid: parsed.lastUid as number, seen };
+  const deferred = Array.isArray(parsed.deferred)
+    ? parsed.deferred.filter(
+        (item): item is DeferredMail =>
+          Number.isSafeInteger(item?.uid) && typeof item?.key === 'string' && Number.isFinite(item?.since),
+      )
+    : [];
+  return {
+    uidValidity: parsed.uidValidity as number,
+    lastUid: parsed.lastUid as number,
+    seen,
+    ...(deferred.length > 0 ? { deferred } : {}),
+  };
 }
 
 export function writeCursor(file: string, cursor: MailCursor): void {
