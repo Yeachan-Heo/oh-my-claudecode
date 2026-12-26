@@ -2040,6 +2040,10 @@ Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`.
 
 List the stored secrets: name, kind, allowed hosts and update time.
 
+#### `secret_delete`
+
+Delete a stored secret by `name`.
+
 A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
 
 CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
