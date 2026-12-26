@@ -21,7 +21,7 @@
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
+import { mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
@@ -157,7 +157,7 @@ const ANTI_SLOP_ACTION_PATTERN = /\b(clean(?:\s*up)?|cleanup|refactor|simplify|d
 const ANTI_SLOP_SMELL_PATTERN = /\b(slop|duplicate(?:d|s)?|duplication|dead\s+code|unused\s+code|over[\s-]?abstract(?:ion|ed)?|wrapper\s+layers?|boundary\s+violations?|needless\s+abstractions?|unnecessary\s+abstractions?|ai[\s-]?generated|generated\s+code|tech\s+debt)\b/i;
 
 function isAntiSlopCleanupRequest(text) {
-  return ANTI_SLOP_EXPLICIT_PATTERN.test(text) ||
+  return hasActionableKeyword(text, ANTI_SLOP_EXPLICIT_PATTERN) ||
     (ANTI_SLOP_ACTION_PATTERN.test(text) && ANTI_SLOP_SMELL_PATTERN.test(text));
 }
 
@@ -188,6 +188,13 @@ function isReviewSeedContext(text) {
 const keepUnlessMatched = (run, matched) => (matched === undefined ? run : '');
 
 function sanitizeForKeywordDetection(text) {
+  // A removed executable after a Russian verb must not promote its argument
+  // to a mode invocation (e.g. запусти ./echo.sh ralph).
+  const targetBoundary = (_match, offset, source) => {
+    let i = offset;
+    while (i && /[ \t]/.test(source[i - 1])) i--;
+    return i && /[а-яё]/iu.test(source[i - 1]) ? '\uFFFC' : '';
+  };
   return stripPastedCommandPayloads(text)
     // 0. Strip HTML/markdown comments before tag stripping
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -196,7 +203,7 @@ function sanitizeForKeywordDetection(text) {
     // 2. Strip self-closing XML tags: <tag-name />, <tag-name attr="val" />
     .replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '')
     // 3. Strip URLs: http://... or https://... up to whitespace
-    .replace(/https?:\/\/[^\s)>\]]+/g, '')
+    .replace(/https?:\/\/[^\s)>\]]+/g, targetBoundary)
     // 3.5 Strip block quotes and markdown table rows - these are usually reference content
     .replace(/^\s*(>\s.*$)?/gm, keepUnlessMatched)
     .replace(/^\s*(\|(?:[^|\n]*\|){2,}\s*$)?/gm, keepUnlessMatched)
@@ -213,11 +220,11 @@ function sanitizeForKeywordDetection(text) {
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, '')
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
-    .replace(/```[\s\S]*?```/g, '')
+    .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
-    .replace(/`[^`]+`/g, '');
+    .replace(/`[^`]+`/g, targetBoundary);
 }
 
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
@@ -373,6 +380,94 @@ function stripPastedCommandPayloads(text) {
   return sanitized.join('\n');
 }
 
+// Russian informational intent. A question about a mode («что такое ralph?»,
+// «как работает autopilot», «расскажи про ultragoal») must not start it.
+// isInformationalKeywordContext applies these patterns to the mode names only
+// (omcRuIsModeKeyword), not to modifiers such as ultrathink, which people also
+// type inside ordinary Russian questions.
+// Cyrillic word boundaries use \p{L} lookarounds: \b is ASCII-only in JS.
+const OMC_RU_MODE_KEYWORD = /^(?:ralph|랄프|ラルフ|auto[\s-]?pilot|오토파일럿|オートパイロット|full auto|fullsend|ultragoal|ralplan|deep[\s-]interview|ouroboros|cancelomc|stopomc)$/i;
+function omcRuIsModeKeyword(keywordText) {
+  return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
+}
+const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+// Only extend a declined explanation past a comma for a subordinate clause.
+const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,(?=\s*(?:что|как|почему|зачем|чем|когда|где|кто|в\s+ч[её]м|для\s+чего)(?!\p{L})))?[^,\n—–]*[,—–]?/gu;
+function omcRuHasHelpIntent(text, modeOffset = text.length) {
+  // Drop only a declined explanation completed before the next clause.
+  // Consume an unterminated tail once instead of retrying at each «не».
+  text = text.replace(OMC_RU_DECLINED_HELP,
+    match => /[,—–]$/u.test(match) ? ' '.repeat(match.length) : match);
+  // Indirect questions can embed a modal command without a final question mark.
+  if (/(?<![\p{L}\p{N}_])(?:почему|как|когда|где)\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
+  // Polite questions use infinitives: «можешь объяснить, почему …».
+  const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать|ответить)(?![\p{L}\p{N}_])/u);
+  if (explanation >= 0) {
+    // A coordinated report after a work request is not its governing action.
+    const before = text.slice(0, explanation);
+    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:а\s+)?)(?:(?:затем|потом)\s+)?$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
+    if (followsWork) text = before;
+  }
+  // Comparing modes asks for help; comparing branches or files is work.
+  const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_])/u);
+  return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
+}
+
+// Imperatives and polite requests that make a «…?» sentence a command.
+const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|добавь|обнови|удали|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
+const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
+const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
+const OMC_RU_SENTENCE_BREAK = /[.!?？;\n…]/u;
+
+// A clause or sentence around [start, end): it stops at a break character, or
+// OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
+// reads bounded text and a long pasted prompt costs linear time.
+const OMC_RU_SPAN_LIMIT = 400;
+const OMC_RU_WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+function omcRuSpan(text, start, end, breakPattern) {
+  // Keep dotted identifiers like Node.js inside the clause.
+  const isBreak = (i) => breakPattern.test(text[i]) &&
+    !(text[i] === '.' && OMC_RU_WORD_CHAR.test(text[i - 1] ?? '') && OMC_RU_WORD_CHAR.test(text[i + 1] ?? ''));
+  const floor = Math.max(0, start - OMC_RU_SPAN_LIMIT);
+  let from = start;
+  while (from > floor && !isBreak(from - 1)) from -= 1;
+  if (from === floor) {
+    while (from > 0 && from < start && OMC_RU_WORD_CHAR.test(text[from - 1])) from += 1;
+  }
+  const ceiling = Math.min(text.length, end + OMC_RU_SPAN_LIMIT);
+  let to = end;
+  while (to < ceiling && !isBreak(to)) to += 1;
+  if (to === ceiling) {
+    while (to > end && to < text.length && OMC_RU_WORD_CHAR.test(text[to]) && OMC_RU_WORD_CHAR.test(text[to - 1])) to -= 1;
+  }
+  return { from, to };
+}
+
+function omcRuTerminal(text, end) {
+  while (/[.!…]/u.test(text[end] ?? '')) end++;
+  return end;
+}
+
+// A Russian sentence that ends in "?" and holds no imperative or polite request
+// («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
+function omcRuIsBareQuestion(text, position, length, continuation = '') {
+  const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
+  const terminal = omcRuTerminal(text, sentence.to);
+  // A standalone punctuation operand («замени ? на !») continues the command.
+  if (/(?<!\p{L})замени(?:те)?[ \t]+$/iu.test(text.slice(sentence.from, sentence.to)) &&
+      /^[?？][ \t]+на\s/iu.test(text.slice(terminal, terminal + OMC_RU_SPAN_LIMIT))) return false;
+  // A wrapped or semicolon-separated alternative continues the same question.
+  const tail = sentence.to === text.length ? continuation : text.slice(sentence.to, sentence.to + OMC_RU_SPAN_LIMIT);
+  if (!/[?？]/u.test(text[terminal] ?? '') &&
+      !/^(?:;|\r?\n)[ \t]*(?:или|либо)(?!\p{L})[^.!?？;\n]*[?？]/iu.test(tail)) return false;
+  // A negated imperative isn't a request; keep any independent affirmative verb.
+  const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
+    .replace(/(?<![\p{L}\p{N}_])не\s+\p{L}+/gu, phrase => OMC_RU_IMPERATIVE_PATTERN.test(phrase) ? ' ' : phrase);
+  return /[а-я]/u.test(body) && !OMC_RU_IMPERATIVE_PATTERN.test(body) && !OMC_RU_POLITE_PATTERN.test(body);
+}
+
 const INFORMATIONAL_INTENT_PATTERNS = [
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|explanation|tell\s+me\s+about|describe)\b/i,
   /(?:뭐야|뭔데|무엇(?:이야|인가요)?|어떻게|설명(?!서\s*(?:작성|만들|생성|추가|업데이트|수정|편집|쓰))|사용법|알려\s?줘|알려줄래|소개해?\s?줘|소개\s*부탁|설명해\s?줘|뭐가\s*달라|어떤\s*기능|기능\s*(?:알려|설명|뭐)|방법\s*(?:알려|설명|뭐))/u,
@@ -388,19 +483,67 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
   /(?:알려\s?줘|알려줄래|설명해\s?줘|뭐야|뭔데|어떻게\s*(?:써|쓰|사용)|教えて|説明して|って何|如何使用|怎(?:么|樣)用|是什么|什么是|(?:(?:请|請)\s*(?:解释|解釋|說明|说明)|(?:解释|解釋|說明|说明)(?:一下|下|如何|怎么|怎麼|怎样|怎樣))|คืออะไร|ใช้(?:งาน)?ยังไง|ใช้(?:งาน)?อย่างไร)/u;
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
+// Drive prefixes and timestamps contain colons that don't introduce payloads.
+const OMC_RU_PAYLOAD_COLON = /：|(?!(?<=\d):\d)(?!(?<=\b[a-z]):[\\/]):/iu;
+// A help header governs the example below only when its own last sentence asks for an explanation or rewrite of it
+// ("Please explain:", "Fix the parser and describe this instruction:"). Task headers ("Do this:") do not.
+function isGoverningHeader(line) {
+  const sentence = line.trim().split(/(?<=[.!?？])\s+/u).at(-1);
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(sentence) ||
+      /^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(sentence)) return true;
+  // The verb opens the sentence and stands right before the colon: "Please explain:".
+  if (/^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s*[:：]\s*$/i.test(sentence)) return true;
+  // Otherwise the verb must govern an instruction, example, prompt or text that closes the header ("Rewrite this example instruction:").
+  return /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s+(?:(?:the|this|these|following|an?|each|that|those|my|your)\s+)*(?:example\s+)?(?:instructions?|examples?|prompts?|text)(?:\s+below)?\s*[:：]\s*$/iu.test(sentence);
+}
+function hasGoverningReferenceRequest(text) {
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
+  // A translation header can introduce quoted instructions or a localization task.
+  if (/^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(text)) return true;
+  // Conjunctions inside an explanation's colon-delimited payload remain governed.
+  const colon = text.search(OMC_RU_PAYLOAD_COLON);
+  if (colon >= 0 && hasEnglishHelpOrRewrite(text.slice(0, colon))) return true;
+  const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
+  const last = clauses.at(-1);
+  return hasEnglishHelpOrRewrite(clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text);
+}
+function hasEnglishHelpOrRewrite(request) {
+  const task = request.replace(/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?/i, '');
+  if (/^(?:summari[sz]e|paraphrase|proofread)\b|^translate\s+(?:to|into|from)\b/i.test(task)) return true;
+  if (/^(?:translate|rewrite)(?:\s*(?:$|[:：])|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b)/i.test(task)) return true;
+  const helpPattern = new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu');
+  for (const clause of request.split(/[,;:]|\b(?:and|then|but)\b/i)) {
+    let cursor = 0;
+    for (const help of clause.matchAll(helpPattern)) {
+      // After a task verb, help words in this clause are task objects.
+      const before = clause.slice(cursor, help.index);
+      if (TASK_ACTION_VERB_PATTERN.test(before) || AUTOPILOT_COMMAND_AFTER.test(` ${before.trimStart()}`)) break;
+      if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) return true;
+      cursor = help.index + help[0].length;
+    }
+  }
+  return false;
+}
 const TASK_ACTION_VERB_PATTERN =
   /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|create|make|run|start|enable|activate|invoke|trigger|launch)\b|(?:ทำ|ทํา|สร้าง|แก้|เปิด|รัน|เรียก|เริ่ม|만들어줘|만들어|생성해|추가해|수정해|편집해|작성해|구현해|고쳐(?:줘)?|실행해|作成して|作って|修正して|直して|追加して|実装して|更新して|実行して|创建|生成|修复|修改|构建|实现|执行)/iu;
 const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
+  // A retelling request quotes an instruction; it does not ask to run the mode.
+  /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
+  /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
   /\b(?:this\s+(?:article|comparison|guide|documentation|doc)|quoted|quote(?:d)?)\b/i,
   /(?:เปรียบเทียบ|ต่างกัน|ความต่าง|เอกสาร|บทความ|ไกด์|คู่มือ|เกี่ยวกับ|เหมือน)/u,
 ];
+// Reported speech quotes an instruction only when its verb ends the clause right before the command:
+// «Он говорит: запусти ralph», «Коллега сказал, что нужно запустить ralph». Other clauses are ordinary text.
+const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:[ \t]*:|[ \t]*,[ \t]*что[ \t]+(?:нужно|надо))/iu;
+const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*(?:[«"“][ \\t]*)?(?:(?:пожалуйста|срочно|просто)[, \\t]+)?$', 'iu');
 const REFERENCE_EXPLANATION_PATTERNS = [
   // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
   // whitespace of the label's own line is skipped: every earlier line break is its own start position.
@@ -526,16 +669,110 @@ function getLineBounds(text, position) {
   return { start, end };
 }
 
-function isWithinQuotedSpan(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return true;
-    }
+function hasActivationBeforeQuote(text, start) {
+  const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
+  return AUTOPILOT_ACTIVATION_BEFORE.test(prefix.replace(/\ban\s+$/i, 'a '));
+}
+
+// Test only the governing verb and the opening mode, never verbs inside the quote.
+function hasRussianQuotedCommand(text, start, end, keyword) {
+  const body = text.slice(start + 1, end - 1).trimStart();
+  if (!body.startsWith(keyword) || !/^(?:$|[ \t]*[:：])/u.test(body.slice(keyword.length))) return false;
+  const prefix = text.slice(Math.max(0, start - OMC_RU_SPAN_LIMIT), start);
+  return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
+}
+
+// A quote that spans lines (straight or curly) is a whole-line quotation: it opens a line, follows a colon or ends a line,
+// and closes at a line end (optionally after punctuation). Any other straight quote is an ordinary mark.
+function isLineWrappedQuote(text, start, end) {
+  const linePrefix = text.slice(text.lastIndexOf('\n', start - 1) + 1, start);
+  const openEnd = text.indexOf('\n', start + 1);
+  const afterOpen = text.slice(start + 1, openEnd === -1 ? text.length : openEnd);
+  const closeEnd = text.indexOf('\n', end);
+  const afterClose = text.slice(end, closeEnd === -1 ? text.length : closeEnd);
+  const closeLinePrefix = text.slice(text.lastIndexOf('\n', end - 1) + 1, end - 1);
+  const opens = /^[ \t]*$/.test(linePrefix) || /:[ \t]*$/.test(linePrefix) || /^[ \t]*$/.test(afterOpen);
+  // A quote that opens at a line end closes at a line start; a mid-line closing mark leaves the opener stray.
+  if (/^[ \t]*$/.test(afterOpen) && !/^[ \t]*$/.test(closeLinePrefix)) return false;
+  return opens && /^[.!?…,;:)\]]*[ \t]*$/.test(afterClose);
+}
+// Line-local masking cannot see balanced quotes spanning several lines.
+// Keep the full prompt resident while Autopilot checks successive windows.
+let wrappedQuotes, previousWrappedQuotes;
+function insideWrappedQuote(text, position) {
+  if (previousWrappedQuotes?.text === text) {
+    [wrappedQuotes, previousWrappedQuotes] = [previousWrappedQuotes, wrappedQuotes];
   }
-  return false;
+  if (wrappedQuotes?.text !== text) {
+    const mask = new Uint8Array(text.length);
+    // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
+    // SQL and Python literal prefixes are not contractions.
+    // A trailing inch mark (12" wide) cannot open a multiline quotation.
+    // Escaped quote literals (\" and \') are not delimiters.
+    const quotes = /«[^«»]*»|“[^“”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    // Prefixed openers share the next non-word apostrophe. Cache even
+    // failed searches so each suffix is scanned at most once.
+    const delimiter = /(?<!\\)(?:(?<![\p{L}\p{N}])'|'(?!\p{L}))/gu;
+    let next = -1;
+    let match;
+    while ((match = quotes.exec(text))) {
+      if (match[0] === "'") {
+        // An apostrophe before a digit ('90s) opens no quotation.
+        if (/^\p{N}/u.test(text.slice(match.index + 1, match.index + 2))) continue;
+        if (next < quotes.lastIndex) {
+          delimiter.lastIndex = quotes.lastIndex;
+          next = delimiter.exec(text)?.index ?? text.length;
+        }
+        if (next === text.length || /^[\p{L}\p{N}]/u.test(text.slice(next + 1, next + 3))) continue;
+        quotes.lastIndex = next + 1;
+        match[0] = text.slice(match.index, quotes.lastIndex);
+      }
+      // A straight quote spanning lines must be a whole-line quotation; otherwise the scan resumes inside it.
+      if ('"\'“‘'.includes(match[0][0]) && match[0].includes('\n') &&
+          !isLineWrappedQuote(text, match.index, match.index + match[0].length)) {
+        quotes.lastIndex = match.index + 1;
+        next = -1;
+        continue;
+      }
+      // The line matcher covers only 400 body characters plus delimiters.
+      if (match[0].length <= 402 && !match[0].includes('\n')) continue;
+      mask.fill(1, match.index, match.index + match[0].length);
+      // An external verb can direct the opening command, not later examples.
+      const opening = match[0].slice(1).trimStart().replace(/^[$/!][ \t]*/, '');
+      const mode = opening.match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
+      if (hasActivationBeforeQuote(text, match.index) ||
+          (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) {
+        mask[match.index + match[0].length - opening.length] = 0;
+      }
+    }
+    previousWrappedQuotes = wrappedQuotes;
+    wrappedQuotes = { text, mask };
+  }
+  return wrappedQuotes.mask[position] === 1;
+}
+
+// Matches advance left to right. Mask once per line, retaining original
+// offsets for quote lookups and the Russian clause scanner.
+// Autopilot alternates between the full prompt and a bounded context window.
+let cachedKeywordLine, previousKeywordLine;
+function getKeywordLine(text, position) {
+  if (previousKeywordLine?.text === text && position >= previousKeywordLine.start && position < previousKeywordLine.end) {
+    [cachedKeywordLine, previousKeywordLine] = [previousKeywordLine, cachedKeywordLine];
+  }
+  if (cachedKeywordLine?.text === text && position >= cachedKeywordLine.start && position < cachedKeywordLine.end) {
+    return cachedKeywordLine;
+  }
+  const { start, end } = getLineBounds(text, position);
+  const line = text.slice(start, end);
+  const quotes = new Map();
+  const masked = line.replace(QUOTED_SPAN_PATTERN, (match, offset) => {
+    const span = { start: start + offset, end: start + offset + match.length };
+    for (let i = span.start; i < span.end; i++) quotes.set(i, span);
+    return ' '.repeat(match.length);
+  });
+  previousKeywordLine = cachedKeywordLine;
+  cachedKeywordLine = { text, start, end, line, masked, quotes };
+  return cachedKeywordLine;
 }
 
 // Bounds of the specific quoted span containing `position`, or null if none.
@@ -545,15 +782,7 @@ function isWithinQuotedSpan(text, position) {
 // message and wrongly neutralize the exemption for a keyword that is purely
 // quoted as an example.
 function findQuotedSpanBounds(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return { start, end };
-    }
-  }
-  return null;
+  return getKeywordLine(text, position).quotes.get(position) ?? null;
 }
 
 function stripQuotedSpans(text) {
@@ -568,14 +797,30 @@ function countDistinctModeReferences(text) {
   return normalized.size;
 }
 
+// Quoted mentions and reference detection share the same prompt-wide scan.
+let cachedQuestion;
+function hasUnquotedQuestion(text) {
+  if (cachedQuestion?.text !== text) {
+    const unquoted = stripQuotedSpans(text);
+    cachedQuestion = { text, result: QUESTION_FOLLOWUP_PATTERNS.some(pattern => pattern.test(unquoted)) };
+  }
+  return cachedQuestion.result;
+}
+
+// Every mention in the same prompt shares this whole-text classification.
+let cachedReference;
 function looksLikeReferenceContent(text) {
+  if (cachedReference?.text === text) return cachedReference.result;
+  cachedReference = { text, result: classifyReferenceContent(text) };
+  return cachedReference.result;
+}
+
+function classifyReferenceContent(text) {
   const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text));
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;
-  const hasQuestionOutsideQuotes = QUESTION_FOLLOWUP_PATTERNS.some((pattern) =>
-    pattern.test(stripQuotedSpans(text)),
-  );
+  const hasQuestionOutsideQuotes = hasUnquotedQuestion(text);
 
   return (
     (hasReferenceMeta && (hasExplanationShape || hasAnyModeMention || hasQuestionOutsideQuotes)) ||
@@ -584,17 +829,57 @@ function looksLikeReferenceContent(text) {
   );
 }
 
-function hasActivationIntentNearKeyword(context, keyword) {
+function hasEnglishActivation(context, keyword) {
   const escaped = escapeRegExp((keyword || '').trim());
   if (!escaped) return false;
 
   const patterns = [
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
-
   ];
-
   return patterns.some((pattern) => pattern.test(context));
+}
+
+function hasRussianActivationNearKeyword(text, position, keyword) {
+  // The governing «если» may precede the short English activation window.
+  const start = Math.max(0, position - OMC_RU_SPAN_LIMIT);
+  const end = position + keyword.length + INFORMATIONAL_CONTEXT_WINDOW;
+  return hasRussianActivation(text.slice(start, end), keyword, position - start);
+}
+
+function hasRussianActivation(context, keyword, offset) {
+  if (!omcRuIsModeKeyword(keyword)) return false;
+  const escaped = escapeRegExp((keyword || '').trim());
+
+  // A Russian activation verb before an English mode name («запусти ralph»,
+  // «включи autopilot», «запусти $ralph»); a negated verb («не запускай ralph») does not count.
+  const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
+      // A wrapped condition or negated modal is not an affirmative request.
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?\\$?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
+      `(?![ \\t]+(?:нельзя|запрещено|(?:пока[ \\t]+)?не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем|запустить|запускать|включить|включать|врубить|активировать|подключить|использовать))(?![\\p{L}\\p{N}_]))`, 'giu');
+  // Preserve offsets before the target. Unwrap only the target itself so
+  // its suffix remains adjacent (e.g. "autopilot".mjs is still a file).
+  const masked = context.replace(QUOTED_SPAN_PATTERN, (quote, index) =>
+    index + 1 === offset && quote.slice(1, -1).toLowerCase() === keyword.toLowerCase()
+      ? ` ${keyword}` : '"'.repeat(quote.length));
+  for (const match of masked.matchAll(activation)) {
+    if (match.index + match[0].length !== offset + keyword.length) continue;
+    // «Давай» proposes the action after the target, which may be a shutdown.
+    if (/^давай(?:те)?\s/iu.test(match[0]) &&
+        /^[ \t]+(?:пока[ \t]+)?(?:выключим|отключим|остановим|отменим|выключать|отключать|останавливать|отменять)(?![\p{L}\p{N}_])/iu.test(masked.slice(offset + keyword.length))) continue;
+    // A polite can-form inside a question clause is part of the question.
+    if (/^(?:можешь|можете|сможешь|сможете)$/iu.test(match[1] ?? '') && OMC_RU_QUESTION_CLAUSE_BEFORE.test(masked.slice(0, match.index))) continue;
+    // Scan the bounded prefix only for a matching modal, not at every word boundary.
+    if (match[1] && /(?<![\p{L}\p{N}_])(?:если\s(?:[^,;.!?]|\.(?=[\p{L}\p{N}_]))*|не\s+(?:очень|особо|совсем|слишком)\s+)$/iu.test(masked.slice(0, match.index))) continue;
+    // A reference can report an imperative as well as a modal instruction.
+    const { from } = omcRuSpan(masked, match.index, match.index, /[;.!?]/u);
+    const source = masked.slice(from, match.index);
+    // A modal word starts the match, so its clause ends with that word.
+    const clause = match[1] ? `${source}${match[1]} ` : source;
+    return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source)) && !REPORTED_SPEECH_BEFORE_COMMAND.test(clause);
+  }
+  return false;
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -624,7 +909,7 @@ function hasLeadingCommandVerb(text, position, keywordLength) {
 }
 
 function hasConversationalInvocationNearKeyword(text, position, _keywordLength, _keywordText) {
-  if (isWithinQuotedSpan(text, position)) {
+  if (findQuotedSpanBounds(text, position)) {
     return false;
   }
 
@@ -648,7 +933,7 @@ function hasExplicitInvocationContext(text, position, keywordLength, keywordText
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -667,7 +952,7 @@ function hasExplicitRalphInvocationContext(text, position, keywordLength, keywor
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -778,16 +1063,74 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
   return rest.find((candidate) => candidate.trim()) ?? line;
 }
 
-function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
+function isInformationalKeywordContext(text, position, keywordLength, keywordText, englishAutopilot = false) {
+  // Politeness around a standalone cancellation is not a question about it.
+  if (/^(?:stopomc|cancelomc)$/i.test(keywordText)) {
+    const prefix = text.slice(0, position).trim();
+    const suffix = text.slice(position + keywordLength);
+    // Require the whole prefix to be short before regex scans, not a tail of a long transcript.
+    const shortPrefix = prefix.length <= INFORMATIONAL_CONTEXT_WINDOW;
+    const polite = shortPrefix && /^пожалуйста\s*,?$/iu.test(prefix);
+    const continuation = suffix.match(/^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+/iu);
+    const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
+    if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
+    const directStop = shortPrefix &&
+      (/^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix) ||
+        `${prefix} `.search(AUTOPILOT_ACTIVATION_BEFORE) === 0);
+    if ((!prefix || polite || directStop) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+        /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
+        /^\s*(?:[—–]|-(?=\s))\s*\p{L}/u.test(suffix) ||
+        (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;
+  }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
-  const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
-  const lineBounds = getLineBounds(text, position);
-  const line = text.slice(lineBounds.start, lineBounds.end);
-  const questionOutsideQuotes = stripQuotedSpans(text);
-  const keywordInsideQuotes = isWithinQuotedSpan(text, position);
+  // Russian informational intent counts for the mode names only; ultrathink and
+  // other modifiers also appear in ordinary Russian questions.
+  const lineBounds = getKeywordLine(text, position);
+  const { line, masked } = lineBounds;
+  const lineOffset = position - lineBounds.start;
+  const checkRussianIntent = omcRuIsModeKeyword(keywordText) && line[lineOffset - 1] !== '$' &&
+    !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
+  if (checkRussianIntent && insideWrappedQuote(text, position)) return true;
+  // Russian clauses stop at newlines. Keep offsets local so each
+  // mention in a pasted transcript doesn't rescan the entire prompt.
+  const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
+  // A sequenced imperative starts a new request, unlike an embedded infinitive.
+  if (clause) {
+    const before = masked.slice(clause.from, lineOffset).toLowerCase();
+    const start = clause.from;
+    for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+|(?<!\p{L})(?:а|и)\s+(?:(?:затем|потом)\s+)?)/gu)) {
+      const header = before.slice(0, join.index).split(OMC_RU_PAYLOAD_COLON, 1)[0];
+      if (header.length < join.index && (hasGoverningReferenceRequest(header) ||
+          /(?<!\p{L})(?:объясни|расскажи)(?:те)?(?!\p{L})/u.test(header))) break;
+      const next = join.index + join[0].length;
+      if (before.slice(next).search(OMC_RU_IMPERATIVE_PATTERN) === 0) clause.from = start + next;
+    }
+  }
+  let clauseText = clause && masked.slice(clause.from, clause.to);
+  if (clauseText) {
+    // A mode inside a declined explanation is not the subsequent command.
+    for (const match of clauseText.matchAll(OMC_RU_DECLINED_HELP)) {
+      if (match.index > lineOffset - clause.from) break;
+      const offset = lineOffset - clause.from - match.index;
+      if (offset >= match[0].length) continue;
+      // A coordinated imperative ends the refusal; a list of modes does not.
+      let commandStart = -1;
+      for (const join of match[0].slice(0, offset).matchAll(/(?<!\p{L})(?:и|а|но)\s+(?:(?:затем|потом|теперь)\s+)?(?=(\p{L}+))/giu)) {
+        if (!OMC_RU_IMPERATIVE_PATTERN.test(join[1])) continue;
+        commandStart = join.index + join[0].length;
+        break;
+      }
+      if (commandStart < 0) return true;
+      clause.from += match.index + commandStart;
+      clauseText = masked.slice(clause.from, clause.to);
+      break;
+    }
+  }
+  const russianHelp = clause && omcRuHasHelpIntent(clauseText, lineOffset - clause.from);
+  const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
+  const keywordInsideQuotes = lineBounds.quotes.has(position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
   const hasCommandSeparatorInvocation =
     hasDirectInvocationPrefix(text, position) && /^\s*[:：]/.test(text.slice(position + keywordLength));
@@ -822,6 +1165,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   //   though they activated before this exemption existed.
   if (keywordInsideQuotes) {
     const span = findQuotedSpanBounds(text, position);
+    const quotedModeCommand = span && span.start === position - 1 &&
+      hasRussianQuotedCommand(text, span.start, span.end, keywordText);
+    // A clipped example loses its delimiters. Require activation outside it.
+    if (span && (span.start < start || span.end > end) &&
+        !quotedModeCommand && !hasActivationBeforeQuote(text, span.start)) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
@@ -829,7 +1177,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
             text.slice(span.end, Math.min(text.length, span.end + 28)),
         )
       : hasExecutionDirective;
-    if (!hasGenuineCommandNearQuote) {
+    if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }
   }
@@ -850,13 +1198,34 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasActionableRequestLine(requestLine)) {
       return false;
     }
+    // The same line rule in Russian, for the mode names only: a Russian help
+    // request («ralph: что такое ralph?», «autopilot: расскажи, как устроен») or a
+    // Russian question with no imperative stays informational.
+    if (checkRussianIntent) {
+      // «почини тесты и объясни, что изменилось» asks for work before a report.
+      const task = requestLine === line ? masked : getKeywordLine(requestLine, 0).masked;
+      // A leading work command can embed a question as its subject.
+      const work = (requestLine === line
+        ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
+        : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
+      if (/^(?:ralph|auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
+          AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(task)) return false;
+      if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
+          (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
+      const report = task.search(OMC_RU_REPORT_PATTERN);
+      if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
+      if (omcRuHasHelpIntent(task, requestLine === line ? lineOffset : -1) ||
+          (omcRuIsBareQuestion(task, 0, 0) && work.search(TASK_ACTION_VERB_PATTERN) !== 0)) return true;
+    }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
       (INFORMATIONAL_INTENT_PATTERNS[0].test(requestLine) && STRONG_HELP_QUERY_PATTERN.test(requestLine));
   }
 
   if (keywordText) {
-    const hasActivationIntent = hasActivationIntentNearKeyword(context, keywordText);
+    const russianActivation = hasRussianActivationNearKeyword(text, position, keywordText);
+    const hasActivationIntent = hasEnglishActivation(context, keywordText) || russianActivation;
     if (hasActionableCommandSeparatorInvocation) {
       return false;
     }
@@ -864,10 +1233,69 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (isAutopilotCreationAlias(keywordText)) {
       return false;
     }
+    // An explanation can mention "npm run build". Only help preceding this
+    // keyword in the same clause or its immediate header overrides the shortcut.
+    const prefix = clause && masked.slice(clause.from, lineOffset);
+    const startsPayload = clause && (clause.from === 0 || /^\s*\d+\.\s*$/u.test(masked.slice(0, clause.from)));
+    let header = '';
+    if (startsPayload && russianActivation && lineBounds.start > 0) {
+      const lines = text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).trimEnd().split('\n');
+      header = lines.pop();
+      // A list item inherits the header of its contiguous list.
+      const listItem = /^\s*(?:\d+[.)]|[-*+•])\s+/u;
+      if (listItem.test(masked)) {
+        while (lines.length && listItem.test(header)) header = lines.pop().trimEnd();
+      }
+    }
+    if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
+        (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)))) {
+      return true;
+    }
+    // The diagnostic topic may precede or follow the instrumental mode.
+    if (russianHelp && /^\s*(?:пожалуйста[, ]+)?проверь(?:те)?(?:,?\s+как\s+работает\s+[^,:]+,?)?\s+с\s+помощью\s+$/iu.test(prefix)) return false;
+    if (russianHelp && omcRuHasHelpIntent(prefix)) {
+      return true;
+    }
+    // A diagnostic topic or result report describes work done with the mode.
+    if (russianHelp && /(?:^|\s)с\s+помощью\s+$/iu.test(prefix) &&
+        prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
+        masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
+    // A trailing Russian report request doesn't turn English work into help.
+    if (russianHelp && (hasActivationIntent || englishAutopilot)) {
+      // The Russian question can be the object of an English task.
+      const after = masked.slice(lineOffset + keywordLength, clause.to);
+      const separable = englishAutopilot && AUTOPILOT_TURN_BEFORE.test(prefix) && AUTOPILOT_ON_AFTER.test(after);
+      const task = (separable ? after.replace(AUTOPILOT_ON_AFTER, '') : after).match(/^\s*to(\s+.*)$/iu)?.[1];
+      if (task && AUTOPILOT_COMMAND_AFTER.test(task) &&
+          (AUTOPILOT_REQUEST_START.test(prefix) || prefix.trimStart().search(AUTOPILOT_ACTIVATION_BEFORE) === 0) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
+          (separable || hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText))) return false;
+      const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
+      if (report >= 0) {
+        const task = masked.slice(clause.from, lineOffset + keywordLength + report);
+        if (hasEnglishActivation(task, keywordText) && hasActionableRequestLine(task)) return false;
+      }
+    }
+    // Russian modal infinitives also occur in questions. Bare-question
+    // detection already exempts Russian imperatives and polite requests.
+    const questionContext = masked.slice(Math.max(0, start - lineBounds.start), end - lineBounds.start);
+    const politeWork = checkRussianIntent && !russianHelp && /\b(?:with|using)\s+$/iu.test(prefix) &&
+      AUTOPILOT_REQUEST_START.test(prefix) &&
+      AUTOPILOT_COMMAND_AFTER.test(prefix.replace(AUTOPILOT_REQUEST_START, ''));
+    if (checkRussianIntent && !politeWork && (russianHelp || !(englishAutopilot || hasEnglishActivation(context, keywordText)) ||
+        INFORMATIONAL_INTENT_PATTERNS.some(pattern => pattern.test(questionContext))) &&
+        omcRuIsBareQuestion(masked, lineOffset, keywordLength, text.slice(lineBounds.end, lineBounds.end + OMC_RU_SPAN_LIMIT)) &&
+        !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
+      return true;
+    }
     if (hasActivationIntent && hasExecutionDirective) {
       return false;
     }
-    if (hasInformationalIntent && hasStrongHelpQueryIntent) {
+    // Include this clause's terminal question mark, not a neighboring question.
+    const helpContext = russianHelp
+      ? masked.slice(clause.from, omcRuTerminal(masked, clause.to) + 1)
+      : context;
+    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(helpContext)) {
       return true;
     }
     if (hasActivationIntent) {
@@ -888,9 +1316,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     return true;
   }
 
-  if (keywordInsideQuotes && QUESTION_FOLLOWUP_PATTERNS.some((pattern) => pattern.test(questionOutsideQuotes))) {
-    return true;
-  }
+  if (keywordInsideQuotes && hasUnquotedQuestion(text)) return true;
 
   if (looksLikeReferenceContent(text)) {
     return true;
@@ -938,6 +1364,11 @@ function hasActionableRalphKeyword(text, pattern) {
     if (match.index === undefined) {
       continue;
     }
+
+    // JS \b sees a boundary between Cyrillic and ASCII. Don't rescan the
+    // entire prompt for each embedded fragment of one Russian word.
+    if (match[0] === 'ralph' && /[а-яё]/iu.test(searchText[match.index - 1]) &&
+      /[а-яё]/iu.test(searchText[match.index + match[0].length])) continue;
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
@@ -1014,6 +1445,10 @@ const AUTOPILOT_FOREIGN_VERB_BEFORE = /(?<![\p{L}\d])(?:usa|usar|utiliza|utiliza
 // The activation phrase directly before the alias: an activation verb, or please / let's / I want, optionally
 // followed by a verb, then an optional the/a/my/our/your. Allow commas after please ("please, use").
 const AUTOPILOT_ACTIVATION_BEFORE = /(?<![\p{L}\d])(?:(?:please|let['']?s|i\s+(?:want|need|would\s+like)(?:\s+to)?)[\s,]+(?:(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)?|(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)(?:(?:the|a|my|our|your)\s+)?$/iu;
+// A polite Russian request ("можешь запустить autopilot ...?") is an affirmative request, not a question.
+const OMC_RU_POLITE_ACTIVATION_BEFORE = /(?<![\p{L}\p{N}_])(?:(?<!(?<![\p{L}\p{N}_])не[ \t]+)(?:можешь|можете|сможешь|сможете)|мог(?:ла|ли)?[ \t]+бы|прошу)[ \t]+(?:запустить|запускать|включить|включать|врубить|активировать|подключить|использовать)[ \t]+(?:пожалуйста[ \t]+)?(?:режим[ \t]+)?$/iu;
+// A question clause («Почему ты … можешь …?», «Зачем …») is a question, not a polite request.
+const OMC_RU_QUESTION_CLAUSE_BEFORE = /(?<![\p{L}\p{N}_])(?:почему|зачем)(?![\p{L}\p{N}_])[^.!?;\n]*$/iu;
 // "do not stop using autopilot" asks to keep it running, so the negation does not cancel it.
 const AUTOPILOT_KEEP_USING_BEFORE = /(?<![\p{L}\d])(?:don['’]?t|do\s+not|never)\s+(?:ever\s+)?(?:stop|quit)\s+using\s+$/iu;
 // The separable form "turn autopilot on" / "switch autopilot on": "turn" or "switch" before the alias and "on" right after it.
@@ -1026,6 +1461,11 @@ const AUTOPILOT_MAX_MATCHES = 1000;
 // The costly informational check sees this many characters on each side of a mention, so its cost does not grow
 // with the prompt length.
 const AUTOPILOT_CONTEXT_WINDOW = 2000;
+
+function hasEnglishAutopilotActivation(before, after) {
+  return AUTOPILOT_ACTIVATION_BEFORE.test(before) || AUTOPILOT_KEEP_USING_BEFORE.test(before) ||
+    (AUTOPILOT_TURN_BEFORE.test(before) && AUTOPILOT_ON_AFTER.test(after));
+}
 
 function hasExplicitAutopilotInvocationContext(text, position, keywordLength, keywordText) {
   if (AUTOPILOT_NAMESPACE_PREFIX.test(text.slice(getLineBounds(text, position).start, position))) return true;
@@ -1066,7 +1506,17 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
-  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) return false;
+  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail) &&
+      (!OMC_RU_POLITE_ACTIVATION_BEFORE.test(tail) || OMC_RU_QUESTION_CLAUSE_BEFORE.test(tail))) {
+    // A separate question can follow a command, but «Вопрос: …; или …?» is one question.
+    const { masked, start } = getKeywordLine(text, position);
+    const offset = position - start;
+    const clause = omcRuSpan(masked, offset, offset + keywordLength, OMC_RU_SENTENCE_BREAK);
+    if (masked[clause.to] !== ';' || clause.to + start >= sentenceEnd.index ||
+        /(?<!\p{L})вопрос\s*:/iu.test(masked.slice(clause.from, offset)) ||
+        /^\s*(?:или|либо)(?!\p{L})/iu.test(masked.slice(clause.to + 1, sentenceEnd.index - start)) ||
+        !hasRussianActivation(masked.slice(clause.from, clause.to), keywordText, offset - clause.from)) return false;
+  }
   // Check for negation first, before the polite-request exemption:
   // "Do not use autopilot (could you check the logs)" should not activate despite the polite request in parentheses.
   if (AUTOPILOT_NEGATION_BEFORE.test(tail) || AUTOPILOT_NEGATION_BEFORE.test(tail.replace(AUTOPILOT_OPENING_DELIMITERS_AT_END, ''))) return false;
@@ -1119,11 +1569,10 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     }
     return creation || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
-  if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
-  if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
+  if (hasEnglishAutopilotActivation(tail, afterKeyword)) return true;
   const atLineStart = /^[ \t]*(?:[$/!][ \t]*)?$/.test(lineHead);
   if (atLineStart && (/[$/!]/.test(lineHead) || AUTOPILOT_ALONE_ON_LINE.test(afterKeyword))) return true;
-  if (AUTOPILOT_ACTIVATION_BEFORE.test(tail) || AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
+  if (AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
   if (AUTOPILOT_COLON_VERB.test(afterKeyword)) return true;
   if (isHardwareAlias) {
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
@@ -1135,7 +1584,9 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
-  return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);
+  const activationStart = Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW);
+  return hasEnglishActivation(text.slice(activationStart, Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText) ||
+    hasRussianActivationNearKeyword(text, position, keywordText);
 }
 
 function hasActionableAutopilotKeyword(text, pattern) {
@@ -1152,6 +1603,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
     if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
+    if (insideWrappedQuote(searchText, match.index)) continue;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);
@@ -1162,12 +1614,17 @@ function hasActionableAutopilotKeyword(text, pattern) {
       end = start - 1;
     }
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
+    // A help header governs the example even when it opens with a command.
+    if (/^[ \t]*$/.test(linePrefix) && /[:：]\s*$/u.test(previousLine) &&
+        isGoverningHeader(previousLine)) continue;
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
-      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias));
+      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)
+        || afterAlias.match(/^[ \t]*[:：][ \t]*(.*)/u)?.[1].search(OMC_RU_IMPERATIVE_PATTERN) === 0);
     const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
     const to = ownLine ? lineEnd : match.index + match[0].length + AUTOPILOT_CONTEXT_WINDOW;
-    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0])) continue;
+    const englishActivation = hasEnglishAutopilotActivation(linePrefix.slice(-AUTOPILOT_CONTEXT_WINDOW), afterAlias);
+    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0], englishActivation)) continue;
     return true;
   }
   return false;
@@ -1422,39 +1879,6 @@ async function activateWorkflowProfile(directory, sessionId, task, workflow, tra
   }
 }
 
-
-/**
- * Link ralph and team state files for composition.
- * Updates both state files to reference each other.
- */
-async function linkRalphTeam(directory, sessionId) {
-  const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
-  const getStatePath = async (modeName) => {
-    const { writePath } = await resolveSessionStatePathsForHook(directory, modeName, safeSessionId);
-    return writePath;
-  };
-
-  // Update ralph state with linked_team
-  try {
-    const ralphPath = await getStatePath('ralph');
-    if (existsSync(ralphPath)) {
-      const state = JSON.parse(readFileSync(ralphPath, 'utf-8'));
-      state.linked_team = true;
-      writeFileSync(ralphPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-
-  // Update team state with linked_ralph
-  try {
-    const teamPath = await getStatePath('team');
-    if (existsSync(teamPath)) {
-      const state = JSON.parse(readFileSync(teamPath, 'utf-8'));
-      state.linked_ralph = true;
-      writeFileSync(teamPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-}
-
 /**
  * Create a compact skill invocation guide without inlining SKILL.md bodies.
  * Full skill text remains available by path, avoiding UserPromptSubmit token blowups.
@@ -1557,33 +1981,6 @@ function createHookOutput(additionalContext) {
       additionalContext
     }
   };
-}
-
-/**
- * Check if the team feature is enabled in Claude Code settings.
- * Reads settings.json from [$CLAUDE_CONFIG_DIR|~/.claude] and checks for
- * CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS env var.
- * @returns {boolean} true if team feature is enabled
- */
-function isTeamEnabled() {
-  try {
-    // Check settings.json first (authoritative, user-controlled)
-    const cfgDir = getClaudeConfigDir();
-    const settingsPath = join(cfgDir, 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      if (settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-          settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-        return true;
-      }
-    }
-    // Fallback: check env var (for dev/CI environments)
-    if (process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-        process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-      return true;
-    }
-    return false;
-  } catch { return false; }
 }
 
 /**

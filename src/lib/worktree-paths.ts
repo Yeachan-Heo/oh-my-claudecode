@@ -220,9 +220,11 @@ function resolveSuperprojectRoot(cwd: string): string | null {
 
   let anchor: string | null = null;
   let probeCwd = cacheKey;
-  let completed = false;
+  // Without an enclosing repository there is no superproject to find, so the
+  // answer is known without a git process (about 80 ms a call on Windows).
+  let completed = cannotHaveSuperproject(cacheKey);
   // Bounded by submodule nesting depth; guard against pathological loops.
-  for (let depth = 0; depth < 32; depth++) {
+  for (let depth = 0; !completed && depth < 32; depth++) {
     let superRoot: string;
     try {
       superRoot = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], {
@@ -627,6 +629,30 @@ function canonicalizeExistingPath(path: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * True when Git is told where the repository is through the environment, so
+ * the `.git` entries on disk do not say whether `cwd` is inside a work tree.
+ */
+function gitRepositoryComesFromEnvironment(): boolean {
+  return Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
+}
+
+/**
+ * True when `cwd` cannot be inside a submodule: the work tree that holds it
+ * has no `.git` entry above it. `git rev-parse --show-superproject-working-tree`
+ * looks for the superproject from the parent of the toplevel, so it prints
+ * nothing when no repository encloses that parent.
+ */
+function cannotHaveSuperproject(cwd: string): boolean {
+  if (gitRepositoryComesFromEnvironment()) return false;
+  const cwdReal = canonicalizeExistingPath(cwd);
+  if (cwdReal === null) return false;
+  const metadataDir = findGitMetadataDir(cwdReal);
+  if (metadataDir === null) return true;
+  const parent = dirname(metadataDir);
+  return parent === metadataDir || findGitMetadataDir(parent) === null;
 }
 
 /** Real path of an existing path, or of a missing one resolved through its nearest existing ancestor. */

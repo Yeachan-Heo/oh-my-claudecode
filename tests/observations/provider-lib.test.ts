@@ -1,6 +1,8 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { pathToFileURL } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
 
 const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
 const LIB = join(REPO_ROOT, 'scripts', 'lib');
@@ -19,6 +21,14 @@ describe('provider/lib modules loaded by the observation code', () => {
     expect(offenders).toEqual([]);
   });
 
+  it('no module under src requires a file relative to its own import.meta.url', () => {
+    // esbuild rewrites import.meta.url to the bundle file, so a relative require from src names the wrong folder in bridge/cli.cjs.
+    const offenders = (readdirSync(join(REPO_ROOT, 'src'), { recursive: true }) as string[])
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.includes('__tests__'))
+      .filter((file) => /createRequire\(import\.meta\.url\)\(\s*['"]\.\.?\//.test(readFileSync(join(REPO_ROOT, 'src', file), 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+
   it('finds the package root from a bundle directory (bridge/) and from scripts/lib/', async () => {
     const { packageRootOf } = await import('../../scripts/lib/provider-lib.mjs');
     expect(packageRootOf(join(REPO_ROOT, 'bridge'))).toBe(REPO_ROOT);
@@ -29,5 +39,25 @@ describe('provider/lib modules loaded by the observation code', () => {
     const { providerLib } = await import('../../scripts/lib/provider-lib.mjs');
     expect(typeof providerLib('redact.cjs').mask).toBe('function');
     expect(typeof providerLib('claude-child.cjs').runClaudeChild).toBe('function');
+  });
+
+  it('loading observation-store needs no provider/lib, and storing fails closed without it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-provider-missing-'));
+    try {
+      const lib = join(root, 'scripts', 'lib');
+      mkdirSync(lib, { recursive: true });
+      for (const file of ['observation-store.mjs', 'private-tags.mjs', 'provider-lib.mjs']) {
+        copyFileSync(join(LIB, file), join(lib, file));
+      }
+      const store = await import(pathToFileURL(join(lib, 'observation-store.mjs')).href);
+      expect(() => store.sanitizeText('key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA')).toThrow(/scripts\/provider\/lib not found/);
+      const run = vi.fn(() => ({ lastInsertRowid: 1 }));
+      const db = { prepare: vi.fn(() => ({ run })) };
+      expect(() => store.insertObservation(db, 's1', 1, { type: 'note', title: 'key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA' })).toThrow();
+      expect(() => store.insertSummary(db, 's1', 1, { investigated: 'secret', learned: '', completed: '', notes: '' })).toThrow();
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

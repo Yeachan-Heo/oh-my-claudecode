@@ -95,11 +95,10 @@ function hasContextWindowObject(data) {
 }
 
 /**
- * Resolve context usage from the persisted HUD stdin cache.
- * The HUD's own getContextPercent implementation remains the source of truth
+ * The parsed HUD stdin cache of this session with the HUD's own getContextPercent, or null. The HUD remains the source of truth
  * for percent calculation; this helper only locates and parses its cache.
  */
-export async function resolveHudCacheContextPercent(data, directory) {
+async function readHudStdinCache(data, directory) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return null;
 
@@ -143,8 +142,7 @@ export async function resolveHudCacheContextPercent(data, directory) {
         continue;
       }
       const cached = readJsonFile(candidatePath);
-      if (!hasContextWindowObject(cached)) return null;
-      return clampPercent(getContextPercent(cached));
+      return hasContextWindowObject(cached) ? { cached, getContextPercent } : null;
     }
 
     // No candidate validated to a real identity at all: fall back exactly
@@ -178,11 +176,46 @@ export async function resolveHudCacheContextPercent(data, directory) {
       if (bestPath) cached = readJsonFile(bestPath);
     }
 
-    if (!hasContextWindowObject(cached)) return null;
-    return clampPercent(getContextPercent(cached));
+    return hasContextWindowObject(cached) ? { cached, getContextPercent } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolve context usage from the persisted HUD stdin cache.
+ * The HUD's own getContextPercent implementation remains the source of truth
+ * for percent calculation; this helper only locates and parses its cache.
+ */
+export async function resolveHudCacheContextPercent(data, directory) {
+  try {
+    const hud = await readHudStdinCache(data, directory);
+    return hud ? clampPercent(hud.getContextPercent(hud.cached)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The anchor of the pressure stage: the input tokens of this session from the HUD stdin cache, and the window size the user sets in
+ * OMC_PRESSURE_WINDOW_TOKENS. The window is not derived from used_percentage: whether that field is the share of the auto-compaction
+ * window is an owner probe, so until it passes only the window the user sets counts. The input tokens are the current usage, as the
+ * HUD's getContextPercent takes them. Null when either is missing or the current usage is zero.
+ * total_input_tokens is the cumulative count of the session, not the window occupancy, so it is never the anchor: right after a clear or a
+ * compact the current usage can be zero, and then nothing is cut until the next response.
+ */
+export async function resolveAutoCompactAnchor(data, directory) {
+  const windowTokens = Number(process.env.OMC_PRESSURE_WINDOW_TOKENS);
+  if (!Number.isInteger(windowTokens) || windowTokens <= 0) return null;
+  const hud = await readHudStdinCache(data, directory);
+  const contextWindow = hud?.cached?.context_window;
+  const usage = contextWindow?.current_usage ?? {};
+  // A missing part counts as zero; a part that is present must be a finite, non-negative count, else there is no anchor.
+  const parts = [usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens];
+  if (parts.some((value) => value !== undefined && value !== null && !(Number.isFinite(value) && value >= 0))) return null;
+  const currentTokens = parts.reduce((sum, value) => sum + (value ?? 0), 0);
+  if (!(currentTokens > 0)) return null;
+  return { totalInputTokens: currentTokens, windowTokens };
 }
 
 /**

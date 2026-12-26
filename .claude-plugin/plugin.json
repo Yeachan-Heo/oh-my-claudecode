@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.29.1",
+  "version": "5.29.2",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -120,6 +120,7 @@
     "./skills/mcp-call/",
     "./skills/mcp-setup/",
     "./skills/mem-search/",
+    "./skills/memory-review/",
     "./skills/merge-gate/",
     "./skills/merge-readiness/",
     "./skills/migrate-config/",
