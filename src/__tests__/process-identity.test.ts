@@ -5,6 +5,8 @@ import { once } from 'events';
 import { tmpdir } from 'os';
 import { join } from 'path';
 // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
+import { ownsPid, startTimeOf } from '../../scripts/lib/browser-session.mjs';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { compareStartIdentity } from '../../scripts/lib/state-lock.mjs';
 import { acquireSlot, freeSlots, listLiveRuns, revokeGrant } from '../../scripts/lib/remote-runs.mjs';
 
@@ -13,14 +15,26 @@ const UNKNOWN_HOOK = 'OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID';
 const SLOW = 60_000;
 
 describe('start identity of a pid', () => {
-  it('tells a different recorded identity apart: that pid belongs to another process', () => {
-    expect(compareStartIdentity(process.pid, 'an-identity-of-no-process')).toBe('other');
+  it('reads a start identity for this process, and the same process matches it', () => {
+    const identity = startTimeOf(process.pid);
+    expect(identity).toEqual(expect.any(String));
+    expect(identity).not.toBe('');
+    expect(ownsPid(process.pid, identity)).toBe(true);
+    expect(compareStartIdentity(process.pid, identity)).toBe('same');
   }, SLOW);
 
-  it('reports an identity that cannot be read as unknown: not taken for another process either', () => {
+  it('tells a different recorded identity apart: that pid belongs to another process', () => {
+    expect(compareStartIdentity(process.pid, 'an-identity-of-no-process')).toBe('other');
+    expect(ownsPid(process.pid, 'an-identity-of-no-process')).toBe(false);
+  }, SLOW);
+
+  it('reports an identity that cannot be read as unknown: not owned, and not taken for another process either', () => {
+    const identity = startTimeOf(process.pid);
     process.env[UNKNOWN_HOOK] = String(process.pid);
     try {
-      expect(compareStartIdentity(process.pid, 'an-identity-of-no-process')).toBe('unknown');
+      expect(startTimeOf(process.pid)).toBeNull();
+      expect(compareStartIdentity(process.pid, identity)).toBe('unknown');
+      expect(ownsPid(process.pid, identity)).toBe(false);
     } finally {
       delete process.env[UNKNOWN_HOOK];
     }
@@ -29,6 +43,7 @@ describe('start identity of a pid', () => {
   it('reports a record without a start identity as unknown', () => {
     expect(compareStartIdentity(process.pid, undefined)).toBe('unknown');
     expect(compareStartIdentity(process.pid, '')).toBe('unknown');
+    expect(ownsPid(process.pid, undefined)).toBe(false);
   }, SLOW);
 });
 

@@ -48,6 +48,7 @@
     "./skills/bot-webhook-ui/",
     "./skills/brainstorm/",
     "./skills/bro/",
+    "./skills/browser/",
     "./skills/cancel/",
     "./skills/co-change/",
     "./skills/code-wiki/",
