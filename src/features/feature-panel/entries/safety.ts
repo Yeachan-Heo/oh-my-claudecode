@@ -95,7 +95,7 @@ const group: GroupFile = {
       id: 'tool-policies',
       group: 'safety',
       title: 'Tool policy rules for Bash and writes',
-      summary: 'Check Bash and file-write calls against the rules you enable; other tools are not checked.',
+      summary: 'Checks Bash and file writes against enabled rules. With no rule enabled, switching it on changes nothing.',
       switch: { kind: 'env', env: 'OMC_TOOL_POLICIES', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Rules run while the variable is not 0 and a settings file enables them.' },
       effects: [
@@ -111,21 +111,21 @@ const group: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'command', run: 'omc tool-policy enable <rule>' }],
       docs: 'docs/HOOKS.md#tool-policy-catalog-pre-tool-enforcermjs-omc-tool-policy',
     },
     {
       id: 'security',
       group: 'safety',
       title: 'Strict security mode',
-      summary: 'Turn on the strict limits in one switch: AST tool paths, external LLM calls and a 200-iteration loop cap.',
+      summary: 'Strict mode sets every security limit. Two of them do nothing: pythonSandbox and disableProjectSkills.',
       switch: { kind: 'env', env: 'OMC_SECURITY', on: 'strict', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'AST search paths stay in the project, external LLM calls are refused in several places, and persistent loops stop at 200 iterations. The Python sandbox, remote MCP, project-skill and auto-update limits are not enforced by any code yet.',
+          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses media, music, vision, X read, realtime voice, remote memory and ACP aliases other than claude. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses remote MCP servers in omc mcp add and in calls to remote servers. disableAutoUpdate stops silent auto-update only. pythonSandbox sets OMC_PYTHON_SANDBOX, which nothing reads, and disableProjectSkills has no caller: both do nothing.',
         },
         {
           kind: 'removes-protection',
@@ -245,7 +245,7 @@ const group: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Creates a detached git worktree for each fork; no branch is created.',
+          text: 'Creates a detached git worktree for each fork.',
         },
         {
           kind: 'git-or-github',
@@ -452,14 +452,14 @@ const group: GroupFile = {
       id: 'text-toolcall-guard',
       group: 'safety',
       title: 'Block tool calls written as plain text',
-      summary: 'Block a turn end when the reply holds a tool call written as text. It matches text patterns.',
+      summary: 'Block a turn end when the reply writes a tool call as text, outside code blocks and inline code.',
       switch: { kind: 'env', env: 'OMC_TEXT_TOOLCALL_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The stop is blocked while a reply holds a tool call written as text. Quoted examples can match too.',
+          text: 'The stop is blocked while a reply holds a tool call written as text outside code. A Stop that follows another block is let through.',
         },
         {
           kind: 'removes-protection',
@@ -498,7 +498,7 @@ const group: GroupFile = {
       id: 'shell-checks',
       group: 'safety',
       title: 'Check Bash commands before they run',
-      summary: 'Refuse Bash commands that fail a syntax check or, on Windows, a length limit. Their actions are not checked.',
+      summary: 'Refuse Bash commands that fail a syntax check or, on Windows, a length limit.',
       switch: { kind: 'env', env: 'OMC_SHELL_CHECKS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -600,7 +600,7 @@ const group: GroupFile = {
       id: 'slash-seed-after-filters',
       group: 'planning',
       title: 'Seed workflow slots after size filters',
-      summary: 'Seed a workflow slash command after the size filter and ralplan gate. A dropped command starts no state.',
+      summary: 'Start autopilot or ralph state for a slash command only after the size filter and ralplan gate keep it.',
       switch: { kind: 'env', env: 'OMC_SLASH_SEED_AFTER_FILTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -705,7 +705,7 @@ const group: GroupFile = {
       id: 'session-start-context',
       group: 'cost',
       title: 'Limit the context sent at session start',
-      summary: 'Cap the text that session start adds to the context, so long memory or map text does not fill it.',
+      summary: 'Cap what session start adds to the context: 6000 characters by default. Extra sections are left out.',
       switch: {
         kind: 'manual',
         howTo: 'No switch. Set OMC_SESSION_START_CONTEXT_BUDGET to a positive number of characters to change the cap. Any other value uses the default.',
@@ -715,7 +715,7 @@ const group: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'Sections past the cap are shortened or left out, so Claude sees less of the session start text.',
+          text: 'Sections past the cap are left out and replaced by a notice. The repo map can raise the cap, up to 9800 characters.',
         },
       ],
       surface: 'session',
@@ -803,7 +803,7 @@ const group: GroupFile = {
       name: 'OMC_POLICY_SESSION_CHECK',
       feature: 'policy-file',
       title: 'Warn at session start on policy drift',
-      summary: 'Show a notice at session start when the configuration differs from the accepted policy state.',
+      summary: 'Show you a session-start notice when the config differs from the accepted policy state, not the model.',
       switch: { kind: 'env', env: 'OMC_POLICY_SESSION_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -813,7 +813,7 @@ const group: GroupFile = {
       name: 'OMC_START_STABLE_FIRST',
       feature: 'start-fingerprint',
       title: 'Put stable sections first',
-      summary: 'Order session-start sections so those that kept their hash in recent starts come first.',
+      summary: 'Put sections whose hash held in the last 5 starts first. Needs OMC_START_FINGERPRINT=1 history.',
       switch: { kind: 'env', env: 'OMC_START_STABLE_FIRST', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
       whenUnset: { state: 'off' },
       effects: [],
