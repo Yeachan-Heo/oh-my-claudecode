@@ -71,8 +71,8 @@ const FENCED_CODE = /```[\s\S]*?```/g;
 // A quoted value runs to its closing quote, so commas, braces and spaces inside it are part of the secret. An unquoted
 // value runs to whitespace.
 const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
-// `--password x`, `--token=x` as a command-line option.
-const SECRET_OPTION = /(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:=|\s+)\S+/gi;
+// `--password x`, `--password "a b"`, `--token=x` as a command-line option. A quoted value runs to its closing quote.
+const SECRET_OPTION = /(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|\S+)/gi;
 // The password of a URL: `scheme://user:password@host`.
 const URL_PASSWORD = /(:\/\/[^\s:/@]+:)[^\s@/]+(@)/g;
 const BEARER = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
@@ -100,6 +100,8 @@ export function redactSecrets(text: string): string {
  */
 export function sanitizeQuery(prompt: string): string {
   const head = Array.from(prompt).slice(0, SCAN_CHARS).join('');
-  const text = redactSecrets(head.replace(FENCED_CODE, ' ')).replace(/\s+/g, ' ').trim();
+  // A fence that opens inside the scan window but closes beyond it has no closing marker in `head`: drop its remainder too.
+  const unfenced = head.replace(FENCED_CODE, ' ').replace(/```[\s\S]*$/, ' ');
+  const text = redactSecrets(unfenced).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }

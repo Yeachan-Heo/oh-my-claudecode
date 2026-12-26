@@ -19,6 +19,7 @@ import { loadProjection, utilityEffects } from '../../../lib/memory-utility/proj
 const SESSION = 'session-utility-1';
 const TEST_COMMAND = 'npm test';
 const WIKI_QUERY = 'mcp__plugin_oh-my-claudecode_t__wiki_query';
+const WIKI_READ = 'mcp__plugin_oh-my-claudecode_t__wiki_read';
 const WIKI_CLAIMS = 'mcp__plugin_oh-my-claudecode_t__wiki_claims';
 
 let root: string;
@@ -145,6 +146,32 @@ describe('post-tool observations', () => {
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([
       ['directive:1700000000000', 'global:deploy'],
     ]);
+  });
+
+  it('canonicalizes a wiki_read given by title to the public page id', async () => {
+    writePage(root, wikiPage('deploy-procedure.md', 'Deploy Procedure', 'Deploy notes.'));
+    await saveProjectMemory(root, projectMemory());
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, {
+      sessionId: SESSION,
+      toolName: WIKI_READ,
+      toolInput: { page: 'Deploy Procedure' },
+      responseText: 'Deploy notes.',
+      bashOutcome: 'inconclusive',
+    });
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy-procedure']]);
+  });
+
+  it('keeps event order when a failure and the following observation overlap asynchronously', async () => {
+    await saveProjectMemory(root, projectMemory());
+    const failure = recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, queryEvent('deploy.md'));
+    await failure;
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
 
   it('records nothing when the command passes without an earlier failure, or no recall came in between', async () => {

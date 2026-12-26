@@ -8,7 +8,7 @@ import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { withFileLockSync } from '../../lib/file-lock.js';
+import { withFileLock } from '../../lib/file-lock.js';
 import { appendObservation, observationId } from '../../lib/memory-utility/observations.js';
 import { rebuildProjection } from '../../lib/memory-utility/projection.js';
 import { OBSERVATION_SCHEMA } from '../../lib/memory-utility/types.js';
@@ -16,7 +16,7 @@ import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { userPromptWords } from '../memory-recall/gate.js';
 import { readState as readRecallState } from '../memory-recall/state.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
-import { readPage } from '../wiki/storage.js';
+import { readPage, resolvePageReference } from '../wiki/storage.js';
 
 export type FeedbackVerdict = 'helpful' | 'harmful' | 'outdated';
 
@@ -156,12 +156,18 @@ function queryIdsOf(responseText: string): string[] {
 }
 
 /** Ids of the memory a recall tool returned: the page it read, the pages a query listed, or the claims it listed. */
-function idsOfRecallTool(event: PostToolEvent): string[] {
+function idsOfRecallTool(event: PostToolEvent, wikiRoot: string): string[] {
   const name = event.toolName.match(RECALL_TOOL)?.[1];
   if (name === 'wiki_read') {
     const input = isRecord(event.toolInput) ? event.toolInput : {};
-    if (typeof input.id === 'string' && input.id !== '') return [normalizeItemId(input.id)];
-    if (typeof input.page === 'string' && input.page !== '') return [normalizeItemId(`wiki:${input.page}`)];
+    if (typeof input.id === 'string' && input.id !== '') {
+      if (!input.id.startsWith('wiki:')) return [normalizeItemId(input.id)];
+      const page = input.id.slice('wiki:'.length);
+      if (page !== '') return [normalizeItemId(`wiki:${resolvePageReference(wikiRoot, page)}`)];
+    }
+    if (typeof input.page === 'string' && input.page !== '') {
+      return [normalizeItemId(`wiki:${resolvePageReference(wikiRoot, input.page)}`)];
+    }
     return [];
   }
   if (name === 'wiki_claims') return claimIdsOf(event.responseText);
@@ -200,16 +206,17 @@ function rebuildCopy(root: string): void {
  */
 export async function recordPostTool(root: string, recallRoot: string, event: PostToolEvent): Promise<void> {
   const command = event.toolName === 'Bash' ? commandOf(event.toolInput) : null;
-  // Loading the project memory is asynchronous, so it runs before the lock; the state file is then updated under it.
-  const watched = command ? await watchedCommands(recallRoot) : [];
   const paths = statePaths(root, event.sessionId);
   mkdirSync(dirname(paths.effectiveWrite), { recursive: true });
-  withFileLockSync(`${paths.effectiveWrite}.lock`, () => {
+  // The lock is taken before the asynchronous project-memory read: concurrent hook calls then run in arrival order,
+  // and a later observation cannot pass an earlier one that is still waiting for its watched commands.
+  return withFileLock(`${paths.effectiveWrite}.lock`, async () => {
+    const watched = command ? await watchedCommands(recallRoot) : [];
     const state = readUtilityState(root, event.sessionId);
     state.turn += 1;
     const fresh = recalledSince(recallRoot, event.sessionId, state);
     if (state.failing.length > 0) {
-      const fromTool = RECALL_TOOL.test(event.toolName) ? idsOfRecallTool(event) : [];
+      const fromTool = RECALL_TOOL.test(event.toolName) ? idsOfRecallTool(event, root) : [];
       state.recalled = unique([...state.recalled, ...fresh, ...fromTool]);
     }
     if (command !== null && watched.includes(command) && event.bashOutcome !== 'inconclusive') {

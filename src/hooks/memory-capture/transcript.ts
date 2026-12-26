@@ -160,21 +160,29 @@ export interface TriggerLine {
   text: string;
   /** The text the trigger matched. */
   trigger: string;
+  /** Character range of `full` in the input text. */
+  start: number;
+  end: number;
 }
 
 /** The lines of the user's words that match a trigger, in order. */
 export function triggerLines(words: string, triggers: RegExp[]): TriggerLine[] {
   const found: TriggerLine[] = [];
-  for (const raw of words.split(/\r?\n/)) {
+  let offset = 0;
+  for (const segment of words.split('\n')) {
+    const raw = segment.endsWith('\r') ? segment.slice(0, -1) : segment;
     const line = raw.trim();
-    if (line === '') continue;
-    for (const pattern of triggers) {
-      const match = pattern.exec(line);
-      if (match) {
-        found.push({ full: line, text: line.slice(0, MAX_CANDIDATE_CHARS), trigger: match[0] });
-        break;
+    if (line !== '') {
+      const start = offset + (raw.length - raw.trimStart().length);
+      for (const pattern of triggers) {
+        const match = pattern.exec(line);
+        if (match) {
+          found.push({ full: line, text: line.slice(0, MAX_CANDIDATE_CHARS), trigger: match[0], start, end: start + line.length });
+          break;
+        }
       }
     }
+    offset += segment.length + 1;
   }
   return found;
 }

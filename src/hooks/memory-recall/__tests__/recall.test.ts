@@ -102,6 +102,14 @@ describe('gate and query', () => {
     expect(query).not.toContain('abcdef123456');
     expect([...query].length).toBeLessThanOrEqual(512);
   });
+
+  it('removes a fenced block that closes beyond the query scan limit', () => {
+    const prompt = 'please remember the deploy procedure\n```ts\nconst configSecret = "do-not-leak";\n' + 'a'.repeat(5000) + '\n```';
+    const query = sanitizeQuery(prompt);
+    expect(query).toBe('please remember the deploy procedure');
+    expect(query).not.toContain('configSecret');
+    expect(query).not.toContain('do-not-leak');
+  });
 });
 
 describe('injection through runRecall', () => {
@@ -639,6 +647,12 @@ describe('approval, past questions and secrets', () => {
     expect(query).not.toContain('hunter2');
     expect(query).not.toContain('Haslo123');
     expect(query).not.toContain('dXNlcjpwYXNz');
+  });
+
+  it('redacts the whole quoted value of a credential command-line option', () => {
+    expect(sanitizeQuery('run --password "violet amber meadow" now')).toBe('run --password [redacted] now');
+    expect(sanitizeQuery("run --token 'violet amber meadow' now")).toBe('run --token [redacted] now');
+    expect(sanitizeQuery('run --password="violet amber meadow" now')).toBe('run [redacted] now');
   });
 
   it('redacts a whole secret value: a quoted one to its closing quote, an unquoted one to whitespace', () => {

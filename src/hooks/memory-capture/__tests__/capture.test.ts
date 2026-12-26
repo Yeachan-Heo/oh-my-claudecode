@@ -377,13 +377,13 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
   const SECRET_VALUE = 'SekretKlucz9137';
 
   // A stored secret in an OMC_HOME of this test, with the secrets group on. A store file that is not JSON is written when `broken` is set.
-  function storeSecret(broken: boolean): string {
+  function storeSecret(broken: boolean, value: string = SECRET_VALUE): string {
     process.env.OMC_HOME = join(tempDir, 'omc-home');
     process.env.OMC_ENABLE_TOOLS = 'secrets';
     const dir = secretsDir(process.env);
     mkdirSync(dir, { recursive: true });
     if (broken) writeFileSync(join(dir, 'store.json'), '{not json');
-    else setSecret(dir, { name: 'DEPLOY_KEY', value: SECRET_VALUE });
+    else setSecret(dir, { name: 'DEPLOY_KEY', value });
     return dir;
   }
 
@@ -395,6 +395,15 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     ]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
+  });
+
+  it('keeps no candidate overlapping a stored secret that spans lines, and keeps other lines of the message', async () => {
+    storeSecret(false, 'alpha-9137\nbeta-9137');
+    writeTranscript(transcript, [
+      userLine('Remember: alpha-9137\nbeta-9137 do deploy\nRemember: deploy only on Thursday'),
+    ]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['Remember: deploy only on Thursday']);
   });
 
   it('removes private blocks before extracting candidates when OMC_PRIVATE_TAGS=1', async () => {

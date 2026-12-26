@@ -91,6 +91,21 @@ function nonNegativeInteger(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Character ranges of the stored secret literals in text, longest match first as maskStoredSecretsIn replaces them. */
+function storedSecretRanges(text: string, literals: readonly string[]): Array<[number, number]> {
+  const sorted = literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
+  if (sorted.length === 0) return [];
+  const pattern = new RegExp(sorted.map(escapeRegExp).join('|'), 'g');
+  return [...text.matchAll(pattern)].map(match => {
+    const start = match.index ?? 0;
+    return [start, start + match[0].length];
+  });
+}
+
 function readState(path: string): CaptureState {
   if (!existsSync(path)) return { offset: 0, skip: 0, turns: 0, offRecord: false };
   try {
@@ -170,6 +185,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
       const rawWords = userWordsOf(raw);
       if (rawWords === null) continue;
       const words = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(rawWords) : rawWords;
+      const secretRanges = storedSecretRanges(words, secrets.literals);
       const items = triggerLines(words, triggers);
       for (let at = index === 0 ? firstSkip : 0; at < items.length; at += 1) {
         if (rows.length === cap) {
@@ -179,9 +195,11 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
         }
         const item = items[at];
         const key = normalizedText(item.text);
-        // A line that holds a secret is not kept: the inbox is a plain file in the project. A stored secret value counts as a secret.
-        // The check reads the whole line, so a secret crossing the candidate character cap is still caught.
-        if (known.has(key) || redactSecrets(item.full) !== item.full || maskStoredSecretsIn(item.full, secrets.literals) !== item.full) continue;
+        // A line that holds a secret is not kept: the inbox is a plain file in the project. A stored secret value counts as a secret,
+        // even one with a newline that spans lines after the message is split.
+        // The checks read the whole message or line, so a secret crossing the candidate character cap is still caught.
+        const overlapsStoredSecret = secretRanges.some(([start, end]) => start < item.end && end > item.start);
+        if (known.has(key) || overlapsStoredSecret || redactSecrets(item.full) !== item.full || maskStoredSecretsIn(item.full, secrets.literals) !== item.full) continue;
         known.add(key);
         rows.push({
           id: candidateIdOf(item.text),
