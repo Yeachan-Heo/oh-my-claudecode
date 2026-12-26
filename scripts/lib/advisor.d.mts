@@ -3,6 +3,7 @@ export interface AdvisorConfig {
   everyTools: number;
   model: string;
   maxUsd: number;
+  sessionMaxUsd: number | null;
   claudeBin: string;
 }
 
@@ -12,6 +13,7 @@ export interface AdvisorStateRecord {
   offset: number;
   runs: number;
   costUsd: number;
+  reservedUsd: number;
   lastError: { at: string; message: string } | null;
   lastErrorAt: number | null;
 }
@@ -55,6 +57,7 @@ export function peekAdvisorNotes(stateDir: string, sessionId: string): { text: s
 export function markAdvisorDelivered(stateDir: string, keys: string[]): void;
 export function isRunDue(state: AdvisorStateRecord, now: number, config: AdvisorConfig): boolean;
 export function runInProgress(dir: string, now?: number): boolean;
+export function releaseReservation(current: AdvisorStateRecord, amount: number): number;
 export function releaseRunLock(dir: string): void;
 export function startAdvisorRun(options: {
   dir: string;

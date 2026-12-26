@@ -51,6 +51,7 @@ const EMPTY_STATE = Object.freeze({
   offset: 0,
   runs: 0,
   costUsd: 0,
+  reservedUsd: 0,
   lastError: null,
   lastErrorAt: null,
 });
@@ -60,13 +61,17 @@ export function advisorEnabled(env = process.env) {
   return env.OMC_ADVISOR === '1';
 }
 
-/** Settings of the advisor from the environment; a value that is not a positive number (or a whole number) falls back. */
+/**
+ * Settings of the advisor from the environment; a value that is not a positive number (or a whole number) falls back.
+ * sessionMaxUsd is the cost limit of one session's reviews, null (no limit) when unset.
+ */
 export function advisorConfig(env = process.env) {
   return {
     everyMinutes: positiveNumber(env.OMC_ADVISOR_EVERY_MIN, 20),
     everyTools: wholeNumber(env.OMC_ADVISOR_EVERY_TOOLS, 0),
     model: String(env.OMC_ADVISOR_MODEL ?? '').trim(),
     maxUsd: positiveNumber(env.OMC_ADVISOR_MAX_USD, 0.25),
+    sessionMaxUsd: positiveNumber(env.OMC_ADVISOR_SESSION_MAX_USD, null),
     claudeBin: String(env.OMC_ADVISOR_CLAUDE_BIN ?? '').trim() || 'claude',
   };
 }
@@ -221,6 +226,7 @@ export function readAdvisorTotals(dir) {
     toolsSinceRun: sum('toolsSinceRun'),
     runs: sum('runs'),
     costUsd: sum('costUsd'),
+    reservedUsd: sum('reservedUsd'),
     lastError: newestError ? newestError.lastError : null,
     lastErrorAt: newestError ? newestError.lastErrorAt : null,
   };
@@ -366,29 +372,62 @@ export function releaseRunLock(dir) {
   rmSync(join(dir, LOCK_FILE), { force: true });
 }
 
-function recordLaunchError(dir, now, message) {
-  tryUpdateAdvisorState(dir, () => ({ lastError: { at: new Date(now).toISOString(), message }, lastErrorAt: now }));
+/** The reservedUsd left once a run gives back the amount it held. */
+export function releaseReservation(current, amount) {
+  return Math.max(0, current.reservedUsd - amount);
+}
+
+/** Holds maxUsd of the session limit for one run; false when the limit would be passed or state.lock is busy. */
+function reserveSessionBudget(dir, sessionMaxUsd, maxUsd) {
+  let fits = false;
+  const state = tryUpdateAdvisorState(dir, (current) => {
+    fits = current.costUsd + current.reservedUsd + maxUsd <= sessionMaxUsd;
+    return fits ? { reservedUsd: current.reservedUsd + maxUsd } : {};
+  });
+  return state !== null && fits;
+}
+
+function recordLaunchError(dir, now, message, reservedUsd) {
+  tryUpdateAdvisorState(dir, (current) => ({
+    lastError: { at: new Date(now).toISOString(), message },
+    lastErrorAt: now,
+    reservedUsd: releaseReservation(current, reservedUsd),
+  }));
 }
 
 /**
  * Starts one detached run for the job. The job is a JSON file the run reads and removes; the run gets the environment of this
- * process. Returns false when another run holds the lock.
+ * process. Returns false when another run holds the lock, or when the session limit (OMC_ADVISOR_SESSION_MAX_USD) would be
+ * passed: then the run holds maxUsd of the limit from its start until its cost is known (see advisor-run.mjs).
  */
 export function startAdvisorRun({ dir, job, env, now }) {
   if (!acquireRunLock(dir, now)) return false;
+  const config = advisorConfig(env);
+  const reservedUsd = config.sessionMaxUsd === null ? 0 : config.maxUsd;
+  if (config.sessionMaxUsd !== null && !reserveSessionBudget(dir, config.sessionMaxUsd, reservedUsd)) {
+    releaseRunLock(dir);
+    return false;
+  }
+  // The reservation is given back once: a failed spawn can report as a missing pid and as an 'error' event.
+  let held = reservedUsd;
+  const giveBack = () => {
+    const amount = held;
+    held = 0;
+    return amount;
+  };
   const jobPath = join(dir, `job-${process.pid}-${now}.json`);
   try {
-    writeFileSync(jobPath, JSON.stringify(job));
+    writeFileSync(jobPath, JSON.stringify({ ...job, reservedUsd }));
     const child = spawn(process.execPath, [RUN_SCRIPT, jobPath], { detached: true, stdio: 'ignore', env: { ...env }, windowsHide: true });
     child.on('error', (error) => {
       releaseRunLock(dir);
       rmSync(jobPath, { force: true });
-      recordLaunchError(dir, Date.now(), `advisor run did not start: ${error.code || error.message}`);
+      recordLaunchError(dir, Date.now(), `advisor run did not start: ${error.code || error.message}`, giveBack());
     });
     if (child.pid === undefined) {
       releaseRunLock(dir);
       rmSync(jobPath, { force: true });
-      recordLaunchError(dir, now, 'advisor run did not start');
+      recordLaunchError(dir, now, 'advisor run did not start', giveBack());
       return false;
     }
     child.unref();
@@ -396,7 +435,7 @@ export function startAdvisorRun({ dir, job, env, now }) {
   } catch {
     releaseRunLock(dir);
     rmSync(jobPath, { force: true });
-    recordLaunchError(dir, now, 'advisor run did not start');
+    recordLaunchError(dir, now, 'advisor run did not start', giveBack());
     return false;
   }
   tryUpdateAdvisorState(dir, () => ({ toolsSinceRun: 0, lastRunAt: now }));
