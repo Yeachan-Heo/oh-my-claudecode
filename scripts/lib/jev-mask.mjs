@@ -679,29 +679,41 @@ function mergeTrackedExtraParts(text, state, extraParts) {
   }
   const pieces = trackedPieces(text, state);
   const credPieces = pieces.filter((piece) => piece.masked && piece.origEnd > piece.origStart);
-  const expanded = mergedExtras.map((extra) => {
+  // Both lists are ordered and their pieces do not overlap, so the expansion is one forward pass over the credential pieces.
+  const expanded = [];
+  let credAt = 0;
+  for (const extra of mergedExtras) {
+    while (credAt < credPieces.length && credPieces[credAt].origEnd <= extra.from) credAt++;
     const range = { ...extra };
-    for (const piece of credPieces) {
-      if (piece.origStart < range.to && piece.origEnd > range.from) {
-        range.from = Math.min(range.from, piece.origStart);
-        range.to = Math.max(range.to, piece.origEnd);
-      }
+    let pieceAt = credAt;
+    while (pieceAt < credPieces.length && credPieces[pieceAt].origStart < range.to) {
+      const piece = credPieces[pieceAt++];
+      if (piece.origEnd <= range.from) continue;
+      range.from = Math.min(range.from, piece.origStart);
+      range.to = Math.max(range.to, piece.origEnd);
     }
-    return range;
-  }).sort((a, b) => a.from - b.from || b.to - a.to);
+    credAt = pieceAt;
+    expanded.push(range);
+  }
+  expanded.sort((a, b) => a.from - b.from || a.to - b.to);
   const intervals = [];
   for (const range of expanded) {
     const last = intervals[intervals.length - 1];
     if (last && range.from <= last.to) last.to = Math.max(last.to, range.to);
     else intervals.push(range);
   }
+  // The pieces and the intervals are both ordered and disjoint, so each interval's output span is found with a forward pass.
   const replacements = [];
+  let pieceAt = 0;
   for (const interval of intervals) {
+    while (pieceAt < pieces.length && pieces[pieceAt].origEnd <= interval.from) pieceAt++;
     let outStart = Infinity;
     let outEnd = -1;
     let hasPreserved = false;
     let hasCredential = false;
-    for (const piece of pieces) {
+    for (let j = pieceAt; j < pieces.length; j++) {
+      const piece = pieces[j];
+      if (piece.origStart >= interval.to) break;
       if (piece.origEnd === piece.origStart) {
         if (interval.from < piece.origStart && piece.origStart < interval.to) {
           outStart = Math.min(outStart, piece.outStart);
@@ -709,7 +721,7 @@ function mergeTrackedExtraParts(text, state, extraParts) {
         }
         continue;
       }
-      if (piece.origEnd <= interval.from || piece.origStart >= interval.to) continue;
+      if (piece.origEnd <= interval.from) continue;
       if (piece.masked) {
         hasCredential = true;
         outStart = Math.min(outStart, piece.outStart);
@@ -725,12 +737,13 @@ function mergeTrackedExtraParts(text, state, extraParts) {
     if (outEnd < 0 || !hasPreserved) continue;
     replacements.push({ from: outStart, to: outEnd, token: hasCredential ? '***' : interval.replacement });
   }
-  replacements.sort((a, b) => b.from - a.from);
-  let result = state.text;
+  let result = '';
+  let at = 0;
   for (const replacement of replacements) {
-    result = result.slice(0, replacement.from) + replacement.token + result.slice(replacement.to);
+    result += state.text.slice(at, replacement.from) + replacement.token;
+    at = replacement.to;
   }
-  return result;
+  return result + state.text.slice(at);
 }
 
 function maskSecretsUnion(text, extraParts, rules, lastRules) {
@@ -813,4 +826,19 @@ export function maskHighConfidenceSecrets(text, { extraParts = null } = {}) {
   state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
   state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
   return mergeTrackedExtraParts(source, state, extraParts);
+}
+
+/**
+ * The spans in `text` that maskHighConfidenceSecrets hides, in the coordinates of the original text: [from, to, '***'].
+ * Used where those spans are combined with the stored literals per string before serialization (the structured result).
+ */
+export function highConfidenceSecretParts(text) {
+  const source = String(text ?? '');
+  let state = { text: source, origins: Array.from({ length: source.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
+  state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
+  if (state.text === source) return [];
+  return trackedPieces(source, state)
+    .filter((piece) => piece.masked && piece.origEnd > piece.origStart)
+    .map((piece) => [piece.origStart, piece.origEnd, '***']);
 }

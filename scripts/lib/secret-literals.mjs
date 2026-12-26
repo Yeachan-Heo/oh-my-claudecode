@@ -3,7 +3,7 @@
 // value stays out of the state files, the shell history and the messages to the model.
 
 import process from 'node:process';
-import { maskSecrets } from './jev-mask.mjs';
+import { highConfidenceSecretParts, maskHighConfidenceSecrets, maskSecrets } from './jev-mask.mjs';
 import { maskSecretLiterals, secretLiteralParts, secretMaskLiterals } from './secret-mask.mjs';
 import { loadEntries, secretsDir } from './secret-store.mjs';
 import { isToolGroupEnabled } from './tool-groups.mjs';
@@ -42,6 +42,91 @@ export function maskStoredSecretsIn(value, literals) {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [maskSecretLiterals(key, literals), maskStoredSecretsIn(item, literals)]));
   }
   return value;
+}
+
+// The decoded text and boundary map of every JSON string token in `json` (keys and values). Each map[i] is the index in
+// `json` where the decoded code unit at i starts; map[decoded.length] is the end of the token's content.
+function jsonStringTokens(json) {
+  const tokens = [];
+  let i = 0;
+  while (i < json.length) {
+    if (json[i] !== '"') {
+      i++;
+      continue;
+    }
+    const start = i + 1;
+    const chars = [];
+    const map = [start];
+    let at = start;
+    while (at < json.length) {
+      const ch = json[at];
+      if (ch === '"') break;
+      if (ch === '\\') {
+        const next = json[at + 1];
+        let outChar;
+        let width = 2;
+        if (next === '"' || next === '\\' || next === '/') outChar = next;
+        else if (next === 'b') outChar = '\b';
+        else if (next === 'f') outChar = '\f';
+        else if (next === 'n') outChar = '\n';
+        else if (next === 'r') outChar = '\r';
+        else if (next === 't') outChar = '\t';
+        else if (next === 'u') {
+          outChar = String.fromCharCode(Number.parseInt(json.slice(at + 2, at + 6), 16));
+          width = 6;
+        } else {
+          outChar = next ?? '';
+        }
+        chars.push(outChar);
+        at += width;
+        map.push(at);
+      } else {
+        chars.push(ch);
+        at += 1;
+        map.push(at);
+      }
+    }
+    if (json[at] !== '"') break;
+    tokens.push({ decoded: chars.join(''), map });
+    i = at + 1;
+  }
+  return tokens;
+}
+
+// The JSON text of a value (the structured agent result) masked with the union of the stored secret literals and the
+// high-confidence credential rules: each string and key is read decoded, as before serialization, so a quote or backslash
+// in a nested JSON string does not hide its literal; those spans are mapped back to the serialized JSON and joined with
+// the credential spans of the whole serialized text (key/value fields such as an Authorization header), then replaced once.
+export function maskStoredSecretsJson(value, literals) {
+  const json = JSON.stringify(value);
+  if (typeof json !== 'string') return json;
+  const parts = [];
+  for (const token of jsonStringTokens(json)) {
+    if (token.decoded === '') continue;
+    const local = [];
+    if (literals.length > 0) {
+      for (const [from, to, replacement] of secretLiteralParts(token.decoded, literals)) {
+        if (from < to) local.push({ from, to, replacement, credential: false });
+      }
+    }
+    for (const [from, to] of highConfidenceSecretParts(token.decoded)) {
+      if (from < to) local.push({ from, to, replacement: '***', credential: true });
+    }
+    if (local.length === 0) continue;
+    local.sort((a, b) => a.from - b.from || b.to - a.to);
+    const merged = [];
+    for (const part of local) {
+      const last = merged[merged.length - 1];
+      if (last && (part.from < last.to || (part.from === last.to && !last.credential && !part.credential))) {
+        last.to = Math.max(last.to, part.to);
+        last.credential = last.credential || part.credential;
+      } else {
+        merged.push({ ...part });
+      }
+    }
+    for (const part of merged) parts.push([token.map[part.from], token.map[part.to], part.credential ? '***' : part.replacement]);
+  }
+  return parts.length === 0 ? maskHighConfidenceSecrets(json) : maskHighConfidenceSecrets(json, { extraParts: parts });
 }
 
 // Every string and key of a value, masked with the union of the stored secret literals and the wide credential rules: a

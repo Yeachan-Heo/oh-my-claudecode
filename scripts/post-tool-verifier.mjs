@@ -40,7 +40,7 @@ import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePat
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
-import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, maskStoredSecretsWith } from './lib/secret-literals.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, maskStoredSecretsJson, maskStoredSecretsWith } from './lib/secret-literals.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
@@ -1861,11 +1861,12 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
     const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
     const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
     if (structured === undefined) return undefined;
-    // Masked before the cut, as the rest of the context is: with OMC_REDACT_TOOL_OUTPUT=1 the stored secrets and the
-    // credential patterns are found on the serialized result and their union is masked; without it only the stored
-    // values are masked per string. A token cut in half would not be masked.
+    // Masked before the cut, as the rest of the context is: with OMC_REDACT_TOOL_OUTPUT=1 the stored secrets are found on
+    // each decoded string and key before serialization and the credential patterns on both those strings and the
+    // serialized result, and the union is masked; without it only the stored values are masked per string. A token cut in
+    // half would not be masked.
     const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1'
-      ? maskStoredSecretsWith(JSON.stringify(structured), secretLiterals, maskHighConfidenceSecrets)
+      ? maskStoredSecretsJson(structured, secretLiterals)
       : JSON.stringify(maskStoredSecretsIn(structured, secretLiterals));
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
@@ -1932,7 +1933,9 @@ async function main() {
     // is no longer a literal. The analysis and the messages read only this masked text.
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const toolOutput = process.env.OMC_REDACT_TOOL_OUTPUT === '1' && secretLiterals.length > 0
-      ? maskStoredSecretsWith(rawOutput, secretLiterals, maskHighConfidenceSecrets)
+      ? (typeof rawResponse === 'string'
+        ? maskStoredSecretsWith(rawOutput, secretLiterals, maskHighConfidenceSecrets)
+        : maskStoredSecretsJson(rawResponse, secretLiterals))
       : maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
