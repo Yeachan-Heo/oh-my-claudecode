@@ -8,6 +8,8 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -20,6 +22,7 @@ const isDisabled = process.env.OMC_MEMORY_UTILITY !== '1' ||
   skipHooks.includes('memory-utility-posttool');
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
+const UTILITY_BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs');
 
 // The line Claude Code puts before the output of a failed Bash call. A passing run may print `exit code: 1` in a log
 // line, so only this line marks a text output as failed.
@@ -28,7 +31,7 @@ const FAILED_BASH_LINE = /^Error: Exit code [1-9]\d*\s*$/m;
 function loadBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../dist/hooks/memory-utility-bridge.cjs');
+    return require(UTILITY_BRIDGE);
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
     console.error(`[omc memory-utility] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);
