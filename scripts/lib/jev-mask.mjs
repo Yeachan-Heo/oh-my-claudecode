@@ -661,8 +661,9 @@ function trackedPieces(text, state) {
 }
 
 // The text masked with the credential rules and the extra parts together: the extra parts are found on the original text, the
-// credential spans are tracked back to it, and the union of both sets of spans is replaced once. A span all of whose
-// characters a credential rule already hides keeps that rule's marker. Adjacent extra spans are merged.
+// credential spans are tracked back to it, and the union of both sets of spans is replaced once. A span that stays within one
+// stored extra part takes that part's replacement, even where a credential rule hides some of its characters; a span that a
+// credential rule widens beyond its stored part takes the marker '***'. Adjacent extra spans are merged.
 function mergeTrackedExtraParts(text, state, extraParts) {
   const extras = extraParts
     .map((part) => (Array.isArray(part)
@@ -680,27 +681,28 @@ function mergeTrackedExtraParts(text, state, extraParts) {
   const pieces = trackedPieces(text, state);
   const credPieces = pieces.filter((piece) => piece.masked && piece.origEnd > piece.origStart);
   const expanded = mergedExtras.map((extra) => {
-    const range = { ...extra };
+    const range = { ...extra, widened: false };
     for (const piece of credPieces) {
       if (piece.origStart < range.to && piece.origEnd > range.from) {
         range.from = Math.min(range.from, piece.origStart);
         range.to = Math.max(range.to, piece.origEnd);
       }
     }
+    range.widened = range.from < extra.from || range.to > extra.to;
     return range;
   }).sort((a, b) => a.from - b.from || b.to - a.to);
   const intervals = [];
   for (const range of expanded) {
     const last = intervals[intervals.length - 1];
-    if (last && range.from <= last.to) last.to = Math.max(last.to, range.to);
-    else intervals.push(range);
+    if (last && range.from <= last.to) {
+      last.to = Math.max(last.to, range.to);
+      last.widened = true;
+    } else intervals.push(range);
   }
   const replacements = [];
   for (const interval of intervals) {
     let outStart = Infinity;
     let outEnd = -1;
-    let hasPreserved = false;
-    let hasCredential = false;
     for (const piece of pieces) {
       if (piece.origEnd === piece.origStart) {
         if (interval.from < piece.origStart && piece.origStart < interval.to) {
@@ -711,19 +713,17 @@ function mergeTrackedExtraParts(text, state, extraParts) {
       }
       if (piece.origEnd <= interval.from || piece.origStart >= interval.to) continue;
       if (piece.masked) {
-        hasCredential = true;
         outStart = Math.min(outStart, piece.outStart);
         outEnd = Math.max(outEnd, piece.outEnd);
       } else {
-        hasPreserved = true;
         const from = Math.max(interval.from, piece.origStart);
         const to = Math.min(interval.to, piece.origEnd);
         outStart = Math.min(outStart, piece.outStart + (from - piece.origStart));
         outEnd = Math.max(outEnd, piece.outStart + (to - piece.origStart));
       }
     }
-    if (outEnd < 0 || !hasPreserved) continue;
-    replacements.push({ from: outStart, to: outEnd, token: hasCredential ? '***' : interval.replacement });
+    if (outEnd < 0) continue;
+    replacements.push({ from: outStart, to: outEnd, token: interval.widened ? '***' : interval.replacement });
   }
   replacements.sort((a, b) => b.from - a.from);
   let result = state.text;
