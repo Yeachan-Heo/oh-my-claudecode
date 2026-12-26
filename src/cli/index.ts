@@ -69,6 +69,7 @@ import { deliveryCheckCommand } from './commands/delivery.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import { featuresCommand } from './commands/features.js';
 import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
@@ -3196,6 +3197,9 @@ whatsNewCmd
     (result.exitCode === 0 ? console.log : console.error)(result.output);
     process.exit(result.exitCode);
   });
+
+// OMC features from the registry: list them, or switch one on or off in settings.json.
+program.addCommand(featuresCommand());
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
