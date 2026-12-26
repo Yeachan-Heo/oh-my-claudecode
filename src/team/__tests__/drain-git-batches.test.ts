@@ -580,4 +580,40 @@ describe('Team drain Git batch recovery', () => {
     expect(existsSync(join(scratch, 'HEAD-pin'))).toBe(false);
     expect(readFileSync(headLock, 'utf8')).toBe('foreign writer\n');
   });
+
+  it.skipIf(process.platform !== 'linux')('preserves and resumes a recorded dead writer intent', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'dead-owner-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-DEAD');
+    mkdirSync(scratch);
+    const ref = 'refs/heads/dead-owner';
+    const lock = join(common, ref + '.lock');
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    writeFileSync(lock, sha);
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, `create ${ref} ${sha}\n`);
+    writeFileSync(intent + '.prefix', '');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', '0');
+    const deadPid = spawnSync('sh', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(intent + '.owner', `${deadPid} 1`);
+
+    const exhausted = { pins: 0, exhausted: false };
+    captureBatchIntents(scratch, leaderRef, Date.now() - 1, exhausted, true);
+    expect(exhausted.exhausted).toBe(true);
+    expect(existsSync(intent)).toBe(true);
+    expect(existsSync(intent + '.owner')).toBe(true);
+
+    const budget = { pins: 0, exhausted: false };
+    captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
+    expect(existsSync(intent)).toBe(false);
+    expect(existsSync(intent + '.owner')).toBe(false);
+    expect(budget.pins).toBe(1);
+    expect(statSync(join(scratch, ref + '.lock'), { bigint: true }).ino).toBe(statSync(lock, { bigint: true }).ino);
+  });
 });

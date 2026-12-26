@@ -7,8 +7,23 @@ import { tmpdir } from 'node:os';
 import {
   captureActiveGitLocks, captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, signalTrackedWriters, trackedWriters,
 } from '../drain-platform.js';
+import { processTreePids } from '../drain-batch.js';
 
 const revisionQueries: Array<{ timeout?: number }> = [];
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((path: Parameters<typeof actual.readFileSync>[0], ...rest: unknown[]) => {
+      if (typeof path === 'string' && /\/proc\/\d+\/task\/\d+\/children$/.test(path)) {
+        const error = new Error('ENOENT') as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return (actual.readFileSync as (p: typeof path, ...r: unknown[]) => unknown)(path, ...rest);
+    }) as typeof actual.readFileSync,
+  };
+});
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
@@ -184,6 +199,27 @@ describe('Team drain Darwin platform probes', () => {
       stopChild(foreign.child);
       stopChild(ours.child);
       await Promise.all([foreign.closed, ours.closed]);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('falls back to a PPID scan when task children is unavailable', async () => {
+    root = mkdtempSync(join(tmpdir(), 'omc-drain-tree-'));
+    const pidFile = join(root, 'grandchild.pid');
+    const shell = spawn('sh', ['-c', 'sleep 30 & echo $! > "$1"; wait', 'sh', pidFile], {
+      stdio: 'ignore', detached: true,
+    });
+    const closed = new Promise<void>(resolve => shell.once('close', () => resolve()));
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '').toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const grandchild = Number(readFileSync(pidFile, 'utf8').trim());
+      const pids = processTreePids(shell.pid!);
+      expect(pids).toContain(shell.pid);
+      expect(pids).toContain(grandchild);
+    } finally {
+      stopChild(shell);
+      await closed;
     }
   });
 

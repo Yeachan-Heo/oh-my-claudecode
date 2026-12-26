@@ -690,4 +690,30 @@ describe('Team drain Git helper writers', () => {
     ], { encoding: 'utf8' });
     expect(readFileSync(output, 'utf8')).toContain('status-hook.txt');
   });
+
+  it.skipIf(process.platform !== 'linux')('terminates the Git group when lock capture cannot create a pin directory', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'capture-error-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const altHooks = join(repoRoot, 'alt-capture-hooks');
+    mkdirSync(altHooks);
+    const transaction = join(altHooks, 'reference-transaction');
+    writeFileSync(transaction,
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\nexit 0\n', { mode: 0o755 });
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    installGitHook('post-index-change', [
+      'trap "" TERM',
+      'mkdir -p "$OMC_DRAIN_RESERVATION"',
+      ': > "$OMC_DRAIN_RESERVATION/refs"',
+      `exec '${realGit}' -c 'core.hooksPath=${altHooks}' update-ref refs/heads/capture-error HEAD`,
+      'exit 0',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(transaction + '.ready')).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+  }, 10000);
 });
