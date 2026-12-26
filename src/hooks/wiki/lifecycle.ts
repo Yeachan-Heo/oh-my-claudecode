@@ -49,6 +49,8 @@ import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.j
 export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
+/** The frontmatter fields that hold the lifecycle state of a page. */
+export const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
 export const MAX_SUPERSEDED_PAGES = 25;
 /** The shape of a request id; a receipt is stored under it. */
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -106,6 +108,15 @@ function toFilename(page: string): string {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+/**
+ * The `lifecycle_at` of a change of a page's state: `now`, or one millisecond after the page's own when that is not earlier (two
+ * operations in one millisecond, a clock that went back). The import takes a state from a bundle only with a later one.
+ */
+function stateTime(page: Pick<WikiPage, 'frontmatter'>, now: string): string {
+  const previous = Date.parse(page.frontmatter.lifecycle_at ?? '');
+  return previous >= Date.parse(now) ? new Date(previous + 1).toISOString() : now;
 }
 
 function unique(items: string[]): string[] {
@@ -179,7 +190,7 @@ function requireRevision(page: WikiPage, expected: number | undefined): void {
 function supersededPage(page: WikiPage, by: string, at: string, reason: string): WikiPage {
   return {
     ...page,
-    frontmatter: { ...page.frontmatter, lifecycle: 'superseded', superseded_by: by, lifecycle_at: at, lifecycle_reason: reason },
+    frontmatter: { ...page.frontmatter, lifecycle: 'superseded', superseded_by: by, lifecycle_at: stateTime(page, at), lifecycle_reason: reason },
   };
 }
 
@@ -305,6 +316,7 @@ function correct(
       ...(original.frontmatter.valid_until ? { valid_until: original.frontmatter.valid_until } : {}),
       ...(relations.length > 0 ? { relations } : {}),
       supersedes: [original.filename],
+      lifecycle_at: now,
     },
     content,
   };
@@ -331,7 +343,7 @@ function withdraw(
     frontmatter: {
       ...page.frontmatter,
       lifecycle: 'withdrawn',
-      lifecycle_at: nowIso(),
+      lifecycle_at: stateTime(page, nowIso()),
       lifecycle_reason: request.reason,
     },
   }, requestId, 'withdraw', effects);
@@ -367,6 +379,7 @@ function supersede(
     frontmatter: {
       ...survivor.frontmatter,
       supersedes: unique([...(survivor.frontmatter.supersedes ?? []), ...replaces]),
+      lifecycle_at: stateTime(survivor, now),
     },
   }, requestId, 'supersede', effects);
 }
@@ -402,7 +415,7 @@ function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: 
       ...page.frontmatter,
       links,
       ...(page.frontmatter.relations !== undefined ? { relations } : {}),
-      ...(supersededByOther ? { superseded_by: survivor.filename } : {}),
+      ...(supersededByOther ? { superseded_by: survivor.filename, lifecycle_at: stateTime(page, nowIso()) } : {}),
     },
   };
 }
@@ -704,6 +717,11 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     if (!bytes) throw new Error(`stored version ${effect.revisionBefore} of ${filename} is gone; undo refused`);
     const restored = parseFrontmatter(bytes.toString('utf-8'));
     if (!restored) throw new Error(`stored version ${effect.revisionBefore} of ${filename} cannot be read; undo refused`);
+    // A state the undo turns back is a change too: it is stamped, so it wins over the state it reverts on every device.
+    const reverted = loadPage(root, filename);
+    if (STATE_KEYS.some(key => canonical(reverted.frontmatter[key]) !== canonical(restored.frontmatter[key]))) {
+      restored.frontmatter.lifecycle_at = stateTime(reverted, nowIso());
+    }
     // A new version: the version it replaces stays in the history, and the revision goes on rising.
     steps.push(() => writePageUnsafe(root, { filename, ...restored }, { op: 'undo', requestId: undoRequestId }));
   }

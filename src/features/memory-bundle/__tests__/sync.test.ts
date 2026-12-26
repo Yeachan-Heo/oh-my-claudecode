@@ -1,0 +1,748 @@
+/**
+ * Sub-step f: synchronisation of the memory bundles of several devices through a shared folder.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
+import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
+import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+/** The skill files of a project under its two skill folders, as paths from the project root. */
+function skillFiles(project: string): string[] {
+  return ['.omc/skills', '.agents/skills']
+    .flatMap((folder) => {
+      const dir = join(project, folder);
+      return existsSync(dir) ? readdirSync(dir, { encoding: 'utf8', recursive: true }).filter((name) => name.endsWith('.md')).map((name) => `${folder}/${name}`) : [];
+    })
+    .sort();
+}
+
+function page(filename: string, content: string, updated: string) {
+  return {
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: updated, updated, sources: [], links: [],
+      category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content,
+  };
+}
+
+describe('omc memory sync', () => {
+  let shared: string;
+  let logged: string[];
+  let errored: string[];
+
+  beforeEach(() => {
+    shared = tempDir('omc-sync-shared-');
+    logged = [];
+    errored = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errored.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps a page superseded on the first pull from a device that still has it active, and carries the state back', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-lifecycle-a-');
+    const b = tempDir('omc-sync-lifecycle-b-');
+    for (const project of [a, b]) {
+      writePage(project, page('old.md', 'old text\n', '2026-12-01T10:00:00.000Z'));
+      writePage(project, page('new.md', 'new text\n', '2026-12-01T10:00:00.000Z'));
+    }
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    runWikiLifecycle(b, { action: 'supersede', page: 'new.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readPage(b, 'old.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'new.md' });
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readPage(a, 'old.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'new.md' });
+    expect(readPage(a, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+  });
+
+  /** Two devices with wiki history on and the same pages, both synced once. */
+  async function lifecycleDevices(...filenames: string[]): Promise<{ a: string; b: string; sync: (...projects: string[]) => Promise<void> }> {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-state-a-');
+    const b = tempDir('omc-sync-state-b-');
+    for (const project of [a, b]) {
+      for (const filename of filenames) writePage(project, page(filename, `${filename} text\n`, '2026-12-01T10:00:00.000Z'));
+    }
+    const sync = async (...projects: string[]) => {
+      for (const project of projects) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    };
+    await sync(a, b);
+    return { a, b, sync };
+  }
+
+  it('leaves a page active on both devices after an undone supersede, also after a later edit of its text', async () => {
+    const { a, b, sync } = await lifecycleDevices('old.md', 'new.md');
+    const expectActive = () => {
+      for (const project of [a, b]) {
+        expect(readPage(project, 'old.md')?.frontmatter.lifecycle).toBeUndefined();
+        expect(readPage(project, 'old.md')?.frontmatter.superseded_by).toBeUndefined();
+        expect(readPage(project, 'new.md')?.frontmatter.supersedes).toBeUndefined();
+      }
+    };
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'old.md')?.frontmatter.lifecycle).toBe('superseded');
+
+    runWikiLifecycle(a, { action: 'undo', target: 'sup-1', requestId: 'undo-1', reason: 'mistake' });
+    await sync(a, b, a);
+    expectActive();
+
+    const current = readPage(b, 'old.md')!;
+    writePage(b, { ...current, content: 'edited on B\n', frontmatter: { ...current.frontmatter, updated: '2026-12-02T10:00:00.000Z' } });
+    await sync(b, a, b);
+    expectActive();
+    expect(readPage(a, 'old.md')?.content).toContain('edited on B');
+  });
+
+  it('carries the pages a second supersede by the same page adds', async () => {
+    const { a, b, sync } = await lifecycleDevices('old1.md', 'old2.md', 'new.md');
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old1.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old1.md']);
+
+    const expectedRevision = readPage(a, 'new.md')!.frontmatter.revision!;
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old2.md'], expectedRevision, requestId: 'sup-2', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old1.md', 'old2.md']);
+  });
+
+  it('carries the superseded_by a merge points at the surviving page', async () => {
+    const { a, b, sync } = await lifecycleDevices('old.md', 'dup.md', 'keeper.md');
+    runWikiLifecycle(a, { action: 'supersede', page: 'dup.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+
+    runWikiLifecycle(a, { action: 'merge', page: 'keeper.md', other: 'dup.md', requestId: 'merge-1', reason: 'same subject' });
+    await sync(a, b);
+    expect(readPage(b, 'old.md')?.frontmatter.superseded_by).toBe('keeper.md');
+  });
+
+  it('keeps no conflict copy for a wiki page that differs only in the revision each device counts', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-revision-a-');
+    const b = tempDir('omc-sync-revision-b-');
+    writePage(a, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    writePage(b, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    writePage(b, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+    expect(readPage(b, 'same.md')?.frontmatter.revision).toBe(2);
+  });
+
+  it('keeps skills in their folders through an import and three sync rounds, also for two skills with one id', async () => {
+    const a = tempDir('omc-sync-skills-a-');
+    const b = tempDir('omc-sync-skills-b-');
+    writeText(join(a, '.omc', 'skills', 'deploy', 'SKILL.md'), '# deploy\n');
+    writeText(join(a, '.agents', 'skills', 'deploy', 'SKILL.md'), '# deploy from agents\n');
+    const expected = skillFiles(a);
+    expect(expected).toHaveLength(2);
+
+    const bundle = join(tempDir('omc-sync-skills-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect(skillFiles(a)).toEqual(expected);
+
+    for (let round = 0; round < 3; round++) {
+      expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    }
+    expect(skillFiles(a)).toEqual(expected);
+    expect(skillFiles(b)).toEqual(expected);
+  });
+
+  it('carries a note from device A to device B, and a second sync on both changes nothing', async () => {
+    const a = tempDir('omc-sync-a-');
+    const b = tempDir('omc-sync-b-');
+    await writeProjectMemory(a, [note('shared note from A')]);
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect((await loadProjectMemory(b))?.customNotes.map((entry) => entry.content)).toEqual(['shared note from A']);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+    expect((await loadProjectMemory(a))?.customNotes).toHaveLength(1);
+  });
+
+  it('keeps the newer of two different versions of one wiki page and puts the other in the conflicts folder', async () => {
+    const a = tempDir('omc-sync-conflict-a-');
+    const b = tempDir('omc-sync-conflict-b-');
+    writePage(a, page('shared.md', 'A version\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writePage(b, page('shared.md', 'B version\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    const current = (await readAllPages(b)).find((entry) => entry.filename === 'shared.md');
+    expect(current?.content).toBe('B version\n');
+    const conflicts = join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts');
+    expect(existsSync(conflicts)).toBe(true);
+    expect(readdirSync(conflicts).length).toBeGreaterThanOrEqual(1);
+    expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('\n')).toContain('A version');
+
+    // A syncs again. A has not changed the page since its last sync and B has, so A takes B's version.
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'shared.md')?.content).toBe('B version\n');
+  });
+
+  it('pulls into an empty folder the same set of pages and notes as the device it came from', async () => {
+    const a = tempDir('omc-sync-pull-a-');
+    await writeProjectMemory(a, [note('pulled note')]);
+    writePage(a, page('pulled.md', 'pulled page\n', '2026-12-03T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    const c = tempDir('omc-sync-pull-c-');
+    expect(await memorySyncCommand({ project: c, dir: shared, pull: true })).toBe(0);
+    expect((await readAllPages(c)).map((entry) => entry.filename).sort()).toEqual(['pulled.md']);
+    expect((await loadProjectMemory(c))?.customNotes.map((entry) => entry.content)).toEqual(['pulled note']);
+  });
+
+  it('rejects a damaged device package with exit 2 and still imports the other devices', async () => {
+    const a = tempDir('omc-sync-damaged-a-');
+    await writeProjectMemory(a, [note('good note')]);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    // The name sorts before every device id, so a rejection that stops the loop would skip the good device.
+    const broken = join(shared, '000-broken');
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, 'index.md'), 'not an index\n');
+    writeFileSync(join(broken, 'notes.md'), 'damaged\n');
+
+    const d = tempDir('omc-sync-damaged-d-');
+    expect(await memorySyncCommand({ project: d, dir: shared, pull: true })).toBe(2);
+    expect(errored.concat(logged).join('\n')).toContain('000-broken');
+    expect((await loadProjectMemory(d))?.customNotes.map((entry) => entry.content)).toEqual(['good note']);
+  });
+
+  it('keeps one copy of a note with a commit SHA and a private block through repeated syncs on both devices', async () => {
+    const a = tempDir('omc-sync-sha-a-');
+    const b = tempDir('omc-sync-sha-b-');
+    const local = 'Fixed in 0123456789abcdef0123456789abcdef01234567 <private>draft</private>';
+    await writeProjectMemory(a, [note(local)]);
+    for (const project of [a, b, a, b]) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    expect((await loadProjectMemory(a))?.customNotes.map((entry) => entry.content)).toEqual([local]);
+    expect((await loadProjectMemory(b))?.customNotes).toHaveLength(1);
+  });
+
+  it('takes a page that changed on one device only, without a conflict copy', async () => {
+    const a = tempDir('omc-sync-base-a-');
+    const b = tempDir('omc-sync-base-b-');
+    writePage(a, page('base.md', 'v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'base.md')?.content).toBe('v1\n');
+
+    writePage(a, page('base.md', 'v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'base.md')?.content).toBe('v2\n');
+    expect(existsSync(join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts'))).toBe(false);
+  });
+
+  it('takes the incoming version when both devices changed a page to the same updated time, and keeps the local text as a conflict copy', async () => {
+    const a = tempDir('omc-sync-tie-a-');
+    const b = tempDir('omc-sync-tie-b-');
+    writePage(a, page('tie.md', 'v0\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('tie.md', 'A tie\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    writePage(b, page('tie.md', 'B tie\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'tie.md')?.content).toBe('A tie\n');
+    const conflicts = join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('\n')).toContain('B tie');
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'tie.md')?.content).toBe('A tie\n');
+  });
+
+  it('makes a new device id when the id on disk was made on another host, and keeps the old device folder', async () => {
+    const a = tempDir('omc-sync-host-');
+    await writeProjectMemory(a, [note('host note')]);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const file = join(getOmcRoot(a), 'state', 'device-id');
+    const oldId = readFileSync(file, 'utf8').split('\n')[0];
+    writeFileSync(file, `${oldId}\nanother-host\n`);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(errored.concat(logged).join('\n')).toContain('another-host');
+    const newId = readFileSync(file, 'utf8').split('\n')[0];
+    expect(newId).not.toBe(oldId);
+    expect(readdirSync(shared)).toEqual(expect.arrayContaining([oldId, newId]));
+  });
+
+  /** The text of a wiki page of a project, or undefined. */
+  const pageText = async (project: string, filename: string) => (await readAllPages(project)).find((entry) => entry.filename === filename)?.content;
+
+  /** Every conflict copy a project keeps, as one text. */
+  const conflictTexts = (project: string): string => {
+    const dir = join(getOmcRoot(project), 'state', 'memory-sync', 'conflicts');
+    return existsSync(dir) ? readdirSync(dir).map((name) => readFileSync(join(dir, name), 'utf8')).join('\n') : '';
+  };
+
+  it('keeps a local edit through two syncs while the other device still holds the older version', async () => {
+    const a = tempDir('omc-sync-edit-a-');
+    const b = tempDir('omc-sync-edit-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2\n');
+    expect(conflictTexts(a)).toContain('A v1');
+  });
+
+  it('keeps a local edit when it is pushed and then pulled, while the other device still holds the older version', async () => {
+    const a = tempDir('omc-sync-push-pull-a-');
+    const b = tempDir('omc-sync-push-pull-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2\n');
+  });
+
+  it('keeps a local edit that was never pushed when a pull-only sync is followed by the other device\'s newer change', async () => {
+    const a = tempDir('omc-sync-unpushed-a-');
+    const b = tempDir('omc-sync-unpushed-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2 local\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2 local\n');
+
+    writePage(b, page('shared.md', 'B v3\n', '2026-12-03T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('B v3\n');
+    expect(conflictTexts(a)).toContain('A v2 local');
+  });
+
+  it('keeps the private text of a page in conflicts when the other device changes the page and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-page-a-');
+    const b = tempDir('omc-sync-private-page-b-');
+    writePage(a, page('priv.md', 'public\n<private>draft</private>\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writePage(b, page('priv.md', 'public\nB line\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await pageText(a, 'priv.md')).toBe('public\n<private>draft</private>\n');
+    expect(conflictTexts(a)).toContain('B line');
+    expect(errored.join('\n')).toContain('wiki page priv.md was not replaced');
+  });
+
+  it('keeps the private text of a skill in conflicts when the other device changes the skill and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-skill-a-');
+    const b = tempDir('omc-sync-private-skill-b-');
+    const skill = ['.omc', 'skills', 'deploy', 'SKILL.md'];
+    writeText(join(a, ...skill), 'Deploy to <private>host1</private>\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writeText(join(b, ...skill), 'Deploy to the new host\n');
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(join(a, ...skill), 'utf8')).toBe('Deploy to <private>host1</private>\n');
+    expect(conflictTexts(a)).toContain('Deploy to the new host');
+    expect(errored.join('\n')).toContain('skill .omc/skills/deploy/SKILL.md was not replaced');
+  });
+
+  it('keeps the private text of the notepad in conflicts when the other device changes the notepad and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-notepad-a-');
+    const b = tempDir('omc-sync-private-notepad-b-');
+    writeText(getWorktreeNotepadPath(a), 'Scratch <private>key ideas</private>\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writeText(getWorktreeNotepadPath(b), 'Scratch new\n');
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(getWorktreeNotepadPath(a), 'utf8')).toBe('Scratch <private>key ideas</private>\n');
+    expect(conflictTexts(a)).toContain('Scratch new');
+    expect(errored.join('\n')).toContain('notepad was not replaced');
+  });
+
+  it('keeps the private context of a directive in conflicts when the other device changes the directive and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-directive-a-');
+    const b = tempDir('omc-sync-private-directive-b-');
+    const timestamp = Date.UTC(2026, 11, 1);
+    await writeProjectMemory(a, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit', priority: 'normal' }]);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    await writeProjectMemory(b, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket 42', source: 'explicit', priority: 'normal' }]);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket <private>internal</private>']);
+    expect(conflictTexts(a)).toContain('Ticket 42');
+    expect(errored.join('\n')).toMatch(/directive dir-\S+ was not replaced/);
+  });
+
+  it('does not replace a directive whose context holds a private block when the bundle has the same directive masked', async () => {
+    const a = tempDir('omc-import-directive-');
+    const timestamp = Date.UTC(2026, 11, 1);
+    await writeProjectMemory(a, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit', priority: 'normal' }]);
+    const bundle = join(tempDir('omc-import-directive-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket <private>internal</private>']);
+  });
+
+  it('does not replace the title of a wiki page that holds a private block when the bundle has the page masked', async () => {
+    const a = tempDir('omc-import-frontmatter-');
+    const base = page('title.md', 'body\n', '2026-12-01T10:00:00.000Z');
+    writePage(a, { ...base, frontmatter: { ...base.frontmatter, title: 'Deploy <private>internal host</private>' } });
+    const bundle = join(tempDir('omc-import-frontmatter-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'title.md')?.frontmatter.title).toBe('Deploy <private>internal host</private>');
+  });
+
+  /** Gives a project a fixed device id, so the order of the device folders in a sync is known. */
+  const setDeviceId = (project: string, id: string): void => {
+    writeText(join(getOmcRoot(project), 'state', 'device-id'), `${id}\n${hostname()}\n`);
+  };
+
+  it.each([
+    ['A sorts before B', 'a-device', 'b-device'],
+    ['B sorts before A', 'b-device', 'a-device'],
+  ])('keeps the newest edit when three devices sync in turn, with the device folders in either order (%s)', async (_order, idA, idB) => {
+    const a = tempDir('omc-sync-three-a-');
+    const b = tempDir('omc-sync-three-b-');
+    const c = tempDir('omc-sync-three-c-');
+    setDeviceId(a, idA);
+    setDeviceId(b, idB);
+    setDeviceId(c, 'c-device');
+    const syncAll = async (): Promise<void> => {
+      for (const project of [a, b, c]) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    };
+
+    // All three devices learn the same first version from each other.
+    writePage(a, page('p.md', 'edit one\n', '2026-12-01T10:00:00.000Z'));
+    await syncAll();
+    await syncAll();
+
+    // A edits, B takes the edit and edits again, C takes the newer edit and keeps the older one as a conflict copy, then A syncs.
+    writePage(a, page('p.md', 'edit two\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    writePage(b, page('p.md', 'edit three\n', '2026-12-03T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: c, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    await syncAll();
+
+    for (const project of [a, b, c]) expect(await pageText(project, 'p.md')).toBe('edit three\n');
+    expect(conflictTexts(a)).toContain('edit two');
+    expect(conflictTexts(c)).toContain('edit two');
+  });
+
+  it.each([
+    ['A is newer', '2026-12-03T10:00:00.000Z', '2026-12-02T10:00:00.000Z', 'A'],
+    ['B is newer', '2026-12-02T10:00:00.000Z', '2026-12-03T10:00:00.000Z', 'B'],
+  ])('keeps the newer of two edits that both devices pushed before either pulled (%s)', async (_label, updatedA, updatedB, winner) => {
+    const a = tempDir('omc-sync-both-push-a-');
+    const b = tempDir('omc-sync-both-push-b-');
+    writePage(a, page('p.md', 'edit zero\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writePage(a, page('p.md', 'edit A\n', updatedA));
+    writePage(b, page('p.md', 'edit B\n', updatedB));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+
+    const loser = winner === 'A' ? 'B' : 'A';
+    expect(await pageText(a, 'p.md')).toBe(`edit ${winner}\n`);
+    expect(await pageText(b, 'p.md')).toBe(`edit ${winner}\n`);
+    expect(conflictTexts(a)).toContain(`edit ${loser}`);
+    expect(conflictTexts(b)).toContain(`edit ${loser}`);
+  });
+
+  it('keeps an edit of one of two skills that share a folder name, on both devices, through two syncs', async () => {
+    const a = tempDir('omc-sync-same-id-a-');
+    const b = tempDir('omc-sync-same-id-b-');
+    const omc = ['.omc', 'skills', 'deploy', 'SKILL.md'];
+    const agents = ['.agents', 'skills', 'deploy', 'SKILL.md'];
+    writeText(join(a, ...omc), 'omc v1\n');
+    writeText(join(a, ...agents), 'agents v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writeText(join(a, ...agents), 'agents v2\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    for (const project of [a, b]) {
+      expect(readFileSync(join(project, ...agents), 'utf8')).toBe('agents v2\n');
+      expect(readFileSync(join(project, ...omc), 'utf8')).toBe('omc v1\n');
+    }
+  });
+
+  it('does not let an older folder version replace the newer local page it was synced with, after a deletion on another device', async () => {
+    const orphan = tempDir('omc-sync-orphan-f-');
+    const a = tempDir('omc-sync-orphan-a-');
+    const e = tempDir('omc-sync-orphan-e-');
+    setDeviceId(orphan, 'a-device');
+    setDeviceId(a, 'b-device');
+    setDeviceId(e, 'c-device');
+    const sync = async (project: string): Promise<void> => {
+      expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    };
+
+    // The orphaned folder holds the old text W. A takes it, edits it to X and pushes X. E takes X, so A and E both hold X.
+    writePage(orphan, page('p.md', 'edit W\n', '2026-12-01T10:00:00.000Z'));
+    await sync(orphan);
+    await sync(a);
+    writePage(a, page('p.md', 'edit X\n', '2026-12-02T10:00:00.000Z'));
+    await sync(a);
+    await sync(e);
+    await sync(a);
+    expect(await pageText(e, 'p.md')).toBe('edit X\n');
+
+    // E deletes the page. The next sync brings W back from the orphaned folder, and E pushes W.
+    expect(deletePage(e, 'p.md')).toBeTruthy();
+    await sync(e);
+    expect(await pageText(e, 'p.md')).toBe('edit W\n');
+
+    // A takes E's W, which is older than its own X: X stays, and W is kept as a conflict copy.
+    await sync(a);
+    expect(await pageText(a, 'p.md')).toBe('edit X\n');
+    expect(conflictTexts(a)).toContain('edit W');
+  });
+
+  it('gives an imported skill and the notepad the time of the bundle, not the time of the import', async () => {
+    const a = tempDir('omc-sync-mtime-a-');
+    const b = tempDir('omc-sync-mtime-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const updated = new Date('2026-12-01T10:00:00.000Z');
+    const skill = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
+    writeText(skill, '# deploy v1\n');
+    utimesSync(skill, updated, updated);
+    writeText(getWorktreeNotepadPath(a), 'notes v1\n');
+    utimesSync(getWorktreeNotepadPath(a), updated, updated);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    const imported = join(b, '.omc', 'skills', 'deploy', 'SKILL.md');
+    expect(readFileSync(imported, 'utf8')).toBe('# deploy v1\n');
+    expect(statSync(imported).mtime.toISOString()).toBe(updated.toISOString());
+    expect(readFileSync(getWorktreeNotepadPath(b), 'utf8')).toBe('notes v1\n');
+    expect(statSync(getWorktreeNotepadPath(b)).mtime.toISOString()).toBe(updated.toISOString());
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a skill whose folder is a symbolic link on this device, keeps the incoming text once as a conflict copy, and imports the rest', async () => {
+    const a = tempDir('omc-sync-link-a-');
+    const b = tempDir('omc-sync-link-b-');
+    const outside = tempDir('omc-sync-link-outside-');
+    const aSkill = join(a, '.omc', 'skills', 'review.md');
+    writeText(aSkill, 'review A\n');
+    utimesSync(aSkill, new Date('2027-06-01T10:00:00.000Z'), new Date('2027-06-01T10:00:00.000Z'));
+    await writeProjectMemory(a, [note('note from A')]);
+    const bSkill = join(outside, 'review.md');
+    writeText(bSkill, 'review B\n');
+    utimesSync(bSkill, new Date('2026-12-02T10:00:00.000Z'), new Date('2026-12-02T10:00:00.000Z'));
+    mkdirSync(join(b, '.omc'), { recursive: true });
+    symlinkSync(outside, join(b, '.omc', 'skills'));
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    expect((await loadProjectMemory(b))?.customNotes.map((entry) => entry.content)).toContain('note from A');
+    expect(errored.join('\n')).toContain('goes through a symbolic link');
+    expect(readFileSync(bSkill, 'utf8')).toBe('review B\n');
+    expect(readdirSync(join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts'))).toHaveLength(1);
+    expect(conflictTexts(b)).toContain('review A');
+  });
+
+  it('syncs a skill with CRLF line endings to another device without a conflict, and both devices keep its bytes', async () => {
+    const a = tempDir('omc-sync-crlf-a-');
+    const b = tempDir('omc-sync-crlf-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const skill = ['.omc', 'skills', 'deploy', 'SKILL.md'];
+    const text = '# deploy\r\n\r\nStep one.\r\n';
+    writeText(join(a, ...skill), text);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    expect(readFileSync(join(b, ...skill), 'utf8')).toBe(text);
+    expect(readFileSync(join(a, ...skill), 'utf8')).toBe(text);
+    expect(conflictTexts(a)).toBe('');
+    expect(conflictTexts(b)).toBe('');
+  });
+
+  it('keeps the local text in conflicts when the other device takes a page of the same updated time', async () => {
+    const a = tempDir('omc-sync-tie-live-a-');
+    const b = tempDir('omc-sync-tie-live-b-');
+    writePage(a, page('tie.md', 'base text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    // A pushes only: a pull here would meet B's folder, which A never pulled, so the both-changed rule would decide instead.
+    writePage(a, page('tie.md', 'folder text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await pageText(b, 'tie.md')).toBe('folder text\n');
+    expect(conflictTexts(b)).toContain('base text');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the incoming text of a skill behind a linked parent folder in conflicts once, next to the local skill', async () => {
+    const a = tempDir('omc-sync-parent-link-a-');
+    const b = tempDir('omc-sync-parent-link-b-');
+    const outside = tempDir('omc-sync-parent-link-outside-');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint A\n');
+    utimesSync(join(a, '.agents', 'skills', 'lint.md'), new Date('2026-12-04T10:00:00.000Z'), new Date('2026-12-04T10:00:00.000Z'));
+    writeText(join(outside, 'skills', 'lint.md'), 'lint B\n');
+    utimesSync(join(outside, 'skills', 'lint.md'), new Date('2026-12-03T10:00:00.000Z'), new Date('2026-12-03T10:00:00.000Z'));
+    symlinkSync(outside, join(b, '.agents'));
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readFileSync(join(outside, 'skills', 'lint.md'), 'utf8')).toBe('lint B\n');
+    expect(errored.join('\n')).toContain('goes through a symbolic link');
+    expect(conflictTexts(b)).toContain('lint A');
+    const conflicts = join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts)).toHaveLength(1);
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readdirSync(conflicts)).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the skills a device pushed from a skill folder that is now a symbolic link, and warns about the folder', async () => {
+    const a = tempDir('omc-sync-push-link-a-');
+    const outside = tempDir('omc-sync-push-link-outside-');
+    writeText(join(outside, 'lint.md'), 'lint v1\n');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
+    const before = readFileSync(pushed, 'utf8');
+    expect(before.endsWith('\n---\nlint v1\n')).toBe(true);
+
+    rmSync(join(a, '.agents', 'skills'), { recursive: true });
+    symlinkSync(outside, join(a, '.agents', 'skills'));
+    errored.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(pushed, 'utf8')).toBe(before);
+    expect(errored.join('\n')).toContain('push: skipped: ');
+    expect(errored.join('\n')).toContain('skills: symbolic link: its content is not read');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps a skill a device pushed from a skill file that is now a symbolic link, while its target file exists', async () => {
+    const a = tempDir('omc-sync-push-leaf-a-');
+    const outside = tempDir('omc-sync-push-leaf-outside-');
+    writeText(join(outside, 'lint.md'), 'lint v1\n');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
+    const before = readFileSync(pushed, 'utf8');
+    expect(before.endsWith('\n---\nlint v1\n')).toBe(true);
+
+    rmSync(join(a, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(outside, 'lint.md'), join(a, '.agents', 'skills', 'lint.md'));
+    errored.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(pushed, 'utf8')).toBe(before);
+    expect(errored.join('\n')).toContain('lint.md: symbolic link: its content is not read');
+  });
+
+  it.skipIf(process.platform === 'win32')('pushes past an unreadable skill in the device folder, and reads that folder only while a skill folder holds a link', async () => {
+    const a = tempDir('omc-sync-unreadable-a-');
+    const outside = tempDir('omc-sync-unreadable-outside-');
+    writeText(join(a, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const stale = join(shared, deviceId, 'skills', 'omc--skills--stale.md');
+
+    writeText(stale, 'not a bundle file\n');
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(errored.join('\n')).not.toContain('stale');
+
+    writeText(stale, 'not a bundle file\n');
+    mkdirSync(join(a, '.agents'), { recursive: true });
+    symlinkSync(outside, join(a, '.agents', 'skills'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(errored.join('\n')).toContain('push: skipped: skills/omc--skills--stale.md: unreadable skill in the earlier bundle, skipped and removed from the bundle');
+    expect(readFileSync(join(shared, deviceId, 'skills', 'omc--skills--deploy.md'), 'utf8')).toContain('# deploy\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('pushes past a broken symbolic link in the device folder when no skill folder is a link, and the push drops it', async () => {
+    const a = tempDir('omc-sync-broken-link-a-');
+    writeText(join(a, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    symlinkSync(join(shared, 'missing'), join(shared, deviceId, 'skills', '.#x.md'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(readdirSync(join(shared, deviceId, 'skills'))).not.toContain('.#x.md');
+    expect(readFileSync(join(shared, deviceId, 'skills', 'omc--skills--deploy.md'), 'utf8')).toContain('# deploy\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('pushes past a broken symbolic link in the device folder while a skill folder is a link, and names it', async () => {
+    const a = tempDir('omc-sync-broken-link-linked-a-');
+    const outside = tempDir('omc-sync-broken-link-outside-');
+    writeText(join(outside, 'lint.md'), 'lint v1\n');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    symlinkSync(join(shared, 'missing'), join(shared, deviceId, 'skills', '.#x.md'));
+    rmSync(join(a, '.agents', 'skills'), { recursive: true });
+    symlinkSync(outside, join(a, '.agents', 'skills'));
+    errored.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(errored.join('\n')).toContain('push: skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and removed from the bundle');
+    expect(readFileSync(join(shared, deviceId, 'skills', 'agents--skills--lint.md'), 'utf8')).toContain('lint v1');
+  });
+});
