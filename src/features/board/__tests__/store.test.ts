@@ -103,6 +103,20 @@ describe('board store', () => {
     expect(await board.claim('1', 'w2')).toEqual({ ok: false, error: 'not_pending', status: 'blocked' });
   });
 
+  it('a verify command survives a failed attempt and a takeover', async () => {
+    const board = openFor();
+    await board.addTask({ subject: 'one', description: 'checked later', verify: 'npm test' });
+    const first = await claimOk(board, '1', 'w1');
+    expect(await board.fail('1', first, 'broke')).toMatchObject({ ok: true, task: { status: 'pending' } });
+
+    await claimOk(board, '1', 'w2');
+    expect(await board.getTask('1')).toMatchObject({
+      status: 'in_progress',
+      owner: 'w2',
+      metadata: { verify: 'npm test', failed_attempts: 1 },
+    });
+  });
+
   it('a late done works when nobody took over', async () => {
     const board = openFor(SHORT_LEASE_MS);
     await board.addTask({ subject: 'one', description: 'slow' });

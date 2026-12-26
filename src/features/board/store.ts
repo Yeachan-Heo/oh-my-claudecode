@@ -45,6 +45,8 @@ export interface AddTaskInput {
   subject: string;
   description: string;
   depends_on?: string[];
+  /** Verify command kept for later; the board stores it in metadata.verify and never runs it. */
+  verify?: string;
 }
 
 export type BoardClaimResult =
@@ -219,6 +221,7 @@ async function createBoardTask(paths: BoardPaths, input: AddTaskInput): Promise<
       description: input.description,
       status: 'pending',
       depends_on: input.depends_on,
+      metadata: input.verify === undefined ? undefined : { verify: input.verify },
     });
     for (const dependencyId of record.depends_on ?? []) {
       if (!await readBoardTask(paths, dependencyId)) throw new Error(`unknown_dependency:${dependencyId}`);
