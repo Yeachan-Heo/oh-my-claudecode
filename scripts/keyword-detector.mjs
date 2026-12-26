@@ -2547,15 +2547,20 @@ function loadCustomMagicKeywords(directory) {
 }
 
 /**
- * Whole-word pattern for custom words. \b sees only ASCII letters, so a word ending in a letter such as "ź" would never
- * match with it. Returns null when there are no words.
+ * Whole-word pattern for custom words. Each side follows its own edge character: an ASCII edge keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; a non-ASCII edge, such as the "ź" of "znajdź", uses
+ * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
  * @param {string[]} words lowercased custom words
  * @returns {RegExp | null}
  */
 function customMagicKeywordPattern(words) {
   if (words.length === 0) return null;
-  const alternatives = words.map((word) => escapeRegExp(word)).join('|');
-  return new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternatives})(?![\\p{L}\\p{N}_])`, 'iu');
+  const alternatives = words.map((word) => {
+    const start = /^[\x00-\x7f]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[\x00-\x7f]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return `${start}${escapeRegExp(word)}${end}`;
+  }).join('|');
+  return new RegExp(`(?:${alternatives})`, 'iu');
 }
 
 /**
@@ -2763,23 +2768,39 @@ function attachSystemMessage(text) {
 const ALIAS_FLAG_ON = ['1', 'true', 'on', 'enabled'];
 
 /**
- * Alias warning (src/workflow/alias-resolver.ts, with the registry in src/workflow/registry.ts). The dist modules load only
- * when OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
- * turns the resolver or the registry off, and the fixed alias table stays. Only a slash command is resolved, by its first
- * word. The warning joins the single JSON this hook prints, as systemMessage, and is shown once per session. Any failure
- * leaves the hook unchanged.
+ * Alias warning (src/workflow/alias-resolver.ts, registry in src/workflow/registry.ts). The dist modules load only when
+ * OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
+ * turns it off. Only a slash command is resolved, by its first word. A name without the oh-my-claudecode: or omc: prefix that
+ * the user defined as a command or skill is theirs and gets no warning. An off-record session writes nothing. The state goes
+ * to the repository root, the root the rest of this hook uses. The warning joins the single JSON this hook prints, as
+ * systemMessage, and is shown once per session. Any failure leaves the hook unchanged.
  */
 async function attachAliasWarning(prompt, sessionId, directory) {
   const flagOn = (name) => ALIAS_FLAG_ON.includes(String(process.env[name] ?? '').trim().toLowerCase());
   if (!flagOn('OMC_ALIAS_RESOLVER_ENABLED') && !flagOn('OMC_WORKFLOW_REGISTRY')) return;
-  const name = /^\s*\//.test(prompt) ? prompt.trim().split(/\s+/, 1)[0] : '';
-  if (!name) return;
+  const token = /^\s*\//.test(prompt) ? prompt.trim().split(/\s+/, 1)[0] : '';
+  if (!token) return;
   try {
+    const { offRecordEverSync } = await import('./lib/off-record-gate.mjs');
+    if (offRecordEverSync(sessionId)) return;
+    const worktree = await import('../dist/lib/worktree-paths.js');
+    // Same root as resolveDistStateRoot in lib/state-root.mjs, so the alias state sits in the one .omc tree of the repository.
+    const root = (process.env.OMC_STATE_DIR ? worktree.getGitTopLevel(directory) : worktree.getWorktreeRoot(directory)) ?? directory;
+    const prefixed = /^\/(?:oh-my-claudecode|omc):/i.test(token);
+    const bare = token.replace(/^\/(?:(?:oh-my-claudecode|omc):)?/i, '');
+    if (!prefixed && userDefinedCommandOrSkill(bare, [directory, root])) return;
     const { resolveWorkflowInputWithWarning } = await import('../dist/workflow/alias-resolver.js');
     const { registryAliasLookup } = await import('../dist/workflow/registry.js');
-    const { warningToEmit } = resolveWorkflowInputWithWarning(name, sessionId || undefined, directory, registryAliasLookup);
+    const { warningToEmit } = resolveWorkflowInputWithWarning(token, sessionId || undefined, root, registryAliasLookup);
     if (warningToEmit) attachSystemMessage(warningToEmit);
   } catch { /* the warning never breaks the hook */ }
+}
+
+/** True when the user (project or Claude config dir) defined a command or skill with this bare name. */
+function userDefinedCommandOrSkill(name, projectRoots) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
+  return [...projectRoots.map((root) => join(root, '.claude')), getClaudeConfigDir()].some((base) =>
+    existsSync(join(base, 'commands', `${name}.md`)) || existsSync(join(base, 'skills', name, 'SKILL.md')));
 }
 
 /**
@@ -3058,6 +3079,11 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    // A cancel ends this session's prompt prerequisites before any early return below. Without the key there is no state file, and nothing is read.
+    try {
+      const { endPromptPrerequisitesOnExit } = await import('./lib/prompt-prerequisites.mjs');
+      await endPromptPrerequisitesOnExit({ omcRoot, directory, sessionId, prompt });
+    } catch { /* fail-open: the exit never breaks the hook */ }
     await attachAliasWarning(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
@@ -3164,6 +3190,11 @@ async function main() {
       return;
     }
     if (workflowInvocation.kind === 'valid') {
+      // A named autopilot profile starts an autopilot run, so the prompt's prerequisites apply as for the autopilot keyword.
+      try {
+        const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+        await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: ['autopilot'] });
+      } catch { /* fail-open */ }
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
@@ -3339,6 +3370,12 @@ async function main() {
         uniqueMatches.push(m);
       }
     }
+
+    // The prompt's prerequisites (promptPrerequisites.enabled: true) are saved for the PreToolUse hook. Without the key this writes nothing.
+    try {
+      const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+      await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: uniqueMatches.map((m) => m.name) });
+    } catch { /* fail-open: a prerequisite never breaks the hook */ }
 
     // Resolve conflicts
     let resolved = resolveConflicts(uniqueMatches);

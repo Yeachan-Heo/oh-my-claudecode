@@ -43,11 +43,14 @@ function escapeRegExp(s: string): string {
 }
 
 /**
- * A trigger as a whole word: no letter, digit or underscore (Unicode) on either side. ASCII \b would end a word such as
- * `znajdź` at its last ASCII letter. Same boundary as customMagicKeywordPattern in scripts/keyword-detector.mjs.
+ * A trigger as a whole word. Each side follows its own edge character: an ASCII edge keeps \b, so `search해줘` still matches as
+ * before; a non-ASCII edge, such as the `ź` of `znajdź`, uses the Unicode letter test, since \b does not see it. The same rule
+ * is in customMagicKeywordPattern (scripts/keyword-detector.mjs and templates/hooks/keyword-detector.mjs).
  */
 function triggerPattern(trigger: string): RegExp {
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(trigger)}(?![\\p{L}\\p{N}_])`, 'giu');
+  const start = /^[\x00-\x7f]/.test(trigger) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+  const end = /[\x00-\x7f]$/.test(trigger) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+  return new RegExp(`${start}${escapeRegExp(trigger)}${end}`, 'giu');
 }
 
 function hasActionableTrigger(text: string, trigger: string): boolean {

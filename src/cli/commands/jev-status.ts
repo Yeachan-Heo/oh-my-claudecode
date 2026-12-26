@@ -18,7 +18,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { endpointProfileText, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, JEV_DEFAULT_ENDPOINT, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
   readJevLiveState,
@@ -399,13 +399,15 @@ export function collectJevStatus(
 export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
 
 /**
- * What the endpoint refusal is about. A named profile that is refused is not used; the default address refused by the switch names no
- * profile, since none was chosen.
+ * What the endpoint refusal is about. A refused profile is named as a profile. With no profile chosen, the refused address is the
+ * default one only when it equals JEV_DEFAULT_ENDPOINT; a value of OMC_JEV_ENDPOINT is named as that variable, never as the default.
+ * The address itself is not printed here: the status and the doctor print it through displayEndpoint, with the key withheld.
  */
-export function endpointNotUsed(config: Pick<JevConfig, 'endpointProfile' | 'endpointProfileReason'>): string {
-  return config.endpointProfileReason === 'external_llm_disabled' && config.endpointProfile === null
+export function endpointNotUsed(config: Pick<JevConfig, 'endpoint' | 'endpointProfile' | 'endpointProfileReason'>): string {
+  if (config.endpointProfileReason !== 'external_llm_disabled' || config.endpointProfile !== null) return 'endpoint profile not used';
+  return config.endpoint === JEV_DEFAULT_ENDPOINT
     ? 'the default endpoint is not used'
-    : 'endpoint profile not used';
+    : 'the endpoint set by OMC_JEV_ENDPOINT is not used';
 }
 
 function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
