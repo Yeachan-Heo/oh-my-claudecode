@@ -1030,6 +1030,12 @@ function visionBridgePreCheck(targetPath, env = process.env) {
   return env.OMC_VISION_BRIDGE === '1' ? null : 0;
 }
 
+// The branch note stop hook (OMC_HANDOFF=1, lib/branch-note.mjs) exits here unless its switch is on, so every other Stop starts no process for it.
+function branchNotePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'branch-note-stop.mjs') return null;
+  return env.OMC_HANDOFF === '1' ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1327,7 +1333,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || branchNotePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1408,6 +1414,7 @@ module.exports = {
   observationsPreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,
+  branchNotePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

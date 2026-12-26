@@ -1219,6 +1219,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
+    /<branch-note>/,
     /<model-overlay/,
     /<workspace-tree/,
   ];
@@ -3116,6 +3117,23 @@ ${framed}
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
+    // Branch note (opt-in OMC_HANDOFF=1, scripts/lib/branch-note.mjs): the last turn of this branch. It is offered only when neither the
+    // plan nor the handoff block is in the context, so one next step is never shown twice. Claimed once the final context carries it.
+    let noteClaim = null;
+    if (handoffDelivered.length === 0 && planDelivered.length === 0 && (data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_HANDOFF === '1') {
+      try {
+        const { prepareBranchNote } = await import(pathToFileURL(join(__dirname, 'lib', 'branch-note.mjs')).href);
+        noteClaim = prepareBranchNote({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The branch note is advisory: never break session start on a note error.
+      }
+    }
+    const noteDelivered = noteClaim ? fitStartBlocks(messages, [noteClaim], resolveSessionStartContextBudget()) : [];
+    if (noteDelivered.length > 0) {
+      messages = [...messages, ...noteDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below). The session model record is written also for the task-list
     // start notice (OMC_TASK_LIST_EAGER=native), which has no block.
@@ -3238,6 +3256,9 @@ ${framed}
     }
     if (planDelivered.length > 0) {
       commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
+    }
+    if (noteDelivered.length > 0) {
+      commitDeliveredStartBlocks([noteClaim], noteDelivered, additionalContext);
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
