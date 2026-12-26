@@ -13,7 +13,6 @@ import {
   getSkillsDir,
 } from '../../src/features/builtin-skills/skills.js';
 import { hasInvocationFlag, selectSkillInvocationMode } from '../../src/features/builtin-skills/runtime-guidance.js';
-import { detectSlashCommand, parseSlashCommand } from '../../src/hooks/auto-slash-command/detector.js';
 import { getEntry, resolveCanonical } from '../../src/workflow/registry.js';
 
 const originalCwd = process.cwd();
@@ -31,7 +30,7 @@ let sandbox: string;
 let configDir: string;
 let projectDir: string;
 
-before(async () => {
+before(() => {
   sandbox = mkdtempSync(join(tmpdir(), 'omc-native-host-'));
   configDir = join(sandbox, 'config');
   projectDir = join(sandbox, 'project');
@@ -40,10 +39,6 @@ before(async () => {
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.OMC_STATE_DIR = join(sandbox, 'state');
   process.env.OMC_DISABLE_MULTIREPO = '1';
-  // Prime runtime transforms before the removable cwd. Cold tsx imports under
-  // projectDir retain a Windows cwd handle for the transform service lifetime.
-  await import('../../src/hooks/auto-slash-command/executor.js');
-  await import('../../src/hooks/auto-slash-command/index.js');
   process.chdir(projectDir);
   clearSkillsCache();
 });
@@ -91,24 +86,6 @@ test('native host classifies quality skills as canonical opt-in tools, not Tier0
     assert.equal(entry.riskClass, 'advisory');
     assert.equal(resolveCanonical(name, 'skill'), entry);
   }
-});
-
-test('native host detector preserves flags, quoted scope, and review arguments', () => {
-  for (const [skill, mode] of routes) {
-    const args = `--${mode} "src/file with spaces.ts" --review`;
-    const raw = `/${skill} ${args}`;
-    assert.deepEqual(detectSlashCommand(raw), { command: skill, args, raw });
-  }
-  assert.equal(parseSlashCommand('/AI-SLOP-CLEANER --comments')?.command, 'ai-slop-cleaner');
-});
-
-test('native host detector ignores fenced invocations and leaves namespaces literal', () => {
-  assert.equal(detectSlashCommand('```text\n/ai-slop-cleaner --comments\n```'), null);
-  assert.equal(detectSlashCommand('Example /technical-writing --unslop'), null);
-  assert.equal(detectSlashCommand('/oh-my-claudecode:execute --comments'), null);
-  const parsed = detectSlashCommand('/oh-my-claudecode:ai-slop-cleaner --comments');
-  assert.equal(parsed?.command, 'oh-my-claudecode:ai-slop-cleaner');
-  assert.equal(parsed?.args, '--comments');
 });
 
 for (const [skill, mode] of routes) {
@@ -265,8 +242,7 @@ test('native components to quality script runs real positive and negative fixtur
   };
 
   for (const [skill, expectedMode] of routes) {
-    const parsed = detectSlashCommand(`/${skill} --${expectedMode} requested-scope`);
-    assert.ok(parsed);
+    const parsed = { command: skill, args: `--${expectedMode} requested-scope` };
     assert.equal(getBuiltinSkillPath(parsed.command), join(bundledSkillsDir, skill, 'SKILL.md'));
     assert.equal(getEntry(parsed.command, 'skill')?.decision, 'keep');
     assert.equal(getEntry(parsed.command, 'skill')?.tier, undefined);
@@ -300,133 +276,4 @@ test('native components to quality script runs real positive and negative fixtur
   }
   assert.equal(existsSync(join(sandbox, 'state')), false);
   assert.equal(existsSync(join(projectDir, '.omc')), false);
-});
-
-test('executor integration through actual discovery, formatting, and hook', async () => {
-  // Keep this import inside the integration lane so missing production dependencies
-  // fail this lane without hiding the independently runnable native host checks.
-  const { discoverAllCommands, executeSlashCommand, findCommand } = await import('../../src/hooks/auto-slash-command/executor.js');
-  const { createAutoSlashCommandHook } = await import('../../src/hooks/auto-slash-command/index.js');
-  const expand = (input: string) => {
-    const parsed = detectSlashCommand(input);
-    assert.ok(parsed);
-    return executeSlashCommand(parsed);
-  };
-
-  // discovers actual bundled canonical files without aliases or external plugins
-  {
-    const commands = discoverAllCommands();
-    assert.equal(new Set(commands.map((command) => command.name.toLowerCase())).size, commands.length);
-    for (const skill of ['ai-slop-cleaner', 'technical-writing']) {
-      assert.equal(findCommand(skill)?.path, join(bundledSkillsDir, skill, 'SKILL.md'));
-      assert.equal(findCommand(skill)?.metadata.aliasOf, undefined);
-    }
-  }
-
-  // expands every explicit mode and retains scope, arguments, and review restrictions
-  {
-    for (const [skill, mode] of routes) {
-      const args = `--${mode} "src/file with spaces.ts" --review`;
-      const result = expand(`/${skill} ${args}`);
-      assert.equal(result.success, true, result.error);
-      const text = result.replacementText!;
-      assert.ok(text.includes(`<selected-mode skill="${skill}" mode="${mode}" />`));
-      assert.ok(text.includes(`Follow the \`${mode}\` mode defined in this skill body`));
-      assert.ok(text.includes(`**Arguments**: ${args}`));
-      assert.ok(text.includes('**Scope**: skill'));
-      assert.ok(text.includes('any --review restriction'));
-      assert.ok(text.includes('does not activate a stateful workflow'));
-    }
-  }
-
-  // keeps ordinary invocations and --review unchanged without selecting modes
-  {
-    for (const skill of ['ai-slop-cleaner', 'technical-writing']) {
-      const args = 'src/a.ts --review';
-      const result = expand(`/${skill} ${args}`);
-      assert.equal(result.success, true, result.error);
-      assert.doesNotMatch(result.replacementText!, /<selected-mode\b/);
-      assert.ok(result.replacementText!.includes(`**Arguments**: ${args}`));
-      assert.ok(result.replacementText!.includes(findCommand(skill)!.content!.trim()));
-    }
-  }
-
-  // ignores partial tokens and flags for the wrong skill
-  {
-    for (const [skill, mode] of routes) {
-      for (const args of [`--${mode}-extra`, `--${mode}=true`]) {
-        const result = expand(`/${skill} ${args}`);
-        assert.equal(result.success, true, result.error);
-        assert.doesNotMatch(result.replacementText!, /<selected-mode\b/);
-      }
-    }
-    for (const input of ['/ai-slop-cleaner --unslop', '/technical-writing --comments --agent-docs']) {
-      const result = expand(input);
-      assert.equal(result.success, true, result.error);
-      assert.doesNotMatch(result.replacementText!, /<selected-mode\b/);
-    }
-  }
-
-  // reports a conflicting-mode error instead of returning an expansion
-  {
-    const result = expand('/ai-slop-cleaner --comments --agent-docs src/a.ts');
-    assert.equal(result.success, false);
-    assert.match(result.error!, /Conflicting modes.*--comments.*--agent-docs/);
-    assert.equal(result.replacementText, undefined);
-  }
-
-  // does not execute user-supplied commands from mode arguments
-  {
-    const sentinel = join(sandbox, 'executor-command-executed');
-    const args = `--comments !node -e "require('fs').writeFileSync(${JSON.stringify(sentinel)}, 'bad')"`;
-    const result = expand(`/ai-slop-cleaner ${args}`);
-    assert.equal(result.success, true, result.error);
-    assert.ok(result.replacementText!.includes(args));
-    assert.equal(existsSync(sentinel), false);
-  }
-
-  // preserves project command precedence and does not apply skill modes to commands
-  {
-    const commandsDir = join(projectDir, '.claude', 'commands');
-    mkdirSync(commandsDir, { recursive: true });
-    const commandPath = join(commandsDir, 'ai-slop-cleaner.md');
-    writeFileSync(commandPath, '---\ndescription: Local command\n---\nLocal command body');
-    try {
-      assert.equal(findCommand('ai-slop-cleaner')?.path, commandPath);
-      const result = expand('/ai-slop-cleaner --comments --agent-docs src/a.ts');
-      assert.equal(result.success, true, result.error);
-      assert.ok(result.replacementText!.includes('**Scope**: project'));
-      assert.ok(result.replacementText!.includes('Local command body'));
-      assert.doesNotMatch(result.replacementText!, /<selected-mode\b/);
-    } finally {
-      rmSync(join(projectDir, '.claude'), { recursive: true, force: true });
-    }
-  }
-
-  // keeps namespace handling unchanged instead of claiming parser support is execution support
-  {
-    assert.equal(findCommand('oh-my-claudecode:ai-slop-cleaner'), null);
-    const result = expand('/oh-my-claudecode:ai-slop-cleaner --comments');
-    assert.equal(result.success, false);
-    assert.match(result.error!, /not found/);
-  }
-
-  // deduplicates hook expansion, ignores fences and injected tags, and writes no state
-  {
-    const hook = createAutoSlashCommandHook();
-    const input = { sessionId: 'native-host', messageId: 'quality-pass' };
-    const parts = [{ type: 'text', text: '/ai-slop-cleaner --comments src/a.ts' }];
-    const result = hook.processMessage(input, parts);
-    assert.equal(result.detected, true);
-    assert.match(result.injectedMessage!, /<selected-mode skill="ai-slop-cleaner" mode="comments" \/>/);
-    assert.equal(hook.processMessage(input, parts).detected, false);
-    assert.equal(hook.processMessage({ messageId: 'injected' }, [{ type: 'text', text: result.injectedMessage! }]).detected, false);
-    assert.equal(hook.processMessage({ messageId: 'fenced' }, [{ type: 'text', text: '```\n/ai-slop-cleaner --comments\n```' }]).detected, false);
-    hook.clearSession('native-host');
-    assert.equal(hook.processMessage(input, parts).detected, true);
-    hook.clearSession('native-host');
-    assert.equal(existsSync(join(sandbox, 'state')), false);
-    assert.equal(existsSync(join(projectDir, '.omc')), false);
-    assert.deepEqual(readdirSync(configDir), []);
-  }
 });

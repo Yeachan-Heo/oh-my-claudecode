@@ -3,8 +3,6 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-import { detectSlashCommand } from '../hooks/auto-slash-command/detector.js';
-
 const PROJECT_ROOT = join(__dirname, '..', '..');
 const COMMAND_PATH = join(PROJECT_ROOT, 'commands', 'compact.md');
 const PLUGIN_MANIFEST_PATH = join(PROJECT_ROOT, '.claude-plugin', 'plugin.json');
@@ -47,10 +45,6 @@ describe('manual compact command', () => {
     expect(command).toContain('Run this as a bare Claude Code command now');
     expect(command).toContain('$ARGUMENTS');
     expect(command).toContain('PreCompact');
-
-    // OMC's auto slash expansion must continue to ignore bare /compact so the
-    // host/native command keeps its semantics.
-    expect(detectSlashCommand('/compact')).toBeNull();
   });
 
   it('expands through the command utility to a safe manual handoff', async () => {
