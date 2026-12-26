@@ -58,6 +58,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
+import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
@@ -2959,6 +2960,7 @@ Examples:
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
+  $ omc doctor processes                        List the child processes OMC recorded and their state
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -2996,6 +2998,22 @@ Examples:
   $ omc doctor team-routing --json              Output results as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorTeamRoutingCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('processes')
+  .description('List the child processes OMC recorded, or stop one orphan record by pid')
+  .option('--json', 'Output as JSON')
+  .option('--stop <pid>', 'Stop one orphan record by pid; refused unless its start identity still matches')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor processes                        List recorded processes and their state
+  $ omc doctor processes --stop 4242            Stop the orphan record with pid 4242
+  $ omc doctor processes --json                 Output the list as JSON`)
+  .action(async (_options, command) => {
+    const opts = command.optsWithGlobals();
+    const exitCode = await doctorProcessesCommand({ json: opts.json ?? false, stop: opts.stop as string | undefined });
     process.exit(exitCode);
   });
 
