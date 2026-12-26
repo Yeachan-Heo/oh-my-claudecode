@@ -527,7 +527,7 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
-  it('merges the checked SHA even when the worker ref moves at checkout', async () => {
+  it('skips the checked SHA when checkout moves the worker ref, then drains the moved tip', async () => {
     const worker = fixture.workers[0];
     const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start();
@@ -538,20 +538,37 @@ describe('M6: restart recovery', () => {
     const replacement = commit(worker.worktreePath, 'replacement.txt', 'moved worker ref\n');
     git(worker.worktreePath, 'checkout', worker.branch);
     const branchRef = 'refs/heads/' + worker.branch;
-    installGitHook('post-checkout', ['git update-ref', branchRef, replacement, observed].join(' '));
+    // Move the ref once, on the poll's leader checkout. Later checkouts must not try the stale old value again.
+    installGitHook('post-checkout', [
+      'if test ! -f "$0.moved"; then',
+      '  git update-ref ' + branchRef + ' ' + replacement + ' ' + observed + ' && : > "$0.moved"',
+      'fi',
+    ].join('\n'));
 
+    // The pinned merge sees the worker ref at replacement, not observed, and returns undefined: nothing is merged.
     await handle.pollOnce();
     expect(fixture.getBranchSha(worker.branch)).toBe(replacement);
-    expect(ancestryStatus(observed)).toBe(0);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(ancestryStatus(observed)).toBe(1);
     expect(ancestryStatus(replacement)).toBe(1);
-    expect(events()).toContainEqual(expect.objectContaining({
+    expect(events()).not.toContainEqual(expect.objectContaining({
       type: 'merge_succeeded', data: expect.objectContaining({ targetSha: observed }),
     }));
 
-    expect(await drain(handle)).toEqual({
-      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
-    });
-    expect(ancestryStatus(replacement)).toBe(1);
+    // Drain re-reads the worker tip (replacement, parent base), finds it eligible, and merges it with --no-ff.
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    const merged = fixture.getBranchSha(config.leaderBranch);
+    expect(git(config.repoRoot, 'rev-parse', merged + '^1')).toBe(base);
+    expect(git(config.repoRoot, 'rev-parse', merged + '^2')).toBe(replacement);
+    expect(fixture.getBranchSha(worker.branch)).toBe(replacement);
+    expect(ancestryStatus(replacement)).toBe(0);
+    expect(ancestryStatus(observed)).toBe(1);
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'merge_succeeded', data: expect.objectContaining({ targetSha: replacement }),
+    }));
+    expect(events()).not.toContainEqual(expect.objectContaining({
+      type: 'merge_succeeded', data: expect.objectContaining({ targetSha: observed }),
+    }));
   });
 
   it('keeps a leader reset that happens during the merger checkout', async () => {
