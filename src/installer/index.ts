@@ -2297,7 +2297,7 @@ function isOmcPluginEnabledInSettings(settings: Record<string, unknown>): boolea
  * When esbuild bundles to CJS, import.meta is replaced with {} so we
  * fall back to __dirname which is natively available in CJS.
  */
-function getPackageDir(): string {
+export function getPackageDir(): string {
   const resolveFromDir = (baseDir: string): string => {
     const candidates = [
       join(baseDir, '..'),
