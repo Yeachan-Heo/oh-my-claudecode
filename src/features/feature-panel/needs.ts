@@ -7,11 +7,8 @@
  */
 
 import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
-import {
-  DEFAULT_PROFILE_NAME,
-  PLAYWRIGHT_MCP_VERSION,
-  readBrowserProfilesSync,
-} from '../../../scripts/lib/browser-profiles.mjs';
+// @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
+import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
@@ -39,6 +36,16 @@ export interface CheckResult {
   /** What is missing, as an action: the sentence a missing check gives. */
   text: string;
 }
+
+/** The fields of a browser profile that a check reads (the shape normalizeProfile in browser-profiles.mjs gives). */
+interface BrowserProfile {
+  mode: 'managed' | 'attach';
+  browser: 'chrome' | 'firefox';
+  executablePath?: string;
+}
+
+/** The profiles of the project and the user config, typed here: the script has no declaration file (see the import above). */
+const readBrowserProfilesSync: (cwd: string, env: NodeJS.ProcessEnv) => Map<string, BrowserProfile> = readBrowserProfilesScript;
 
 const TELEGRAM_TEXT = 'Add a Telegram bot token to the notification settings.';
 const VISION_TEXT = 'Set OMC_VISION_MODEL or add a vision model to the provider profile.';
@@ -143,7 +150,7 @@ function mediaResult(env: NodeJS.ProcessEnv): CheckResult {
  * reads CHROME_PATH first, or the executablePath of the profile.
  */
 function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
-  let profile;
+  let profile: BrowserProfile | undefined;
   try {
     profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(DEFAULT_PROFILE_NAME);
   } catch {

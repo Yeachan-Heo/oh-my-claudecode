@@ -10,10 +10,14 @@
 import { autoCheckpointsOn } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
 import { hasAutoCheckEntries } from '../../../scripts/lib/auto-check-config.mjs';
 import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
-import { disciplineOn } from '../../../scripts/lib/discipline.mjs';
+// @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
+import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
 import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
 import { replyEnabledFromConfig } from '../../notifications/config.js';
 import type { ReaderName, Source } from './types.js';
+
+/** The discipline switch, typed here: the script has no declaration file (see the import above). */
+const disciplineOn: (env: NodeJS.ProcessEnv, home: string) => boolean = disciplineOnScript;
 
 /** The value a variable has in the first layer that sets it, with the source of that layer. Undefined when no layer does. */
 export type ReaderLookup = (name: string) => { value: unknown; source: Source } | undefined;
