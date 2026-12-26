@@ -7,7 +7,14 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 type SessionStopRow = {
   event: string;
-  payload: { sessionId: string; projectPath: string; activeMode?: string; iteration?: number; maxIterations?: number };
+  payload: {
+    sessionId: string;
+    projectPath: string;
+    profileName?: string;
+    activeMode?: string;
+    iteration?: number;
+    maxIterations?: number;
+  };
 };
 
 let tempRoot = '';
@@ -17,7 +24,17 @@ let stateRoot = '';
 let transcriptPath = '';
 let rowsPath = '';
 let enabledConfigDir = '';
-let plainConfigDir = '';
+
+// Variables that change which section notify() reads; each test sets the ones it needs.
+const CLEARED_ENV = [
+  'OMC_NOTIFY',
+  'OMC_NOTIFY_LAST_REPLY',
+  'OMC_NOTIFY_PROFILE',
+  'OMC_PRESENCE_PROFILE_ACTIVE',
+  'OMC_PRESENCE_PROFILE_AWAY',
+  'OMC_HOOK_CONFIG',
+  'OMC_CLAUDE_CONFIG_DIR',
+];
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -62,11 +79,18 @@ function readModeState(file: string): Record<string, unknown> {
   return JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>;
 }
 
-// Runs the Stop hook of persistent-mode through run.cjs, as the idle notification test does. The configuration comes from
-// the config directory given, so a test decides whether session-stop is enabled.
+// A config directory with the given JSON files, so a test decides what the notification configuration says.
+function writeConfigDir(name: string, files: Record<string, unknown>): string {
+  const dir = join(tempRoot, name);
+  mkdirSync(dir, { recursive: true });
+  for (const [file, content] of Object.entries(files)) writeFileSync(join(dir, file), JSON.stringify(content));
+  return dir;
+}
+
+// Runs the Stop hook of persistent-mode through run.cjs, as the idle notification test does.
 function runStop(sid: string, configDir: string, extraEnv: Record<string, string> = {}): string {
   const inherited: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of ['OMC_NOTIFY', 'OMC_NOTIFY_LAST_REPLY', 'OMC_HOOK_CONFIG', 'OMC_CLAUDE_CONFIG_DIR']) delete inherited[key];
+  for (const key of CLEARED_ENV) delete inherited[key];
   return execFileSync(
     process.execPath,
     [join(process.cwd(), 'scripts', 'run.cjs'), join(process.cwd(), 'scripts', 'persistent-mode.mjs')],
@@ -103,27 +127,56 @@ async function settleWithControl(): Promise<void> {
   expect(await waitForRows(control, 1)).toHaveLength(1);
 }
 
+const ENABLED_SECTION = { notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } };
+const ENABLED_PROFILE = { enabled: true, events: { 'session-stop': { enabled: true } } };
+
+// Each case: the notification files, the variables that set the selection, and why it must not send.
+const NOT_SENT: Array<{ key: string; name: string; files: Record<string, unknown>; env?: Record<string, string> }> = [
+  {
+    key: 'section-disabled',
+    name: 'the section is disabled although the event is enabled in it',
+    files: { '.omc-config.json': { notifications: { enabled: false, events: { 'session-stop': { enabled: true } } } } },
+  },
+  {
+    key: 'hook-override',
+    name: 'the hook file overrides the event to false',
+    files: {
+      '.omc-config.json': ENABLED_SECTION,
+      'omc_config.hook.json': { version: 1, enabled: true, events: { 'session-stop': { enabled: false } } },
+    },
+  },
+  {
+    key: 'profile-not-selected',
+    name: 'the event is enabled only in a profile that is not selected',
+    files: { '.omc-config.json': { notifications: { enabled: true }, notificationProfiles: { work: ENABLED_PROFILE, tel: { enabled: true } } } },
+    env: { OMC_NOTIFY_PROFILE: 'tel' },
+  },
+  {
+    key: 'notify-off',
+    name: 'OMC_NOTIFY is 0',
+    files: { '.omc-config.json': ENABLED_SECTION },
+    env: { OMC_NOTIFY: '0' },
+  },
+  {
+    key: 'strange-shapes',
+    name: 'the config has values of the wrong shape, which must not throw',
+    files: {
+      '.omc-config.json': { notifications: { enabled: true, events: ['session-stop'] }, notificationProfiles: 'work' },
+      'omc_config.hook.json': ['session-stop'],
+    },
+  },
+];
+
 beforeAll(async () => {
   tempRoot = mkdtempSync(join(tmpdir(), 'omc-session-stop-hook-'));
   projectRoot = join(tempRoot, 'project');
   stateDir = join(tempRoot, 'state');
   rowsPath = join(tempRoot, 'session-stop-rows.jsonl');
   transcriptPath = join(tempRoot, 'transcript.jsonl');
-  enabledConfigDir = join(tempRoot, 'config-enabled');
-  plainConfigDir = join(tempRoot, 'config-plain');
   mkdirSync(join(tempRoot, 'plugin', 'dist', 'notifications'), { recursive: true });
   mkdirSync(projectRoot, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
-  mkdirSync(enabledConfigDir, { recursive: true });
-  mkdirSync(plainConfigDir, { recursive: true });
-  writeFileSync(
-    join(enabledConfigDir, '.omc-config.json'),
-    JSON.stringify({ notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } }),
-  );
-  writeFileSync(
-    join(plainConfigDir, '.omc-config.json'),
-    JSON.stringify({ notifications: { enabled: true, events: { 'session-idle': { enabled: true } } } }),
-  );
+  enabledConfigDir = writeConfigDir('config-enabled', { '.omc-config.json': ENABLED_SECTION });
   writeFileSync(
     join(tempRoot, 'plugin', 'dist', 'notifications', 'index.js'),
     `import { appendFileSync } from 'node:fs';\n` +
@@ -229,28 +282,42 @@ describe('persistent-mode Stop sends session-stop for ralph and autopilot', () =
     expect(readModeState(file).stop_notified_at).not.toBe(staleMark);
   }, 60_000);
 
-  it('sends no session-stop row when OMC_NOTIFY=0, and the hook still blocks', async () => {
-    const sid = `session-stop-notify-off-${Date.now()}`;
-    writeRalphState(sid);
-
-    const stdout = runStop(sid, enabledConfigDir, { OMC_NOTIFY: '0' });
-    expect(JSON.parse(stdout.trim())).toMatchObject({ decision: 'block' });
-    await settleWithControl();
-
-    expect(sessionStopRows(sid)).toEqual([]);
-  }, 60_000);
-
-  it('sends nothing and writes no mark when session-stop is not enabled, and the hook still blocks', async () => {
-    const sid = `session-stop-not-enabled-${Date.now()}`;
+  it('sends for the profile named by OMC_NOTIFY_PROFILE when only that profile enables the event', async () => {
+    const sid = `session-stop-profile-${Date.now()}`;
+    const profileDir = writeConfigDir('config-profile', {
+      '.omc-config.json': { notifications: { enabled: true }, notificationProfiles: { work: ENABLED_PROFILE } },
+    });
     const file = writeRalphState(sid);
 
-    const stdout = runStop(sid, plainConfigDir);
-    expect(JSON.parse(stdout.trim())).toMatchObject({ decision: 'block' });
+    expect(JSON.parse(runStop(sid, profileDir, { OMC_NOTIFY_PROFILE: 'work' }).trim())).toMatchObject({ decision: 'block' });
+
+    const rows = await waitForRows(sid, 1);
+    expect(rows).toEqual([
+      {
+        event: 'session-stop',
+        payload: expect.objectContaining({ sessionId: sid, activeMode: 'ralph', iteration: 2, maxIterations: 10, profileName: 'work' }),
+      },
+    ]);
+    expect(typeof readModeState(file).stop_notified_at).toBe('string');
+  }, 60_000);
+
+  it('sends nothing and writes no mark in each case where notify() would not send, and the hook still blocks', async () => {
+    const sessions: Array<{ name: string; sid: string; file: string }> = [];
+    for (const c of NOT_SENT) {
+      const dir = writeConfigDir(`config-${c.key}`, c.files);
+      const sid = `session-stop-off-${c.key}-${Date.now()}`;
+      const file = writeRalphState(sid);
+
+      const stdout = runStop(sid, dir, c.env ?? {});
+      expect(JSON.parse(stdout.trim()), c.name).toMatchObject({ decision: 'block' });
+      expect(readModeState(file).iteration, c.name).toBe(2);
+      expect(readModeState(file), c.name).not.toHaveProperty('stop_notified_at');
+      sessions.push({ name: c.name, sid, file });
+    }
+
+    // One control for all cases: it runs after them, so a row from any of their detached children would show up before it is checked.
     await settleWithControl();
 
-    expect(sessionStopRows(sid)).toEqual([]);
-    const state = readModeState(file);
-    expect(state.iteration).toBe(2);
-    expect(state).not.toHaveProperty('stop_notified_at');
-  }, 60_000);
+    for (const s of sessions) expect(sessionStopRows(s.sid), s.name).toEqual([]);
+  }, 120_000);
 });

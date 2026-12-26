@@ -712,17 +712,29 @@ function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage)
   });
 }
 
-// Whether a configuration names session-stop as enabled: an events entry of the notifications section or of a named profile in
-// .omc-config.json, or the hook config file (merged only while its top-level enabled is true, as the notification module reads
-// it). A missing or broken file counts as off. This only decides whether a Stop writes the mark and starts the sender; notify()
-// makes the final decision.
+// Whether notify() would send session-stop, following getNotificationConfig and the opt-in check in notify(): OMC_NOTIFY is not
+// "0", the section is the profile named by OMC_NOTIFY_PROFILE when it exists (else notifications, plus the presence profiles
+// when the variable is unset, since their state is not read here), and an enabled section must enable the event, where the
+// hook file's boolean value replaces it when that file is enabled. A missing or broken file counts as off; notify() decides.
 function sessionStopSwitchedOn() {
-  const configDir = getClaudeConfigDir();
-  const notifications = readJsonFile(join(configDir, ".omc-config.json"));
-  const sections = [notifications?.notifications, ...Object.values(notifications?.notificationProfiles ?? {})];
-  if (sections.some((section) => section?.events?.["session-stop"]?.enabled === true)) return true;
-  const hook = readJsonFile(process.env.OMC_HOOK_CONFIG || join(configDir, "omc_config.hook.json"));
-  return hook?.enabled === true && hook?.events?.["session-stop"]?.enabled === true;
+  if (process.env.OMC_NOTIFY === "0") return false;
+  const config = readJsonFile(join(getClaudeConfigDir(), ".omc-config.json"));
+  const profiles = config?.notificationProfiles;
+  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  let candidates;
+  if (profileName) {
+    candidates = [profiles?.[profileName] || config?.notifications];
+  } else {
+    candidates = [config?.notifications];
+    const active = process.env.OMC_PRESENCE_PROFILE_ACTIVE?.trim();
+    const away = process.env.OMC_PRESENCE_PROFILE_AWAY?.trim();
+    if (active && away) candidates.push(profiles?.[active], profiles?.[away]);
+  }
+  const enabled = candidates.filter((section) => section?.enabled === true);
+  if (enabled.length === 0) return false;
+  const hook = readJsonFile(process.env.OMC_HOOK_CONFIG || join(getClaudeConfigDir(), "omc_config.hook.json"));
+  const hookValue = hook?.enabled ? hook?.events?.["session-stop"]?.enabled : undefined;
+  return enabled.some((section) => (typeof hookValue === "boolean" ? hookValue : section.events?.["session-stop"]?.enabled) === true);
 }
 
 function dispatchSessionStop(mode, iteration, maxIterations, sessionId, directory) {
