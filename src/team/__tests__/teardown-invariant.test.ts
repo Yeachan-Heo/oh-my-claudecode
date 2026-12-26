@@ -5,14 +5,13 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
   createGitFixture,
   orchestratorEventLogPath,
   readEventLog,
-  waitForEventInLog,
   type GitFixture,
 } from './helpers/git-fixture.js';
 import {
@@ -60,74 +59,34 @@ describe('drainAndStop — clean + conflicting work', () => {
   });
 
   it('leader branch gets the clean merge and teardown-audit has the conflict row', async () => {
-    const config = makeConfig(fixture);
-    const handle = await startMergeOrchestrator(config);
-
-    // Register both workers
+    const handle = await startMergeOrchestrator(makeConfig(fixture, { pollIntervalMs: 60_000 }));
     await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'README.md', 'first edit');
+    await handle.pollOnce();
+    expect(readFileSync(join(fixture.repoRoot, 'README.md'), 'utf8')).toBe('first edit');
+
+    // Register after fan-out so worker-2 still edits the original README.
     await handle.registerWorker('worker-2');
-
-    // Worker-1 writes to a unique file (clean)
-    await fixture.commitFile('worker-1', 'worker-1/clean.ts', '// worker-1 clean work\n');
-
-    // Worker-2 writes to a file that CONFLICTS with a file on the leader branch.
-    // First, put content on the leader branch by merging worker-1 cleanly.
-    const eventLog = orchestratorEventLogPath(fixture.repoRoot, fixture.teamName);
-    await waitForEventInLog({ eventLogPath: eventLog, eventType: 'merge_succeeded', worker: 'worker-1', timeoutMs: 8000 });
-
-    // Now worker-2 modifies the SAME file that's on leader with incompatible content
-    // We need to create a conflict: leader has README.md, worker-2 modifies it
-    await fixture.commitFile('worker-2', 'README.md', '# conflict from worker-2\ncompletely different content\n');
-
-    // Wait a moment for orchestrator to observe worker-2's commit and detect conflict
-    await new Promise((r) => setTimeout(r, 500));
-
-    // Drain and stop
+    await fixture.commitFile('worker-2', 'README.md', 'competing edit');
     const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    let result: Awaited<ReturnType<typeof handle.drainAndStop>>;
     try {
-      result = await handle.drainAndStop();
+      expect(await handle.drainAndStop()).toEqual({
+        unmerged: [{ workerName: 'worker-2', reason: 'merge-conflict' }],
+      });
+      expect(stderrWrite).toHaveBeenCalledWith(
+        expect.stringContaining('worker-2:merge-conflict'),
+      );
     } finally {
       stderrWrite.mockRestore();
     }
 
-    // Worker-1 should have merged cleanly (already done above).
-    // Worker-2 may be unmerged due to conflict.
-    // The important assertion: drainAndStop returns structured results.
-    expect(Array.isArray(result.unmerged)).toBe(true);
+    const state = join(fixture.repoRoot, '.omc', 'state', 'team', fixture.teamName);
+    expect(JSON.parse(readFileSync(join(state, 'teardown-audit.jsonl'), 'utf8'))).toMatchObject({
+      type: 'unmerged_at_shutdown', worker: 'worker-2', reason: 'merge-conflict',
+    });
+    expect(readFileSync(join(state, 'leader', 'inbox.md'), 'utf8')).toContain('Teardown audit');
 
-    // Teardown audit file should exist if there were unmerged workers.
-    const auditPath = join(
-      fixture.repoRoot,
-      '.omc', 'state', 'team', fixture.teamName,
-      'teardown-audit.jsonl',
-    );
-
-    if (result.unmerged.length > 0) {
-      expect(stderrWrite).toHaveBeenCalledWith(
-        expect.stringContaining('[team/merge-orchestrator] WARNING: auto-merge left worker commits unmerged at shutdown:'),
-      );
-      expect(existsSync(auditPath)).toBe(true);
-      const auditContent = readFileSync(auditPath, 'utf-8');
-      expect(auditContent).toContain('"type":"unmerged_at_shutdown"');
-
-      // Each unmerged worker should be in the audit
-      for (const u of result.unmerged) {
-        expect(auditContent).toContain(`"worker":"${u.workerName}"`);
-        expect(auditContent).toContain(`"reason":"${u.reason}"`);
-      }
-
-      // Leader inbox should contain the teardown audit message
-      const leaderInboxPath = join(
-        fixture.repoRoot,
-        '.omc', 'state', 'team', fixture.teamName,
-        'leader', 'inbox.md',
-      );
-      expect(existsSync(leaderInboxPath)).toBe(true);
-      const leaderInbox = readFileSync(leaderInboxPath, 'utf-8');
-      expect(leaderInbox).toContain('Teardown audit');
-    }
-
+    const eventLog = orchestratorEventLogPath(fixture.repoRoot, fixture.teamName);
     // Worker-1's clean work should be in the leader branch
     const events = readEventLog(eventLog);
     const worker1Merges = events.filter((e) => e.type === 'merge_succeeded' && e.worker === 'worker-1');
@@ -166,6 +125,22 @@ describe('drainAndStop — drain timeout', () => {
       ['merge-base', '--is-ancestor', workerCommitSha, `refs/heads/${fixture.leaderBranch}`],
       { cwd: fixture.repoRoot, stdio: 'pipe' },
     )).not.toThrow();
+  });
+
+  it('reports blocked publication and preserves both versions at shutdown', async () => {
+    const handle = await startMergeOrchestrator(makeConfig(fixture, { pollIntervalMs: 60_000 }));
+    await handle.registerWorker('worker-1');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const path = join(fixture.repoRoot, 'result.txt');
+    writeFileSync(path, 'local');
+
+    expect(await handle.drainAndStop()).toEqual({
+      unmerged: [{ workerName: 'worker-1', reason: 'publication-blocked' }],
+    });
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    expect(fixture.getBranchSha(fixture.workers[0].branch)).toBe(sha);
+    expect(readFileSync(path, 'utf8')).toBe('local');
   });
 
   it('audit row has reason drain-timeout when drainTimeoutMs is very short', async () => {

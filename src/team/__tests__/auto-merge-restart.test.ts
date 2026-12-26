@@ -101,6 +101,17 @@ describe('M6: restart recovery', () => {
     }
   });
 
+  it('recreates a missing registered merger on detached HEAD after restart', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    rmSync(merger, { recursive: true });
+
+    await start();
+    expect(git(merger, 'branch', '--show-current')).toBe('');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(fixture.getBranchSha(config.leaderBranch));
+  });
+
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {
     // Simulate an orphaned rebase state for worker-1 using the real gitdir
     // path. In a real git worktree `.git` remains a file.
@@ -257,13 +268,34 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it('drains a new commit on a registered worker without waiting for a poll', async () => {
+  it.each(['poll', 'drain'])('publishes additions, edits and deletions to the leader on %s', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.git/info/exclude'), '/.omc/\n');
+    const base = commit(repoRoot, 'remove.txt', 'obsolete');
+    git(worker.worktreePath, 'merge', '--ff-only', base);
     const handle = await start();
-    await handle.registerWorker('worker-1');
-    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    await handle.registerWorker(worker.name);
+    git(worker.worktreePath, 'rm', 'remove.txt');
+    writeFileSync(join(worker.worktreePath, 'README.md'), 'edited');
+    git(worker.worktreePath, 'add', 'README.md');
+    const sha = await fixture.commitFile(worker.name, 'added.txt', 'added');
 
-    expect(await drain(handle)).toEqual({ unmerged: [] });
+    if (mode === 'poll') await handle.pollOnce();
+    else expect(await drain(handle)).toEqual({ unmerged: [] });
+
     expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe(leaderBranch);
+    expect(git(repoRoot, 'log', '-1', '--format=%P')).toBe(base + ' ' + sha);
+    for (const [path, content] of [['README.md', 'edited'], ['added.txt', 'added']]) {
+      expect(git(repoRoot, 'show', 'HEAD:' + path)).toBe(content);
+      expect(git(repoRoot, 'show', ':' + path)).toBe(content);
+      expect(readFileSync(join(repoRoot, path), 'utf8')).toBe(content);
+    }
+    expect(git(repoRoot, 'ls-tree', 'HEAD', 'remove.txt')).toBe('');
+    expect(git(repoRoot, 'ls-files', 'remove.txt')).toBe('');
+    expect(existsSync(join(repoRoot, 'remove.txt'))).toBe(false);
+    expect(git(repoRoot, 'status', '--porcelain')).toBe('');
   });
 
   it.each(['both branches', 'worker only', 'leader only'])(
@@ -428,6 +460,8 @@ describe('M6: restart recovery', () => {
     expect(savedState().lastShas[worker.workerName]).toBe(discarded);
 
     git(repoRoot, 'reset', '--hard', reset);
+    // Release the detached merger's reference so Git can actually prune the old base.
+    git(initial.getState().mergerWorktreePath, 'checkout', '--detach', reset);
     git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
     git(repoRoot, 'gc', '--prune=now');
     expect(spawnSync('git', ['cat-file', '-e', creation], { cwd: repoRoot, stdio: 'pipe' }).status)
@@ -556,6 +590,8 @@ describe('M6: restart recovery', () => {
     git(second.worktreePath, 'reset', '--hard', reset);
     await handle.pollOnce();
     expect(savedState().lastShas[second.name]).toBe(reset);
+    // Release the detached merger's reference so Git can actually prune the old base.
+    git(handle.getState().mergerWorktreePath, 'checkout', '--detach', reset);
     git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
     git(repoRoot, 'gc', '--prune=now');
     expect(spawnSync('git', ['cat-file', '-e', inherited], { cwd: repoRoot, stdio: 'pipe' }).status)
@@ -613,31 +649,99 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
-  it('merges the checked SHA even when the worker ref moves at checkout', async () => {
+  it('skips candidate hooks and notifies the leader once per blocker until recovery', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', 'echo merged >> "$0.calls"');
+    const inbox = () => readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
+    writeFileSync(join(repoRoot, 'README.md'), 'local');
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect.soft(existsSync(hook + '.calls')).toBe(false);
+    expect.soft(events().filter(event => event.type === 'merge_attempted')).toHaveLength(0);
+    expect.soft(events().filter(event => event.type === 'publication_blocked')).toHaveLength(1);
+    expect.soft(inbox().match(/commit.*tracked changes/gi)).toHaveLength(1);
+
+    git(repoRoot, 'restore', 'README.md');
+    const marker = join(repoRoot, '.git', 'CHERRY_PICK_HEAD');
+    writeFileSync(marker, sha + '\n');
+    await handle.pollOnce();
+    expect.soft(inbox()).toContain('CHERRY_PICK_HEAD');
+    rmSync(marker);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.each(['staged', 'unstaged', 'untracked', 'cherry-pick'])(
+    'preserves %s leader work and retries the same commit', async blocker => {
+      const { repoRoot } = config;
+      const handle = await start();
+      await handle.registerWorker('worker-1');
+      const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      const base = git(repoRoot, 'rev-parse', 'HEAD');
+      const marker = join(repoRoot, '.git', 'CHERRY_PICK_HEAD');
+      const path = blocker === 'untracked' ? 'result.txt' : 'README.md';
+      if (blocker === 'cherry-pick') writeFileSync(marker, base + '\n');
+      else writeFileSync(join(repoRoot, path), 'local');
+      if (blocker === 'staged') git(repoRoot, 'add', path);
+      const index = git(repoRoot, 'write-tree');
+
+      await handle.pollOnce();
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+      expect(git(repoRoot, 'write-tree')).toBe(index);
+      if (blocker === 'cherry-pick') {
+        expect(readFileSync(marker, 'utf8').trim()).toBe(base);
+        rmSync(marker);
+      } else {
+        expect(readFileSync(join(repoRoot, path), 'utf8')).toBe('local');
+        if (blocker === 'untracked') rmSync(join(repoRoot, path));
+        else git(repoRoot, 'restore', '--source=HEAD', '--staged', '--worktree', path);
+      }
+
+      await handle.pollOnce();
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(join(repoRoot, 'result.txt'), 'utf8')).toBe('worker');
+    },
+  );
+
+  it.each(['switch', 'advance', 'worker'])('refuses a stale candidate after a %s during merge', async change => {
+    const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
-    const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start();
     await handle.registerWorker(worker.name);
-    const observed = await fixture.commitFile(worker.name, 'observed.txt', 'observed worker work\n');
-
-    git(worker.worktreePath, 'checkout', '--detach', base);
-    const replacement = commit(worker.worktreePath, 'replacement.txt', 'moved worker ref\n');
-    git(worker.worktreePath, 'checkout', worker.branch);
-    const branchRef = 'refs/heads/' + worker.branch;
-    installGitHook('post-checkout', ['git update-ref', branchRef, replacement, observed].join(' '));
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    vi.stubEnv('OMC_TEST_LEADER', repoRoot);
+    const hook = installGitHook('post-merge', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      'cd "$OMC_TEST_LEADER"',
+      change === 'switch' ? 'git checkout -b other' :
+        change === 'advance' ? 'git commit --allow-empty -m concurrent' :
+          'git update-ref refs/heads/' + worker.branch + ' ' + base,
+    ].join('\n'));
 
     await handle.pollOnce();
-    expect(fixture.getBranchSha(worker.branch)).toBe(replacement);
-    expect(ancestryStatus(observed)).toBe(0);
-    expect(ancestryStatus(replacement)).toBe(1);
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'merge_succeeded', data: expect.objectContaining({ targetSha: observed }),
-    }));
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe(change === 'switch' ? 'other' : leaderBranch);
+    const current = git(repoRoot, 'rev-parse', 'HEAD');
+    if (change === 'advance') expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('concurrent');
+    else expect(current).toBe(base);
+    rmSync(hook);
+    if (change === 'switch') git(repoRoot, 'checkout', leaderBranch);
+    if (change === 'worker') {
+      expect(fixture.getBranchSha(worker.branch)).toBe(base);
+      git(repoRoot, 'update-ref', 'refs/heads/' + worker.branch, sha);
+    }
 
-    expect(await drain(handle)).toEqual({
-      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
-    });
-    expect(ancestryStatus(replacement)).toBe(1);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'rev-parse', 'HEAD^')).toBe(current);
   });
 
   it('keeps a leader reset that happens during the merger checkout', async () => {
@@ -649,7 +753,11 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    installGitHook('post-checkout', 'git reset --hard ' + reset);
+    vi.stubEnv('OMC_TEST_LEADER', repoRoot);
+    installGitHook('post-checkout', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      'git -C "$OMC_TEST_LEADER" reset --hard ' + reset,
+    ].join('\n'));
 
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
@@ -702,7 +810,7 @@ describe('M6: restart recovery', () => {
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'discarded.txt', 'worker work withdrawn from the leader\n');
     const hook = installGitHook('post-merge', [
-      'if test ! -f "$0.merged"; then',
+      'if git symbolic-ref -q HEAD && test ! -f "$0.merged"; then',
       '  git rev-parse HEAD > "$0.merged"',
       '  git reset --hard ' + reset,
       'fi',
