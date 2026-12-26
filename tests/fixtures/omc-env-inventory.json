@@ -1198,6 +1198,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEDIA_ASK_REMOTE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEDIA_DEADLINE_MS",
       "class": "public"
     },
@@ -1218,7 +1222,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEDIA_REMOTE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEDIA_UNDERSTANDING",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEDIA_VIDEO_SPEECH",
       "class": "public"
     },
     {
