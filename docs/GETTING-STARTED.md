@@ -250,6 +250,35 @@ OMC supports two levels of configuration files.
 | User (global) | `~/.config/claude-omc/config.jsonc` | Applied to all projects |
 | Project | `.claude/omc.jsonc` | Applied to current project only |
 
+#### Editor completion
+
+The config files can name a JSON schema, so the editor suggests keys and marks wrong ones. `omc config --add-schema` adds the key for you:
+
+```bash
+omc config --add-schema            # user config
+omc config --add-schema --project  # project config (.claude/omc.jsonc)
+```
+
+The command creates a missing file with only the `$schema` key, leaves the file's comments and other keys as they are, and does nothing when `$schema` is already set. In a repository, `--project` writes to the root `.claude/omc.jsonc` unless the current directory already has one.
+
+To add the key by hand, put it at the top of the file:
+
+```jsonc
+{
+  "$schema": "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/schemas/omc.schema.json"
+}
+```
+
+OMC does not read `$schema`; it only tells the editor which schema to use. The schema describes the `main` branch, so a released version may differ from it.
+
+VS Code downloads a schema only from a trusted domain. The first time it asks, choose "Configure Trusted Domains", or add this to your VS Code settings:
+
+```json
+"json.schemaDownload.trustedDomains": {
+  "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/": true
+}
+```
+
 > ⚠️ **Warning:** The configuration file format is JSONC (JSON with comments support). It is not a TypeScript config file (`omc.config.ts`).
 
 ### Configuration priority

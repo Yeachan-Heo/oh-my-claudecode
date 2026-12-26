@@ -1,0 +1,825 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/schemas/omc.schema.json",
+  "title": "oh-my-claudecode configuration",
+  "description": "Settings of oh-my-claudecode, read from .claude/omc.jsonc (project) and ~/.config/claude-omc/config.jsonc (user). Describes the main branch; a released version may differ.",
+  "type": "object",
+  "allowComments": true,
+  "allowTrailingCommas": true,
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON schema URL for editors; OMC does not read it."
+    },
+    "agents": { "$ref": "#/definitions/agents" },
+    "features": { "$ref": "#/definitions/features" },
+    "mcpServers": { "$ref": "#/definitions/mcpServers" },
+    "companyContext": { "$ref": "#/definitions/companyContext" },
+    "keywordDetector": { "$ref": "#/definitions/keywordDetector" },
+    "permissions": { "$ref": "#/definitions/permissions" },
+    "magicKeywords": { "$ref": "#/definitions/magicKeywords" },
+    "routing": { "$ref": "#/definitions/routing" },
+    "externalModels": { "$ref": "#/definitions/externalModels" },
+    "delegationRouting": { "$ref": "#/definitions/delegationRouting" },
+    "team": { "$ref": "#/definitions/team" },
+    "modelProfiles": {
+      "type": "object",
+      "description": "Named model profiles. activeModelProfile picks one; OMC_MODEL_PROFILE overrides it.",
+      "additionalProperties": { "$ref": "#/definitions/modelProfile" }
+    },
+    "activeModelProfile": {
+      "type": "string",
+      "description": "Name of the model profile to use."
+    },
+    "autopilot": { "$ref": "#/definitions/autopilot" },
+    "planOutput": { "$ref": "#/definitions/planOutput" },
+    "qualityGates": { "$ref": "#/definitions/qualityGates" },
+    "startupCodebaseMap": { "$ref": "#/definitions/startupCodebaseMap" },
+    "guards": { "$ref": "#/definitions/guards" },
+    "teleport": { "$ref": "#/definitions/teleport" },
+    "taskSizeDetection": { "$ref": "#/definitions/taskSizeDetection" },
+    "promptPrerequisites": { "$ref": "#/definitions/promptPrerequisites" },
+    "security": { "$ref": "#/definitions/security" },
+    "verifyPr": { "$ref": "#/definitions/verifyPr" },
+    "finalize": { "$ref": "#/definitions/finalize" },
+    "browser": { "$ref": "#/definitions/browser" }
+  },
+  "definitions": {
+    "agentOverride": {
+      "type": "object",
+      "properties": {
+        "model": { "type": "string", "description": "Model for this agent." }
+      },
+      "additionalProperties": false
+    },
+    "agents": {
+      "type": "object",
+      "description": "Per-agent model overrides, keyed by agent name.",
+      "properties": {
+        "omc": { "$ref": "#/definitions/agentOverride" },
+        "explore": { "$ref": "#/definitions/agentOverride" },
+        "analyst": { "$ref": "#/definitions/agentOverride" },
+        "planner": { "$ref": "#/definitions/agentOverride" },
+        "architect": { "$ref": "#/definitions/agentOverride" },
+        "debugger": { "$ref": "#/definitions/agentOverride" },
+        "executor": { "$ref": "#/definitions/agentOverride" },
+        "verifier": { "$ref": "#/definitions/agentOverride" },
+        "securityReviewer": { "$ref": "#/definitions/agentOverride" },
+        "codeReviewer": { "$ref": "#/definitions/agentOverride" },
+        "testEngineer": { "$ref": "#/definitions/agentOverride" },
+        "designer": { "$ref": "#/definitions/agentOverride" },
+        "writer": { "$ref": "#/definitions/agentOverride" },
+        "qaTester": { "$ref": "#/definitions/agentOverride" },
+        "scientist": { "$ref": "#/definitions/agentOverride" },
+        "tracer": { "$ref": "#/definitions/agentOverride" },
+        "gitMaster": { "$ref": "#/definitions/agentOverride" },
+        "codeSimplifier": { "$ref": "#/definitions/agentOverride" },
+        "critic": { "$ref": "#/definitions/agentOverride" },
+        "documentSpecialist": { "$ref": "#/definitions/agentOverride" }
+      },
+      "additionalProperties": false
+    },
+    "features": {
+      "type": "object",
+      "description": "Feature toggles.",
+      "properties": {
+        "parallelExecution": { "type": "boolean" },
+        "lspTools": { "type": "boolean" },
+        "astTools": { "type": "boolean" },
+        "continuationEnforcement": { "type": "boolean" },
+        "autoContextInjection": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "mcpServers": {
+      "type": "object",
+      "description": "MCP server configurations.",
+      "properties": {
+        "exa": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "apiKey": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "context7": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "companyContext": {
+      "type": "object",
+      "description": "Prompt-level company context MCP tool contract.",
+      "properties": {
+        "tool": { "type": "string", "description": "Full MCP tool name, for example mcp__vendor__get_company_context." },
+        "onError": {
+          "enum": ["warn", "silent", "fail"],
+          "description": "How prompt workflows react when the tool call fails. Default: warn."
+        }
+      },
+      "additionalProperties": false
+    },
+    "keywordDetector": {
+      "type": "object",
+      "description": "UserPromptSubmit keyword-detector opt-outs.",
+      "properties": {
+        "disabled": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Skill keywords to stop auto-routing. cancel is never disabled."
+        }
+      },
+      "additionalProperties": false
+    },
+    "permissions": {
+      "type": "object",
+      "description": "Permission settings.",
+      "properties": {
+        "allowBash": { "type": "boolean" },
+        "allowEdit": { "type": "boolean" },
+        "allowWrite": { "type": "boolean" },
+        "maxBackgroundTasks": { "type": "number" }
+      },
+      "additionalProperties": false
+    },
+    "magicKeywords": {
+      "type": "object",
+      "description": "Magic keyword customization.",
+      "properties": {
+        "search": { "type": "array", "items": { "type": "string" } },
+        "analyze": { "type": "array", "items": { "type": "string" } },
+        "ultrathink": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "routing": {
+      "type": "object",
+      "description": "Intelligent model routing.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Enable intelligent model routing." },
+        "defaultTier": {
+          "enum": ["LOW", "MEDIUM", "HIGH"],
+          "description": "Default tier when no rules match."
+        },
+        "forceInherit": {
+          "type": "boolean",
+          "description": "Force all agents to inherit the parent model instead of OMC model routing. Env: OMC_ROUTING_FORCE_INHERIT=true."
+        },
+        "escalationEnabled": { "type": "boolean", "description": "Enable automatic escalation on failure." },
+        "maxEscalations": { "type": "number", "description": "Maximum escalation attempts." },
+        "tierModels": { "$ref": "#/definitions/tierModels" },
+        "agentOverrides": {
+          "type": "object",
+          "description": "Agent-specific tier overrides, keyed by agent name.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "tier": { "enum": ["LOW", "MEDIUM", "HIGH"] },
+              "reason": { "type": "string" }
+            },
+            "required": ["tier", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "modelAliases": {
+          "type": "object",
+          "description": "Model alias overrides for agent-definition tier names. Env: OMC_MODEL_ALIAS_HAIKU, OMC_MODEL_ALIAS_SONNET, OMC_MODEL_ALIAS_OPUS, OMC_MODEL_ALIAS_FABLE.",
+          "properties": {
+            "haiku": { "$ref": "#/definitions/modelType" },
+            "sonnet": { "$ref": "#/definitions/modelType" },
+            "opus": { "$ref": "#/definitions/modelType" },
+            "fable": { "$ref": "#/definitions/modelType" }
+          },
+          "additionalProperties": false
+        },
+        "escalationKeywords": { "type": "array", "items": { "type": "string" }, "description": "Keywords that force escalation to a higher tier." },
+        "simplificationKeywords": { "type": "array", "items": { "type": "string" }, "description": "Keywords that suggest a lower tier." }
+      },
+      "additionalProperties": false
+    },
+    "tierModels": {
+      "type": "object",
+      "description": "Model mapping per tier.",
+      "properties": {
+        "LOW": { "type": "string" },
+        "MEDIUM": { "type": "string" },
+        "HIGH": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "modelType": {
+      "enum": ["sonnet", "opus", "haiku", "fable", "inherit"]
+    },
+    "externalModels": {
+      "type": "object",
+      "description": "External model providers (Codex, Gemini, Antigravity).",
+      "properties": {
+        "defaults": { "$ref": "#/definitions/externalModelsDefaults" },
+        "rolePreferences": {
+          "type": "object",
+          "description": "Provider and model per agent role.",
+          "additionalProperties": { "$ref": "#/definitions/externalModelPreference" }
+        },
+        "taskPreferences": {
+          "type": "object",
+          "description": "Provider and model per task type.",
+          "additionalProperties": { "$ref": "#/definitions/externalModelPreference" }
+        },
+        "fallbackPolicy": { "$ref": "#/definitions/externalFallbackPolicy" }
+      },
+      "additionalProperties": false
+    },
+    "externalModelProvider": {
+      "enum": ["codex", "gemini", "antigravity"]
+    },
+    "externalModelPreference": {
+      "type": "object",
+      "properties": {
+        "provider": { "$ref": "#/definitions/externalModelProvider" },
+        "model": { "type": "string" }
+      },
+      "required": ["provider", "model"],
+      "additionalProperties": false
+    },
+    "externalModelsDefaults": {
+      "type": "object",
+      "properties": {
+        "provider": { "$ref": "#/definitions/externalModelProvider" },
+        "codexModel": { "type": "string" },
+        "geminiModel": { "type": "string" },
+        "grokModel": { "type": "string" },
+        "antigravityModel": { "type": "string" },
+        "cursorModel": { "type": "string" },
+        "opencodeModel": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "externalFallbackPolicy": {
+      "type": "object",
+      "properties": {
+        "onModelFailure": { "enum": ["provider_chain", "cross_provider", "claude_only"] },
+        "allowCrossProvider": { "type": "boolean" },
+        "crossProviderOrder": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/externalModelProvider" }
+        }
+      },
+      "required": ["onModelFailure"],
+      "additionalProperties": false
+    },
+    "delegationRouting": {
+      "type": "object",
+      "description": "Delegation routing configuration.",
+      "properties": {
+        "roles": {
+          "type": "object",
+          "description": "Route per role name.",
+          "additionalProperties": { "$ref": "#/definitions/delegationRoute" }
+        },
+        "defaultProvider": { "$ref": "#/definitions/delegationProvider" },
+        "enabled": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "delegationProvider": {
+      "enum": ["claude", "codex", "gemini"]
+    },
+    "delegationRoute": {
+      "type": "object",
+      "properties": {
+        "provider": { "$ref": "#/definitions/delegationProvider" },
+        "tool": { "const": "Task" },
+        "model": { "type": "string" },
+        "agentType": { "type": "string" },
+        "fallback": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["provider", "tool"],
+      "additionalProperties": false
+    },
+    "team": {
+      "type": "object",
+      "description": "/team configuration: ops knobs, CLI accounts, custom providers, billing and role routing.",
+      "properties": {
+        "ops": { "$ref": "#/definitions/teamOps" },
+        "accounts": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/teamCliAccount" }
+        },
+        "customProviders": {
+          "type": "object",
+          "description": "User-defined CLI providers, keyed by provider name.",
+          "additionalProperties": { "$ref": "#/definitions/teamCustomProvider" }
+        },
+        "providerBilling": { "$ref": "#/definitions/teamProviderBilling" },
+        "providerMinVersions": { "$ref": "#/definitions/teamProviderVersions" },
+        "roleRouting": { "$ref": "#/definitions/teamRoleRouting" },
+        "workerAllow": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra Bash rules (for example Bash(npm test:*)) that a guarded Claude worker may run."
+        }
+      },
+      "additionalProperties": false
+    },
+    "teamOps": {
+      "type": "object",
+      "description": "Ops-level knobs for /team.",
+      "properties": {
+        "maxAgents": { "type": "number" },
+        "defaultAgentType": { "$ref": "#/definitions/teamProvider" },
+        "monitorIntervalMs": { "type": "number" },
+        "shutdownTimeoutMs": { "type": "number" },
+        "costMode": { "enum": ["normal", "downgrade"] },
+        "worktreeMode": { "enum": ["disabled", "off", "detached", "branch", "named"] },
+        "multiplexer": {
+          "enum": ["tmux", "herdr"],
+          "description": "Multiplexer backend for worker panes. Default: tmux."
+        }
+      },
+      "additionalProperties": false
+    },
+    "teamCliAccount": {
+      "type": "object",
+      "description": "A CLI account and the home directory of that CLI.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "type": { "const": "cli" },
+        "key": {
+          "type": "object",
+          "properties": {
+            "dir": { "type": "string" }
+          },
+          "required": ["dir"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["id", "type", "key"],
+      "additionalProperties": false
+    },
+    "teamCustomProvider": {
+      "type": "object",
+      "description": "One user-defined CLI provider.",
+      "properties": {
+        "binary": { "type": "string", "description": "Bare executable name resolved on PATH." },
+        "installInstructions": { "type": "string" },
+        "launchArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Arguments placed before the model, effort and prompt flags."
+        },
+        "modelFlag": { "type": "string" },
+        "effortFlag": { "type": "string" },
+        "promptModeFlag": { "type": "string" },
+        "supportsPromptMode": { "type": "boolean" }
+      },
+      "required": ["binary"],
+      "additionalProperties": false
+    },
+    "teamProvider": {
+      "description": "A built-in CLI provider or the name of a custom provider.",
+      "anyOf": [
+        {
+          "enum": ["claude", "codex", "gemini", "grok", "cursor", "antigravity", "opencode", "blackbox", "openhands"]
+        },
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,30}$"
+        }
+      ]
+    },
+    "teamProviderBilling": {
+      "type": "object",
+      "description": "Billing of each provider's CLI: included (covered by a plan) or paid (per use).",
+      "properties": {
+        "claude": { "$ref": "#/definitions/providerBilling" },
+        "codex": { "$ref": "#/definitions/providerBilling" },
+        "gemini": { "$ref": "#/definitions/providerBilling" },
+        "grok": { "$ref": "#/definitions/providerBilling" },
+        "cursor": { "$ref": "#/definitions/providerBilling" },
+        "antigravity": { "$ref": "#/definitions/providerBilling" },
+        "opencode": { "$ref": "#/definitions/providerBilling" },
+        "blackbox": { "$ref": "#/definitions/providerBilling" },
+        "openhands": { "$ref": "#/definitions/providerBilling" }
+      },
+      "additionalProperties": { "$ref": "#/definitions/providerBilling" }
+    },
+    "providerBilling": {
+      "enum": ["included", "paid"]
+    },
+    "teamProviderVersions": {
+      "type": "object",
+      "description": "Minimum CLI version (x.y.z) per provider. omc doctor providers reports a CLI below its floor.",
+      "properties": {
+        "claude": { "type": "string" },
+        "codex": { "type": "string" },
+        "gemini": { "type": "string" },
+        "grok": { "type": "string" },
+        "cursor": { "type": "string" },
+        "antigravity": { "type": "string" },
+        "opencode": { "type": "string" },
+        "blackbox": { "type": "string" },
+        "openhands": { "type": "string" }
+      },
+      "additionalProperties": { "type": "string" }
+    },
+    "teamRoleRouting": {
+      "type": "object",
+      "description": "Provider, model, agent and account per /team role.",
+      "properties": {
+        "orchestrator": { "$ref": "#/definitions/orchestratorAssignment" },
+        "planner": { "$ref": "#/definitions/teamRoleAssignment" },
+        "analyst": { "$ref": "#/definitions/teamRoleAssignment" },
+        "architect": { "$ref": "#/definitions/teamRoleAssignment" },
+        "executor": { "$ref": "#/definitions/teamRoleAssignment" },
+        "debugger": { "$ref": "#/definitions/teamRoleAssignment" },
+        "critic": { "$ref": "#/definitions/teamRoleAssignment" },
+        "code-reviewer": { "$ref": "#/definitions/teamRoleAssignment" },
+        "security-reviewer": { "$ref": "#/definitions/teamRoleAssignment" },
+        "test-engineer": { "$ref": "#/definitions/teamRoleAssignment" },
+        "designer": { "$ref": "#/definitions/teamRoleAssignment" },
+        "writer": { "$ref": "#/definitions/teamRoleAssignment" },
+        "code-simplifier": { "$ref": "#/definitions/teamRoleAssignment" },
+        "explore": { "$ref": "#/definitions/teamRoleAssignment" },
+        "document-specialist": { "$ref": "#/definitions/teamRoleAssignment" }
+      },
+      "patternProperties": {
+        "^(researcher|tdd-guide|api-reviewer|performance-reviewer|dependency-expert|quality-strategist|vision|quality-reviewer|deep-executor|build-fixer|harsh-critic|reviewer)$": {
+          "$ref": "#/definitions/teamRoleAssignment"
+        }
+      },
+      "additionalProperties": false
+    },
+    "teamRoleAssignment": {
+      "type": "object",
+      "properties": {
+        "provider": { "$ref": "#/definitions/teamProvider" },
+        "model": { "type": "string", "description": "Tier name (HIGH, MEDIUM, LOW) or an explicit model ID." },
+        "agent": {
+          "enum": [
+            "omc", "explore", "analyst", "planner", "architect", "debugger", "executor", "verifier",
+            "securityReviewer", "codeReviewer", "testEngineer", "designer", "writer", "qaTester",
+            "scientist", "tracer", "gitMaster", "codeSimplifier", "critic", "documentSpecialist"
+          ]
+        },
+        "account": { "type": "string", "description": "Id of a team.accounts entry whose directory is the CLI home of this role's worker." },
+        "reasoningEffort": { "type": "string", "description": "Reasoning effort level. Not allowed on orchestrator." }
+      },
+      "additionalProperties": false
+    },
+    "orchestratorAssignment": {
+      "type": "object",
+      "description": "The orchestrator is pinned to claude; only model is configurable.",
+      "properties": {
+        "model": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "modelProfile": {
+      "type": "object",
+      "description": "Named model profile. Its values are layered over the base config when the profile is active.",
+      "properties": {
+        "main": { "type": "string", "description": "Main-loop model." },
+        "permissionMode": {
+          "enum": ["default", "acceptEdits", "plan", "dontAsk"],
+          "description": "Permission mode of an ACP agent session started with --profile."
+        },
+        "role": { "type": "string", "description": "OMC agent whose prompt the ACP session adds to its system prompt." },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "tierModels": { "$ref": "#/definitions/tierModels" }
+          },
+          "additionalProperties": false
+        },
+        "agents": { "$ref": "#/definitions/agents" },
+        "team": {
+          "type": "object",
+          "properties": {
+            "roleRouting": { "$ref": "#/definitions/teamRoleRouting" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "autopilot": {
+      "type": "object",
+      "description": "/autopilot pipeline and team execution configuration.",
+      "properties": {
+        "maxIterations": { "type": "number", "description": "Maximum total iterations across all phases." },
+        "maxQaCycles": { "type": "number", "description": "Maximum QA test-fix cycles." },
+        "maxValidationRounds": { "type": "number", "description": "Maximum validation rounds before giving up." },
+        "pauseAfterExpansion": { "type": "boolean", "description": "Pause for user confirmation after expansion." },
+        "pauseAfterPlanning": { "type": "boolean", "description": "Pause for user confirmation after planning." },
+        "skipQa": { "type": "boolean", "description": "Skip the QA phase." },
+        "skipValidation": { "type": "boolean", "description": "Skip the validation phase." },
+        "planning": {
+          "enum": ["ralplan", "direct", false],
+          "description": "ralplan for consensus planning, direct for simple planning, false to skip planning."
+        },
+        "execution": {
+          "enum": ["team", "solo"],
+          "description": "team for multi-worker execution, solo for execution in the current session."
+        },
+        "verification": {
+          "anyOf": [
+            { "const": false },
+            {
+              "type": "object",
+              "properties": {
+                "engine": { "const": "ralph" },
+                "maxIterations": { "type": "number" }
+              },
+              "required": ["engine", "maxIterations"],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Verification config, or false to skip verification."
+        },
+        "qa": { "type": "boolean", "description": "Whether to run QA build, lint and test cycling." },
+        "workflows": {
+          "type": "object",
+          "description": "Named, fixed-stage workflow profiles. Project profiles replace user profiles of the same name.",
+          "additionalProperties": { "$ref": "#/definitions/autopilotWorkflow" }
+        },
+        "team": {
+          "type": "object",
+          "description": "Team execution options used when execution is team.",
+          "properties": {
+            "agentTypes": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/teamProvider" },
+              "description": "Preferred CLI worker types for executor-style implementation tasks."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "autopilotWorkflow": {
+      "type": "object",
+      "description": "Closed, versioned named autopilot workflow profile.",
+      "properties": {
+        "version": { "const": 1 },
+        "stages": {
+          "type": "array",
+          "items": { "enum": ["ralplan", "execution", "ralph", "qa"] }
+        }
+      },
+      "required": ["version", "stages"],
+      "additionalProperties": false
+    },
+    "planOutput": {
+      "type": "object",
+      "description": "Plan output configuration.",
+      "properties": {
+        "directory": { "type": "string", "description": "Relative directory for generated plan artifacts. Default: .omc/plans." },
+        "filenameTemplate": { "type": "string", "description": "Filename template. Tokens: {{name}}, {{kind}}. Default: {{name}}.md." }
+      },
+      "additionalProperties": false
+    },
+    "qualityGates": {
+      "type": "object",
+      "description": "Quality gates per workflow stage. Only these three keys are accepted.",
+      "properties": {
+        "deep-interview": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/qualityGateEntry" },
+          "description": "Quality gates for the deep-interview final-spec stage."
+        },
+        "ralplan": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/qualityGateEntry" },
+          "description": "Quality gates for the ralplan Architect-Critic review stage."
+        },
+        "omc-review": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/qualityGateEntry" },
+          "description": "Quality gates for the omc-review stage."
+        }
+      },
+      "additionalProperties": false
+    },
+    "qualityGateEntry": {
+      "anyOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "properties": {
+            "skill": { "type": "string" },
+            "mode": { "enum": ["blocking", "advisory"] },
+            "model": { "type": "string", "description": "Optional Task model override." }
+          },
+          "required": ["skill"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "startupCodebaseMap": {
+      "type": "object",
+      "description": "Startup codebase map injection on session start.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Default: true." },
+        "maxFiles": { "type": "number", "description": "Maximum files in the map. Default: 200." },
+        "maxDepth": { "type": "number", "description": "Maximum directory depth to scan. Default: 4." },
+        "skipSymlinks": { "type": "boolean", "description": "Leave symbolic links out of the map. Default: false." }
+      },
+      "additionalProperties": false
+    },
+    "guards": {
+      "type": "object",
+      "description": "Guards configuration (factcheck and sentinel).",
+      "properties": {
+        "factcheck": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mode": { "enum": ["strict", "declared", "manual", "quick"] },
+            "strict_project_patterns": { "type": "array", "items": { "type": "string" } },
+            "forbidden_path_prefixes": { "type": "array", "items": { "type": "string" } },
+            "forbidden_path_substrings": { "type": "array", "items": { "type": "string" } },
+            "readonly_command_prefixes": { "type": "array", "items": { "type": "string" } },
+            "warn_on_cwd_mismatch": { "type": "boolean" },
+            "enforce_cwd_parity_in_quick": { "type": "boolean" },
+            "warn_on_unverified_gates": { "type": "boolean" },
+            "warn_on_unverified_gates_when_no_source_files": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "sentinel": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "readiness": {
+              "type": "object",
+              "properties": {
+                "min_pass_rate": { "type": "number" },
+                "max_timeout_rate": { "type": "number" },
+                "max_warn_plus_fail_rate": { "type": "number" },
+                "min_reason_coverage_rate": { "type": "number" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "teleport": {
+      "type": "object",
+      "description": "Teleport worktree bootstrap configuration.",
+      "properties": {
+        "symlinkNodeModules": { "type": "boolean", "description": "Reuse the parent repo node_modules through a symlink when package.json matches. Default: true." }
+      },
+      "additionalProperties": false
+    },
+    "taskSizeDetection": {
+      "type": "object",
+      "description": "Task size detection, to prevent over-orchestration for small tasks.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Default: true." },
+        "smallWordLimit": { "type": "number", "description": "Word count below which a task is small. Default: 50." },
+        "largeWordLimit": { "type": "number", "description": "Word count above which a task is large. Default: 200." },
+        "suppressHeavyModesForSmallTasks": { "type": "boolean", "description": "Suppress ralph, autopilot, team and ultrawork for small tasks. Default: true." }
+      },
+      "additionalProperties": false
+    },
+    "promptPrerequisites": {
+      "type": "object",
+      "description": "Prompt prerequisite gating for execution modes.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Default: true." },
+        "sectionNames": {
+          "type": "object",
+          "description": "Extensible heading aliases grouped by section kind.",
+          "properties": {
+            "memory": { "type": "array", "items": { "type": "string" } },
+            "skills": { "type": "array", "items": { "type": "string" } },
+            "verifyFirst": { "type": "array", "items": { "type": "string" } },
+            "context": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "blockingTools": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Tool names denied until prerequisites are satisfied."
+        },
+        "executionKeywords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Execution keywords that activate the gate."
+        }
+      },
+      "additionalProperties": false
+    },
+    "security": {
+      "type": "object",
+      "description": "Security settings. A project file can only tighten the user settings.",
+      "properties": {
+        "restrictToolPaths": { "type": "boolean", "description": "Confine ast_grep_search and ast_grep_replace to the project root." },
+        "pythonSandbox": { "type": "boolean", "description": "Sandbox the Python REPL." },
+        "disableProjectSkills": { "type": "boolean", "description": "Disable project-level .omc/skills/ loading." },
+        "disableAutoUpdate": { "type": "boolean", "description": "Disable silent auto-update." },
+        "disableRemoteMcp": { "type": "boolean", "description": "Disable remote MCP servers (Exa, Context7)." },
+        "disableExternalLLM": { "type": "boolean", "description": "Disable external LLM providers (Codex, Gemini) in team mode." },
+        "hardMaxIterations": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Hard maximum iterations for persistent modes. 0 means unlimited."
+        }
+      },
+      "additionalProperties": false
+    },
+    "verifyPr": {
+      "type": "object",
+      "description": "verify-pr evidence target. Read from the user config only.",
+      "properties": {
+        "assetsRepo": { "type": "string" },
+        "assetsBranch": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "finalize": {
+      "type": "object",
+      "description": "Finalize gate of the project: the commands that must pass before a run is finished.",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/finalizeCommand" }
+        },
+        "requirePr": { "type": "boolean" },
+        "requireReview": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "finalizeCommand": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "maxLength": 64,
+          "description": "Plain identifier; also the receipt file name."
+        },
+        "run": { "type": "string", "description": "Shell command to run." },
+        "lane": {
+          "enum": ["unit", "types-lint", "qa", "code-review", "architect-review"],
+          "description": "Validation lane the command belongs to."
+        },
+        "timeoutSec": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483,
+          "description": "Time limit in seconds."
+        }
+      },
+      "required": ["name", "run"],
+      "additionalProperties": false
+    },
+    "browser": {
+      "type": "object",
+      "description": "Browser profiles of the controlled browser launcher.",
+      "properties": {
+        "profiles": {
+          "type": "object",
+          "description": "Browser profiles, keyed by profile name.",
+          "additionalProperties": { "$ref": "#/definitions/browserProfile" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "browserProfile": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": ["managed", "attach"],
+          "description": "attach is allowed only in the user config."
+        },
+        "headless": { "type": "boolean" },
+        "browser": {
+          "enum": ["chrome", "firefox"],
+          "description": "chrome (default) is the installed Chromium-based browser; firefox is Playwright's own Firefox build."
+        },
+        "dialogPolicy": { "enum": ["must_respond", "auto_dismiss", "auto_accept"] },
+        "allowedOrigins": { "type": "array", "items": { "type": "string" } },
+        "cdpUrl": { "type": "string", "description": "Chrome DevTools URL; attach mode only, user config only." },
+        "storageState": { "type": "string", "description": "Path to a storage state file; user config only." },
+        "executablePath": { "type": "string", "description": "Browser executable; user config only." }
+      },
+      "additionalProperties": false
+    }
+  }
+}

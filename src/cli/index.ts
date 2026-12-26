@@ -280,6 +280,7 @@ import { notifyCommand } from './commands/notify.js';
 import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './commands/ledger.js';
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { relayCommand } from './commands/relay.js';
+import { addConfigSchema } from './config-schema.js';
 
 hardenWindowsExeSearch();
 
@@ -537,11 +538,15 @@ program
   .description('Show current configuration')
   .option('-v, --validate', 'Validate configuration')
   .option('-p, --paths', 'Show configuration file paths')
+  .option('--add-schema', 'Add the $schema key that points editors at the config schema')
+  .option('--project', 'With --add-schema: write the project config (.claude/omc.jsonc) instead of the user config')
   .addHelpText('after', `
 Examples:
   $ omc config                   Show current configuration
   $ omc config --validate        Validate configuration files
   $ omc config --paths           Show config file locations
+  $ omc config --add-schema      Add $schema to the user config for editor completion
+  $ omc config --add-schema --project  Add $schema to the project config
 
   }`)
   .action(async (options) => {
@@ -554,6 +559,22 @@ Examples:
       console.log(chalk.blue('\nFile status:'));
       console.log(`  User:    ${existsSync(paths.user) ? chalk.green('exists') : chalk.gray('not found')}`);
       console.log(`  Project: ${existsSync(paths.project) ? chalk.green('exists') : chalk.gray('not found')}`);
+      return;
+    }
+
+    if (options.addSchema) {
+      try {
+        const result = addConfigSchema({ project: Boolean(options.project), cwd: process.cwd() });
+        console.log(result.changed ? `Added $schema to ${result.file}` : `$schema is already set in ${result.file}`);
+      } catch (error) {
+        console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (options.project) {
+      console.error(chalk.red('--project needs --add-schema'));
+      process.exitCode = 1;
       return;
     }
 

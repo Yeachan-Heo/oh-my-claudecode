@@ -7,6 +7,26 @@ This page documents OMC-owned configuration keys in the standard OMC config file
 
 Project config overrides user config.
 
+## Editor completion
+
+`omc config --add-schema` (user config) or `omc config --add-schema --project` (project config) adds the `$schema` key. It creates a missing file with only that key, keeps comments and other keys, and does nothing when `$schema` is already set. The key can also be written by hand:
+
+```jsonc
+{
+  "$schema": "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/schemas/omc.schema.json"
+}
+```
+
+OMC does not read `$schema`; the editor uses it to suggest keys and flag errors. The schema describes the `main` branch, so a released version may differ from it.
+
+VS Code downloads a schema only from a trusted domain. Choose "Configure Trusted Domains" when it asks, or add this to your VS Code settings:
+
+```json
+"json.schemaDownload.trustedDomains": {
+  "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/": true
+}
+```
+
 ## `omc.companyContext` / `companyContext`
 
 Issue #2692 and the PR #2694 follow-up review refer to this setting as `omc.companyContext`.

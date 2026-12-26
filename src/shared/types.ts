@@ -64,6 +64,9 @@ export interface AutopilotConfigBlock {
 }
 
 export interface PluginConfig {
+  /** JSON schema URL for editors; OMC does not read it. */
+  $schema?: string;
+
   // Agent model overrides
   agents?: {
     omc?: { model?: string };
