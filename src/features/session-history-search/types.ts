@@ -11,6 +11,12 @@ export interface SessionHistorySearchOptions {
   caseSensitive?: boolean;
   contextChars?: number;
   workingDirectory?: string;
+  /** Leave out the sessions that were switched off-record (the model-facing session_search sets it). */
+  skipOffRecord?: boolean;
+  /** Leave out this session id and the transcripts under its directory (its subagents). */
+  excludeSessionId?: string;
+  /** Masks a text before a match is taken from it, so an excerpt is cut from the masked text only. */
+  maskText?: (text: string) => string;
 }
 
 export interface SessionHistoryMatch {
