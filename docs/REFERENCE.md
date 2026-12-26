@@ -1633,8 +1633,11 @@ OMC_CRON=1 omc cron list
 OMC_CRON=1 omc cron remove disk
 ```
 
-- A job runs a `.sh` or `.py` script from `.omc/cron-scripts/` on the host schedule (crontab on Unix, a scheduled task on Windows, where only `*/N * * * *` and `M H * * *` are accepted). No model takes part.
-- The script's stdout goes to the notification platforms named with `--platform` (telegram, discord, slack, webhook), or is kept in `.omc/cron/<name>.last.txt` with `--deliver local`. Empty output and a final `{"wakeAgent": false}` line are silent. `add` refuses `deliver notify` without a platform.
+- A job runs a `.sh` or `.py` script from `.omc/cron-scripts/` on the host schedule (crontab on Unix, a scheduled task on Windows, where only `*/N * * * *` and `M H * * *` are accepted). No model takes part unless the job has `--prompt-file`.
+- The script's stdout goes to the notification platforms named with `--platform` (telegram, discord, slack, webhook), or is kept in `.omc/cron/<name>.last.txt` with `--deliver local`. Empty output and a final `{"wakeAgent": false}` line are silent. `add` refuses `deliver notify` without a platform. A failed run (non-zero exit, time limit) is sent as an alert and never wakes a model.
+- A job with `--prompt-file <file.md|file.txt>` (inside `.omc/cron-scripts/`) wakes a read-only model when the script prints output: `claude -p` gets the prompt file as its prompt and the output inside an untrusted-content envelope. Required with it: `--until <iso>`, `--max-usd <n>` (one call) and `--max-total-usd <n>` (all calls of the job). Optional: `--tools` (any subset of `Read,Grep,Glob`, default all three) and `--max-turns` (default 5). Bash, Edit and Write are never granted; `run` checks the tools again, so a `jobs.json` edited by hand cannot grant them.
+- The cost of each call is booked in `.omc/cron/<name>.runs.jsonl`. A call reserves `--max-usd` before it starts and keeps the cost claude reports; a call that was killed keeps its reservation. A call that would exceed `--max-total-usd` is not made, and one notice is sent instead. A model call times out after 600 s. Each job runs one at a time: a run that finds the lock held does nothing. After `--until` the job runs nothing, not even its script.
+- A wake job needs `claude` on PATH or `OMC_PROVIDER_CLAUDE_BIN` when it is added; the path found then is stored in the job. The run uses the login of `claude` (`CLAUDE_CODE_OAUTH_TOKEN`, when set in the scheduler's environment, is passed on).
 - The crontab line carries a project id, so the same job name can exist in two projects. Removing a job removes only its own line.
 - `OMC_PLANS=1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders.
 
