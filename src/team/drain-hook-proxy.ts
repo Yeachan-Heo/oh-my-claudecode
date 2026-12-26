@@ -430,6 +430,19 @@ exec git "$@"
       ${shellQuote(ref)}) path=${pathArg(lock)} ;;
       refs/*) path=$(git rev-parse --git-path "$name.lock") || exit 1 ;;
     esac
+    # branch -D and tag -d on Git 2.43 can rewrite packed-refs in a separate
+    # prepared transaction before taking any loose-ref lock. Any loose lock
+    # present during that packed-only callback may belong to another writer.
+    # Pin loose and pseudo-ref locks only when that pending packed rewrite is
+    # absent, evidence that our writer's loose-ref transaction acquired them.
+    packed_only=0
+    case "$name:$new" in
+      refs/*:0*)
+        if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
+           [ -f "$(git rev-parse --git-path packed-refs).new" ]; then
+          packed_only=1
+        fi ;;
+    esac
     case "$name:$new" in
       refs/*:*[!0]*)
         if [ "$OMC_DRAIN_WRITER" = pack-refs ] || [ ! -e "$path" ]; then
@@ -444,30 +457,32 @@ exec git "$@"
         fi
         ;;
     esac
-    case "$name" in
-      ${shellQuote(ref)})
-        pin "$path" leader-pin
-        # The main checkout may not be on the leader. In that case only
-        # an explicit HEAD transaction below can establish lock ownership.
-        if [ -z "$pseudo_prefix" ] || [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
-          pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
-        fi ;;
-      ${operationRefs.join('|')}) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
-      refs/*)
-        target=$name
-        # A commit through symbolic HEAD can report just its branch in
-        # prepared while holding both locks in the linked checkout.
-        if [ "\${GIT_TRACE2_PARENT_NAME##*/}" = commit ] &&
-           [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
-          pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
-        fi
-        case "$name" in
-          refs/bisect/*|refs/worktree/*|refs/rewritten/*) target="$private_prefix$name" ;;
-        esac
-        mkdir -p "$scratch/\${target%/*}" || exit 1
-        # Git forbids .lock on every ref component, so pins cannot be directories.
-        pin "$path" "$target.lock" ;;
-    esac
+    if [ "$packed_only" = 0 ]; then
+      case "$name" in
+        ${shellQuote(ref)})
+          pin "$path" leader-pin
+          # The main checkout may not be on the leader. In that case only
+          # an explicit HEAD transaction below can establish lock ownership.
+          if [ -z "$pseudo_prefix" ] || [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
+            pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
+          fi ;;
+        ${operationRefs.join('|')}) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
+        refs/*)
+          target=$name
+          # A commit through symbolic HEAD can report just its branch in
+          # prepared while holding both locks in the linked checkout.
+          if [ "\${GIT_TRACE2_PARENT_NAME##*/}" = commit ] &&
+             [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
+            pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
+          fi
+          case "$name" in
+            refs/bisect/*|refs/worktree/*|refs/rewritten/*) target="$private_prefix$name" ;;
+          esac
+          mkdir -p "$scratch/\${target%/*}" || exit 1
+          # Git forbids .lock on every ref component, so pins cannot be directories.
+          pin "$path" "$target.lock" ;;
+      esac
+    fi
     case "$name:$new" in
       refs/*:*[!0]*) continue ;;
       refs/*:0*)
