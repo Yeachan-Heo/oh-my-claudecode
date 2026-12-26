@@ -170,6 +170,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BOARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
     },
@@ -3060,6 +3064,10 @@
     {
       "name": "OMC_WORKER_LAUNCH_SPEC_FILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LEAN_START",
+      "class": "public"
     },
     {
       "name": "OMC_WORKFLOW_REGISTRY",
