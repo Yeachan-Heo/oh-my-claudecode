@@ -21,6 +21,7 @@ NUL
 /farewell.txt
 benchmarks/harsh-critic/results/
 evals/results/
+evals-tasks/results/
 benchmarks/harsh-critic/scoring/*.js
 benchmarks/harsh-critic/scoring/*.d.ts
 benchmarks/harsh-critic/scoring/*.js.map

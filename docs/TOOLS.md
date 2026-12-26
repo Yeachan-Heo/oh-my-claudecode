@@ -701,9 +701,11 @@ Analyze agent flow trace data for debugging and performance analysis.
 
 #### `trace_timeline`
 
-Displays hooks, keywords, skills, agents, and tools in chronological order.
+Displays keywords, skills, agents, and modes in chronological order.
 
-With `OMC_TRACE_EVENTS=1` the timeline also shows the session's tool calls (with their durations where the host reports them) and its hook runs. Hook runs are filtered: `filter: "all"` (the default) shows only the hook runs that failed (an exit code other than 0 or 2) or took at least 1000 ms; `filter: "hooks"` shows every hook run, the newest 200 unless `last` is set.
+With `OMC_TRACE_EVENTS=1` the timeline also shows the session's tool calls (with their durations where the host reports them) and its hook runs. Set the variable before the session starts; a session started without it has no hook runs or tool calls in its trace. Hook runs are filtered: `filter: "all"` (the default) shows only the hook runs that failed (an exit code other than 0 or 2) or took at least 1000 ms; `filter: "hooks"` shows every hook run, the newest 200 unless `last` is set. When `filter: "hooks"` finds no hook events, the output says none were recorded in this session and names `OMC_TRACE_EVENTS=1`. Tool errors are a separate switch (`OMC_TOOL_ERROR_TRACE=1`, see the Hooks section above).
+
+An empty session, or no trace session at all, gets a message that names the switch: agent and skill events are recorded automatically, hook and tool events need `OMC_TRACE_EVENTS=1`. For details of the current session, use Claude Code's `/debug`.
 
 ```
 trace_timeline()
@@ -711,9 +713,9 @@ trace_timeline()
 
 #### `trace_summary`
 
-Aggregates hook statistics, keyword frequency, skill activations, mode transitions, and tool bottlenecks.
+Aggregates keyword frequency, skill activations, mode transitions, and, with `OMC_TRACE_EVENTS=1`, hook statistics and tool bottlenecks.
 
-With `OMC_TRACE_EVENTS=1` the Hooks section has a table with one row per hook: runs, average and maximum time in ms, and failed runs.
+With `OMC_TRACE_EVENTS=1` the Hooks section has a table with one row per hook: runs, average and maximum time in ms, and failed runs. The Tool Performance section needs the same variable, set before the session starts. An empty session gets the same switch note as `trace_timeline`; for the current session's details, use Claude Code's `/debug`.
 
 ```
 trace_summary()

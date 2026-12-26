@@ -467,4 +467,101 @@ describe('trace-tools', () => {
       expect(empty).toContain('No events recorded.');
     });
   });
+
+  describe('empty results and the hook events switch', () => {
+    const HOOK_HINT = 'No hook events were recorded in this session; recording needs OMC_TRACE_EVENTS=1 set before the session starts.';
+    const NO_SESSIONS = 'No trace sessions found. Agent and skill events are recorded automatically during agent execution. Hook and tool events need OMC_TRACE_EVENTS=1 set before the session starts.';
+
+    let previousLogDir: string | undefined;
+
+    beforeEach(() => {
+      previousLogDir = process.env.OMC_JEV_LOG_DIR;
+      process.env.OMC_JEV_LOG_DIR = join(testDir, 'jev');
+      mkdirSync(join(testDir, 'jev'), { recursive: true });
+    });
+
+    afterEach(() => {
+      if (previousLogDir === undefined) delete process.env.OMC_JEV_LOG_DIR;
+      else process.env.OMC_JEV_LOG_DIR = previousLogDir;
+    });
+
+    it('timeline with the hooks filter on an empty session names the switch', async () => {
+      const text = (await traceTimelineTool.handler({ sessionId: 'empty-sess', filter: 'hooks', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('No events recorded for this session.');
+      expect(text).toContain(HOOK_HINT);
+    });
+
+    it('timeline with no trace sessions says agent and skill events are automatic and hook events need the switch', async () => {
+      const text = (await traceTimelineTool.handler({ workingDirectory: testDir })).content[0].text;
+      expect(text).toContain(NO_SESSIONS);
+      expect(text).not.toContain('Traces are recorded automatically');
+    });
+
+    it('timeline with the hooks filter on a session with agent events only names the switch', async () => {
+      appendReplayEvent(testDir, 'agent-only', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
+      appendReplayEvent(testDir, 'agent-only', { agent: 'a1', event: 'agent_stop', success: true, duration_ms: 500 });
+
+      const hooks = (await traceTimelineTool.handler({ sessionId: 'agent-only', filter: 'hooks', workingDirectory: testDir })).content[0].text;
+      expect(hooks).toContain('Events: 0 | Filter: hooks');
+      expect(hooks).toContain(HOOK_HINT);
+      expect(hooks).not.toContain('AGENT');
+
+      const all = (await traceTimelineTool.handler({ sessionId: 'agent-only', workingDirectory: testDir })).content[0].text;
+      expect(all).toContain('executor started');
+      expect(all).not.toContain('No hook events');
+    });
+
+    it('timeline with the hooks filter shows no hint when the session has a replay hook event', async () => {
+      appendReplayEvent(testDir, 'replay-hook', { agent: 'system', event: 'hook_result', hook: 'keyword-detector', hook_event: 'UserPromptSubmit', duration_ms: 15 });
+
+      const text = (await traceTimelineTool.handler({ sessionId: 'replay-hook', filter: 'hooks', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('keyword-detector result');
+      expect(text).not.toContain('No hook events');
+    });
+
+    it('timeline with the hooks filter shows no hint when the session has hook timing rows', async () => {
+      writeFileSync(
+        join(testDir, 'jev', 'hook-timing.jsonl'),
+        JSON.stringify({ ts: '2026-12-26T10:00:00.000Z', hook: 'pre-tool-enforcer.mjs', ms: 120, session: 'timing-sess', owner: '100', code: 0 }) + '\n',
+      );
+      appendReplayEvent(testDir, 'timing-sess', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
+
+      const text = (await traceTimelineTool.handler({ sessionId: 'timing-sess', filter: 'hooks', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('pre-tool-enforcer.mjs result (120ms)');
+      expect(text).not.toContain('No hook events');
+    });
+
+    it('summary with no trace sessions says the same as the timeline', async () => {
+      const text = (await traceSummaryTool.handler({ workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('## Trace Summary');
+      expect(text).toContain(NO_SESSIONS);
+    });
+
+    it('summary of an empty session names the switch', async () => {
+      const text = (await traceSummaryTool.handler({ sessionId: 'empty-sess', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('No events recorded.');
+      expect(text).toContain(HOOK_HINT);
+    });
+
+    it('summary of a session with agent events only has no hook section and no hint', async () => {
+      appendReplayEvent(testDir, 'agent-only', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
+
+      const text = (await traceSummaryTool.handler({ sessionId: 'agent-only', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('**Total Events:** 1');
+      expect(text).not.toContain('### Hooks');
+      expect(text).not.toContain('No events recorded');
+      expect(text).not.toContain(HOOK_HINT);
+    });
+
+    it('summary of a session with a hook timing row has no hint', async () => {
+      writeFileSync(
+        join(testDir, 'jev', 'hook-timing.jsonl'),
+        JSON.stringify({ ts: '2026-12-26T10:00:00.000Z', hook: 'pre-tool-enforcer.mjs', ms: 120, session: 'timing-sess', owner: '100', code: 0 }) + '\n',
+      );
+
+      const text = (await traceSummaryTool.handler({ sessionId: 'timing-sess', workingDirectory: testDir })).content[0].text;
+      expect(text).toContain('pre-tool-enforcer.mjs');
+      expect(text).not.toContain(HOOK_HINT);
+    });
+  });
 });

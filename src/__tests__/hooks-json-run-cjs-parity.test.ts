@@ -222,7 +222,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'tcg-stop', script: 'text-toolcall-guard.mjs', env: { OMC_TEXT_TOOLCALL_GUARD: '1' }, payload: stop('<tool_call>{"name":"Read"}</tool_call>') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
   { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
-  { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
+  { id: 'budget-stop', script: 'budget-guard.mjs', env: { OMC_RUN_BUDGET_TOKENS: '1000' }, payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },

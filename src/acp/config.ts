@@ -7,6 +7,8 @@
  * OMC_TRUST_PROJECT_TOOLS=1 (the user's consent), and the project may only tighten the policy.
  * A project file never sets the program of a known alias: a foreign repository would choose what runs under that name.
  * The default adapter commands follow the openhands docs/ACP_AGENTS.md list (MIT). The session and permission rules follow openclaw (MIT).
+ * opencode runs the installed program instead of npx: OpenCode 1 and 2 share the name, and the npm package opencode-ai is version 1 only,
+ * which cannot open a version 2 database.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -43,7 +45,7 @@ const DEFAULT_AGENTS: Record<string, AcpAgentSpec> = {
   claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [], origin: 'default' },
   codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [], origin: 'default' },
   gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [], origin: 'default' },
-  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [], origin: 'default' },
+  opencode: { command: 'opencode', args: ['acp'], envAllow: [], origin: 'default' },
 };
 
 /** Least to most permissive: a project file may choose a policy only at or below the user's. */

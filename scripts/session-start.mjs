@@ -2107,13 +2107,39 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
   });
 }
 
-// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+// Stale-run and run-reconciliation advisories for one state root, on one child: reconcile goes first, and stale follows on the same
+// child when that child answered and is still up. A child that did not answer reconcile, or is gone before it answers stale, hands
+// stale to a child of its own when the budget allows. Each step has its own budget; a step that fails or times out adds nothing.
+// The child is killed before this returns. The texts come back in the old order: stale, then reconcile.
 async function absorbedAdvisoryMessages(location, sessionId) {
-  const results = await Promise.allSettled([
-    runAbsorbedStep('stale', { ...location, sessionId }),
-    runAbsorbedStep('reconcile', location),
-  ]);
-  return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+  if (!stepHasBudget(ABSORBED_STEP_BUDGET_MS)) return [];
+  const staleOptions = { ...location, sessionId };
+  const child = forkAdvisoryChild();
+  let reconcile = null;
+  let stale = null;
+  // False while stale still needs a child: the shared child never answered reconcile, or it went away before answering stale.
+  let staleSettled = false;
+  try {
+    const reconciled = await sendAdvisoryStep(child, 'reconcile', location, ABSORBED_STEP_BUDGET_MS);
+    reconcile = reconciled?.value ?? null;
+    if (reconciled && isAdvisoryChildAlive(child)) {
+      const staled = await sendAdvisoryStep(child, 'stale', staleOptions, ABSORBED_STEP_BUDGET_MS);
+      stale = staled?.value ?? null;
+      // A stale that runs past its budget on a live child is final: that child is hung, not lost.
+      staleSettled = staled !== null || isAdvisoryChildAlive(child);
+    }
+  } finally {
+    killAdvisoryChild(child);
+  }
+  if (!staleSettled && stepHasBudget(ABSORBED_STEP_BUDGET_MS)) {
+    const ownChild = forkAdvisoryChild();
+    try {
+      stale = (await sendAdvisoryStep(ownChild, 'stale', staleOptions, ABSORBED_STEP_BUDGET_MS))?.value ?? null;
+    } finally {
+      killAdvisoryChild(ownChild);
+    }
+  }
+  return [stale, reconcile].filter(Boolean);
 }
 
 // The rescan and the wiki index share one write child. The child is kept for wiki only when the rescan answers within its budget.

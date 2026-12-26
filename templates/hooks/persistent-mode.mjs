@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
 import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
@@ -227,20 +228,23 @@ async function resolveToolErrorStatePath(directory, sessionId) {
 
 /**
  * Read last tool error from the given state file.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 function readLastToolError(errorPath) {
   const toolError = readJsonFile(errorPath);
 
   if (!toolError || !toolError.timestamp) return null;
 
-  // Check staleness - errors older than 60 seconds are ignored
+  // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
   const parsedTime = new Date(toolError.timestamp).getTime();
   if (!Number.isFinite(parsedTime)) {
     return null; // Invalid timestamp = stale
   }
   const age = Date.now() - parsedTime;
-  if (age > 60000) return null;
+  const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= nudgeThreshold();
+  const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+  if (age > maxAgeMs) return null;
 
   return toolError;
 }
@@ -883,9 +887,9 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
   return readStateFile(stateDir, globalStateDir, filename);
 }
 
-// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
-// also writes unbound shared state, so expire the file we actually loaded.
-async function checkAutoresearch(directory, sessionId, data) {
+// The autoresearch state a Stop acts on, with the file it was loaded from so writes go back to that file. The runtime also
+// writes unbound shared state, so the legacy file is read when this session has no file of its own.
+async function loadAutoresearchState(directory, sessionId) {
   const { sessionScopedPath, legacyPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
   function readOwnedState(path) {
     const state = readJsonFile(path);
@@ -895,12 +899,62 @@ async function checkAutoresearch(directory, sessionId, data) {
 
   const scoped = sessionScopedPath && readOwnedState(sessionScopedPath);
   const state = scoped || readOwnedState(legacyPath);
-  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
-  const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
-  if (hasTimestamps && isStaleState(state)) return null;
+  return { state, path: scoped ? sessionScopedPath : legacyPath, legacyPath };
+}
 
-  // Match the cancellation, user-abort and rate-limit bypasses in
-  // checkPersistentModes before continuing or expiring the mission.
+// A mission is stale only when it carries timestamps and they are old. Mirrors checkAutoresearch in src/hooks/persistent-mode/index.ts.
+function isStaleAutoresearch(state) {
+  const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
+  return hasTimestamps && isStaleState(state);
+}
+
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+function isTerminalAutoresearchPhase(state) {
+  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  return ["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase));
+}
+
+function autoresearchDeadline(state) {
+  let deadline = parseTimestamp(state.deadline_at);
+  const started = parseTimestamp(state.started_at);
+  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
+    deadline = started + state.max_runtime_ms;
+  }
+  return deadline;
+}
+
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs. The
+// write is best-effort: a failed or skipped write never changes the Stop answer or its output.
+function stampAutoresearchHeartbeat(path, loaded) {
+  try {
+    withStateFileLockSync(path, () => {
+      if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(loaded)) return;
+      writeJsonFile(path, { ...loaded, last_checked_at: new Date().toISOString() });
+    });
+  } catch {
+    // Best-effort: the Stop answer does not depend on the heartbeat.
+  }
+}
+
+// Before a Stop releases for pending owned async work, keep a live mission's heartbeat fresh. Another session's state, a
+// stale, expired or terminal mission and a fresh cancel signal are left alone.
+async function refreshAutoresearchHeartbeat(directory, sessionId) {
+  try {
+    const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+    if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state)) return;
+    const deadline = autoresearchDeadline(state);
+    if (deadline !== null && Date.now() >= deadline) return;
+    if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
+    stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The cancel prompts, user aborts and rate limits that release a mission before it continues or expires, as in checkPersistentModes.
+function isAutoresearchBypassStop(data) {
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
   const reasons = stopReasonValues(data, false);
   const cancelReasons = stopReasonValues(data, true);
@@ -911,34 +965,39 @@ async function checkAutoresearch(directory, sessionId, data) {
     "overloaded", "capacity",
   ];
   const skill = (data.tool_input ?? data.toolInput)?.skill;
-  if (
+  return (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
     cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
-  ) return SAFE_CONTINUE;
+  );
+}
 
-  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
+// also writes unbound shared state, so expire the file we actually loaded.
+async function checkAutoresearch(directory, sessionId, data) {
+  const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
+  if (isStaleAutoresearch(state)) return null;
+
+  // Match the cancellation, user-abort and rate-limit bypasses in
+  // checkPersistentModes before continuing or expiring the mission.
+  if (isAutoresearchBypassStop(data)) return SAFE_CONTINUE;
+
   const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
-    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
-  }
+  if (isTerminalAutoresearchPhase(state)) return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
 
-  let deadline = parseTimestamp(state.deadline_at);
-  const started = parseTimestamp(state.started_at);
-  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
-    deadline = started + state.max_runtime_ms;
-  }
+  const deadline = autoresearchDeadline(state);
   const now = Date.now();
   const expired = deadline !== null && now >= deadline;
   if (data.stop_hook_active === true) {
-    // Re-entry skips the normal cancellation check and must never re-block.
-    if (!expired || isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return SAFE_CONTINUE;
+    // Re-entry skips the normal cancellation check and must never re-block. A live run keeps its heartbeat.
+    const cancelled = isSessionCancelInProgress(dirname(legacyPath), sessionId).active;
+    if (!expired && !cancelled) stampAutoresearchHeartbeat(path, state);
+    if (!expired || cancelled) return SAFE_CONTINUE;
   }
   if (expired) {
-    const path = scoped ? sessionScopedPath : legacyPath;
     const locked = withStateFileLockSync(path, () => {
       if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(state)) return;
       return writeJsonFile(path, {
@@ -954,24 +1013,90 @@ async function checkAutoresearch(directory, sessionId, data) {
     return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
+  stampAutoresearchHeartbeat(path, state);
+  return autoresearchContinuation(state, deadline, now);
+}
+
+// The continuation block of a live mission. Mirrors the block of checkAutoresearch in src/hooks/persistent-mode/index.ts.
+function autoresearchContinuation(state, deadline, now) {
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
   const remaining = deadline === null ? "unknown" : `${Math.ceil((deadline - now) / 1000)}s`;
-  return {
-    decision: "block",
-    reason: `<autoresearch-continuation>
+  const fixed = `<autoresearch-continuation>
 
 [AUTORESEARCH - STATEFUL MISSION ACTIVE]
 Mission: ${mission}
 The autoresearch loop is still active and should continue iterating.
 Do not stop just because the latest evaluation did not pass.
 Strict stop boundary: explicit max-runtime ceiling.
-Remaining runtime: ${remaining}
+`;
+  return {
+    decision: "block",
+    reason: `${fixed}Remaining runtime: ${remaining}
 
 </autoresearch-continuation>
 
 ---
 `,
   };
+}
+
+// OMC_AUTORESEARCH_LOOP=1 only. A re-entrant Stop (stop_hook_active) of a live mission returns the continuation again, at most
+// AUTORESEARCH_LOOP_MAX_BLOCKS times per mission iteration; the count is kept in autoresearch-loop.json beside this session's state.
+// Every doubt releases the Stop: no valid session, no known future deadline, a cancel signal, an active Ralph, autopilot or
+// ultragoal, a counter that cannot be read or written.
+const AUTORESEARCH_LOOP_MAX_BLOCKS = 3;
+
+function isAutoresearchLoopCounter(counter) {
+  return counter !== null && typeof counter === "object" && !Array.isArray(counter)
+    && typeof counter.mission_slug === "string"
+    && (counter.started_at === null || typeof counter.started_at === "string")
+    && Number.isInteger(counter.iteration)
+    && Number.isInteger(counter.blocks) && counter.blocks >= 0;
+}
+
+async function autoresearchLoopBlock(directory, sessionId, data, stateDir, globalStateDir) {
+  if (process.env.OMC_AUTORESEARCH_LOOP !== "1" || !sessionId) return null;
+  try {
+    const { state, legacyPath } = await loadAutoresearchState(directory, sessionId);
+    if (!state?.active || (state.session_id && state.session_id !== sessionId)) return null;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state) || isAutoresearchBypassStop(data)) return null;
+    const deadline = autoresearchDeadline(state);
+    const now = Date.now();
+    if (deadline === null || now >= deadline) return null;
+    if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return null;
+    for (const file of ["ralph-state.json", "autopilot-state.json", "ultragoal-state.json"]) {
+      if (readStateFileWithSession(stateDir, globalStateDir, file, sessionId).state?.active === true) return null;
+    }
+
+    const iteration = state.iteration ?? 0;
+    if (!Number.isInteger(iteration)) return null;
+    const key = {
+      mission_slug: typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission",
+      started_at: typeof state.started_at === "string" ? state.started_at : null,
+      iteration,
+    };
+    const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
+    if (!sessionScopedPath) return null;
+    const counterPath = join(dirname(sessionScopedPath), "autoresearch-loop.json");
+    const locked = withStateFileLockSync(counterPath, () => {
+      const exists = existsSync(counterPath);
+      const counter = exists ? readJsonFile(counterPath) : null;
+      if (exists && !isAutoresearchLoopCounter(counter)) return false;
+      const sameKey = counter !== null && counter.mission_slug === key.mission_slug
+        && counter.started_at === key.started_at && counter.iteration === key.iteration;
+      const blocks = sameKey ? counter.blocks : 0;
+      if (blocks >= AUTORESEARCH_LOOP_MAX_BLOCKS) return false;
+      return writeJsonFile(counterPath, { ...key, blocks: blocks + 1 });
+    });
+    if (!locked.acquired) {
+      reportLockFailure("Autoresearch loop");
+      return null;
+    }
+    if (locked.value !== true) return null;
+    return autoresearchContinuation(state, deadline, now);
+  } catch {
+    return null;
+  }
 }
 
 const WORKFLOW_SLOT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1484,6 +1609,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
@@ -1579,6 +1705,12 @@ async function main() {
       const reentryEndGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true }));
       if (reentryEndGate?.decision === "block") {
         console.log(JSON.stringify(settledBlockOutput(reentryEndGate)));
+        return;
+      }
+      // OMC_AUTORESEARCH_LOOP=1: a live mission may block again. It runs after the gate, so a gate block wins and spends no loop count.
+      const loopBlock = await autoresearchLoopBlock(directory, hasValidSessionId ? sessionId : "", data, stateDir, globalStateDir);
+      if (loopBlock) {
+        console.log(JSON.stringify(reentryEndGate?.systemMessage ? { ...loopBlock, systemMessage: reentryEndGate.systemMessage } : loopBlock));
         return;
       }
       console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));

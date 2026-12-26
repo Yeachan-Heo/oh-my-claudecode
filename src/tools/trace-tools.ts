@@ -27,6 +27,12 @@ import { sessionSearchTool } from './session-history-tools.js';
 
 const REPLAY_PREFIX = 'agent-replay-';
 
+/** Empty result of both tools when no session has a trace file */
+const NO_TRACE_SESSIONS_TEXT = 'No trace sessions found. Agent and skill events are recorded automatically during agent execution. Hook and tool events need OMC_TRACE_EVENTS=1 set before the session starts.';
+
+/** Added to an empty result when the session has no hook events */
+const NO_HOOK_EVENTS_HINT = 'No hook events were recorded in this session; recording needs OMC_TRACE_EVENTS=1 set before the session starts.';
+
 /**
  * Find the latest session ID from replay files
  */
@@ -280,7 +286,7 @@ export const traceTimelineTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'trace_timeline',
-  description: 'Show chronological agent flow trace timeline. Displays hooks, keywords, skills, agents, and tools in time order. Use filter to show specific event types.',
+  description: 'Show chronological agent flow trace timeline. Displays keywords, skills, agents, and modes in time order. Hook runs and tool calls appear only when OMC_TRACE_EVENTS=1 is set before the session starts; tool errors need OMC_TOOL_ERROR_TRACE=1. Use filter to show specific event types. For details of the current session, use Claude Code\'s /debug.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
     filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
@@ -298,7 +304,7 @@ export const traceTimelineTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: '## Agent Flow Trace\n\nNo trace sessions found. Traces are recorded automatically during agent execution.'
+            text: `## Agent Flow Trace\n\n${NO_TRACE_SESSIONS_TEXT}`
           }]
         };
       }
@@ -310,7 +316,7 @@ export const traceTimelineTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `## Agent Flow Trace (session: ${sessionId})\n\nNo events recorded for this session.`
+            text: `## Agent Flow Trace (session: ${sessionId})\n\nNo events recorded for this session.\n\n${NO_HOOK_EVENTS_HINT}`
           }]
         };
       }
@@ -338,6 +344,10 @@ export const traceTimelineTool: ToolDefinition<{
         `Duration: ${duration}s | Events: ${events.length}${filter !== 'all' ? ` | Filter: ${filter}` : ''}`,
         '',
       ];
+
+      if (events.length === 0 && filter === 'hooks') {
+        lines.push(NO_HOOK_EVENTS_HINT);
+      }
 
       for (const event of events) {
         lines.push(formatTimelineEvent(event));
@@ -369,7 +379,7 @@ export const traceSummaryTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'trace_summary',
-  description: 'Show aggregate statistics for an agent flow trace session. Includes hook stats, keyword frequencies, skill activations, mode transitions, and tool bottlenecks.',
+  description: 'Show aggregate statistics for an agent flow trace session. Includes keyword frequencies, skill activations, and mode transitions. Hook stats and tool performance appear only when OMC_TRACE_EVENTS=1 is set before the session starts; tool errors need OMC_TOOL_ERROR_TRACE=1. For details of the current session, use Claude Code\'s /debug.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
@@ -385,7 +395,7 @@ export const traceSummaryTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: '## Trace Summary\n\nNo trace sessions found.'
+            text: `## Trace Summary\n\n${NO_TRACE_SESSIONS_TEXT}`
           }]
         };
       }
@@ -399,7 +409,7 @@ export const traceSummaryTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `## Trace Summary (session: ${sessionId})\n\nNo events recorded.`
+            text: `## Trace Summary (session: ${sessionId})\n\nNo events recorded.\n\n${NO_HOOK_EVENTS_HINT}`
           }]
         };
       }

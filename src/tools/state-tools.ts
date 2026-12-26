@@ -21,6 +21,8 @@ import {
   getOmcRoot,
   findGitMetadataDir,
   withWorktreePathRenderScope,
+  ForeignWorkingDirectoryError,
+  getCanonicalWorkingDirectoryRoots,
   OmcPaths,
 } from '../lib/worktree-paths.js';
 import { resolveSessionId } from '../lib/session-id.js';
@@ -822,13 +824,19 @@ function clearSessionOwnedStateCandidates(
   );
 }
 
-// Compares project roots by their real location, so a symlinked project_path names the directory it points at.
+// Compares project roots by their git root, else by their real location: a project_path inside a repository names that
+// repository, and a symlinked project_path names the directory it points at.
 function canonicalProjectRoot(path: string): string {
-  const resolved = resolve(path);
+  const real = realpathOrSelf(resolve(path));
+  const probe = probeGitTopLevel(real);
+  return probe.status === 'ok' ? realpathOrSelf(probe.root) : real;
+}
+
+function realpathOrSelf(path: string): string {
   try {
-    return realpathSync(resolved);
+    return realpathSync(path);
   } catch {
-    return resolved;
+    return path;
   }
 }
 
@@ -874,6 +882,44 @@ function clearRalphSessionStateInProjectRoots(
     }
   }
   return { cleared, hadFailure };
+}
+
+// The proof that a foreign ralph clear is meant: this session's own ralph state in the start directory, for that directory's project.
+// A session id named by the caller is not proof on its own.
+function trustedRalphStateOwnsSession(sessionId: string, trustedRoot: string): boolean {
+  const trustedProjectRoot = canonicalProjectRoot(trustedRoot);
+  return discoverStatePaths(getConvergedStateCandidates('ralph', trustedRoot, sessionId), 'ralph')
+    .some((copy) => getStateSessionOwner(copy.state) === sessionId &&
+      typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === trustedProjectRoot);
+}
+
+// Resolves the root of a state_clear. A ralph clear named at another repository continues in the start directory only when
+// trustedRalphStateOwnsSession holds; then this session's copies under that repository are cleared first. Any other case rethrows
+// the original refusal.
+function resolveStateClearRoot(mode: StateToolMode, workingDirectory: string | undefined, sessionId: string | undefined): string {
+  try {
+    return resolveStateWorkingDirectory(workingDirectory);
+  } catch (error) {
+    if (!(error instanceof ForeignWorkingDirectoryError) || mode !== 'ralph' || !sessionId) throw error;
+    try {
+      validateSessionId(sessionId);
+    } catch {
+      throw error;
+    }
+    let trustedRoot: string;
+    try {
+      trustedRoot = resolveStateWorkingDirectory();
+    } catch {
+      throw error;
+    }
+    if (!trustedRalphStateOwnsSession(sessionId, trustedRoot)) throw error;
+    const foreignRoot = getCanonicalWorkingDirectoryRoots(error).providedRoot;
+    const cleanup = clearRalphSessionStateInProjectRoots([foreignRoot], sessionId);
+    if (cleanup.hadFailure || cleanup.cleared === 0) {
+      throw new Error(`ralph state of session ${sessionId} under '${workingDirectory}' could not be cleared; state under the start directory was left unchanged`);
+    }
+    return trustedRoot;
+  }
 }
 
 function clearCompletedSessionStateCandidates(
@@ -1748,7 +1794,7 @@ export const stateClearTool: ToolDefinition<{
     const { mode, workingDirectory, session_id } = args;
 
     try {
-      const root = resolveStateWorkingDirectory(workingDirectory);
+      const root = resolveStateClearRoot(mode, workingDirectory, session_id);
       const sessionId = session_id as string | undefined;
       // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
       // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
