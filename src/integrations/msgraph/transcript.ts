@@ -154,8 +154,13 @@ interface Attempt {
   outcome: JobOutcome;
   retryable: boolean;
   stored?: Stored;
+  reason?: string;
 }
 
+/**
+ * Runs the job, then the retries its failures allow. A failure that a retry or a restart can still cure leaves the job
+ * pending in jobs.json, so a process that stops in the wait resumes it. Only the last attempt writes failed.
+ */
 async function runWithRetries(
   id: string,
   resource: TranscriptResource,
@@ -165,9 +170,19 @@ async function runWithRetries(
   const delays = deps.retryDelaysMs ?? [];
   let stored: Stored | undefined;
   for (let retry = 0; ; retry += 1) {
+    if (deps.signal?.aborted) return 'failed';
     const attempt = await runJob(id, resource, deps, stored, rawResource);
     stored = attempt.stored;
-    if (attempt.outcome !== 'failed' || !attempt.retryable || retry >= delays.length || deps.signal?.aborted) return attempt.outcome;
+    if (attempt.outcome !== 'failed') return attempt.outcome;
+    const aborted = deps.signal?.aborted === true;
+    const again = !aborted && attempt.retryable && retry < delays.length;
+    saveJob(deps.omcRoot, id, {
+      state: again || aborted ? 'pending' : 'failed',
+      meetingId: resource.meetingId,
+      resource: rawResource,
+      reason: attempt.reason,
+    });
+    if (!again) return 'failed';
     await wait(delays[retry], deps.signal);
   }
 }
@@ -200,7 +215,7 @@ async function runJob(
   try {
     transcript = stored ?? (await fetchTranscript(id, resource, deps, dir, rawResource));
   } catch (error) {
-    return fail(deps, id, meetingId, rawResource, error, isTransient(error));
+    return fail(error, isTransient(error));
   }
   if (deps.signal?.aborted) return { outcome: 'failed', retryable: false, stored: transcript };
   let delivered: boolean;
@@ -211,9 +226,9 @@ async function runJob(
     });
   } catch (error) {
     // Only a clean refusal is retried: an emit that threw may already have delivered the event.
-    return fail(deps, id, meetingId, rawResource, error, false, transcript);
+    return fail(error, false, transcript);
   }
-  if (!delivered) return fail(deps, id, meetingId, rawResource, new Error('the channel did not take the event'), true, transcript);
+  if (!delivered) return fail(new Error('the channel did not take the event'), true, transcript);
   saveJob(deps.omcRoot, id, { state: 'delivered', meetingId, resource: rawResource, transcriptPath: transcript.transcriptPath });
   return { outcome: 'delivered', retryable: false };
 }
@@ -247,22 +262,9 @@ function isTransient(error: unknown): boolean {
   return error instanceof TypeError || name === 'TimeoutError' || name === 'AbortError';
 }
 
-function fail(
-  deps: TranscriptDeps,
-  id: string,
-  meetingId: string,
-  rawResource: string,
-  error: unknown,
-  retryable: boolean,
-  stored?: Stored,
-): Attempt {
-  saveJob(deps.omcRoot, id, {
-    state: 'failed',
-    meetingId,
-    resource: rawResource,
-    reason: error instanceof Error ? error.message : String(error),
-  });
-  return { outcome: 'failed', retryable, stored };
+/** The failed attempt. The caller writes the job state, because a retry may still follow. */
+function fail(error: unknown, retryable: boolean, stored?: Stored): Attempt {
+  return { outcome: 'failed', retryable, stored, reason: error instanceof Error ? error.message : String(error) };
 }
 
 /** The meeting id as a directory name. An id with other characters gets a hash, so it cannot leave the folder. */
