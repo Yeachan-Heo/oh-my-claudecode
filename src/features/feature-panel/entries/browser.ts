@@ -10,7 +10,7 @@ const file: GroupFile = {
       id: 'browser',
       group: 'browser',
       title: 'Controlled browser for Claude',
-      summary: 'Lets Claude drive a Chrome or Firefox browser of its own, with a profile you choose.',
+      summary: 'Lets Claude drive a Chrome-based or Firefox browser through a profile you choose.',
       // scripts/browser-mcp.mjs: enable adds the server with claude mcp add; run starts Chrome with a debugging port.
       switch: { kind: 'command', adapter: 'browser' },
       whenUnset: { state: 'off' },
@@ -18,20 +18,32 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Adds the omc-browser entry to the Claude config and keeps profile data under ~/.omc/browser.',
+          text: 'Adds the omc-browser entry to the Claude config and keeps profile data and launcher state under ~/.omc/browser.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Starts Chrome with a debugging port on 127.0.0.1 in the range 18800-18899, and runs npx to start Playwright.',
+          text: 'Starts a managed Chrome with a debugging port on 127.0.0.1 (18800-18899) and npx for Playwright MCP; an attach profile starts no Chrome.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Pages Claude opens are read into the model context.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'A profile in attach mode, set in the user config, drives your own browser with its logins and cookies.',
         },
       ],
       surface: 'session',
+      // Chrome comes from CHROME_PATH or a Chrome-family program. A firefox profile needs no Chrome, only Playwright's Firefox.
       needs: [
         { kind: 'node', major: 22 },
         { kind: 'program', anyOf: ['npx'] },
+        { kind: 'program', anyOf: ['google-chrome', 'chromium', 'chromium-browser', 'brave-browser', 'microsoft-edge', 'opera'] },
       ],
-      docs: 'docs/TOOLS.md',
+      docs: 'skills/browser/SKILL.md',
     },
     {
       id: 'mobile',
@@ -126,6 +138,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Writes live session cookies to a file in the OMC state directory, mode 0600.',
         },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Copies login cookies out of a browser profile into a file; Chromium cookies are unlocked with the system keyring.',
+        },
       ],
       surface: 'cli',
       needs: [],
@@ -143,7 +160,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Recovery sends the blocked page address to archive and reader services, when the recovery script runs.',
+          text: 'With --pivot, recover-page sends up to six requests to the API of the blocked site itself.',
         },
       ],
       surface: 'session',
@@ -217,6 +234,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Writes the MCP health record under the project .omc folder.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs claude mcp list in a detached background process when the health record is missing or older than an hour.',
+        },
       ],
       surface: 'session',
       needs: [{ kind: 'program', anyOf: ['claude'] }],
@@ -260,6 +282,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Each summary is one model call.',
         },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude gets the model summary and the matching lines, not the whole output of the command.',
+        },
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['claude'] }],
@@ -284,12 +311,20 @@ const file: GroupFile = {
           when: 'on',
           text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'With a real provider, listens on a local port for its webhooks and, unless the policy is none, runs a claude turn for each reply.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes calls.jsonl and a report per call under the OMC voice state folder.',
+        },
       ],
       surface: 'session',
-      needs: [
-        { kind: 'feature', anyOf: ['tools-voice'] },
-        { kind: 'env', anyOf: ['OMC_TWILIO_AUTH_TOKEN', 'OMC_TELNYX_API_KEY', 'OMC_PLIVO_AUTH_TOKEN'] },
-      ],
+      // The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
+      needs: [{ kind: 'feature', anyOf: ['tools-voice'] }],
       docs: 'docs/TOOLS.md#voice-calls',
     },
     {
@@ -304,15 +339,16 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Voice notes go to the speech-to-text URL in OMC_VOICE_STT_URL when it is set; otherwise a local recognizer reads them.',
+          text: 'Voice notes go to OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL when set; without them, or on failure, a local recognizer reads them.',
         },
       ],
       surface: 'session',
+      // ffmpeg converts the voice reply to Opus; a recognizer is needed for transcription (see the sends-data effect).
       needs: [
         { kind: 'feature', anyOf: ['telegram'] },
-        { kind: 'env', anyOf: ['OMC_VOICE_STT_URL', 'OMC_VOICE_STT_CMD'] },
+        { kind: 'program', anyOf: ['ffmpeg'] },
       ],
-      docs: 'docs/NOTIFICATIONS.md',
+      docs: 'docs/FEATURES.md#variables',
     },
     {
       id: 'discord-voice',
@@ -328,13 +364,19 @@ const file: GroupFile = {
           when: 'on',
           text: 'Voices from the followed channels go to the speech-to-text service you configure.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes what the followed users say into meeting transcripts under the OMC state directory.',
+        },
       ],
       surface: 'session',
       needs: [
         { kind: 'feature', anyOf: ['meetings'] },
-        { kind: 'feature', anyOf: ['discord'] },
+        { kind: 'feature', anyOf: ['reply-enabled'] },
+        { kind: 'env', anyOf: ['OMC_VOICE_STT_CMD', 'OMC_VOICE_STT_URL'] },
       ],
-      docs: 'docs/TOOLS.md#meetings',
+      docs: 'docs/FEATURES.md#meetings',
     },
     {
       id: 'media-understanding',
@@ -348,17 +390,22 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Audio named in a prompt goes to the speech-to-text URL in OMC_VOICE_STT_URL when that is set; otherwise a local recognizer runs, and whisper downloads its model on first use.',
+          text: 'Audio named in a prompt goes to OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL when set; without them, or when that fails, a local recognizer runs and whisper downloads its model on first use.',
         },
         {
           kind: 'writes-files',
           when: 'on',
           text: 'Keeps transcripts under .omc/state/media-cache and video frames under .omc/artifacts/media, both in the project.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts ffmpeg for video frames, and a local recognizer for audio when the configured one is absent or fails.',
+        },
       ],
       surface: 'session',
-      // Video needs ffmpeg; audio needs one of the local recognizers unless OMC_VOICE_STT_CMD or _URL is set.
-      needs: [{ kind: 'program', anyOf: ['ffmpeg', 'parakeet-mlx', 'whisper'] }],
+      // Needs depend on the input: video needs ffmpeg; audio needs a recognizer, OMC_VOICE_STT_CMD or _URL or a local one.
+      needs: [],
       docs: 'docs/TOOLS.md#media-frames',
     },
     {
@@ -407,7 +454,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/JEV.md#environment-variables',
     },
     {
       id: 'vision-bridge',
@@ -473,13 +520,26 @@ const file: GroupFile = {
     },
     // Features outside the closed list of this group. Each is a real switch with no parent feature in the closed list.
     {
+      id: 'mcp-sdk2',
+      group: 'browser',
+      title: 'Standalone MCP server on SDK 2.x',
+      summary: 'Serves the standalone MCP tools on the newer MCP SDK 2.x; the default stays on SDK 1.x.',
+      // src/mcp/standalone-server.ts selects the SDK 2.x path when OMC_MCP_SDK is 2.
+      switch: { kind: 'env', env: 'OMC_MCP_SDK', on: '2', off: '1' },
+      whenUnset: { state: 'off' },
+      effects: [],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/MCP-SDK2.md',
+    },
+    {
       id: 'exa',
       group: 'browser',
       title: 'Exa web search',
-      summary: 'Lets Claude search the web with Exa; needs an Exa API key.',
-      // src/index.ts reads config.mcpServers.exa.enabled through getDefaultMcpServers.
+      summary: 'Exa web search, only for sessions built with createOmcSession; plugin sessions ignore it.',
+      // src/index.ts (createOmcSession) reads config.mcpServers.exa.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.enabled', on: true, off: false },
-      whenUnset: { state: 'off' },
+      whenUnset: { state: 'on' },
       effects: [
         {
           kind: 'sends-data',
@@ -493,17 +553,17 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.apiKey' }],
+      needs: [{ kind: 'env', anyOf: ['EXA_API_KEY'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
       id: 'context7',
       group: 'browser',
       title: 'Context7 library documentation',
-      summary: 'Lets Claude look up current library documentation through the Context7 server.',
-      // src/index.ts reads config.mcpServers.context7.enabled through getDefaultMcpServers.
+      summary: 'Context7 library docs, only for sessions built with createOmcSession; plugin sessions ignore it.',
+      // src/index.ts (createOmcSession) reads config.mcpServers.context7.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.context7.enabled', on: true, off: false },
-      whenUnset: { state: 'off' },
+      whenUnset: { state: 'on' },
       effects: [
         {
           kind: 'sends-data',
@@ -595,7 +655,7 @@ const file: GroupFile = {
       name: 'OMC_VOICE_TELEGRAM_REPLY',
       feature: 'voice-telegram',
       title: 'Voice note after a reply',
-      summary: 'Sends a voice note after the text of each finished session reply in Telegram.',
+      summary: 'For 10 min after a Telegram voice message, sends the reply as a voice note; needs OMC_NOTIFY_LAST_REPLY=1.',
       // src/notifications/index.ts reads OMC_VOICE_TELEGRAM_REPLY === '1' on session-idle.
       switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM_REPLY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -639,10 +699,6 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:mcpServers.exa.apiKey', feature: 'exa' },
   ],
   internal: [
-    {
-      name: 'OMC_MCP_SDK',
-      reason: 'Selects the SDK 2.x path of the standalone server (src/mcp/standalone-server.ts) for the tests and probes.',
-    },
     {
       name: 'OMC_ENABLE_TOOLS',
       reason: 'Written through the tool-group list entries in tool-groups.ts, which hold the switch of each group.',
