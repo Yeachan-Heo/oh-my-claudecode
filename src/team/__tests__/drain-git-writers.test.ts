@@ -520,6 +520,7 @@ describe('Team drain Git helper writers', () => {
     const proxy = readdirSync(scratch).find(name => name.startsWith('hooks-'))!;
     const child = spawn(join(scratch, proxy, 'reference-transaction'), ['prepared'], {
       cwd: repoRoot,
+      detached: true,
       env: { ...process.env, GIT_DIR: common, GIT_TRACE2_PARENT_NAME: 'update-ref', OMC_DRAIN_WRITER: 'update-ref' },
       stdio: ['pipe', 'ignore', 'ignore'],
     });
@@ -532,7 +533,11 @@ describe('Team drain Git helper writers', () => {
       }, { timeout: 5000, interval: 1 });
       expect(readdirSync(scratch).some(name => /^transaction-\d+\.pending$/.test(name))).toBe(true);
     } finally {
-      if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
+      // The proxy forks a subshell while pinning; kill the whole group so no
+      // orphan keeps writing into the fixture while it is removed.
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ }
+      }
       await exited;
     }
   }, 10000);
