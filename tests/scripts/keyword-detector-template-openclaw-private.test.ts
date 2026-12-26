@@ -18,7 +18,7 @@ function promptSentToWake(prompt: string, env: Record<string, string>): unknown 
   const dir = mkdtempSync(join(tmpdir(), 'omc-keyword-wake-'));
   const hookDir = join(dir, 'hook');
   cpSync(HOOK_DIR, hookDir, { recursive: true });
-  cpSync(LIB_DIR, join(hookDir, 'lib'), { recursive: true, force: false });
+  cpSync(LIB_DIR, join(hookDir, 'lib'), { recursive: true, force: true });
   writeFileSync(join(hookDir, 'lib', 'openclaw-wake.mjs'), WAKE_STUB);
   const recorded = join(dir, 'wake.jsonl');
   spawnSync(process.execPath, [join(hookDir, 'keyword-detector.mjs')], {
