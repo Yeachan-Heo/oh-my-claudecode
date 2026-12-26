@@ -11,6 +11,7 @@
  * - setup: Sync all OMC components (hooks, agents, skills)
  */
 
+import './settings-env.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
