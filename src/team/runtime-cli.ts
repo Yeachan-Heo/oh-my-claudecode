@@ -15,6 +15,7 @@ import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
+import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
@@ -1272,10 +1273,9 @@ export async function main(): Promise<void> {
         const hasFailures = snap.tasks.failed > 0;
         if (!hasFailures) {
           // Sentinel gate before declaring success
-          const sentinelLogPath = join(cwd, 'sentinel_stop.jsonl');
           const gateResult = await waitForSentinelReadiness({
             workspace: cwd,
-            logPath: sentinelLogPath,
+            logPath: sentinelLogPath(cwd),
             timeoutMs: sentinelGateTimeoutMs,
             pollIntervalMs: sentinelGatePollIntervalMs,
           });

@@ -100,6 +100,7 @@ import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { factcheckClaimsCommand, factcheckReadinessCommand } from './commands/factcheck.js';
 import { locksCommand } from './commands/file-claims.js';
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { secretsAuditCommand, secretsCheckCommand } from './commands/secrets.js';
@@ -2812,6 +2813,36 @@ Examples:
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
+  });
+
+/**
+ * Factcheck command: checks the claims file of a run and reads the readiness of the sentinel log
+ */
+const factcheckCmd = program
+  .command('factcheck')
+  .description('Check the claims file of a run (--claims), or read the readiness of the sentinel log (readiness)')
+  .option('--claims <path>', 'Claims JSON file to check (exit 1 on FAIL)')
+  .addHelpText('after', `
+Examples:
+  $ omc factcheck --claims .omc/state/factcheck/claims.json
+  $ omc factcheck readiness`)
+  .action((options: { claims?: string }) => {
+    if (!options.claims) {
+      console.error('omc factcheck: pass --claims <path>, or use the readiness subcommand');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = factcheckClaimsCommand(options.claims);
+  });
+
+factcheckCmd
+  .command('readiness')
+  .description('Exit 1 unless the sentinel log passes its readiness thresholds (exit 0 when the guard is off)')
+  .addHelpText('after', `
+Examples:
+  $ omc factcheck readiness`)
+  .action(() => {
+    process.exitCode = factcheckReadinessCommand();
   });
 
 /**

@@ -5,7 +5,8 @@
  * Ported from sentinel_health.py (issue #1155).
  */
 
-import { readFileSync, existsSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { dirname, join } from 'path';
 import type {
   SentinelLogEntry,
   SentinelStats,
@@ -13,6 +14,7 @@ import type {
   SentinelReadinessPolicy,
 } from './types.js';
 import { loadGuardsConfig } from './config.js';
+import { resolveOmcPath } from '../../lib/worktree-paths.js';
 
 // ---------------------------------------------------------------------------
 // Stats computation helpers
@@ -188,4 +190,30 @@ export function checkSentinelHealth(
   const stats = analyzeLog(logPath);
   const [ready, blockers] = isUpstreamReady(stats, config.sentinel.readiness);
   return { ready, blockers, stats };
+}
+
+// ---------------------------------------------------------------------------
+// Log location and writer
+// ---------------------------------------------------------------------------
+
+const SENTINEL_LOG_NAME = 'sentinel_stop.jsonl';
+
+/**
+ * The sentinel log of a workspace: `sentinel_stop.jsonl` in the project when that file exists, else the same name in the OMC state
+ * directory. The writer and every reader use this one function.
+ */
+export function sentinelLogPath(workspace: string): string {
+  const inProject = join(workspace, SENTINEL_LOG_NAME);
+  if (existsSync(inProject)) return inProject;
+  return resolveOmcPath(`state/${SENTINEL_LOG_NAME}`, workspace);
+}
+
+/**
+ * Appends one run to the sentinel log as a JSON line and returns the log path. Creates the file and its directory when missing.
+ */
+export function appendSentinelRun(workspace: string, run: SentinelLogEntry): string {
+  const logPath = sentinelLogPath(workspace);
+  mkdirSync(dirname(logPath), { recursive: true });
+  appendFileSync(logPath, `${JSON.stringify(run)}\n`);
+  return logPath;
 }
