@@ -12,7 +12,8 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
-import { maskSecretLiterals, secretLiteralParts } from './secret-mask.mjs';
+import { maskStoredSecretsWith } from './secret-literals.mjs';
+import { SECRET_MASK, maskSecretLiterals, secretLiteralParts } from './secret-mask.mjs';
 
 export const REDACT_BUDGET_MS = 3000;
 export const WITHHELD_MARKER = `[output withheld: masking time budget (${REDACT_BUDGET_MS / 1000} s) ran out before this part was scanned]`;
@@ -34,7 +35,9 @@ export function maskForStorage(value, budgetMs = REDACT_BUDGET_MS) {
 }
 
 // The warning every masked result carries: a masked line written back would overwrite the real value, so such a write is refused.
-export const MASKED_WRITE_WARNING = 'Do not write masked text back into a file: a Write, Edit or MultiEdit whose new text repeats a masked line is refused, because it would overwrite the real value. Change only the other lines, with Edit.';
+export const MASKED_WRITE_WARNING = 'Do not write masked text back into a file: a Write, Edit or MultiEdit that repeats a masked line, or writes a masked assignment (NAME=*** or NAME=[REDACTED]) in place of a real value, is refused, because it would overwrite the real value. Change only the other lines, with Edit.';
+// The tools the write check looks at. A caller reads the stored secret literals only for these.
+export const MASKED_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
 // The texts a Write, Edit or MultiEdit writes, each with the text it replaces. A Write replaces the whole file (`replaced` is null).
 function writesOf(toolName, toolInput) {
@@ -49,15 +52,36 @@ const withoutCr = (line) => line.replace(/\r$/, '');
 // A line as it is compared: without the indent, the line end and a trailing comma or semicolon.
 const comparable = (line) => withoutCr(line).trim().replace(/[,;]$/, '').trimEnd();
 
+// An Edit that replaces a part of a line writes the whole line it ends up in: `API_KEY=realvalue1` with `realvalue1` replaced by `***` is
+// `API_KEY=***`. The old and the new text are both widened to the lines of the file they touch, so they are compared as lines. A text
+// that the file does not hold (or an empty one) is compared as it is.
+function lineRegionsOf(file, writes) {
+  return writes.map(({ written, replaced }) => {
+    if (replaced === null || replaced === '') return { written, replaced };
+    const at = file.indexOf(replaced);
+    if (at === -1) return { written, replaced };
+    const lineStart = at === 0 ? 0 : file.lastIndexOf('\n', at - 1) + 1;
+    const end = at + replaced.length;
+    const lineEnd = file.indexOf('\n', end);
+    const before = file.slice(lineStart, at);
+    const after = file.slice(end, lineEnd === -1 ? file.length : lineEnd);
+    return { written: before + written + after, replaced: before + replaced + after };
+  });
+}
+
 /**
- * Refuses a Write, Edit or MultiEdit whose new text holds a line of the file in masked form (`DB_PASSWORD=***`) that the file does not
- * hold as it is: the write would put the masked text in place of the real value. Returns the refusal, or null when the write may go on.
- * A file that does not exist yet has no line to compare. A masked assignment (`NAME=***`) of a name that the file holds with a real value
- * is refused when the write holds more of them than the text it replaces (a Write replaces the whole file).
+ * Refuses a Write, Edit or MultiEdit that would put masked text in place of a real value. `secrets` is the result of loadSecretLiterals:
+ * the stored secret literals and the notice of an unreadable store. The file is masked the way the hooks show it: a stored value as
+ * `[REDACTED]`, a credential pattern as `***`. Returns the refusal, or null when the write may go on. Refused are:
+ * - a new line in masked form (`DB_PASSWORD=***`, `API_KEY=[REDACTED]`) that the file does not hold as it is;
+ * - with an unreadable store, a new line with `[REDACTED]` that the file does not hold as it is, as the stored values are unknown;
+ * - a masked assignment (`NAME=***`) of a name the file holds with a real value, when the new text holds fewer real assignments of
+ *   that name than the text it replaces (a Write replaces the whole file).
+ * A file that does not exist yet has no line to compare.
  */
-export function maskedLineWriteRefusal(toolName, toolInput) {
+export function maskedLineWriteRefusal(toolName, toolInput, secrets = { literals: [], notice: '' }) {
   if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return null;
-  if (!['Write', 'Edit', 'MultiEdit'].includes(toolName) || typeof toolInput?.file_path !== 'string') return null;
+  if (!MASKED_WRITE_TOOLS.has(toolName) || typeof toolInput?.file_path !== 'string') return null;
   const writes = writesOf(toolName, toolInput);
   if (writes.length === 0) return null;
   let file;
@@ -66,8 +90,10 @@ export function maskedLineWriteRefusal(toolName, toolInput) {
   } catch {
     return null;
   }
+  const regions = lineRegionsOf(file, writes);
   const lines = file.split('\n').map(withoutCr);
-  const maskedText = maskHighConfidenceSecrets(file);
+  const { literals, notice } = secrets;
+  const maskedText = maskedOf(file, literals);
   const masked = maskedText.split('\n').map(withoutCr);
   const raw = new Set(lines.map(comparable));
   const forms = new Set();
@@ -78,33 +104,37 @@ export function maskedLineWriteRefusal(toolName, toolInput) {
     if (masked[i] !== lines[i] && form && !raw.has(form)) forms.add(form);
   }
   const lengths = new Set([...forms].map((form) => form.length));
-  const realNames = realNamesOf(file, maskedText);
-  if (forms.size === 0 && realNames.size === 0) return null;
-  for (const { written } of writes) {
+  const path = toolInput.file_path.slice(0, 300);
+  const realFile = realCountsOf(file, maskedText);
+  for (const { written } of regions) {
     for (const line of written.split('\n').map(withoutCr)) {
       const compared = comparable(line);
-      if (compared && maskedFormOf(compared, forms, lengths)) {
-        return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${toolInput.file_path.slice(0, 300)} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
+      if (!compared) continue;
+      if (maskedFormOf(compared, forms, lengths)) {
+        return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${path} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
+      }
+      if (notice && line.includes(SECRET_MASK) && !raw.has(compared)) {
+        return `[REDACT] Refused: the secret store could not be read, so the stored values of ${path} are unknown, and the new text holds the line "${line.slice(0, 200)}" with [REDACTED] that the file does not hold as it is. Write the real value from its source, or change only the other lines, with Edit.`;
       }
     }
   }
-  for (const { written, replaced } of writes) {
-    const replacedCounts = maskedCounts(replaced ?? file);
-    for (const [name, count] of maskedCounts(written)) {
-      if (realNames.has(name) && count > (replacedCounts.get(name) ?? 0)) {
-        return `[REDACT] Refused: the new text writes ${name}=*** in masked form, and ${toolInput.file_path.slice(0, 300)} holds the real value of ${name}. Writing it would overwrite that value. Write the real value from its source, or change only the other lines, with Edit.`;
+  for (const { written, replaced } of regions) {
+    const writtenNames = maskedCounts(written);
+    if (writtenNames.size === 0) continue;
+    const realWritten = realCountsOf(written, maskedOf(written, literals));
+    const realReplaced = replaced === null ? realFile : realCountsOf(replaced, maskedOf(replaced, literals));
+    for (const name of writtenNames.keys()) {
+      if ((realWritten.get(name) ?? 0) < (realReplaced.get(name) ?? 0)) {
+        return `[REDACT] Refused: the new text writes ${name}=${maskedTokenOf(written, name)} in masked form, and ${path} holds the real value of ${name} that the new text does not keep. Writing it would overwrite that value. Write the real value from its source, or change only the other lines, with Edit.`;
       }
     }
   }
   return null;
 }
 
-// The names of the masked assignments (`NAME=***`, `NAME="***"`) in a text. A name is read after a line start, a space or a `;`, as the
-// masking reads it, so a quoted assignment such as `-e "API_KEY=x"` is not a name here.
-const MASKED_ASSIGNMENT = /(?<![^\s;])([A-Za-z0-9_]+)=(["']?)\*\*\*\2/g;
-function namesMaskedIn(text) {
-  return [...text.matchAll(MASKED_ASSIGNMENT)].map((match) => match[1]);
-}
+// The masked assignments (`NAME=***`, `NAME="***"`, and the same with `[REDACTED]`) in a text. A name is read after a line start, a space or
+// a `;`, as the masking reads it, so a quoted assignment such as `-e "API_KEY=x"` is not a name here.
+const MASKED_ASSIGNMENT = /(?<![^\s;])([A-Za-z0-9_]+)=(["']?)(?:\*\*\*|\[REDACTED\])\2/g;
 
 // How many times each name is written as a masked assignment in a text.
 function maskedCounts(text) {
@@ -113,13 +143,22 @@ function maskedCounts(text) {
   return counts;
 }
 
-// The names the file holds with a real value: masking writes more `NAME=***` than the file holds as it is. The file is masked once,
-// as a whole: masking line by line is too slow for a large file, and a private key block does not shift the lines compared.
-function realNamesOf(file, maskedText) {
-  const held = maskedCounts(file);
-  const names = new Set();
-  for (const [name, count] of maskedCounts(maskedText)) if (count > (held.get(name) ?? 0)) names.add(name);
-  return names;
+// The masked form of a text as the hooks show it: a stored secret value as `[REDACTED]`, a credential pattern as `***`.
+const maskedOf = (text, literals) => maskStoredSecretsWith(text, literals, maskHighConfidenceSecrets);
+
+// The real assignments of each name in a text: the masked assignments that masking adds to the ones the text holds as they are. A name
+// without a real assignment is absent. The file is masked once, as a whole: masking line by line is too slow for a large file, and a
+// private key block does not shift the lines compared.
+function realCountsOf(text, maskedText) {
+  const counts = maskedCounts(maskedText);
+  for (const [name, count] of maskedCounts(text)) counts.set(name, (counts.get(name) ?? 0) - count);
+  for (const [name, count] of [...counts]) if (count <= 0) counts.delete(name);
+  return counts;
+}
+
+// The token (`***` or `[REDACTED]`) of the first masked assignment of a name in a text.
+function maskedTokenOf(text, name) {
+  return new RegExp(`(?<![^\\s;])${name}=(["']?)(\\*\\*\\*|\\[REDACTED\\])\\1`).exec(text)?.[2] ?? '***';
 }
 
 // A line that is a masked form of a file line, or starts with one and then a space, a `;` or a `,` (`DB_PASSWORD=*** # db`). A line that
