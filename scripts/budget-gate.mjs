@@ -18,6 +18,8 @@
  * and USD is a lower bound. When USD cannot be checked and there is no token budget, the call is denied at 100%.
  * A row without tokens (for example '<synthetic>') costs nothing.
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the enforcement shadow log.
+ * OMC_BUDGET_ENFORCE=off turns off only the budget judgment and the tool activity record; OMC_AGENT_MAX_STEPS,
+ * OMC_LOOP_ACTION and the spend ceiling below (OMC_SPEND_MODE has its own switch) still apply.
  * The settings file env block fills in any of these variables the process does not set.
  *
  * Spend ceiling in hard mode (OMC_SPEND_MODE=hard with OMC_SPEND_LAUNCH_BOUND_TOKENS, scripts/lib/spend-admission.mjs): a subagent
@@ -121,7 +123,7 @@ function isAllowedAtLimit(payload, stateRoot) {
 
 async function main() {
   const env = budgetEnv();
-  const off = env.OMC_BUDGET_ENFORCE === 'off';
+  const budgetOff = env.OMC_BUDGET_ENFORCE === 'off';
   const maxSteps = positiveNumber(env.OMC_AGENT_MAX_STEPS);
   const loopMode = env.OMC_LOOP_ACTION === 'ask' || env.OMC_LOOP_ACTION === 'deny' ? env.OMC_LOOP_ACTION : null;
   // A hard token ceiling with a launch bound stops a subagent by its own spend (without it, the launch was refused).
@@ -129,7 +131,7 @@ async function main() {
   // The spend ceiling has its own switch (OMC_SPEND_MODE), so OMC_BUDGET_ENFORCE=off does not turn it off.
   const ceiling = spendPolicy(process.env);
   const spendLaunch = ceiling !== null && ceiling.unit === 'tokens' && ceiling.mode === 'hard' && ceiling.bound !== null ? ceiling : null;
-  if (off && spendLaunch === null) process.exit(0);
+  if (budgetOff && maxSteps === null && loopMode === null && spendLaunch === null) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload;
@@ -151,7 +153,7 @@ async function main() {
   }
   const key = sessionKey(sessionId, payload.transcript_path);
   // A tool call is activity of its session: it keeps a run that is stale in its state live, before the call is judged.
-  if (!off) noteToolCall(stateRoot, sessionId);
+  if (!budgetOff) noteToolCall(stateRoot, sessionId);
 
   if (spendLaunch !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
     const stop = subagentLaunchStop({ stateRoot, sessionId, transcriptPath: payload.transcript_path, agentId: payload.agent_id, bound: spendLaunch.bound });
@@ -160,7 +162,6 @@ async function main() {
       process.exit(0);
     }
   }
-  if (off) process.exit(0);
 
   if (maxSteps !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
     const over = overStepLimit(budgetGateStatePath(stateRoot, key), payload.agent_id, maxSteps);
@@ -178,6 +179,7 @@ async function main() {
     process.exit(0);
   };
 
+  if (budgetOff) passCall();
   const limits = await runLimitsOf(env, stateRoot, sessionId);
   const verdict = await assessRun({ stateRoot, sessionId, transcriptPath: payload.transcript_path, limits });
   if (verdict === null) passCall();

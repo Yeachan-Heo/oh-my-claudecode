@@ -274,6 +274,70 @@ describe('budget-gate hook: repeated call action', () => {
   });
 });
 
+describe('budget-gate hook: OMC_BUDGET_ENFORCE=off turns off only the budget judgment', () => {
+  const OFF = { OMC_BUDGET_ENFORCE: 'off', OMC_RUN_BUDGET_TOKENS: '1000' };
+
+  function writeLoop(fx: Fixture, command: string): void {
+    const dir = join(fx.dir, '.omc', 'state', 'sessions', SESSION);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'tool-loop-main.json'), JSON.stringify({
+      loopPair: 'x',
+      loopTool: 'Bash',
+      loopCount: 3,
+      sequence: [{ s: callSignature('Bash', { command }), t: 'Bash' }],
+      cyclePeriod: null,
+      calls: 3,
+    }));
+  }
+
+  it('still denies a subagent call past its step limit, and passes the main session over the token limit', async () => {
+    const fx = makeFixture([1200]);
+    const env = { ...OFF, OMC_AGENT_MAX_STEPS: '2' };
+    const call = (agent: string) => runHook(base(fx, { tool_name: 'Bash', tool_input: { command: `echo ${agent}` }, agent_id: agent }), env);
+    expect((await call('a1')).stdout.trim()).toBe('');
+    expect((await call('a1')).stdout.trim()).toBe('');
+    expect(decisionOf((await call('a1')).stdout).permissionDecision).toBe('deny');
+    const main = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), env);
+    expect(main.stdout.trim()).toBe('');
+  });
+
+  it('still denies a repeated call with OMC_LOOP_ACTION=deny, and leaves the others alone', async () => {
+    const fx = makeFixture([1200]);
+    writeLoop(fx, 'ls');
+    const env = { ...OFF, OMC_LOOP_ACTION: 'deny' };
+    const repeated = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), env);
+    expect(decisionOf(repeated.stdout).permissionDecision).toBe('deny');
+    const other = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'pwd' } }), env);
+    expect(other.stdout.trim()).toBe('');
+  });
+
+  it('passes a call over the token limit with nothing else set, reading no input', async () => {
+    const fx = makeFixture([1200]);
+    expect((await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), OFF)).stdout.trim()).toBe('');
+  });
+
+  it('passes a call over the run limit from the env and from the run limit file, while hard still denies the file', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-sonnet-4-5', 1500);
+    const env = { OMC_BUDGET_ENFORCE: 'off', OMC_RUN_BUDGET_USD: '0.001' };
+    expect((await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), env)).stdout.trim()).toBe('');
+    // Set after the run start and before the priced row, so the row counts.
+    writeFileSync(join(fx.dir, '.omc', 'state', 'run-limit.json'), JSON.stringify({ usd: 0.001, mode: 'ralph', session_id: null, started_at: '2026-12-02T00:00:00.000Z' }));
+    expect((await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'off' })).stdout.trim()).toBe('');
+    const hard = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), {});
+    expect(decisionOf(hard.stdout).permissionDecision).toBe('deny');
+  });
+
+  it('writes no tool activity record under off, and writes one under hard', async () => {
+    const fx = makeFixture([]);
+    const activity = join(fx.dir, '.omc', 'state', 'sessions', SESSION, 'tool-activity.json');
+    await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'off', OMC_AGENT_MAX_STEPS: '5' });
+    expect(existsSync(activity)).toBe(false);
+    await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
+    expect(existsSync(activity)).toBe(true);
+  });
+});
+
 // One assistant message of the given model and input tokens, as the only row of the session.
 function priced(fx: Fixture, model: string, inputTokens: number): void {
   writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'p-1', model, usage: { input_tokens: inputTokens, output_tokens: 0 } } })}\n`);
