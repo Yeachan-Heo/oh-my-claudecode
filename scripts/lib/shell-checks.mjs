@@ -683,17 +683,36 @@ const PAIR_VALUE_WORDS = ['value', 'val'];
 const NON_WORD = /[^\p{L}\p{N}\p{M}_]/u;
 // A key of ASCII letters, digits and underscores only has no escape and no separator: its head is the key itself (a shortcut, same result).
 const ASCII_WORD = /^[A-Za-z0-9_]*$/;
+// Whether one code point is a character `NON_WORD` keeps out of a word: a letter, digit, mark or underscore is a word character.
+function isNonWord(cp) {
+  return cp < 128
+    ? !((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95)
+    : NON_WORD.test(String.fromCodePoint(cp));
+}
+// Where the code point that ends at `end` starts: two code units for a surrogate pair, one otherwise.
+const codePointStartBefore = (text, end) =>
+  end >= 2 && text.charCodeAt(end - 1) >= 0xdc00 && text.charCodeAt(end - 1) <= 0xdfff && text.charCodeAt(end - 2) >= 0xd800 && text.charCodeAt(end - 2) <= 0xdbff
+    ? end - 2 : end - 1;
 // A decoded key cut after its last word, in lower case: what follows it (separators, spaces, a line break or tab such as `password\n`)
-// does not count, as in the word rules. One pass from the end of the key.
+// does not count, as in the word rules. One pass from the end of the key; the string is not split into code points, so a long key costs no array.
 function cutHead(text) {
-  const chars = [...text.toLowerCase()];
-  let end = chars.length;
+  const lower = text.toLowerCase();
+  let end = lower.length;
   for (;;) {
-    while (end > 0 && NON_WORD.test(chars[end - 1])) end--;
-    if (end < 2 || chars[end - 2] !== '\\' || !'nrtbf'.includes(chars[end - 1])) break;
-    end--;
+    while (end > 0) {
+      const start = codePointStartBefore(lower, end);
+      if (!isNonWord(lower.codePointAt(start))) break;
+      end = start;
+    }
+    if (end === 0) break;
+    const lastStart = codePointStartBefore(lower, end);
+    if (lastStart === 0) break;
+    const prevStart = codePointStartBefore(lower, lastStart);
+    const last = lower.codePointAt(lastStart);
+    if (lower.codePointAt(prevStart) !== 92 || !(last === 98 || last === 102 || last === 110 || last === 114 || last === 116)) break;
+    end = lastStart;
   }
-  return chars.slice(0, end).join('');
+  return lower.slice(0, end);
 }
 // The heads of a quoted key, in two readings. Every comparison of two keys, of a key and a prefix and of a key and a word reads these
 // forms, so two spellings of the same key (`ns/name`, `ns\/name`, the slash as a `\uXXXX` escape) meet: the first reading is the one
@@ -701,7 +720,10 @@ function cutHead(text) {
 // how it reads where JSON takes a backslash and a letter for an escape (`ns\name` is `ns`, a line break and `ame` to JSON). A pair is
 // masked when either reading says so, so the second can only add masking.
 function keyHeads(key, depth) {
-  if (ASCII_WORD.test(key)) return [key.toLowerCase(), key.toLowerCase()];
+  if (ASCII_WORD.test(key)) {
+    const lower = key.toLowerCase();
+    return [lower, lower];
+  }
   const json = cutHead(decodeKey(key, depth));
   return [json, key.includes('\\') ? cutHead(decodeUnicode(key)) : json];
 }
@@ -732,8 +754,26 @@ const decodeUnicode = (text) => text.replace(/(?<!\\)\\+u([0-9a-f]{4})/gi, (_, h
 // (the depth of the quote that delimits it), so `\\name` is a backslash and `name`, not a line break and `ame`. Then a `\uXXXX` after any
 // run of backslashes is decoded, in either case of its hex digits (as it always was, whatever the depth; the two halves of a surrogate
 // pair decode to the character). A key without a backslash is its own reading.
-const JSON_ESCAPES = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-const unescapeJson = (text) => text.replace(/\\(["\\/bfnrt])/g, (_, ch) => JSON_ESCAPES[ch] ?? ch);
+const JSON_ESCAPES = { 98: '\b', 102: '\f', 110: '\n', 114: '\r', 116: '\t' };
+// One scan of the text: a backslash before `"`, `\`, `/`, `b`, `f`, `n`, `r` or `t` is decoded, as JSON reads it.
+function unescapeJson(text) {
+  let i = text.indexOf('\\');
+  if (i < 0) return text;
+  let out = '';
+  let at = 0;
+  while (i >= 0 && i + 1 < text.length) {
+    const code = text.charCodeAt(i + 1);
+    const replacement = JSON_ESCAPES[code] ?? (code === 34 || code === 92 || code === 47 ? text[i + 1] : undefined);
+    if (replacement === undefined) {
+      i = text.indexOf('\\', i + 1);
+      continue;
+    }
+    out += text.slice(at, i) + replacement;
+    at = i + 2;
+    i = text.indexOf('\\', at);
+  }
+  return at === 0 ? text : out + text.slice(at);
+}
 function decodeKey(key, depth = 0) {
   let text = key;
   for (let level = 0; level <= depth && text.includes('\\'); level++) text = unescapeJson(text);
@@ -741,10 +781,21 @@ function decodeKey(key, depth = 0) {
 }
 const SECRET_PAIR_NAME = new RegExp(String.raw`${ENGLISH_KEYWORDS}|${localNames(false)}|^securestring$`, 'i');
 const secretPairName = (name) => SECRET_PAIR_NAME.test(decodeUnicode(name));
+// The last word of a key head: the part after its last run of non-word characters, read from the end without splitting the key.
+function lastWord(head) {
+  if (ASCII_WORD.test(head)) return head;
+  let start = head.length;
+  while (start > 0) {
+    const from = codePointStartBefore(head, start);
+    if (isNonWord(head.codePointAt(from))) break;
+    start = from;
+  }
+  return head.slice(start);
+}
 // A quoted key read whole: decoded, it is classified by the word it ends in (the part the word rules read before a separator), so
 // punctuation, spaces and escapes in front of that word do not change the result. A key that is one plain word is classified too: the
 // word rules read it only where nothing but a quote stands between it and its separator (not in a serialized string).
-const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(ASCII_WORD.test(head) ? head : head.split(/[^\p{L}\p{N}\p{M}_]+/u).pop());
+const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(lastWord(head));
 
 // The text of a quoted value without its quotes and without the backslashes of an escaped closing quote.
 function unquoted(value, quote) {

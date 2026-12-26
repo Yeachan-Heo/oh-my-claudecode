@@ -349,6 +349,16 @@ describe('OMC_ENABLE_TOOLS budget', () => {
       expect(index, group).toContain(group);
     }
   });
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+      const tools = buildAllTools(ALL_GATES);
+      const hasOptInTool = tools.some(
+        (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+      );
+      const instructions = optInInstructions(tools);
+      expect(instructions === undefined).toBe(!hasOptInTool);
+      expect(instructions).toBeDefined();
+      expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+    });
 });
 
 describe('hindsight group', () => {
