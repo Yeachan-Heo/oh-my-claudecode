@@ -31,8 +31,9 @@
  */
 
 import process from 'node:process';
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, realpathSync } from 'fs';
-import { resolve } from 'path';
+import { dirname, join, resolve } from 'path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
@@ -195,6 +196,34 @@ function commandsFromPayload(payload) {
   return typeof toolInput.command === 'string' && toolInput.command !== '' ? [toolInput.command] : [];
 }
 
+function readJsonRecord(path) {
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// state_clear writes a short-lived cancel marker in the mode's session
+// directory before deleting state. Honour a fresh marker only when it targets
+// this exact state snapshot so a leftover or untargeted marker cannot disable
+// guardrails for a later run.
+function cancelSignalEndsState(statePath, mode, state) {
+  const signalFile = join(dirname(statePath), 'cancel-signal-state.json');
+  const signal = existsSync(signalFile) ? readJsonRecord(signalFile) : null;
+  if (!signal || signal.active !== true) return false;
+  if (signal.mode !== mode) return false;
+  const now = Date.now();
+  const requestedAt = typeof signal.requested_at === 'string' ? Date.parse(signal.requested_at) : NaN;
+  const expiresAt = typeof signal.expires_at === 'string' ? Date.parse(signal.expires_at) : NaN;
+  if (!Number.isFinite(requestedAt) || requestedAt > now + 5_000) return false;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+  if (typeof signal.target_state_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(signal.target_state_sha256)) return false;
+  const digest = createHash('sha256').update(JSON.stringify(state)).digest('hex');
+  return digest === signal.target_state_sha256;
+}
+
 async function activeUnattendedMode(directory, sessionId) {
   if (!sessionId) return null;
 
@@ -206,7 +235,7 @@ async function activeUnattendedMode(directory, sessionId) {
         sessionId,
       );
       if (!readPath || !existsSync(readPath)) continue;
-      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const state = readJsonRecord(readPath);
       if (!state || state.active !== true) continue;
 
       const stateSessionId = state.session_id ?? state.sessionId;
@@ -214,6 +243,7 @@ async function activeUnattendedMode(directory, sessionId) {
       if (readPath !== writePath && stateSessionId !== sessionId) {
         continue;
       }
+      if (cancelSignalEndsState(readPath, mode, state)) continue;
       return mode;
     } catch {
       // Unreadable or malformed state must not block a tool call.
