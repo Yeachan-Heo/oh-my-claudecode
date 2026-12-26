@@ -361,7 +361,8 @@ async function runSession(
 
 /**
  * Replaces the --allowedTools value with ralph's read-only git rules and its verify rule. The value ralphAfkArgv builds also
- * grants gh posting and bare file tools; a board task must not reach them.
+ * pre-approves gh posting and bare file tools. This list is not a limit on Bash: the project's and local permission rules still
+ * decide what else a session may run.
  */
 function restrictAllowedTools(argv: string[]): string[] {
   const toolsIdx = argv.indexOf('--allowedTools');
