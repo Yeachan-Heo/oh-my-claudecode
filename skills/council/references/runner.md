@@ -51,7 +51,7 @@ Each dispatch has a 10 minute limit. At the limit the seat's process tree is kil
 
 - `request.json`: the resolved request (task, roster, context paths, limits, grounding options, mode, panel). It holds no credentials.
 - `preflight.json`: panel runs only. The seats, the call count by phase, `maxCalls` and `exceeded`.
-- `usage.jsonl`: one line per dispatch: `phase`, `seat`, `provider`, `bytes_in`, `bytes_out`, `ms`, `ok`.
+- `usage.jsonl`: one line per dispatch: `phase`, `seat`, `provider`, `bytes_in`, `bytes_out`, `ms`, `ok`. A `claude` seat also gets `cost_usd` when its answer reports `total_cost_usd` (the cost of that call in USD, as claude reports it); the field is absent otherwise. The summary's `usage` does not sum it.
 - `stderr/<seat>.log`: stderr of each failed dispatch, prefixed with its phase.
 - `chair.txt`: the chair's text, when a chair answer was accepted.
 - `answers/<seat>.md`: panel runs only. The final answer of each seat.
