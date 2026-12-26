@@ -141,6 +141,8 @@ export interface WikiIngestInput {
   category: WikiCategory;
   /** Source identifier (e.g., session ID) */
   sources?: string[];
+  /** Sources taken off the page, as stored (e.g. file:src/gone.ts). Only this takes a source off a page. */
+  removeSources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
   /** Other names of the page's entity; merged into the existing aliases on a later ingest */
@@ -164,6 +166,12 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** File sources stored without a hash (missing, outside the project or not a regular file); they are not checked on read */
+  unhashed: string[];
+  /** Sources taken off the page by removeSources */
+  removed: string[];
+  /** Kept file sources whose file is not a project file now */
+  missing: string[];
   /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
   rejectedRelations?: WikiRejectedRelation[];
   /** Set when relations were given but ignored, e.g. "graph mode off" */

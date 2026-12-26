@@ -778,7 +778,7 @@ Persistent project knowledge pages, stored in the project's `.omc/wiki/` directo
 
 #### `wiki_ingest`
 
-Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references. A `file:<path>` source (path from the project root, e.g. `file:src/a.ts`) is hashed; each later read of the page adds a `**Check:**` line when that file changed or is gone. The result lists the file sources it could not hash, the sources taken off by `removeSources` (the only way a source leaves a page), and the kept file sources whose file is not found.
 
 ```
 wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")
