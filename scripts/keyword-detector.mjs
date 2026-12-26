@@ -2760,6 +2760,28 @@ function attachSystemMessage(text) {
   };
 }
 
+const ALIAS_FLAG_ON = ['1', 'true', 'on', 'enabled'];
+
+/**
+ * Alias warning (src/workflow/alias-resolver.ts, with the registry in src/workflow/registry.ts). The dist modules load only
+ * when OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
+ * turns the resolver or the registry off, and the fixed alias table stays. Only a slash command is resolved, by its first
+ * word. The warning joins the single JSON this hook prints, as systemMessage, and is shown once per session. Any failure
+ * leaves the hook unchanged.
+ */
+async function attachAliasWarning(prompt, sessionId, directory) {
+  const flagOn = (name) => ALIAS_FLAG_ON.includes(String(process.env[name] ?? '').trim().toLowerCase());
+  if (!flagOn('OMC_ALIAS_RESOLVER_ENABLED') && !flagOn('OMC_WORKFLOW_REGISTRY')) return;
+  const name = /^\s*\//.test(prompt) ? prompt.trim().split(/\s+/, 1)[0] : '';
+  if (!name) return;
+  try {
+    const { resolveWorkflowInputWithWarning } = await import('../dist/workflow/alias-resolver.js');
+    const { registryAliasLookup } = await import('../dist/workflow/registry.js');
+    const { warningToEmit } = resolveWorkflowInputWithWarning(name, sessionId || undefined, directory, registryAliasLookup);
+    if (warningToEmit) attachSystemMessage(warningToEmit);
+  } catch { /* the warning never breaks the hook */ }
+}
+
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true. A message for the user joins the single JSON this hook prints, as systemMessage
@@ -3036,6 +3058,7 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    await attachAliasWarning(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
