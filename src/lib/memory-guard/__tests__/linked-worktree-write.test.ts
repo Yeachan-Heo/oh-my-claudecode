@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
+import { notepadWritePriorityTool } from '../../../tools/notepad-tools.js';
 import { readPage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../worktree-paths.js';
 import { isAllowedPair, openConflicts, resolveConflict } from '../conflicts.js';
@@ -103,6 +104,26 @@ describe('memory guard writes from a linked worktree', () => {
 
     expect(textOf(reply)).toContain('newest_wins replaced the older side');
     expect(storedNotes().some(note => note.content === FRIDAY)).toBe(false);
+  });
+
+  it('judges a note against the wiki page of the linked worktree and flags that page', async () => {
+    process.env.OMC_MEMORY_CONFLICT_POLICY = 'manual_review';
+    await addWikiPage();
+
+    const reply = await addNote();
+
+    expect(textOf(reply)).toContain('Memory guard: conflict with wiki:deploy-schedule');
+    expect(storedNotes().find(note => note.content === FRIDAY)?.conflicted).toBe(true);
+    expect(readPage(linked, 'deploy-schedule.md')?.frontmatter.conflicted).toBe(true);
+  });
+
+  it('judges a notepad write against the wiki page of the linked worktree', async () => {
+    process.env.OMC_MEMORY_CONFLICT_POLICY = 'manual_review';
+    await addWikiPage();
+
+    const reply = await notepadWritePriorityTool.handler({ content: FRIDAY, workingDirectory: linked });
+
+    expect(textOf(reply)).toContain('Memory guard: conflict with wiki:deploy-schedule');
   });
 
   it('does not warn about another root when the guard is off', async () => {

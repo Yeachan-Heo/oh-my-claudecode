@@ -2,17 +2,29 @@
  * Tests for evidence descriptors (wiki_evidence): attach, the sha256 read check and reconcile.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fsp from 'fs/promises';
-import fs from 'fs';
+import * as fs from 'fs';
 import path from 'path';
 import os from 'os';
+
+const readFileSyncTracker = vi.hoisted(() => ({ paths: [] as string[] }));
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
+      readFileSyncTracker.paths.push(String(args[0]));
+      return actual.readFileSync(...args);
+    }),
+  };
+});
 import {
   attachEvidence,
   evidenceState,
   readEvidence,
   reconcileEvidence,
-} from '../evidence.js';
+} from '../wiki-evidence.js';
 import { sha256Hex } from '../history.js';
 
 const ONE_MIB = 1024 * 1024;
@@ -114,6 +126,21 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     expect(stored?.sha256).toBe(sha256Hex('changed\n'));
     expect(stored?.reconciledAt).toBeDefined();
     expect(evidenceState(tempDir, stored!)).toEqual({ state: 'ok' });
+  });
+
+  it('reconciles a file over 1 MiB that has no copy: the new hash is the file hash and no copy appears', () => {
+    fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), Buffer.alloc(ONE_MIB + 1, 7));
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/big.bin', privacyTier: 'internal' });
+    const changed = Buffer.alloc(ONE_MIB + 2, 9);
+    fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), changed);
+
+    readFileSyncTracker.paths.length = 0;
+    expect(reconcileEvidence(tempDir, false)).toEqual([{ id: descriptor.id, path: 'docs/big.bin', state: 'drift', updated: true }]);
+    expect(readFileSyncTracker.paths.length).toBeGreaterThan(0);
+    expect(readFileSyncTracker.paths.some((file) => file.endsWith('big.bin'))).toBe(false);
+    const stored = readEvidence(tempDir, descriptor.id);
+    expect(stored?.sha256).toBe(sha256Hex(changed));
+    expect(stored?.copied).toBeUndefined();
   });
 
   it('reports a missing file', () => {

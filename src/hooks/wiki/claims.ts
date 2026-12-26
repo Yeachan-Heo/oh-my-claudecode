@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { readEvidence } from './evidence.js';
+import { readEvidence } from './wiki-evidence.js';
 import { canonical, RECEIPTS_DIR, REQUEST_ID_PATTERN } from './lifecycle.js';
 import { requireClaimKind, requireOntologyFingerprint, requireRelationType } from './ontology.js';
 import { getWikiDir, readPage, withWikiLock } from './storage.js';

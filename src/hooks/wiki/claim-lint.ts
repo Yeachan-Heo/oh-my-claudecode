@@ -6,7 +6,7 @@
  */
 
 import { listLiveClaims, type Claim } from './claims.js';
-import { evidenceState, readEvidence } from './evidence.js';
+import { evidenceState, readEvidence } from './wiki-evidence.js';
 import { readPage } from './storage.js';
 import type { WikiLintIssue } from './types.js';
 

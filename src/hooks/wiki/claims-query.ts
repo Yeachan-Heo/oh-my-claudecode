@@ -4,7 +4,7 @@
  */
 
 import { listLiveClaims, readClaim, type Claim } from './claims.js';
-import { evidenceState, readEvidence } from './evidence.js';
+import { evidenceState, readEvidence } from './wiki-evidence.js';
 import { tokenize } from './query.js';
 import { readPage } from './storage.js';
 

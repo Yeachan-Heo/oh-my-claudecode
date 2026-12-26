@@ -10,7 +10,7 @@
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { claimsEnabled, listClaims } from './claims.js';
-import { readEvidence } from './evidence.js';
+import { readEvidence } from './wiki-evidence.js';
 import { readGraphSchema } from './relations.js';
 import { ensureWikiDir, getWikiDir, isActivePage, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
