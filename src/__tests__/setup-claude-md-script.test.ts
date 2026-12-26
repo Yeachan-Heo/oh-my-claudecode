@@ -434,7 +434,7 @@ Use the real docs file.
 
     const excludeContents = readFileSync(excludePath, 'utf-8');
     expect(excludeContents).toContain('# BEGIN OMC local artifacts');
-    expect(excludeContents).toContain('!.omc/');
+    expect(excludeContents).toContain('!/.omc/');
     expect(excludeContents).toContain('.omc/*');
     expect(excludeContents).toContain('!.omc/skills/');
     expect(excludeContents).toContain('!.omc/skills/**');
@@ -480,7 +480,7 @@ Use the real docs file.
 
     const excludePath = join(fixture.projectRoot, '.git', 'info', 'exclude');
     const excludeContents = readFileSync(excludePath, 'utf-8');
-    expect(excludeContents).toContain('!.omc/');
+    expect(excludeContents).toContain('!/.omc/');
     expect(excludeContents).toContain('.omc/*');
     expect(excludeContents).toContain('!.omc/skills/');
     expect(excludeContents).toContain('!.omc/skills/**');
@@ -597,7 +597,7 @@ Use the real docs file.
 
     const excludePath = join(fixture.projectRoot, '.git', 'info', 'exclude');
     writeFileSync(excludePath, `# BEGIN OMC local artifacts
-!.omc/
+!/.omc/
 .omc/*
 !.omc/skills/
 !.omc/skills/**

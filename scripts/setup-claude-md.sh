@@ -306,7 +306,7 @@ ensure_local_omc_git_exclude() {
   [ ! -f "$exclude_path" ] || [ ! -s "$exclude_path" ] || printf '\n' >> "$exclude_path"
   cat >> "$exclude_path" <<'EOF'
 # BEGIN OMC local artifacts
-!.omc/
+!/.omc/
 .omc/*
 !.omc/skills/
 !.omc/skills/**
