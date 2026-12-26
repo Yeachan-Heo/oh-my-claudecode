@@ -140,6 +140,7 @@ You can manually edit the config file. Each option can be set individually - any
     "sessionHealth": true,
     "sessionDisplay": "duration",
     "useBars": true,
+    "modelBrackets": true,
     "showCallCounts": true,
     "callCountsFormat": "auto",
     "safeMode": true,
@@ -166,6 +167,12 @@ You can manually edit the config file. Each option can be set individually - any
 ### Call counts
 
 The call-count badge covers the whole session transcript. Tool, agent and skill calls are counted once per `tool_use` id, also when the transcript repeats a record. For a transcript over 4 MiB the HUD keeps the counts and the position reached in `.omc/state/sessions/<session>/hud-call-counts.json` and reads only what was appended since. A backlog over 64 MiB is spread over several renders, which show the counts of the last 4 MiB until it is read. Lines over 16 MiB are not counted. The file is removed when its session ends.
+
+### modelBrackets
+
+Controls the `model:` field format:
+- `true` (default): `model:[Sonnet 4.6]`
+- `false`: `model: Sonnet 4.6` (pre-5.29 plain style without square brackets)
 
 ### callCountsFormat
 

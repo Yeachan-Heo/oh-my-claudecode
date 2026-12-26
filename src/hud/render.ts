@@ -300,6 +300,7 @@ export async function render(
       modelSource,
       enabledElements.modelFormat,
       hudLabels,
+      enabledElements.modelBrackets !== false,
     );
     if (modelElement) rendered.set("model", modelElement);
   }

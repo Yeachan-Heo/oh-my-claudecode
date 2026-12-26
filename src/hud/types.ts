@@ -674,6 +674,7 @@ export interface HudElementConfig {
   gitInfoPosition: 'above' | 'below';  // Position of git info relative to main HUD line
   model: boolean;            // Show current model name
   modelFormat: ModelFormat;   // Model name verbosity level
+  modelBrackets?: boolean;    // Wrap model name in [brackets] (default: true; false renders "model: name")
   effort: boolean;           // Show current effort level (low/medium/high/xhigh/max)
   omcLabel: boolean;
   updateNotification?: boolean; // Show available-update prompt text in the OMC label
@@ -817,6 +818,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     gitInfoPosition: 'above',  // Git info above main HUD line (backward compatible)
     model: true,              // Show only when Claude Code statusline stdin provides a model
     modelFormat: 'versioned', // Preserve model version by default
+    modelBrackets: true,      // Keep label:[value] copy format by default
     effort: true,             // Show effort level when Claude Code statusline stdin provides one
     omcLabel: true,
     updateNotification: true, // Preserve existing update prompt behavior by default
