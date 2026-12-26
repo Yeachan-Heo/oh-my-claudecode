@@ -791,6 +791,30 @@ describe('approval, past questions and secrets', () => {
     expect(query).toBe('[REDACTED]');
   });
 
+  it('masks overlapping stored secret literals in one span', async () => {
+    await storeSecrets([['FIRST', 'violet harbor'], ['SECOND', 'harbor lantern']]);
+    expect(sanitizeQuery('say violet harbor lantern now')).toBe('say [REDACTED] now');
+  });
+
+  it('masks a stored secret literal that contains a code fence', async () => {
+    await storeSecrets([['PHRASE', 'violet```harbor```lantern']]);
+    expect(sanitizeQuery('say violet```harbor```lantern now')).toBe('say [REDACTED] now');
+  });
+
+  it('masks a credential value that contains a code fence', () => {
+    expect(sanitizeQuery('password=violet```harbor```lantern now')).toBe('[redacted] now');
+  });
+
+  it('does not turn fenced code into query text when a stored secret is inside it', async () => {
+    await storeSecrets([['PHRASE', 'violet harbor']]);
+    expect(sanitizeQuery('say\n```\nviolet harbor\n```\nnow')).toBe('say now');
+  });
+
+  it('keeps an unclosed fence out of the query', async () => {
+    await storeSecrets([['PHRASE', 'violet harbor']]);
+    expect(sanitizeQuery('say violet harbor now\n```\nconst leaked = 1')).toBe('say [REDACTED] now');
+  });
+
   it('masks stored secret literals before truncating the query', async () => {
     await storeSecrets([['DEPLOY_ID', 'StoredSecret9137']]);
     const query = sanitizeQuery('word '.repeat(102) + 'StoredSecret9137');

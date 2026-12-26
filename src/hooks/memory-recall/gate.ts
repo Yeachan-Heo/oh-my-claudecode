@@ -5,6 +5,7 @@
 
 import { userWords } from '../memory-capture/transcript.js';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
+import { secretLiteralParts } from '../../../scripts/lib/secret-mask.mjs';
 import { highConfidenceSecretParts } from '../../../scripts/lib/jev-mask.mjs';
 
 /** off: the hook does nothing. shadow: the same path, recorded instead of injected. on: injected. */
@@ -68,7 +69,6 @@ export function isUserPrompt(prompt: string): boolean {
 const QUERY_CHARS = 512;
 /** Only the start of a prompt is scanned, so the regexes below stay fast on very long input. */
 const SCAN_CHARS = 4096;
-const FENCED_CODE = /```[\s\S]*?```/g;
 // A quoted secret value handles backslash escapes and ends at its closing quote or at the end of the scanned text; an
 // unquoted one runs to whitespace. Both assignment and option patterns share it, so they cannot drift.
 const QUOTED_SECRET_VALUE = String.raw`"(?:[^"\\]|\\[\s\S]?)*(?:"|$)|'(?:[^'\\]|\\[\s\S]?)*(?:'|$)`;
@@ -98,18 +98,19 @@ interface SecretRange {
   literal: boolean;
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function storedSecretMatches(text: string, literals: readonly string[]): Array<[number, number]> {
-  const sorted = literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
-  if (sorted.length === 0) return [];
-  const pattern = new RegExp(sorted.map(escapeRegExp).join('|'), 'g');
-  return [...text.matchAll(pattern)].map(match => {
-    const start = match.index ?? 0;
-    return [start, start + match[0].length];
-  });
+/** Fenced code spans, including an unclosed fence to the end of the scanned text. */
+function fencedRanges(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let from = 0;
+  while (from < text.length) {
+    const open = text.indexOf('```', from);
+    if (open === -1) break;
+    const close = text.indexOf('```', open + 3);
+    const end = close === -1 ? text.length : close + 3;
+    ranges.push([open, end]);
+    from = end;
+  }
+  return ranges;
 }
 
 function addMatches(
@@ -150,17 +151,17 @@ function patternRanges(text: string, cut = false): SecretRange[] {
  * A stored secret literal that starts inside the scanned text and continues past the scan cut is not matched whole by
  * the literal pattern. Redact the visible prefix when the full prompt shows the rest of the literal after the cut.
  */
-function cutLiteralRanges(unfenced: string, head: string, prompt: string, literals: readonly string[]): Array<[number, number]> {
+function cutLiteralRanges(head: string, prompt: string, literals: readonly string[]): Array<[number, number]> {
   if (prompt.length <= head.length) return [];
   const continuation = prompt.slice(head.length);
   const ranges: Array<[number, number]> = [];
   for (const literal of literals) {
-    const maxVisible = Math.min(literal.length - 1, unfenced.length);
+    const maxVisible = Math.min(literal.length - 1, head.length);
     for (let visible = maxVisible; visible >= 1; visible -= 1) {
       const prefix = literal.slice(0, visible);
-      if (!unfenced.endsWith(prefix) || !head.endsWith(prefix)) continue;
+      if (!head.endsWith(prefix)) continue;
       if (!continuation.startsWith(literal.slice(visible))) continue;
-      ranges.push([unfenced.length - visible, unfenced.length]);
+      ranges.push([head.length - visible, head.length]);
       break;
     }
   }
@@ -168,18 +169,17 @@ function cutLiteralRanges(unfenced: string, head: string, prompt: string, litera
 }
 
 /** A long token cut by the scan window: continue it through the cut and redact the visible part when the whole is long. */
-function cutTokenRange(unfenced: string, head: string, prompt: string): [number, number] | null {
+function cutTokenRange(head: string, prompt: string): [number, number] | null {
   if (prompt.length <= head.length) return null;
-  const tail = /[A-Za-z0-9_-]+$/.exec(unfenced)?.[0];
-  if (!tail || tail.length >= LONG_TOKEN_MIN || !head.endsWith(tail)) return null;
+  const tail = /[A-Za-z0-9_-]+$/.exec(head)?.[0];
+  if (!tail || tail.length >= LONG_TOKEN_MIN) return null;
   let end = head.length;
   while (end < prompt.length && TOKEN_CHAR.test(prompt[end])) end += 1;
   if (tail.length + end - head.length < LONG_TOKEN_MIN) return null;
-  return [unfenced.length - tail.length, unfenced.length];
+  return [head.length - tail.length, head.length];
 }
 
-function redactRanges(text: string, ranges: SecretRange[]): string {
-  if (ranges.length === 0) return text;
+function mergeRanges(ranges: SecretRange[]): SecretRange[] {
   const merged: SecretRange[] = [];
   for (const range of [...ranges].sort((a, b) => a.start - b.start || a.end - b.end)) {
     const last = merged[merged.length - 1];
@@ -190,14 +190,66 @@ function redactRanges(text: string, ranges: SecretRange[]): string {
       merged.push({ ...range });
     }
   }
+  return merged;
+}
+
+function redactRanges(text: string, ranges: SecretRange[]): string {
+  if (ranges.length === 0) return text;
   let out = '';
   let at = 0;
-  for (const range of merged) {
+  for (const range of mergeRanges(ranges)) {
     out += text.slice(at, range.start);
     out += range.literal ? '[REDACTED]' : '[redacted]';
     at = range.end;
   }
   return out + text.slice(at);
+}
+
+/**
+ * Drop fenced code and replace each secret range with its mask on the same text, so a span crossing a fence stays masked
+ * as one span and a fence never exposes text around or inside a masked span. A secret range wholly inside a fence is
+ * dropped with the fence rather than becoming query text.
+ */
+function dropFencesAndRedact(text: string, ranges: SecretRange[], fences: Array<[number, number]>): string {
+  const kept: SecretRange[] = [];
+  let fenceIndex = 0;
+  for (const range of ranges) {
+    while (fenceIndex < fences.length && fences[fenceIndex][1] <= range.start) fenceIndex += 1;
+    const fence = fences[fenceIndex];
+    const insideFence = fence !== undefined && fence[0] <= range.start && range.end <= fence[1];
+    if (!insideFence) kept.push(range);
+  }
+  let out = '';
+  let at = 0;
+  let rangeIndex = 0;
+  fenceIndex = 0;
+  while (at < text.length) {
+    while (rangeIndex < kept.length && kept[rangeIndex].end <= at) rangeIndex += 1;
+    while (fenceIndex < fences.length && fences[fenceIndex][1] <= at) fenceIndex += 1;
+    const range = kept[rangeIndex];
+    if (range && range.start <= at) {
+      out += range.literal ? '[REDACTED]' : '[redacted]';
+      at = range.end;
+      rangeIndex += 1;
+      continue;
+    }
+    const fence = fences[fenceIndex];
+    if (fence && fence[0] <= at) {
+      out += ' ';
+      at = fence[1];
+      fenceIndex += 1;
+      continue;
+    }
+    const next = Math.min(range?.start ?? text.length, fence?.[0] ?? text.length, text.length);
+    if (next > at) {
+      out += text.slice(at, next);
+      at = next;
+    } else {
+      out += text[at];
+      at += 1;
+    }
+  }
+  return out;
 }
 
 /** The text with every secret replaced by `[redacted]`. Used for queries and for captured candidates. */
@@ -207,24 +259,25 @@ export function redactSecrets(text: string): string {
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
- * Every secret span is found on the same unfenced text: stored secret literals, the redaction patterns and the high-confidence
- * profile (credential flags, URL passwords, cookies, private keys). The spans are merged and each is replaced once, so no span
- * is searched in text another span already changed. Runs before truncation.
+ * Every secret span is found on the original scanned text before fences are removed: stored secret literals, the redaction
+ * patterns and the high-confidence profile (credential flags, URL passwords, cookies, private keys). The spans are merged
+ * and each is replaced once, so no span is searched in text another span already changed, and a span that contains a fence
+ * stays masked as one span. Runs before truncation.
  */
 export function sanitizeQuery(prompt: string): string {
   const chars = Array.from(prompt);
   const cut = chars.length > SCAN_CHARS;
   const head = chars.slice(0, SCAN_CHARS).join('');
   // A fence that opens inside the scan window but closes beyond it has no closing marker in `head`: drop its remainder too.
-  const unfenced = head.replace(FENCED_CODE, ' ').replace(/```[\s\S]*$/, ' ');
+  const fences = fencedRanges(head);
   const secrets = loadSecretLiterals();
   if (secrets.notice) return '';
-  const ranges = patternRanges(unfenced, cut);
-  for (const [start, end] of storedSecretMatches(unfenced, secrets.literals)) ranges.push({ start, end, literal: true });
-  for (const [start, end] of cutLiteralRanges(unfenced, head, prompt, secrets.literals)) ranges.push({ start, end, literal: true });
-  const cutToken = cutTokenRange(unfenced, head, prompt);
+  const ranges = patternRanges(head, cut);
+  for (const [start, end] of secretLiteralParts(head, secrets.literals)) ranges.push({ start, end, literal: true });
+  for (const [start, end] of cutLiteralRanges(head, prompt, secrets.literals)) ranges.push({ start, end, literal: true });
+  const cutToken = cutTokenRange(head, prompt);
   if (cutToken) ranges.push({ start: cutToken[0], end: cutToken[1], literal: false });
-  for (const [start, end] of highConfidenceSecretParts(unfenced)) ranges.push({ start, end, literal: false });
-  const text = redactRanges(unfenced, ranges).replace(/\s+/g, ' ').trim();
+  for (const [start, end] of highConfidenceSecretParts(head)) ranges.push({ start, end, literal: false });
+  const text = dropFencesAndRedact(head, mergeRanges(ranges), fences).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }
