@@ -12,7 +12,7 @@ import { dirname, join, win32 } from 'node:path';
 import { detectBrowser } from '../../scripts/lib/browser-detect.mjs';
 import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
-const ORDER = 'Chrome, Brave, Edge, Chromium, Chrome Canary';
+const ORDER = 'Chrome, Brave, Edge, Opera, Chromium, Chrome Canary';
 
 let root: string;
 
@@ -56,6 +56,30 @@ describe('detectBrowser on Linux', () => {
     });
   });
 
+  it('finds Opera under each command name and system path', () => {
+    for (const rel of [['usr', 'bin', 'opera'], ['usr', 'bin', 'opera-stable'], ['snap', 'bin', 'opera']]) {
+      const fsRoot = sandbox();
+      const exe = touch(join(fsRoot, ...rel));
+      expect(detectBrowser({ fsRoot, env: {}, platform: 'linux', home: join(fsRoot, 'home') })).toEqual({ name: 'Opera', path: exe });
+    }
+    const bin = sandbox();
+    const onPath = touch(join(bin, 'opera-stable'));
+    expect(detectBrowser({ fsRoot: bin, env: { PATH: bin }, platform: 'linux', home: join(bin, 'home') })).toEqual({ name: 'Opera', path: onPath });
+  });
+
+  it('searches Opera after Edge and before Chromium', () => {
+    const withEdge = sandbox();
+    const edge = touch(join(withEdge, 'usr', 'bin', 'microsoft-edge'));
+    touch(join(withEdge, 'usr', 'bin', 'opera'));
+    touch(join(withEdge, 'usr', 'bin', 'chromium'));
+    expect(detectBrowser({ fsRoot: withEdge, env: {}, platform: 'linux', home: join(withEdge, 'home') })).toEqual({ name: 'Edge', path: edge });
+
+    const withoutEdge = sandbox();
+    const opera = touch(join(withoutEdge, 'usr', 'bin', 'opera'));
+    touch(join(withoutEdge, 'usr', 'bin', 'chromium'));
+    expect(detectBrowser({ fsRoot: withoutEdge, env: {}, platform: 'linux', home: join(withoutEdge, 'home') })).toEqual({ name: 'Opera', path: opera });
+  });
+
   it('uses the Playwright cache under the home directory when no system browser exists', () => {
     const fsRoot = sandbox();
     const home = join(fsRoot, 'home');
@@ -90,7 +114,7 @@ describe('detectBrowser on Linux', () => {
       .toThrow(/must be an absolute path/);
   });
 
-  it('names the five browsers in order when nothing is installed', () => {
+  it('names the six browsers in order when nothing is installed', () => {
     const fsRoot = sandbox();
     expect(() => detectBrowser({ fsRoot, env: {}, platform: 'linux', home: join(fsRoot, 'home') })).toThrow(ORDER);
   });
@@ -127,6 +151,12 @@ describe('detectBrowser on macOS', () => {
     const binary = touch(join(home, 'Applications', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
     expect(detectBrowser({ fsRoot, env: {}, platform: 'darwin', home })).toEqual({ name: 'Chromium', path: binary });
   });
+
+  it('finds Opera.app in /Applications', () => {
+    const fsRoot = sandbox();
+    const binary = touch(join(fsRoot, 'Applications', 'Opera.app', 'Contents', 'MacOS', 'Opera'));
+    expect(detectBrowser({ fsRoot, env: {}, platform: 'darwin', home: join(fsRoot, 'home') })).toEqual({ name: 'Opera', path: binary });
+  });
 });
 
 describe('detectBrowser on Windows', () => {
@@ -150,6 +180,32 @@ describe('detectBrowser on Windows', () => {
     const exe = touch(join(fsRoot, win32.join('C:\\Local', 'Chromium', 'Application', 'chrome.exe')));
     const env = { LOCALAPPDATA: 'C:\\Local' };
     expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Chromium', path: exe });
+  });
+
+  it('finds opera.exe under LOCALAPPDATA\\Programs, Program Files and Program Files (x86)', () => {
+    const cases: Array<[Record<string, string>, string]> = [
+      [{ LOCALAPPDATA: 'C:\\Local' }, win32.join('C:\\Local', 'Programs', 'Opera', 'opera.exe')],
+      [{ ProgramFiles: 'C:\\Program Files' }, win32.join('C:\\Program Files', 'Opera', 'opera.exe')],
+      [{ 'ProgramFiles(x86)': 'C:\\Program Files (x86)' }, win32.join('C:\\Program Files (x86)', 'Opera', 'opera.exe')],
+    ];
+    for (const [env, exePath] of cases) {
+      const fsRoot = sandbox();
+      const exe = touch(join(fsRoot, exePath));
+      expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Opera', path: exe });
+    }
+  });
+
+  it('does not look for Opera under LOCALAPPDATA outside Programs', () => {
+    const fsRoot = sandbox();
+    touch(join(fsRoot, win32.join('C:\\Local', 'Opera', 'opera.exe')));
+    expect(() => detectBrowser({ fsRoot, env: { LOCALAPPDATA: 'C:\\Local' }, platform: 'win32', home: join(fsRoot, 'home') })).toThrow(/no browser found/);
+  });
+
+  it('finds opera.exe on PATH on Windows', () => {
+    const fsRoot = sandbox();
+    const tools = join(fsRoot, 'tools');
+    const exe = touch(join(tools, 'opera.exe'));
+    expect(detectBrowser({ fsRoot, env: { PATH: tools }, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Opera', path: exe });
   });
 });
 
@@ -238,6 +294,12 @@ describe('personal browser profile guard', () => {
     expect(refuse('work', home)).toThrow(/refusing personal browser profile/);
   });
 
+  it('refuses a data dir that is a symlink to an Opera profile', () => {
+    const home = homeWith(join('.config', 'opera', 'Default'), join('.omc', 'browser'));
+    symlinkSync(join(home, '.config', 'opera', 'Default'), join(home, '.omc', 'browser', 'work'));
+    expect(refuse('work', home)).toThrow(/refusing personal browser profile/);
+  });
+
   it('refuses a data dir that is a dangling symlink into a personal profile', () => {
     const home = homeWith(join('.config', 'chromium'), join('.omc', 'browser'));
     symlinkSync(join(home, '.config', 'chromium', 'Profile 9'), join(home, '.omc', 'browser', 'work'));
@@ -304,6 +366,34 @@ describe('personal browser profile guard', () => {
       join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware'),
       join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary'),
       win32.join(home, 'AppData', 'Local', 'Google', 'Chrome SxS', 'User Data'),
+    ]));
+  });
+
+  it('lists the Opera profile folders on each platform, with APPDATA and LOCALAPPDATA set', () => {
+    const home = join(tmpdir(), 'omc-guard-home');
+    const env = { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local', APPDATA: 'C:\\Users\\me\\AppData\\Roaming' };
+    const dirs = personalBrowserDirs({ home, env });
+    expect(dirs).toEqual(expect.arrayContaining([
+      join(home, '.config', 'opera'),
+      join(home, '.config', 'opera-beta'),
+      join(home, '.config', 'opera-developer'),
+      join(home, 'snap', 'opera', 'current', '.config', 'opera'),
+      join(home, '.var', 'app', 'com.opera.Opera', 'config', 'opera'),
+      join(home, 'Library', 'Application Support', 'com.operasoftware.Opera'),
+      join(home, 'Library', 'Application Support', 'com.operasoftware.OperaNext'),
+      join(home, 'Library', 'Application Support', 'com.operasoftware.OperaDeveloper'),
+      join(home, 'Library', 'Application Support', 'com.operasoftware.OperaGX'),
+      win32.join('C:\\Users\\me\\AppData\\Roaming', 'Opera Software'),
+      win32.join('C:\\Users\\me\\AppData\\Local', 'Opera Software'),
+    ]));
+  });
+
+  it('falls back to home/AppData for the Opera folders when the variables are unset', () => {
+    const home = join(tmpdir(), 'omc-guard-home');
+    const dirs = personalBrowserDirs({ home, env: {} });
+    expect(dirs).toEqual(expect.arrayContaining([
+      win32.join(home, 'AppData', 'Roaming', 'Opera Software'),
+      win32.join(home, 'AppData', 'Local', 'Opera Software'),
     ]));
   });
 

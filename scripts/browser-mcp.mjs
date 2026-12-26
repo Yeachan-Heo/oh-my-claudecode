@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /* global process, console, Buffer */
 /**
- * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to.
+ * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to, or (browser "firefox")
+ * a Firefox that Playwright MCP starts itself.
  *
  *   run [--profile <name>]           serve MCP over stdio (the command `enable` registers)
  *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
- *   doctor [--deep] [--profile <n>]  check Chrome, npx, the endpoint and the profile directory
+ *   doctor [--deep] [--profile <n>]  check the browser, npx, the endpoint and the profile directory
  *
  * The profile is --profile, else OMC_BROWSER_PROFILE, else "omc". Profiles are declared under browser.profiles in
  * the user config (claude-omc/config.jsonc) or in .claude/omc.jsonc, which may add managed profiles only (see
@@ -27,6 +28,8 @@ import {
   resolveNpx,
   selectProfile,
   browserDataDir,
+  findPlaywrightFirefox,
+  PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
@@ -102,21 +105,25 @@ async function runSession({ profile, env }) {
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
   try {
-    const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
-    acquired = true;
-    if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: Playwright MCP starts Firefox.
+    let wsEndpoint;
+    if (profile.browser !== 'firefox') {
+      ({ wsEndpoint } = await acquireBrowser({ profile, ownerPid, env }));
+      acquired = true;
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-    guard = await startDialogGuard({
-      wsUrl: wsEndpoint,
-      policy: profile.dialogPolicy,
-      signal: controller.signal,
-      onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
-    }).catch((error) => {
-      if (requestedSignal === null) {
-        console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
-      }
-      return null;
-    });
+      guard = await startDialogGuard({
+        wsUrl: wsEndpoint,
+        policy: profile.dialogPolicy,
+        signal: controller.signal,
+        onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+      }).catch((error) => {
+        if (requestedSignal === null) {
+          console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
+        }
+        return null;
+      });
+    }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
     child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
@@ -189,7 +196,8 @@ async function deepCheck({ profile, env, out, npx }) {
   const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
   const ownerPid = process.pid;
-  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+  const firefox = profile.browser === 'firefox';
+  const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
@@ -208,7 +216,7 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
+    if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }
 
@@ -239,7 +247,13 @@ async function doctor({ profile, deep, env, out, problem }) {
 
   if (problem !== null) report('fail', 'node', problem);
 
-  if (profile.mode === 'managed') {
+  if (profile.browser === 'firefox') {
+    const folder = findPlaywrightFirefox({ env });
+    if (folder !== null) report('ok', 'firefox', folder);
+    else {
+      report('warn', 'firefox', `no firefox-<number> folder in PLAYWRIGHT_BROWSERS_PATH or Playwright's default folder; install it with: npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox`);
+    }
+  } else if (profile.mode === 'managed') {
     try {
       const chrome = profileExecutable(profile, env);
       report('ok', 'chrome', `${chrome.name} ${chrome.path}`);
@@ -261,7 +275,7 @@ async function doctor({ profile, deep, env, out, problem }) {
     } catch (error) {
       report('fail', 'cdp', error.message);
     }
-  } else {
+  } else if (profile.browser !== 'firefox') {
     const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
     else if (state?.unverified) {

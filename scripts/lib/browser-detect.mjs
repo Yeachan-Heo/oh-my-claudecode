@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, posix, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
-const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
+const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Opera', 'Chromium', 'Chrome Canary'];
 
 export function isExecutableFile(path) {
   try {
@@ -48,6 +48,10 @@ const LINUX = {
     names: ['microsoft-edge', 'microsoft-edge-stable'],
     paths: ['/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable'],
   },
+  Opera: {
+    names: ['opera', 'opera-stable'],
+    paths: ['/usr/bin/opera', '/usr/bin/opera-stable', '/snap/bin/opera'],
+  },
   Chromium: {
     names: ['chromium', 'chromium-browser'],
     paths: [
@@ -67,11 +71,13 @@ const DARWIN_APPS = {
   Chrome: ['Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'],
   Brave: ['Brave Browser.app', 'Contents', 'MacOS', 'Brave Browser'],
   Edge: ['Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'],
+  Opera: ['Opera.app', 'Contents', 'MacOS', 'Opera'],
   Chromium: ['Chromium.app', 'Contents', 'MacOS', 'Chromium'],
   'Chrome Canary': ['Google Chrome Canary.app', 'Contents', 'MacOS', 'Google Chrome Canary'],
 };
 
-// Windows install folders: environment variable names, then the executable path below them.
+// Windows install folders: environment variable names, then the executable path below them. A root given as
+// [variable, folder] sits under that folder of the variable: Opera installs under LOCALAPPDATA\Programs only.
 const WINDOWS = {
   Chrome: { roots: ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'], rel: ['Google', 'Chrome', 'Application', 'chrome.exe'] },
   Brave: {
@@ -79,6 +85,10 @@ const WINDOWS = {
     rel: ['BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'],
   },
   Edge: { roots: ['ProgramFiles', 'ProgramFiles(x86)'], rel: ['Microsoft', 'Edge', 'Application', 'msedge.exe'] },
+  Opera: {
+    roots: [['LOCALAPPDATA', 'Programs'], 'ProgramFiles', 'ProgramFiles(x86)'],
+    rel: ['Opera', 'opera.exe'],
+  },
   Chromium: { roots: ['LOCALAPPDATA', 'ProgramFiles'], rel: ['Chromium', 'Application', 'chrome.exe'] },
   'Chrome Canary': { roots: ['LOCALAPPDATA'], rel: ['Google', 'Chrome SxS', 'Application', 'chrome.exe'] },
 };
@@ -88,6 +98,7 @@ const WINDOWS_NAMES = {
   Chrome: ['chrome.exe'],
   Brave: ['brave.exe'],
   Edge: ['msedge.exe'],
+  Opera: ['opera.exe'],
   Chromium: ['chromium.exe'],
   'Chrome Canary': [],
 };
@@ -121,9 +132,10 @@ function candidatesFor(browser, { platform, fsRoot, home, env }) {
   if (platform === 'win32') {
     const spec = WINDOWS[browser];
     const paths = [];
-    for (const variable of spec.roots) {
+    for (const root of spec.roots) {
+      const [variable, ...folders] = Array.isArray(root) ? root : [root];
       // posix.join keeps the Windows separators of the value, so fsRoot can prefix a Windows path in tests.
-      if (env[variable]) paths.push(posix.join(fsRoot, win32.join(env[variable], ...spec.rel)));
+      if (env[variable]) paths.push(posix.join(fsRoot, win32.join(env[variable], ...folders, ...spec.rel)));
     }
     return { names: WINDOWS_NAMES[browser], paths };
   }

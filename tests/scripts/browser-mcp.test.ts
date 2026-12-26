@@ -20,6 +20,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   buildPlaywrightArgs,
   findFreePort,
+  findPlaywrightFirefox,
   loadBrowserProfiles,
   parseCdpUrl,
   PLAYWRIGHT_MCP_VERSION,
@@ -361,6 +362,65 @@ describe('buildPlaywrightArgs and port selection', () => {
     expect(args[1]).toBe(`@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`);
   });
 
+  it('builds the Firefox argv: Playwright starts its own browser, with no DevTools endpoint', () => {
+    const firefox = { browser: 'firefox', headless: true, allowedOrigins: ['https://a.com'] };
+    expect(buildPlaywrightArgs({ profile: firefox, pin: '0.0.0' })).toEqual([
+      '-y',
+      '@playwright/mcp@0.0.0',
+      '--browser',
+      'firefox',
+      '--isolated',
+      '--headless',
+      '--allowed-origins',
+      'https://a.com',
+    ]);
+    expect(buildPlaywrightArgs({ profile: { ...firefox, headless: false }, pin: '0.0.0' })).not.toContain('--headless');
+  });
+
+  it('gives a Firefox profile its storageState without a second --isolated', () => {
+    const args = buildPlaywrightArgs({
+      profile: { browser: 'firefox', headless: true, allowedOrigins: [], storageState: '/tmp/s.json' },
+      pin: '0.0.0',
+    });
+    expect(args).toEqual(['-y', '@playwright/mcp@0.0.0', '--browser', 'firefox', '--isolated', '--headless', '--storage-state', '/tmp/s.json']);
+  });
+
+  it('keeps the Chrome argv when the profile names chrome, with the storageState order unchanged', () => {
+    const ws = 'ws://127.0.0.1:18801/devtools/browser/abc';
+    const base = { mode: 'managed', headless: true, allowedOrigins: [], storageState: '/tmp/s.json' };
+    expect(buildPlaywrightArgs({ profile: { ...base, browser: 'chrome' }, wsEndpoint: ws, pin: '0.0.0' }))
+      .toEqual(buildPlaywrightArgs({ profile: base, wsEndpoint: ws, pin: '0.0.0' }));
+    expect(buildPlaywrightArgs({ profile: base, wsEndpoint: ws, pin: '0.0.0' })).toEqual([
+      '-y',
+      '@playwright/mcp@0.0.0',
+      '--cdp-endpoint',
+      ws,
+      '--isolated',
+      '--storage-state',
+      '/tmp/s.json',
+    ]);
+  });
+
+  it('finds the firefox-<number> folder in PLAYWRIGHT_BROWSERS_PATH, or else in the default cache, and only there', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-firefox-find-'));
+    try {
+      const browsers = join(root, 'browsers');
+      mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+      mkdirSync(join(browsers, 'chromium-1100'));
+      expect(findPlaywrightFirefox({ env: { PLAYWRIGHT_BROWSERS_PATH: browsers }, platform: 'linux' })).toBe(join(browsers, 'firefox-1509'));
+
+      const empty = join(root, 'empty');
+      mkdirSync(empty);
+      const cache = join(root, 'cache');
+      mkdirSync(join(cache, 'ms-playwright', 'firefox-1509'), { recursive: true });
+      expect(findPlaywrightFirefox({ env: { PLAYWRIGHT_BROWSERS_PATH: empty, XDG_CACHE_HOME: cache }, platform: 'linux', home: root })).toBeNull();
+      expect(findPlaywrightFirefox({ env: { XDG_CACHE_HOME: cache }, platform: 'linux', home: root })).toBe(join(cache, 'ms-playwright', 'firefox-1509'));
+      expect(findPlaywrightFirefox({ env: {}, platform: 'linux', home: root })).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('picks the next port when the first one is busy', async () => {
     const start = 19400;
     const busy = await occupyPort(start);
@@ -444,6 +504,129 @@ describe('endpoint shapes and redaction', () => {
     const user = await loadBrowserProfiles(text, 'user');
     expect(user.get('omc')).toMatchObject({ executablePath: '/tmp/bin/browser' });
   });
+});
+
+describe('firefox profile', () => {
+  it('reads browser firefox from the user config and from the project file, and defaults to chrome', async () => {
+    const text = JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false, dialogPolicy: 'must_respond' }, x: {} } } });
+    expect((await loadBrowserProfiles(text, 'user')).get('ff')).toMatchObject({ browser: 'firefox', headless: false });
+    expect((await loadBrowserProfiles(text, 'project')).get('ff')).toMatchObject({ browser: 'firefox' });
+    expect((await loadBrowserProfiles(text)).get('x')?.browser).toBe('chrome');
+  });
+
+  it('rejects a browser value that is neither chrome nor firefox', async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'safari' } } } })))
+      .rejects.toThrow(/browser must be "chrome" or "firefox"/);
+  });
+
+  it.each([
+    [{ mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' }, /"firefox" is not allowed with mode "attach"/],
+    [{ executablePath: '/tmp/bin/firefox' }, /executablePath is not allowed with browser "firefox"/],
+    [{ dialogPolicy: 'auto_dismiss' }, /dialogPolicy "auto_dismiss" is not allowed with browser "firefox"/],
+  ])('refuses %j for a firefox profile, with its message', async (fields, message) => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', ...fields } } } })))
+      .rejects.toThrow(message);
+  });
+});
+
+// Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
+describe.runIf(NODE_22_OR_NEWER)('firefox profile run and doctor', () => {
+  const FIREFOX_CONFIG = { browser: { profiles: { ff: { browser: 'firefox', headless: true, allowedOrigins: ['https://a.com'] } } } };
+  const FIREFOX_ARGS = ['-y', `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`, '--browser', 'firefox', '--isolated', '--headless', '--allowed-origins', 'https://a.com'];
+
+  it('run starts Playwright Firefox with its arguments, starts no Chrome and writes no state', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ff' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(JSON.parse(readFileSync(join(sb.root, 'npx-ff.json'), 'utf8'))).toEqual(FIREFOX_ARGS);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+    expect(existsSync(join(sb.home, '.omc'))).toBe(false);
+  }, 60_000);
+
+  it('run uses a firefox profile that the project file declares', () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(join(sb.root, '.claude'), { recursive: true });
+    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false } } } }));
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffp' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(JSON.parse(readFileSync(join(sb.root, 'npx-ffp.json'), 'utf8'))).toEqual(['-y', `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`, '--browser', 'firefox', '--isolated']);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
+
+  it('run exits with the npx status for a firefox profile and starts no Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    writeExecutable(join(sb.bin, 'npx'), 'process.exit(3);\n');
+    const result = launcher(sb, ['run', '--profile', 'ff']);
+    expect(result.status).toBe(3);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('on SIGTERM, a firefox session stops its npx and starts no Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const session = spawn('/bin/sh', ['-c', 'exec "$0" "$@"', process.execPath, SCRIPT, 'run', '--profile', 'ff'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_NPX_ID: 'ffterm', FAKE_NPX_RELEASE: join(sb.root, 'npx-release') }),
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(join(sb.root, 'npx-ffterm.json')));
+      const npxPid = Number(readFileSync(join(sb.root, 'npx-pid-ffterm.txt'), 'utf8'));
+      expect(isAlive(npxPid)).toBe(true);
+      session.kill('SIGTERM');
+      await waitFor(() => session.exitCode !== null || session.signalCode !== null);
+      expect(isAlive(npxPid)).toBe(false);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+    } finally {
+      if (session.exitCode === null && session.signalCode === null) session.kill('SIGKILL');
+    }
+  }, 60_000);
+
+  it('doctor reports the Playwright Firefox folder for a firefox profile and checks no Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const browsers = join(sb.root, 'ms-playwright');
+    mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain(`ok firefox: ${join(browsers, 'firefox-1509')}`);
+    expect(result.stdout).not.toMatch(/^(ok|warn|fail) (chrome|cdp|profile):/m);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  });
+
+  it('doctor warns with the install command when no Playwright Firefox build is found, and needs no Chrome for it', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const browsers = join(sb.root, 'empty-browsers');
+    mkdirSync(browsers);
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('warn firefox:');
+    expect(result.stdout).toContain(`npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox`);
+  });
+
+  it('doctor warns about X11 for a windowed firefox profile in Firefox terms', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: false } } } });
+    const browsers = join(sb.root, 'ms-playwright');
+    mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers, XDG_SESSION_TYPE: 'x11' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('Firefox needs DISPLAY');
+    expect(result.stdout).not.toContain('Chrome needs DISPLAY');
+  });
+
+  it('doctor --deep lists the tools of a firefox profile without starting Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const result = launcher(sb, ['doctor', '--deep', '--profile', 'ff'], { FAKE_MCP_MODE: 'success' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain('ok tools/list: 2 tools,');
+    expect(JSON.parse(readFileSync(join(sb.root, 'mcp-argv.json'), 'utf8'))).toEqual(FIREFOX_ARGS);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
 });
 
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
@@ -2160,6 +2343,13 @@ describe('browser skill', () => {
     expect(skill).not.toMatch(/node scripts\/browser-mcp\.mjs/);
     expect(skill).not.toMatch(/`scripts\/browser-mcp\.mjs/);
     expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs"');
+  });
+
+  it('names the Playwright Firefox install command, says an installed Firefox does not work, and lists Opera among the browsers', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('install-browser firefox');
+    expect(skill).toContain('does not work');
+    expect(skill).toContain('Opera');
   });
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {

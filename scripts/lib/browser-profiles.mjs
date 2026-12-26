@@ -7,7 +7,7 @@
  * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
  * resolveNpx only looks up files.
  */
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
@@ -60,6 +60,16 @@ function normalizeProfile(name, raw, source) {
       throw new Error(`browser.profiles.${name}.${key} is allowed only in the user config (${USER_CONFIG}), not in the project file`);
     }
   }
+  const browser = raw.browser ?? 'chrome';
+  if (browser !== 'chrome' && browser !== 'firefox') {
+    throw new Error(`browser.profiles.${name}.browser must be "chrome" or "firefox"`);
+  }
+  if (browser === 'firefox' && mode === 'attach') {
+    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Playwright MCP starts Firefox itself and cannot attach to a running browser`);
+  }
+  if (browser === 'firefox' && raw.executablePath !== undefined) {
+    throw new Error(`browser.profiles.${name}.executablePath is not allowed with browser "firefox": Playwright MCP runs its own Firefox build`);
+  }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
   }
@@ -76,6 +86,9 @@ function normalizeProfile(name, raw, source) {
   if (mode === 'attach' && dialogPolicy === 'auto_accept') {
     throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is not allowed for mode "attach": the guard answers every tab of the attached browser`);
   }
+  if (browser === 'firefox' && dialogPolicy !== 'must_respond') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "${dialogPolicy}" is not allowed with browser "firefox": the dialog guard needs a DevTools endpoint`);
+  }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
     && allowedOrigins.every((origin) => typeof origin === 'string' && origin.length > 0 && !/[;\s]/.test(origin));
@@ -85,6 +98,7 @@ function normalizeProfile(name, raw, source) {
   return {
     name,
     mode,
+    browser,
     headless,
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
@@ -166,11 +180,40 @@ export function resolveNpx({
 }
 
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
-  const args = ['-y', `@playwright/mcp@${pin}`, '--cdp-endpoint', wsEndpoint];
+  const firefox = profile.browser === 'firefox';
+  const args = ['-y', `@playwright/mcp@${pin}`];
+  // Firefox has no DevTools endpoint: Playwright MCP starts its own Firefox, in memory.
+  if (firefox) args.push('--browser', 'firefox', '--isolated');
+  else args.push('--cdp-endpoint', wsEndpoint);
+  if (firefox && profile.headless) args.push('--headless');
   if (profile.allowedOrigins.length > 0) args.push('--allowed-origins', profile.allowedOrigins.join(';'));
-  if (profile.storageState) args.push('--isolated', '--storage-state', profile.storageState);
+  if (profile.storageState) {
+    if (!firefox) args.push('--isolated');
+    args.push('--storage-state', profile.storageState);
+  }
   if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
+}
+
+/**
+ * The folder of Playwright's own Firefox build (`firefox-<number>`, written by `install-browser firefox`), or null when none is
+ * there. PLAYWRIGHT_BROWSERS_PATH names the cache when it is set; otherwise it is Playwright's default folder for the platform.
+ */
+export function findPlaywrightFirefox({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  const pathMod = platform === 'win32' ? win32 : posix;
+  let root;
+  if (env.PLAYWRIGHT_BROWSERS_PATH) root = env.PLAYWRIGHT_BROWSERS_PATH;
+  else if (platform === 'darwin') root = pathMod.join(home, 'Library', 'Caches', 'ms-playwright');
+  else if (platform === 'win32') root = pathMod.join(env.LOCALAPPDATA || pathMod.join(home, 'AppData', 'Local'), 'ms-playwright');
+  else root = pathMod.join(env.XDG_CACHE_HOME || pathMod.join(home, '.cache'), 'ms-playwright');
+  let names;
+  try {
+    names = readdirSync(root);
+  } catch {
+    return null;
+  }
+  const folder = names.find((name) => /^firefox-\d+$/.test(name));
+  return folder === undefined ? null : pathMod.join(root, folder);
 }
 
 /** Chrome arguments for a managed profile. --no-sandbox is added only for root, which Chrome refuses to run without it. */
@@ -201,9 +244,9 @@ export function browserStateDir() {
 }
 
 /**
- * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge and Brave. A
+ * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge, Brave and Opera. A
  * managed profile must not use one of them, nor lie inside one. Linux roots are ~/.config and XDG_CONFIG_HOME; CHROME_CONFIG_HOME
- * is taken whole; Windows folders sit under LOCALAPPDATA, or home/AppData/Local when that is unset.
+ * is taken whole; Windows folders sit under LOCALAPPDATA and APPDATA, or home/AppData/Local and home/AppData/Roaming when those are unset.
  */
 export function personalBrowserDirs({ home = homedir(), env = process.env } = {}) {
   const linuxNames = [
@@ -215,6 +258,9 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     'microsoft-edge',
     'microsoft-edge-beta',
     'microsoft-edge-dev',
+    'opera',
+    'opera-beta',
+    'opera-developer',
   ];
   const dirs = [];
   for (const root of [join(home, '.config'), env.XDG_CONFIG_HOME]) {
@@ -228,6 +274,8 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
     join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
     join(home, '.var', 'app', 'com.microsoft.Edge', 'config', 'microsoft-edge'),
+    join(home, 'snap', 'opera', 'current', '.config', 'opera'),
+    join(home, '.var', 'app', 'com.opera.Opera', 'config', 'opera'),
   );
   const appSupport = join(home, 'Library', 'Application Support');
   dirs.push(
@@ -240,6 +288,10 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     join(appSupport, 'Microsoft Edge'),
     join(appSupport, 'Microsoft Edge Beta'),
     join(appSupport, 'Microsoft Edge Dev'),
+    join(appSupport, 'com.operasoftware.Opera'),
+    join(appSupport, 'com.operasoftware.OperaNext'),
+    join(appSupport, 'com.operasoftware.OperaDeveloper'),
+    join(appSupport, 'com.operasoftware.OperaGX'),
   );
   const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local');
   dirs.push(
@@ -252,7 +304,10 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     win32.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
     win32.join(localAppData, 'Microsoft', 'Edge Beta', 'User Data'),
     win32.join(localAppData, 'Microsoft', 'Edge Dev', 'User Data'),
+    win32.join(localAppData, 'Opera Software'),
   );
+  const roamingAppData = env.APPDATA || win32.join(home, 'AppData', 'Roaming');
+  dirs.push(win32.join(roamingAppData, 'Opera Software'));
   return dirs;
 }
 
@@ -388,7 +443,8 @@ export function profileExecutable(profile, env = process.env) {
 export function profileWarnings({ env = process.env, profile }) {
   const warnings = [];
   if (env.XDG_SESSION_TYPE === 'x11' && profile.headless === false) {
-    warnings.push('X11 session with a windowed profile: Chrome needs DISPLAY and may take focus from other windows; use headless or a separate display.');
+    const browser = profile.browser === 'firefox' ? 'Firefox' : 'Chrome';
+    warnings.push(`X11 session with a windowed profile: ${browser} needs DISPLAY and may take focus from other windows; use headless or a separate display.`);
   }
   return warnings;
 }
