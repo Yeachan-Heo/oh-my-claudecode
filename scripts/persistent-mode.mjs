@@ -1204,9 +1204,9 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
   return readStateFile(stateDir, globalStateDir, filename);
 }
 
-// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
-// also writes unbound shared state, so expire the file we actually loaded.
-async function checkAutoresearch(directory, sessionId, data) {
+// The autoresearch state a Stop acts on, with the file it was loaded from so writes go back to that file. The runtime also
+// writes unbound shared state, so the legacy file is read when this session has no file of its own.
+async function loadAutoresearchState(directory, sessionId) {
   const { sessionScopedPath, legacyPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
   function readOwnedState(path) {
     const state = readJsonFile(path);
@@ -1216,9 +1216,66 @@ async function checkAutoresearch(directory, sessionId, data) {
 
   const scoped = sessionScopedPath && readOwnedState(sessionScopedPath);
   const state = scoped || readOwnedState(legacyPath);
-  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
+  return { state, path: scoped ? sessionScopedPath : legacyPath, legacyPath };
+}
+
+// A mission is stale only when it carries timestamps and they are old. Mirrors checkAutoresearch in src/hooks/persistent-mode/index.ts.
+function isStaleAutoresearch(state) {
   const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
-  if (hasTimestamps && isStaleState(state)) return null;
+  return hasTimestamps && isStaleState(state);
+}
+
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+function isTerminalAutoresearchPhase(state) {
+  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  return ["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase));
+}
+
+function autoresearchDeadline(state) {
+  let deadline = parseTimestamp(state.deadline_at);
+  const started = parseTimestamp(state.started_at);
+  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
+    deadline = started + state.max_runtime_ms;
+  }
+  return deadline;
+}
+
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs. The
+// write is best-effort: a failed or skipped write never changes the Stop answer or its output.
+function stampAutoresearchHeartbeat(path, loaded) {
+  try {
+    withStateFileLockSync(path, () => {
+      if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(loaded)) return;
+      writeJsonFile(path, { ...loaded, last_checked_at: new Date().toISOString() });
+    });
+  } catch {
+    // Best-effort: the Stop answer does not depend on the heartbeat.
+  }
+}
+
+// Before a Stop releases for pending owned async work, keep a live mission's heartbeat fresh. Another session's state, a
+// stale, expired or terminal mission and a fresh cancel signal are left alone.
+async function refreshAutoresearchHeartbeat(directory, sessionId) {
+  try {
+    const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+    if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state)) return;
+    const deadline = autoresearchDeadline(state);
+    if (deadline !== null && Date.now() >= deadline) return;
+    if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
+    stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
+// also writes unbound shared state, so expire the file we actually loaded.
+async function checkAutoresearch(directory, sessionId, data) {
+  const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
+  if (isStaleAutoresearch(state)) return null;
 
   // Match the cancellation, user-abort and rate-limit bypasses in
   // checkPersistentModes before continuing or expiring the mission.
@@ -1240,26 +1297,19 @@ async function checkAutoresearch(directory, sessionId, data) {
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
-  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
   const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
-    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
-  }
+  if (isTerminalAutoresearchPhase(state)) return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
 
-  let deadline = parseTimestamp(state.deadline_at);
-  const started = parseTimestamp(state.started_at);
-  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
-    deadline = started + state.max_runtime_ms;
-  }
+  const deadline = autoresearchDeadline(state);
   const now = Date.now();
   const expired = deadline !== null && now >= deadline;
   if (data.stop_hook_active === true) {
-    // Re-entry skips the normal cancellation check and must never re-block.
-    if (!expired || isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return SAFE_CONTINUE;
+    // Re-entry skips the normal cancellation check and must never re-block. A live run keeps its heartbeat.
+    const cancelled = isSessionCancelInProgress(dirname(legacyPath), sessionId).active;
+    if (!expired && !cancelled) stampAutoresearchHeartbeat(path, state);
+    if (!expired || cancelled) return SAFE_CONTINUE;
   }
   if (expired) {
-    const path = scoped ? sessionScopedPath : legacyPath;
     const locked = withStateFileLockSync(path, () => {
       if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(state)) return;
       return writeJsonFile(path, {
@@ -1277,6 +1327,7 @@ async function checkAutoresearch(directory, sessionId, data) {
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
   const remaining = deadline === null ? "unknown" : `${Math.ceil((deadline - now) / 1000)}s`;
+  stampAutoresearchHeartbeat(path, state);
   const fixed = `<autoresearch-continuation>
 
 [AUTORESEARCH - STATEFUL MISSION ACTIVE]
@@ -2343,6 +2394,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
