@@ -14,6 +14,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Plugin directory flags](#plugin-directory-flags)
 - [CLI Commands: ask/team/session](#cli-commands-askteamsession)
 - [CLI Commands: refine](#cli-commands-refine)
+- [CLI Commands: review](#cli-commands-review)
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
@@ -26,6 +27,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Platform Support](#platform-support)
 - [Performance Monitoring](#performance-monitoring)
 - [Session advisor (`omc advisor`)](#session-advisor-omc-advisor)
+- [Pull request review consent and merge gate](#pull-request-review-consent-and-merge-gate)
 - [Troubleshooting](#troubleshooting)
 - [Changelog](#changelog)
 
@@ -146,6 +148,13 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_AFK_INCLUDE_USER_SETTINGS` | `0` | Set to `1` to load user-level settings and hooks in factory chain links and `omc ralph afk`; see the AFK settings note below. |
 | `OMC_RALPH_WORKER_MODEL` | _(unset)_ | Model for the worker sessions of `omc ralph loop` when `--worker-model` is not given. The loop is registered only with `OMC_RALPH_LOOP=1`. |
 | `OMC_RALPH_LOOP` | `0` | Set to `1` to register `omc ralph loop`: up to 20 iterations, each a fresh worker session and then a read-only reviewer session. A SHIP ends the loop only when `omc ralph verify` passes for that iteration: every PRD `feedbackCommand` must exit 0 (no baseline and no closeout record apply). Unset, the subcommand does not exist. |
+| `OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS` | `7200` | Time bound of one headless session of `omc ralph loop` and of `omc board run`, in whole seconds. `0` means no limit; the largest value is 2147483. A session over the bound is killed with its whole process tree and ends as a failure. The bound is new: a loop that had no limit before stops after two hours unless you set `0`. |
+| `OMC_BOARD` | _(unset)_ | Set to `1` to register `omc board`, a task list that workers claim and `omc board run` works through within a USD budget. See [`omc board` (opt-in)](#omc-board-opt-in). |
+| `OMC_PSM_PR_CONSENT` | _(unset)_ | Set to `1` so `psm.sh` reviews a pull request from outside the repository's collaborators, or one the precheck flags, read-only unless the user approves its exact commit and author. See [Review consent](#review-consent-psm-approve). |
+| `OMC_SKILL_SCAN` | _(unset)_ | Set to `1` so a skill import runs [`omc skills scan`](#omc-skills-scan) on the downloaded file before the import decision. |
+| `OMC_REVIEW_SUGGEST_UNITS` | _(unset)_ | Set to `1` so [`omc review plan`](#omc-review-plan) reports whether a change is large enough to split into review units. |
+| `OMC_PROCESS_REGISTRY` | _(unset)_ | Set to `1` to record the child processes OMC starts (council seats, language servers) for [`omc doctor processes`](#diagnose-installation-issues). Records written earlier are still listed. |
+| `OMC_MEDIA_VIDEO_SPEECH`, `OMC_MEDIA_ASK_REMOTE`, `OMC_MEDIA_REMOTE` | _(unset)_ | Video speech, and the hold on a remote speech-to-text endpoint, of the prompt media hook. All three are described in [Media Frames](./TOOLS.md#media-frames). |
 | `OMC_PROFILES_DIR`         | `$XDG_CONFIG_HOME/claude-omc/profiles` | Root directory of the `omc profile` config directories (see [Profiles](#profiles-omc-profile)) |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_MODEL_COST`           | `0` (off)            | Set to `1` to enable `omc model-cost`, the cost per model from CodexBar cost reports                                                                                                                                                                                         |
@@ -174,6 +183,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_ADVISOR_EVERY_TOOLS` | `0` | Counted main-session tool calls since the last review after which the next one is due; `0` turns this count off. |
 | `OMC_ADVISOR_MODEL` | _(unset)_ | Model passed to each review run (`--model`). Empty uses the default model of `claude`. |
 | `OMC_ADVISOR_MAX_USD` | `0.25` | Cost limit passed to each review run (`--max-budget-usd`). |
+| `OMC_ADVISOR_SESSION_MAX_USD` | _(unset, no limit)_ | Cost limit for all reviews of one session. A review starts only when its `OMC_ADVISOR_MAX_USD` still fits under the limit next to the cost already spent and the reviews still running; otherwise no review starts. |
+| `OMC_ADVISOR_STOP` | `block` | `note` shows a blocker as a note on the Stop instead of holding one Stop. Any other value is `block`. |
 | `OMC_ADVISOR_CLAUDE_BIN` | `claude` | Executable that runs the reviews. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
 | `OMC_TERM_SESSION`         | _(unset)_            | Session name used by `omc term run` when `--name` is absent (set by `omc term init`). See [Shell Sessions](#shell-sessions-omc-term) |
@@ -1647,6 +1658,38 @@ OMC_CRON=1 omc cron remove disk
 - The crontab line carries a project id, so the same job name can exist in two projects. Removing a job removes only its own line.
 - `OMC_PLANS=1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders.
 
+### `omc board` (opt-in)
+
+Off unless `OMC_BOARD=1`: the command is not registered otherwise. A board is a task list under the project's OMC state root (`state/board/tasks/`) that named workers claim, finish and hand back. A board folder that git tracks is refused. Each command prints one line, or JSON with `--json`; a refusal exits 1. Tokens are printed once, by `claim`, and never by `list`.
+
+```bash
+omc board add "fix the parser" [--after <id>] [--verify <cmd>]
+omc board list
+omc board claim <id> --as <worker>             # prints the token once
+omc board renew <id> --token <token>
+omc board done <id> --token <token>
+omc board fail <id> --token <token> [--reason <text>]
+omc board release <id> --token <token>        # back to pending, no attempt counted
+omc board retry <id>                          # blocked only: pending again, attempts cleared
+omc board run --max-usd <n> [--yes]
+```
+
+- `add --verify` keeps a command that the loop gate accepts (the check of `omc ralph loop --verify`). `add` never runs it.
+- A claim lasts 4 hours unless renewed. The next `claim` of a task whose lease ran out takes the claim back and counts it as a failed attempt.
+- `fail` returns the task to pending; the third failed attempt blocks it.
+- `done` marks the task as submitted. Its verify command is kept, not run by `done`.
+
+**`omc board run`** works through the pending tasks whose dependencies are completed, one at a time, in id order:
+
+- It asks first, with the budget and the task list. Without a terminal it needs `--yes`, else it is refused. One run per board: a second run is refused while the first holds the lock.
+- Each task is claimed under the name `dispatcher` and runs in one headless `claude` session that gets the ralph skill (copied to `.claude/skills/ralph` when missing). The session starts with `--permission-mode acceptEdits`, so edits in the project are accepted without a prompt. It reads only the project and local settings (`--setting-sources project,local`), so the project's own permission rules apply; user-level settings load only with `OMC_AFK_INCLUDE_USER_SETTINGS=1`. Its Bash calls are limited to read-only git and `omc ralph verify`; `gh` is not granted.
+- `--max-usd` is the budget of the whole run. Each session is capped at what is left; the run then subtracts the cost the session reports, or the whole cap when it reports none. The run ends when the budget is spent.
+- A session is bounded by `OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS` (default 7200). Each task is attempted once per run: a failed attempt returns it to pending for the next run, and the third one blocks it.
+- The claim is renewed every 5 minutes. If a renewal fails, the session is killed and the task is left unfinished.
+- After a session, the dispatcher itself runs the task's verify command in the project folder, with your rights and without a sandbox. That command runs code the session may have changed. A task without a verify command is finished as "submitted, not verified".
+- `SIGHUP`, `SIGINT` and `SIGTERM` kill the session, release the task and exit with 128 plus the signal number. Closing the terminal stops a run also when it was started with `nohup`: the run installs its own `SIGHUP` listener.
+- Risk: a run edits the project and runs its verify commands with your rights. Keep the budget small and read the diff afterwards.
+
 ### Non-interactive automation and CI/CD
 
 Use OMC's terminal and library surfaces in non-interactive environments:
@@ -1713,6 +1756,14 @@ omc refine borda <run-id> <round> <ranks.json>
 
 Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 when the rubric changed after the baseline. A refusal prints its exit code: report the code and stop; do not work around it.
 
+## CLI Commands: review
+
+### `omc review plan`
+
+`omc review plan [--base REF] [--max-units N] [--json] [--out FILE]` splits the change against the base into review units. It is read-only and reads git.
+
+With `OMC_REVIEW_SUGGEST_UNITS=1` the plan also says whether the change is too large for one reader: `suggestUnits` is `true` at 30 or more changed files or 1500 or more changed lines, and `extraPasses` is two per unit. Unset, these keys are absent. The review skill (`skills/review/SKILL.md`) splits the review only when you agree.
+
 ## CLI Commands: policy and secrets
 
 ### omc policy
@@ -1741,6 +1792,15 @@ Rules that read settings:
 With `OMC_SECRETS_HELPER=1` and `secrets` in `.omc-config.json`, OMC runs `secrets.command` (an argv array) and reads its `NAME=value` lines. Only the names OMC uses for notifications, the Feishu app secret and `OMC_FACTORY_HMAC_SECRET` are taken; other names are ignored. Values already in the environment are kept unless `overrideExisting` is `true`. `helperTimeoutSeconds` sets the run limit (default 3 s).
 
 A run that starts from a hook has a budget of 1 s; the run is stopped at that limit. Long-lived processes (the reply listener daemon and `omc factory`) ask for no budget, so only the configured timeout applies. The standalone MCP server runs the helper on the first use of `telegram_send_file`, also without the budget, and not at startup. The first call in a process sets its budget.
+
+### `omc skills scan`
+
+`omc skills scan <dir|file> [--json] [--remember <name>]` scans a foreign skill, plugin or package before you install it (the scanner is `scripts/skill-scan.mjs`). It prints the findings (path, line, rule, severity), what can run without a prompt, and what it did not read. Limits: a file over 1 MiB is not read; the walk stops at 2000 files, 20 MiB in total or 20 seconds. Any of these makes the scan incomplete.
+
+- Exit 0: complete, and no finding above `info`. Exit 1: a finding above `info`, or a usage error. Exit 2: incomplete. An incomplete scan is never reported as clean.
+- `--remember <name>` (1 to 64 letters, digits, `.`, `_` or `-`) stores the SHA-256 of each file in the global OMC state (`skill-scan/<name>.json`) and lists the new, changed and removed files since the last `--remember` of that name. Only a complete scan is stored.
+- No findings do not prove the package is safe.
+- With `OMC_SKILL_SCAN=1` the skill import runs this scan on the downloaded file and waits for your decision; exit 2 also needs an explicit decision. See [`skills/skill/SKILL.md`](../skills/skill/SKILL.md).
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
@@ -2172,6 +2232,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
 | `test-failures`           | Explore a Vitest JSON report's failures through the testreport tools           | `/oh-my-claudecode:test-failures`           |
+
+`omc mobile enable` refuses to add the mobile server when the host has no `adb` (Android) and, on macOS, no `xcrun` (iOS simulators). It writes nothing and names what to install or which `ANDROID_HOME` or `PATH` entry is wrong.
 
 
 ---
@@ -2941,6 +3003,30 @@ Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` w
 - Issue and review comments are read on every page; the cursor moves only after all of them are read.
 - One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself are skipped.
 - Pending events reach the session through the UserPromptSubmit, PostToolUse and SessionStart hooks and the Stop-hook wake `scripts/pr-watch-wake.mjs`. Only the user's own session gets them, not a subagent, a team worker or a headless run. A hook takes whole events up to 4000 bytes at a time and the rest stay pending; one event longer than that is shown shortened. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered.
+
+## Pull request review consent and merge gate
+
+### Review consent (`psm approve`)
+
+Off unless `OMC_PSM_PR_CONSENT=1` is set for `psm.sh` (the `project-session-manager` skill). With it on, a pull request that is not from a collaborator of the repository, or that the precheck flags, is reviewed read-only unless the user has approved its exact commit and author. A collaborator's pull request that the precheck does not flag is not gated.
+
+1. `OMC_PSM_PR_CONSENT=1 bash <skill directory>/psm.sh review "<repo>#<number>"` runs the precheck, fetches the pull request and creates the review worktree. Without consent the review is read-only: Claude gets only `Read`, `Grep` and `Glob`, no shell, no MCP server and no OMC hooks, and the diff is in `.psm/pr.diff`. No code from the pull request runs.
+2. `psm.sh` prints the head SHA, the precheck reason codes and the approve command, in this form: `OMC_PSM_PR_CONSENT=1 bash <full path to psm.sh> approve "<repo>#<number>" --sha "<40-character SHA>"`.
+3. After checking the pull request, the user types that command in their own terminal. `approve` needs an interactive terminal: piped or closed input records nothing, so a model's shell cannot give consent. It refuses when the pull request head is no longer that SHA, shows the author login and asks `[y/N]`.
+4. A yes appends one line to `~/.psm/review-consents.jsonl`: repository, pull request, SHA, author login and time. A later `review` of that exact commit by that author runs with the consent; the execution boundary is then set by `OMC_PSM_REVIEW_SANDBOX` as usual. A new commit needs a new consent.
+
+The review worktree and its branch are reset to the registered head only when they hold nothing else. If either holds a commit that is not that head, the review stops and removes nothing; `psm.sh` prints the git commands that keep those commits.
+
+With the switch on: the review steps 4, 7 and 8 of `SKILL.md` refuse to run (exit 4), so the review goes through `psm.sh review`. `OMC_PSM_REVIEW_ACK` does not apply. `PSM_SKIP_PERMISSIONS=1` is refused for a review without consent.
+
+The consent record is not a security boundary. It only records what someone typed at a terminal, and it is a file in your home directory that any process running as you can edit. The protection is the read-only tool set and the approval step at a terminal.
+
+### Merge gate (`merge-gate`)
+
+`/merge-gate <number>` (script `skills/merge-gate/scripts/merge-gate.mjs`) decides whether a pull request may merge on its reviewed head. Only `--execute` with `OMC_PR_MERGE=1` merges.
+
+- `--checks` adds the checks of the head to the output as `checks`: `state` (`passed`, `failed`, `pending`, `unknown` or `none`) and the names of the failed and pending checks. It alone does not hold the merge.
+- `.omc/merge-gate.json` with `"requireChecks": true` holds the merge unless `checks.state` is `passed`. The reasons are then `ci_failed`, `ci_pending`, `ci_unknown` or `ci_none`, so a pull request with no checks is held too. The checks are read even without `--checks`. `--admin` never removes a `ci_` reason.
 
 ## Headroom proxy and event ledger
 

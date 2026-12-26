@@ -1017,6 +1017,10 @@ Risk of the `tail` rewrite: after `pipefail` a command whose producer fails retu
 
 The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
 
+#### Large-output hint (`sandbox-run` group)
+
+Judged only while `OMC_ENABLE_TOOLS` names the `sandbox-run` group and `OMC_DISABLE_TOOLS` does not (see [Enabling Tool Groups](./TOOLS.md#enabling-tool-groups)). Before a `Bash` call that would print a whole large file (`cat`, `sort`, `jq`, `awk` or `sed` on a regular file of 256 KB or more) or a log with no line limit (`git log` without `-n`, `docker logs` without `--tail`, `journalctl` without `-n`), the model is told once per session that the `sandbox_run` tool keeps the output bounded. The hint never refuses or rewrites the call. Only one simple command is judged: a pipe, a redirect, a list operator, quotes, a substitution or a newline leaves the call unjudged.
+
 #### Content Rules (`OMC_CONTENT_RULES`)
 
 Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session. A bash program of a `sandbox_run` or `sandbox_batch` call is matched as a `Bash` call with its command text, so a rule with `tools: [Bash]` applies to it; a python or node program is matched under the sandbox tool name only.
@@ -1999,6 +2003,15 @@ The count is kept per session and per agent, and per prompt id: a new prompt sta
 `OMC_LOOP_GUARD=warn` or `stop` also turns on the repeat warning of `tool-loop-warning.mjs` inside `post-tool-verifier.mjs`, so the warning reaches the PostToolUse output without a registration of its own.
 
 With `OMC_REPORT_STUCK=1` (the `report_stuck` tool, see [TOOLS.md](./TOOLS.md#stuck-report)), the failure-series final state, a loop-guard refusal and a loop-guard warn note end with the line "If you are stuck, call report_stuck with a category.". Unset, none of these outputs carries it.
+
+#### Stall warning (`OMC_STALL_WARNING`)
+
+Opt-in, off by default: `OMC_STALL_WARNING=log` or `warn` (any other value is off). It catches different calls that keep returning results already seen, which the tool-loop warning above does not count. A result is new when its SHA-256 is not among the last 64 result hashes of the same session and agent; only hashes are stored, never text. After 6 results in a row that bring nothing new, the streak is recorded once:
+
+- `log` writes one line to `stall-warnings.jsonl` in the session directory and changes nothing else.
+- `warn` also gives the model one note and the user one system message.
+
+Not counted: results under 32 bytes and the calls the tool-loop warning exempts (sleep, `gh run watch`, status tools, Agent and Task). A successful `Write`, `Edit` or `MultiEdit` resets the count. A compact or clear of the session forgets its counts. Every error is fail-open: a broken state file never blocks a tool.
 
 ## Graph Run Switches
 
