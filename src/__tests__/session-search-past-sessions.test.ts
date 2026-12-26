@@ -130,7 +130,7 @@ async function callTool(
   excludeSessionId?: string,
 ): Promise<{ text: string; report: Report; ms: number }> {
   const started = performance.now();
-  const reply = await sessionSearchTool.handler({ query, limit, contextChars, excludeSessionId, workingDirectory: projectRoot }, undefined as never);
+  const reply = await sessionSearchTool.handler({ query, limit, contextChars, excludeSessionId, workingDirectory: projectRoot });
   const ms = performance.now() - started;
   const text = reply.content[0].text;
   if (text.startsWith('Error')) throw new Error(text);
@@ -269,10 +269,11 @@ describe('session_search for the mem-search skill', () => {
   });
 
   it('refuses an excludeSessionId that is still the unsubstituted placeholder', async () => {
-    const reply = await sessionSearchTool.handler(
-      { query: 'cache TTL', excludeSessionId: '${CLAUDE_SESSION_ID}', workingDirectory: projectRoot },
-      undefined as never,
-    );
+    const reply = await sessionSearchTool.handler({
+      query: 'cache TTL',
+      excludeSessionId: '${CLAUDE_SESSION_ID}',
+      workingDirectory: projectRoot,
+    });
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toContain('placeholder');
   });
