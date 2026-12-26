@@ -717,16 +717,19 @@ describe('composeToolOutput: the known filters keep the error lines and the inli
   });
 
   it('does not use a filter result that loses an error line, and keeps the result whole', () => {
+    // Also drops the passing lines, so the saving passes the size floor and only the error-line guard can refuse the cut.
     registerCommandFilter({
       id: 'z30-drops-errors',
       match: /^z30-drops-errors$/,
-      apply: (text: string) => text.split('\n').filter((line) => !/error/i.test(line)).join('\n'),
+      apply: (text: string) => text.split('\n').filter((line) => !/error/i.test(line) && !line.startsWith('✓')).join('\n'),
       fixtures: [],
     });
-    const out = compressed({ tool_name: 'Bash', session_id: 'sess-invariant', tool_input: { command: 'z30-drops-errors' }, tool_response: bashResult(bigLog()) }, {});
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-invariant', tool_input: { command: 'z30-drops-errors' }, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
 
     expect(out.savings).toEqual([]);
     expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
+    expect(out.updatedToolOutput.stdout).toContain('✓ src/module-0.test.ts');
+    expect(out.updatedToolOutput.stdout).not.toContain('[omc-compressed: ');
   });
 
   it('lets a filter drop its own progress line whose crate name contains error, but not a lost program error line', () => {
