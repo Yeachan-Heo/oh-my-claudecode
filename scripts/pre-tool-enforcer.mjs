@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -33,6 +33,7 @@ import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
@@ -1765,9 +1766,7 @@ function shouldEmitAdvisoryMessage(stateDir, sessionId, message) {
       state.entries = pruneAdvisoryThrottleEntries(state.entries, nowMs, cooldownMs);
       state.updated_at = new Date(nowMs).toISOString();
       mkdirSync(dirname(throttlePath), { recursive: true });
-      const tmpPath = `${throttlePath}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, throttlePath);
+      atomicWriteFileSync(throttlePath, JSON.stringify(state, null, 2));
     }
 
     return shouldEmit;
@@ -2374,8 +2373,10 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
 function activeUltragoalState(stateDir, directory, sessionId) {
-  const state = readSessionModeState(stateDir, 'ultragoal', sessionId).state;
+  const { state, path } = readSessionModeState(stateDir, 'ultragoal', sessionId);
   if (!state?.active) return null;
+  // The shared ultragoal state without session_id names no session, so it is not this session's run.
+  if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
@@ -2785,6 +2786,26 @@ function extractSkillName(toolInput) {
   return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
 }
 
+// A symbolic link below the state directory is never written through: the write is refused instead.
+function isSymbolicLinkPath(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// True when any component below the state directory, down to the path, is a symbolic link.
+// The state directory itself is not checked: it may be a link (e.g. .omc/state), as in development setups.
+function pathHasSymbolicLink(stateDir, path) {
+  let current = stateDir;
+  for (const part of path.slice(stateDir.length).split(/[\\/]/).filter(Boolean)) {
+    current = join(current, part);
+    if (isSymbolicLinkPath(current)) return true;
+  }
+  return false;
+}
+
 function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
   const protection = getSkillProtectionLevel(skillName, rawSkillName);
   if (protection === 'none') return;
@@ -2798,6 +2819,7 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     ? join(stateDir, 'sessions', safeSessionId)
     : stateDir;
   const targetPath = join(targetDir, 'skill-active-state.json');
+  if (pathHasSymbolicLink(stateDir, targetPath)) return;
 
   // Nesting guard: when a skill (e.g. omc-setup) invokes a child skill
   // (e.g. mcp-setup), the child must not overwrite the parent's active state.
@@ -2834,13 +2856,11 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
-    const tmpPath = targetPath + '.tmp';
     const envelope = {
       ...state,
       _meta: { written_at: now, mode: 'skill-active', ...(safeSessionId ? { sessionId: safeSessionId } : {}) },
     };
-    writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { mode: 0o600 });
-    renameSync(tmpPath, targetPath);
+    atomicWriteFileSync(targetPath, JSON.stringify(envelope, null, 2));
   } catch {
     // Best-effort; don't fail the hook
   }
@@ -2856,13 +2876,11 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
 
   for (const statePath of paths) {
     try {
-      if (!existsSync(statePath)) continue;
+      if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
       delete state.awaiting_confirmation;
-      const tmpPath = statePath + '.tmp';
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, statePath);
+      atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
       // Best-effort; don't fail the hook
     }
