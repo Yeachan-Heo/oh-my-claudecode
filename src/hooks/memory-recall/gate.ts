@@ -252,6 +252,24 @@ function dropFencesAndRedact(text: string, ranges: SecretRange[], fences: Array<
   return out;
 }
 
+/**
+ * The scanned text with each fenced block replaced by one space. `map[i]` is the index in `text` of character `i` of the
+ * result; for the space that replaces a block it is the block's start.
+ */
+function unfencedText(text: string, fences: Array<[number, number]>): { text: string; map: number[] } {
+  let out = '';
+  const map: number[] = [];
+  let at = 0;
+  for (const [open, end] of fences) {
+    for (let i = at; i < open; i += 1) map.push(i);
+    out += text.slice(at, open) + ' ';
+    map.push(open);
+    at = end;
+  }
+  for (let i = at; i < text.length; i += 1) map.push(i);
+  return { text: out + text.slice(at), map };
+}
+
 /** The text with every secret replaced by `[redacted]`. Used for queries and for captured candidates. */
 export function redactSecrets(text: string): string {
   return redactRanges(text, patternRanges(text));
@@ -259,10 +277,11 @@ export function redactSecrets(text: string): string {
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
- * Every secret span is found on the original scanned text before fences are removed: stored secret literals, the redaction
- * patterns and the high-confidence profile (credential flags, URL passwords, cookies, private keys). The spans are merged
- * and each is replaced once, so no span is searched in text another span already changed, and a span that contains a fence
- * stays masked as one span. Runs before truncation.
+ * Secret spans come from two passes over the scanned text, then are merged and each is replaced once. Pass one: the redaction
+ * patterns and the high-confidence profile, keeping only spans that start outside every fence, so a match that starts inside
+ * code never hides the text after it; stored literals and the cut token are added unchanged. Pass two: the same patterns on
+ * the text with each fence replaced by one space, mapped back to the scanned text, so a name before a fence and a value after
+ * it are found. A span that crosses a fence stays masked. Runs before truncation.
  */
 export function sanitizeQuery(prompt: string): string {
   const chars = Array.from(prompt);
@@ -272,12 +291,25 @@ export function sanitizeQuery(prompt: string): string {
   const fences = fencedRanges(head);
   const secrets = loadSecretLiterals();
   if (secrets.notice) return '';
-  const ranges = patternRanges(head, cut);
+  // A span that starts inside a fence is code, so it is dropped here; a span that starts outside keeps its whole extent.
+  const startsOutsideFence = (start: number) => !fences.some(([open, end]) => open <= start && start < end);
+  const ranges = patternRanges(head, cut).filter(range => startsOutsideFence(range.start));
   for (const [start, end] of secretLiteralParts(head, secrets.literals)) ranges.push({ start, end, literal: true });
   for (const [start, end] of cutLiteralRanges(head, prompt, secrets.literals)) ranges.push({ start, end, literal: true });
   const cutToken = cutTokenRange(head, prompt);
   if (cutToken) ranges.push({ start: cutToken[0], end: cutToken[1], literal: false });
-  for (const [start, end] of highConfidenceSecretParts(head)) ranges.push({ start, end, literal: false });
+  for (const [start, end] of highConfidenceSecretParts(head)) {
+    if (startsOutsideFence(start)) ranges.push({ start, end, literal: false });
+  }
+  // Pass two runs on the unfenced text; each span maps back to `head`, ending at the mapped last character plus one.
+  const unfenced = unfencedText(head, fences);
+  const unfencedSpans: Array<[number, number]> = [
+    ...patternRanges(unfenced.text, cut).map(({ start, end }): [number, number] => [start, end]),
+    ...highConfidenceSecretParts(unfenced.text).map(([start, end]): [number, number] => [start, end]),
+  ];
+  for (const [start, end] of unfencedSpans) {
+    ranges.push({ start: unfenced.map[start], end: unfenced.map[end - 1] + 1, literal: false });
+  }
   const text = dropFencesAndRedact(head, mergeRanges(ranges), fences).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }

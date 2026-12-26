@@ -815,6 +815,22 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('say violet harbor now\n```\nconst leaked = 1')).toBe('say [REDACTED] now');
   });
 
+  it('does not let a credential-looking match inside a python fence hide the question after it', () => {
+    expect(sanitizeQuery('```py\nif line.startswith("password="):\n    pass\n```\n\nWhy does the login test fail after deploy?')).toBe('Why does the login test fail after deploy?');
+  });
+
+  it('does not let a private key header inside a js fence hide the question after it', () => {
+    expect(sanitizeQuery('```js\nif (s.includes(\'-----BEGIN RSA PRIVATE KEY-----\')) {}\n```\n\nWhy is the check false?')).toBe('Why is the check false?');
+  });
+
+  it('masks a credential after a python fence whose match starts inside the fence', () => {
+    expect(sanitizeQuery('```py\nif line.startswith("password="):\n    pass\n```\n\nWhy does token=Madeup123 fail?')).toBe('Why does [redacted] fail?');
+  });
+
+  it('masks a credential name before a fence whose value follows the fence', () => {
+    expect(sanitizeQuery('my password:\n```\nx = 1\n```\nMadeup123 is rejected')).toBe('my [redacted] is rejected');
+  });
+
   it('masks stored secret literals before truncating the query', async () => {
     await storeSecrets([['DEPLOY_ID', 'StoredSecret9137']]);
     const query = sanitizeQuery('word '.repeat(102) + 'StoredSecret9137');
