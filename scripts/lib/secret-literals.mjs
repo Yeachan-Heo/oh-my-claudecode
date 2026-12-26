@@ -97,10 +97,12 @@ function jsonStringTokens(json) {
 // high-confidence credential rules: each string and key is read decoded, as before serialization, so a quote or backslash
 // in a nested JSON string does not hide its literal; those spans are mapped back to the serialized JSON and joined with
 // the credential spans of the whole serialized text (key/value fields such as an Authorization header), then replaced once.
+// The stored literals are also searched in the whole serialized text, so a value outside any string (`{"pin": 83920174}`) is masked too.
 export function maskStoredSecretsJson(value, literals) {
   const json = JSON.stringify(value);
   if (typeof json !== 'string') return json;
   const parts = [];
+  for (const part of secretLiteralParts(json, literals)) parts.push(part);
   for (const token of jsonStringTokens(json)) {
     if (token.decoded === '') continue;
     const local = [];
