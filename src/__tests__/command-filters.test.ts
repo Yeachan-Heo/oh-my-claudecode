@@ -339,7 +339,7 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
 
 describe('cargo test with 400 lines and 2 failures', () => {
   const cargoTest = () => {
-    const passing = Array.from({ length: 98 }, (_, i) => `tests::pass_${i} ... ok`);
+    const passing = Array.from({ length: 98 }, (_, i) => `test tests::pass_${i} ... ok`);
     return [
       '   Compiling core v0.1.0 (/src/core)',
       '    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.12s',
@@ -465,6 +465,83 @@ describe('cargo test keeps panic text that starts like a progress line', () => {
     expect(out).toContain('Running migration 3 failed');
     expect(out).toContain('thread \'tests::migrate\' panicked');
     expect(out).not.toContain('Compiling core');
+  });
+});
+
+describe('cargo test cuts only the ok lines of a block and the progress lines outside it', () => {
+  const block = [
+    '   Compiling core v0.1.0 (/src/core)',
+    '    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s',
+    '     Running unittests src/lib.rs (target/debug/deps/core-1)',
+    '',
+    'running 5 tests',
+    'test tests::a ... ok',
+    'checking license server ... ok',
+    'migrate users table ... ok',
+    '    Updating balance for account 42: -100',
+    '    Finished payment of 500 EUR',
+    'test tests::b ... ok',
+    'test tests::c ... FAILED',
+    'test tests::d ... ignored',
+    'test src/lib.rs - doc (line 3) ... ok',
+    '',
+    'test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s',
+    '',
+  ].join('\n');
+
+  it('keeps the program lines of a block, the FAILED and ignored lines and the running line', () => {
+    const out = filterFor('cargo test')?.apply(block) ?? '';
+    const lines = out.split('\n');
+
+    for (const line of [
+      'running 5 tests',
+      'checking license server ... ok',
+      'migrate users table ... ok',
+      '    Updating balance for account 42: -100',
+      '    Finished payment of 500 EUR',
+      'test tests::c ... FAILED',
+      'test tests::d ... ignored',
+    ]) {
+      expect(lines).toContain(line);
+    }
+    expect(out).not.toContain('test tests::a ... ok');
+    expect(out).not.toContain('test src/lib.rs - doc (line 3) ... ok');
+    expect(out).not.toContain('Compiling core');
+    expect(out).not.toContain('Finished `test`');
+    expect(out).not.toContain('Running unittests');
+  });
+
+  it('gives no filter to a command with --nocapture or --show-output', () => {
+    expect(filterFor('cargo test -- --nocapture')).toBeNull();
+    expect(filterFor('cargo test -- --show-output')).toBeNull();
+    expect(filterFor('cargo test -p core -- --nocapture --test-threads=1')).toBeNull();
+    expect(filterFor('cargo test')?.id).toBe('cargo');
+  });
+
+  it('passes the text unchanged when a block is not closed or a result line has no block', () => {
+    const broken = ['running 2 tests', 'test tests::a ... ok', '   Compiling b v1.0.0', ''].join('\n');
+    const orphan = ['test tests::a ... ok', 'test result: ok. 1 passed; 0 failed', ''].join('\n');
+
+    expect(filterFor('cargo test')?.apply(broken)).toBe(broken);
+    expect(filterFor('cargo test')?.apply(orphan)).toBe(orphan);
+  });
+
+  it('cuts a progress line only where the verb ends in column 12', () => {
+    const text = [
+      '  Compiling b v0.1.0',
+      '    Compiling c v0.1.0',
+      '   Compiling a v0.1.0',
+      '    Finished dev in 1.00s',
+      'warning: unused variable',
+      '',
+    ].join('\n');
+    const out = filterFor('cargo build')?.apply(text) ?? '';
+
+    expect(out).toContain('  Compiling b v0.1.0');
+    expect(out).toContain('    Compiling c v0.1.0');
+    expect(out).not.toContain('Compiling a');
+    expect(out).not.toContain('Finished dev');
+    expect(out).toContain('warning: unused variable');
   });
 });
 
