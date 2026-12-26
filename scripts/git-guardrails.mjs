@@ -109,7 +109,7 @@ const MAX_SHELL_TEXTS = 150_000;
 const MAX_SCAN_WORK = 10_000_000;
 let activeBudget = null;
 function freshBudget() {
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, read: new Map() };
 }
 // Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
 function chargeScan(words) {
@@ -1517,10 +1517,17 @@ function shellLabel(tokens, inherited = new Map()) {
 // The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
 // newline; null when it runs no text.
 function shellCommand(tokens) {
+  // A command is read once per pass: movesDirectory and the loop of destructiveCommandTargets read the same words, and a second reading would charge
+  // the same options to the text budget again (a long tail of -c runs out of texts on the second reading alone).
+  const budget = activeBudget ?? freshBudget();
+  if (!budget.read.has(tokens)) budget.read.set(tokens, readShellCommand(tokens, budget));
+  return budget.read.get(tokens);
+}
+
+function readShellCommand(tokens, budget) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
-  const budget = activeBudget ?? freshBudget();
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
