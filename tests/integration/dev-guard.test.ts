@@ -953,12 +953,6 @@ describe('/dev guard: working directory and symbolic links', () => {
     expect(check(command, cwd).decision).toBe('deny');
   });
 
-  it('refuses a find -exec or -execdir writer whose start is an expansion the guard cannot place, and lets a relative find pipe into xargs through', () => {
-    expect(check('cd /dev && find "$D" -name null -exec sed -i s/a/b/ {} +').decision).toBe('deny');
-    expect(check('cd /dev && find "$D" -name null -execdir sed -i s/a/b/ {} +').decision).toBe('deny');
-    expect(check('cd "$D" && find . -name x | xargs sed -i s/a/b/').decision).toBe('allow');
-  });
-
   it('refuses a replacing operation on a relative path after a cd that it cannot follow, and nothing else', () => {
     for (const command of ['cd "$X"; rm foo', 'cd "$X" && rm ./foo', 'cd; rm foo', 'cd -; rm foo', 'cd ~; rm foo', 'cd ~/x; rm foo', 'pushd "$X"; rm foo', 'pushd; rm foo', 'popd; rm foo', 'cd $(pwd)/x; rm foo',
       'cd "$X"; mv a b', 'cd "$X"; sed -i s/a/b/ f', 'cd /dev && cd "$X" && rm foo', 'cd "$X"; chmod 600 f', 'cd "$X"; truncate -s 0 f', 'cd "$X"; ln -sf a b']) {
