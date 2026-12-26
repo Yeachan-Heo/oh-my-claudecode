@@ -212,9 +212,10 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
 | `OMC_SLASH_SEED_AFTER_FILTERS` | _(unset)_ | Set to `1` to seed an explicit non-ralplan workflow slash (for example `/autopilot`) only when the task-size filter and the ralplan gate keep that mode. Unset: the slash arms its workflow slot and startup state before those filters, as on dev. |
 | `OMC_REPLAY_CYCLE_RECENT_200` | _(unset)_ | Set to `1` to make the session-replay cycle detector search only the last 200 agent starts and try every start offset. Unset: a cycle must start at the first agent start, and the whole session is scanned. |
-| `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). Gate blocks operations when load exceeds this. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
-| `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
-| `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions before gating expensive operations. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
+| `OMC_HOST_LOAD_GATE` | _(unset)_ | `warn` writes one stderr line when a team start finds the host saturated, and the start goes on; `enforce` refuses the start. Unset: off, unless a threshold is set (then `warn`). See Host Load Gate. |
+| `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). The host counts as saturated above it. Setting it alone selects `warn`. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
+| `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. The host counts as saturated when free memory falls below this. Setting it alone selects `warn`. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
+| `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions; checked only when this variable is set, and it then also counts the directories of ended sessions. Setting it alone selects `warn`. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_SKILL_STRICT_FUZZY`   | _(unset)_            | Set to `1` to make learned-skill fuzzy triggers (`matching: fuzzy`) stricter: a prompt word counts as a fragment of a trigger only when it has 4+ characters (bridge) or 3+ characters, is not a common word such as `the` or `for`, and is a prefix of the trigger or at least half its length (matcher). Off by default, so `a` or `the` can still match inside a longer trigger. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
 | `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
@@ -244,22 +245,25 @@ Factory chain links and `omc ralph afk` use Claude Code's `project,local` settin
 
 #### Host Load Gate
 
-OMC monitors host resources (CPU load, free memory, concurrent sessions) to prevent resource exhaustion when multiple sessions are active. When thresholds are exceeded, expensive operations (browser launches, test runners, package installs) are gated with a back-off message.
+The host load gate checks host resources (CPU load, free memory, and the number of live OMC sessions) before a team starts. It is off unless a switch names it:
+
+- `OMC_HOST_LOAD_GATE=warn` writes one line to stderr when the host is saturated, and the team starts.
+- `OMC_HOST_LOAD_GATE=enforce` refuses the start with `host_load_gate_refused:<reason>`, before any state, lock, pane or spend reservation is made.
+- An explicit threshold (`OMC_HOST_LOAD_THRESHOLD`, `OMC_FREE_MEMORY_THRESHOLD` or `OMC_MAX_SIBLING_SESSIONS`) selects `warn` when no mode is set.
+- `OMC_HOST_LOAD_GATE_DISABLED` turns the gate off whatever the other switches say.
 
 **Behavior**:
-- **Fail-open**: if metrics are unavailable, the gate allows operations immediately (never deadlocks)
-- **Configurable thresholds**: set environment variables or override via code
-- **Invalid environment values**: empty, malformed, negative, non-finite, or out-of-range thresholds use the documented defaults. Negative thresholds supplied through a code config override still disable that individual check.
-- **Disable-able**: set `OMC_HOST_LOAD_GATE_DISABLED=1` to bypass gating entirely
+- The gate runs once, at the start of a team (`startTeamV2`). It does not run for `scaleUp` (adding workers to a running team), and it does not gate browser launches, test runners or package installs. Nothing waits: a saturated host is reported or refused at once.
+- **Fail-open**: when the host metrics cannot be read, the gate allows the start.
+- **Session count**: `OMC_MAX_SIBLING_SESSIONS` is checked only when it is set. The count also includes the directories of ended sessions.
+- **Default thresholds** (used when no value is set): CPU load above 80% of the cores, or free memory below 256 MB, counts as saturated.
 
-**Example**: limit concurrent sessions to 4 and free memory to 512 MB:
+**Example**: refuse a team start on a saturated host, with at most 4 concurrent sessions:
 
 ```bash
+export OMC_HOST_LOAD_GATE=enforce
 export OMC_MAX_SIBLING_SESSIONS=4
-export OMC_FREE_MEMORY_THRESHOLD=512
 ```
-
-**Timeout**: gates wait up to 30 seconds by default before allowing operations (fail-open).
 
 #### Centralized State with `OMC_STATE_DIR`
 
@@ -948,7 +952,7 @@ omc memory directives remove dir-1a2b3c4d
 
 ### `omc memory` index commands
 
-The memory index (see `OMC_MEMORY_INDEX=1` in `docs/TOOLS.md`) has its own subcommands. They work without the switch. `index` and `search` send the text of wiki pages, notes, directives and the notepad to `OMC_EMBED_URL` whenever that variable is set, switch or not, so set it only for an endpoint you trust with that text.
+The memory index (see `OMC_MEMORY_INDEX=1` in `docs/TOOLS.md`) has its own subcommands. They work without the switch. `index` and `search` send the text of wiki pages, notes, directives and the notepad to `OMC_EMBED_URL` whenever that variable is set, switch or not, so set it only for an endpoint you trust with that text. Under `security.disableExternalLLM` a remote `OMC_EMBED_URL` is not used, and search uses words only; `127.0.0.1` and `[::1]` count as local, and `localhost` counts as remote.
 
 ```bash
 omc memory status
@@ -1065,7 +1069,7 @@ omc memory recall-log [--tail [count]]
 
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
-With the switch on for the project (`omc-setup` asks; `auto-memory.mjs consent on|off` saves the answer for the project of the directory; `OMC_AUTO_MEMORY=1` turns it on for every project, `=0` or `false` off for all), a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call, so at most 9 model calls a day per project (a git repository, its worktrees and its subdirectories are one project). SessionStart starts a rebuild in the background (a main session's startup or resume only, at most one run per local day and project) and injects the summary as the `[AUTO MEMORY]` block.
+With the switch on for the project (`omc-setup` asks; `auto-memory.mjs consent on|off` saves the answer for the project of the directory; `OMC_AUTO_MEMORY=1` turns it on for every project, `=0` or `false` off for all), a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call, so at most 9 model calls a day per project (a git repository, its worktrees and its subdirectories are one project). SessionStart starts a rebuild in the background (a main session's startup or resume only, at most one run per local day and project) and injects the summary as the `[AUTO MEMORY]` block. The default background backend is the `claude` child process, and `security.disableExternalLLM` does not change that call. `OMC_BACKGROUND_BACKEND=endpoint` sends the calls to the endpoint profiles instead: under the switch a remote profile is refused, and a `localhost`, `127.0.0.1` or `[::1]` profile is used.
 
 - `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). While the switch is off it exits with code 2 before it starts anything.
 - `gaps` lists the sessions the next rebuild would read (the preview; `omc-setup` shows it before the question).
@@ -2398,7 +2402,7 @@ Pipeline metadata may use on-disk directory keys such as `plan`; invoke the regi
 
 ### Skills 2.0 Compatibility (MVP)
 
-OMC's canonical project-local skill directory remains `.omc/skills/`, and the runtime also reads Claude Code project skills from `.claude/skills/` plus compatibility skills from `.agents/skills/`.
+OMC's canonical project-local skill directory remains `.omc/skills/`. Learned-skill matching also reads `.agents/skills/`, and skill MCP servers also read `.claude/skills/`. `security.disableProjectSkills` turns off the project skills of both (see SECURITY.md).
 
 For builtin and slash-loaded skills, OMC also appends a standardized **Skill Resources** section when the skill directory contains bundled assets such as helper scripts, templates, or support libraries. This helps agents reuse packaged skill resources instead of recreating them ad hoc.
 

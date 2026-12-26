@@ -727,10 +727,10 @@
       "properties": {
         "restrictToolPaths": { "type": "boolean", "description": "Confine ast_grep_search and ast_grep_replace to the project root." },
         "pythonSandbox": { "type": "boolean", "description": "Sandbox the Python REPL." },
-        "disableProjectSkills": { "type": "boolean", "description": "Disable project-level .omc/skills/ loading." },
+        "disableProjectSkills": { "type": "boolean", "description": "Disable project skills: learned skills in .omc/skills and .agents/skills, and skill MCP servers in .omc/skills and .claude/skills." },
         "disableAutoUpdate": { "type": "boolean", "description": "Disable silent auto-update." },
-        "disableRemoteMcp": { "type": "boolean", "description": "Disable remote MCP servers (Exa, Context7)." },
-        "disableExternalLLM": { "type": "boolean", "description": "Disable external LLM providers (Codex, Gemini) in team mode." },
+        "disableRemoteMcp": { "type": "boolean", "description": "Disable remote MCP: Exa and Context7, http and sse MCP servers of skills, and remote URLs in omc mcp add and omc mcp call. Claude Code's own MCP servers are not affected." },
+        "disableExternalLLM": { "type": "boolean", "description": "Disable external LLM use: non-Claude workers and providers, media generation, vision, realtime voice, and remote Jev and embedding endpoints (localhost counts as remote for them). The default Claude background backend is not affected." },
         "hardMaxIterations": {
           "type": "integer",
           "minimum": 0,

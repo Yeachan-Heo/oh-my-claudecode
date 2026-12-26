@@ -878,7 +878,7 @@ Ranking combines BM25 with freshness (halves every 90 days), an origin weight (s
 
 Scope comes from `OMC_MEMORY_SCOPE`: `project` (default), `global` (the shared library only) or `project-tagged` (the project plus the library). The library is read-only: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` when `OMC_HOME` is not set.
 
-Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. Each text is cut to 6000 characters before it is sent. If the endpoint fails, results come from the keyword index, with one warning per process, and the endpoint is not called again for 5 minutes. A text the endpoint refuses with HTTP 400, 413 or 422 is left out of the vectors for that model and is not sent again; the other texts are still filled. Vectors still missing on an open (after a failed or skipped fill, or after `OMC_EMBED_URL` was set on an existing index) are filled by the next query or `omc memory index`.
+Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. Each text is cut to 6000 characters before it is sent. If the endpoint fails, results come from the keyword index, with one warning per process, and the endpoint is not called again for 5 minutes. A text the endpoint refuses with HTTP 400, 413 or 422 is left out of the vectors for that model and is not sent again; the other texts are still filled. Vectors still missing on an open (after a failed or skipped fill, or after `OMC_EMBED_URL` was set on an existing index) are filled by the next query or `omc memory index`. Under `security.disableExternalLLM` a URL that is not `127.0.0.1` or `[::1]` is not used: memory search then works from words only, and `localhost` counts as remote.
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
@@ -1227,7 +1227,7 @@ Internal skill management tools used by the runtime to load and list available s
 
 Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
 
-Loads skills from the local project directory (`.omc/skills/`).
+Loads skills from the local project directory (`.omc/skills/`). With `security.disableProjectSkills` it loads none and says why.
 
 ```
 load_omc_skills_local()
@@ -2195,7 +2195,7 @@ Web search through one configured provider. The `web` group is opt-in: its tool 
 
 #### `web_search`
 
-Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`.
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`. `security.disableExternalLLM` and `security.disableRemoteMcp` are not checked by `web_search`, so Perplexity is outside them: with only `OPENROUTER_API_KEY` set, the Perplexity provider asks OpenRouter for the model `perplexity/sonar`.
 
 Parameters: `query` (required), `count` (1 to 20, default 10).
 
@@ -2206,7 +2206,7 @@ Parameters: `query` (required), `count` (1 to 20, default 10).
 | Provider | Priority | Environment |
 |----------|----------|-------------|
 | `brave` | 10 | `BRAVE_API_KEY` |
-| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY` (the Search API), or `OPENROUTER_API_KEY` alone (model `perplexity/sonar`, an answer with citations) |
 | `exa` | 65 | `EXA_API_KEY` |
 | `tavily` | 70 | `TAVILY_API_KEY` |
 | `searxng` | 200 | `SEARXNG_BASE_URL` |
@@ -2225,7 +2225,7 @@ A provider key is read from the environment only. A key value never appears in a
 
 ## TTS
 
-Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. With `disableExternalLLM` set in the security configuration, every provider in the chain is skipped, local ones included.
 
 ### Environment Variables
 
