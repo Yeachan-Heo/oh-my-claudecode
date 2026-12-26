@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -586,6 +586,48 @@ describe('omc launch keeps the session state written into the runtime config dir
     prepareOmcLaunchConfigDir(profileDir);
 
     expect(existsSync(join(profileDir, '.credentials.json'))).toBe(false);
+  });
+
+  // The login the session makes on its first start, which the next start adopts into the base dir.
+  const SESSION_LOGIN = JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', refreshToken: 'session-refresh', expiresAt: 5 } });
+
+  it('a logout after a login was adopted stays a logout when the runtime login file is rewritten atomically', () => {
+    const profileDir = makeProfileDir({});
+    const firstDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(firstDir, '.credentials.json'), { force: true });
+    writeFileSync(join(firstDir, '.credentials.json'), SESSION_LOGIN);
+    const adoptedDir = prepareOmcLaunchConfigDir(profileDir);
+    expect(existsSync(join(profileDir, '.credentials.json'))).toBe(true);
+
+    rmSync(join(profileDir, '.credentials.json'), { force: true });
+    writeFileSync(join(adoptedDir, '.credentials.json.tmp'), SESSION_LOGIN);
+    renameSync(join(adoptedDir, '.credentials.json.tmp'), join(adoptedDir, '.credentials.json'));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(existsSync(join(profileDir, '.credentials.json'))).toBe(false);
+    expect(existsSync(join(rebuiltDir, '.credentials.json'))).toBe(false);
+  });
+
+  it('a logout after a login was adopted stays a logout when the runtime login file is a hard link to the base', async () => {
+    try {
+      const prepareWithoutSymlinks = await loadLaunchWithLinksRefused(false);
+      const profileDir = makeProfileDir({});
+      const firstDir = prepareWithoutSymlinks(profileDir);
+      rmSync(join(firstDir, '.credentials.json'), { force: true });
+      writeFileSync(join(firstDir, '.credentials.json'), SESSION_LOGIN);
+      const adoptedDir = prepareWithoutSymlinks(profileDir);
+      expect(statSync(join(adoptedDir, '.credentials.json')).ino).toBe(statSync(join(profileDir, '.credentials.json')).ino);
+
+      rmSync(join(profileDir, '.credentials.json'), { force: true });
+      const rebuiltDir = prepareWithoutSymlinks(profileDir);
+
+      expect(existsSync(join(profileDir, '.credentials.json'))).toBe(false);
+      expect(existsSync(join(rebuiltDir, '.credentials.json'))).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
   });
 
   it('a login the runtime dir holds for another account is not moved into a base that names an account', () => {
