@@ -12,7 +12,7 @@ import { dirname, join, win32 } from 'node:path';
 import { detectBrowser } from '../../scripts/lib/browser-detect.mjs';
 import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
-const ORDER = 'Chrome, Brave, Edge, Opera, Chromium, Chrome Canary';
+const ORDER = 'Chrome, Brave, Edge, Chromium, Chrome Canary, Playwright Chromium, Opera';
 
 let root: string;
 
@@ -67,17 +67,22 @@ describe('detectBrowser on Linux', () => {
     expect(detectBrowser({ fsRoot: bin, env: { PATH: bin }, platform: 'linux', home: join(bin, 'home') })).toEqual({ name: 'Opera', path: onPath });
   });
 
-  it('searches Opera after Edge and before Chromium', () => {
-    const withEdge = sandbox();
-    const edge = touch(join(withEdge, 'usr', 'bin', 'microsoft-edge'));
-    touch(join(withEdge, 'usr', 'bin', 'opera'));
-    touch(join(withEdge, 'usr', 'bin', 'chromium'));
-    expect(detectBrowser({ fsRoot: withEdge, env: {}, platform: 'linux', home: join(withEdge, 'home') })).toEqual({ name: 'Edge', path: edge });
+  it('searches Opera last, after Chromium, Chrome Canary and the Playwright cache', () => {
+    const withChromium = sandbox();
+    const chromium = touch(join(withChromium, 'usr', 'bin', 'chromium'));
+    touch(join(withChromium, 'usr', 'bin', 'opera'));
+    expect(detectBrowser({ fsRoot: withChromium, env: {}, platform: 'linux', home: join(withChromium, 'home') })).toEqual({ name: 'Chromium', path: chromium });
 
-    const withoutEdge = sandbox();
-    const opera = touch(join(withoutEdge, 'usr', 'bin', 'opera'));
-    touch(join(withoutEdge, 'usr', 'bin', 'chromium'));
-    expect(detectBrowser({ fsRoot: withoutEdge, env: {}, platform: 'linux', home: join(withoutEdge, 'home') })).toEqual({ name: 'Opera', path: opera });
+    const withPlaywright = sandbox();
+    const home = join(withPlaywright, 'home');
+    const playwright = touch(join(home, '.cache', 'ms-playwright', 'chromium-1100', 'chrome-linux', 'chrome'));
+    touch(join(withPlaywright, 'usr', 'bin', 'opera'));
+    expect(detectBrowser({ fsRoot: withPlaywright, env: {}, platform: 'linux', home })).toEqual({ name: 'Playwright Chromium', path: playwright });
+
+    const withCanary = sandbox();
+    const canary = touch(join(withCanary, 'Applications', 'Google Chrome Canary.app', 'Contents', 'MacOS', 'Google Chrome Canary'));
+    touch(join(withCanary, 'Applications', 'Opera.app', 'Contents', 'MacOS', 'Opera'));
+    expect(detectBrowser({ fsRoot: withCanary, env: {}, platform: 'darwin', home: join(withCanary, 'home') })).toEqual({ name: 'Chrome Canary', path: canary });
   });
 
   it('uses the Playwright cache under the home directory when no system browser exists', () => {
@@ -114,7 +119,7 @@ describe('detectBrowser on Linux', () => {
       .toThrow(/must be an absolute path/);
   });
 
-  it('names the six browsers in order when nothing is installed', () => {
+  it('names the browsers in order, Opera last, when nothing is installed', () => {
     const fsRoot = sandbox();
     expect(() => detectBrowser({ fsRoot, env: {}, platform: 'linux', home: join(fsRoot, 'home') })).toThrow(ORDER);
   });

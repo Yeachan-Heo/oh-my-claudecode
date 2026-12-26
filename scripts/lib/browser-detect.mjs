@@ -11,7 +11,9 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, posix, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
-const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Opera', 'Chromium', 'Chrome Canary'];
+const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
+// Searched after the Playwright browser folder, so a machine that found a browser before Opera was supported keeps that browser.
+const LAST_BROWSERS = ['Opera'];
 
 export function isExecutableFile(path) {
   try {
@@ -173,8 +175,25 @@ function playwrightBinaries({ platform, home, env }) {
   return revisions.flatMap((match) => binaries.map((binary) => join(dir, match[0], binary)));
 }
 
+/** The first browser of `browsers` found on PATH or in its fixed locations, as { name, path }, or null. */
+function findBrowserIn(browsers, context) {
+  const { env, platform } = context;
+  for (const browser of browsers) {
+    const { names, paths } = candidatesFor(browser, context);
+    for (const name of names) {
+      const found = findOnPath(name, env, platform);
+      if (found) return { name: browser, path: found };
+    }
+    for (const path of paths) {
+      if (isExecutableFile(path)) return { name: browser, path };
+    }
+  }
+  return null;
+}
+
 /**
- * Find a browser executable: CHROME_PATH first, then the browsers in BROWSERS order, then Playwright's browser folder.
+ * Find a browser executable: CHROME_PATH first, then the browsers in BROWSERS order, then Playwright's browser folder, then
+ * the browsers in LAST_BROWSERS.
  * Returns { name, path }. Throws when none is found, naming the browsers that were checked.
  */
 export function detectBrowser({
@@ -188,18 +207,12 @@ export function detectBrowser({
     return { name: 'CHROME_PATH', path: env.CHROME_PATH };
   }
   const context = { platform, fsRoot, home, env };
-  for (const browser of BROWSERS) {
-    const { names, paths } = candidatesFor(browser, context);
-    for (const name of names) {
-      const found = findOnPath(name, env, platform);
-      if (found) return { name: browser, path: found };
-    }
-    for (const path of paths) {
-      if (isExecutableFile(path)) return { name: browser, path };
-    }
-  }
+  const system = findBrowserIn(BROWSERS, context);
+  if (system) return system;
   for (const path of playwrightBinaries({ platform, home, env })) {
     if (isExecutableFile(path)) return { name: 'Playwright Chromium', path };
   }
-  throw new Error(`no browser found (checked: ${BROWSERS.join(', ')}, Playwright Chromium); set CHROME_PATH to a browser executable`);
+  const last = findBrowserIn(LAST_BROWSERS, context);
+  if (last) return last;
+  throw new Error(`no browser found (checked: ${[...BROWSERS, 'Playwright Chromium', ...LAST_BROWSERS].join(', ')}); set CHROME_PATH to a browser executable`);
 }
