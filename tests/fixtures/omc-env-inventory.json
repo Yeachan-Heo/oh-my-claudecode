@@ -166,10 +166,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_AUTO_MERGE_SERVICE_INPUT",
-      "class": "internal"
-    },
-    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
