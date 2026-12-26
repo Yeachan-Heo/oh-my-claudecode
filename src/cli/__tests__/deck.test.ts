@@ -306,6 +306,18 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  it('matches a stored-secret question when the stored value occurs inside the mask token', async () => {
+    const value = 'CTED';
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_KEY', kind: 'env', value, allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] now?\nSecond question?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use CTED now?\n  1. yes';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
   it('sends to an idle session when the screen is an idle prompt', async () => {
     writeEntry({ kind: 'idle', tool_name: null });
     setAgents([{ sessionId: SESSION, status: 'idle' }]);

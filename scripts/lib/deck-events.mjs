@@ -17,6 +17,7 @@ import { getClaudeConfigDir } from './config-dir.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
+import { SECRET_MASK } from './secret-mask.mjs';
 import { resolveHostPid } from './session-owner.mjs';
 
 export const DECK_KINDS = ['permission', 'question', 'idle'];
@@ -78,7 +79,13 @@ export function isDeckEntry(value) {
 
 /** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
 export function deckMatchText(text) {
-  const literalMasked = maskStoredSecretsIn(String(text), loadSecretLiterals().literals);
+  const { literals } = loadSecretLiterals();
+  // Existing [REDACTED] tokens stay intact: masking the whole text again would let a stored value such as `CTED` cut into
+  // a question the hook already masked, and the two sides would no longer match.
+  const literalMasked = String(text)
+    .split(SECRET_MASK)
+    .map((part) => maskStoredSecretsIn(part, literals))
+    .join(SECRET_MASK);
   return maskSecrets(literalMasked).replace(/\s+/g, ' ').trim();
 }
 

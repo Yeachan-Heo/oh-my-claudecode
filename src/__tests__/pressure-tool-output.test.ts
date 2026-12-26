@@ -236,6 +236,20 @@ describe('pressure stage in composeToolOutput', () => {
     expect(readAcceptedTokens(stateRoot, overSession, 176000)).toBe(Math.ceil(overComposed.updatedToolOutput.stdout.length / 4));
   });
 
+  it('keeps the pressure ledger and lock of two valid session ids sharing their first 80 characters apart', () => {
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    const first = `${'p'.repeat(80)}-a`;
+    const second = `${'p'.repeat(80)}-b`;
+    const a = pressureCall(first, distinctText(40000, 'pa'), 176000, env);
+    const b = pressureCall(second, distinctText(40000, 'pb'), 176000, env);
+    expect(a.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+    // Session b gets its own full allowance: a shared ledger would leave it 2560 characters.
+    expect(b.updatedToolOutput.stdout.length).toBeGreaterThan(12000);
+    expect(b.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+    expect(readAcceptedTokens(stateRoot, first, 176000)).toBe(Math.ceil(a.updatedToolOutput.stdout.length / 4));
+    expect(readAcceptedTokens(stateRoot, second, 176000)).toBe(Math.ceil(b.updatedToolOutput.stdout.length / 4));
+  });
+
   it('skips the pressure stage when masking ran out of time', () => {
     const session = 'pressure-unscanned';
     const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>

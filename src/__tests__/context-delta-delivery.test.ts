@@ -314,6 +314,16 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
     expect(stopReason('delta-epoch', ON)).toBe(`[RALPH LOOP - ITERATION 5/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
   });
 
+  it('sends the ralph text in full when a compaction spool record arrives between two Stops', () => {
+    const session = 'delta-spool-between';
+    writeRalphState(session);
+    expect(stopReason(session, ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+    const spool = join(omcStateDir, 'jev-log', 'compaction-spool');
+    mkdirSync(spool, { recursive: true });
+    writeFileSync(join(spool, `${session}--between.json`), '{}');
+    expect(stopReason(session, ON)).toBe(`[RALPH LOOP - ITERATION 3/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+  });
+
   it('raises the epoch of the Stop state root at a SessionStart compact, and only with the switch on', () => {
     const epochFile = join(omcStateDir, 'non-git', 'state', 'sessions', 'delta-bump', 'context-delivery-state.json');
     sessionStart('delta-bump', 'compact', OFF);
