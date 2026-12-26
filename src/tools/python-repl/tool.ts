@@ -458,15 +458,15 @@ async function handleExecute(
     if (error instanceof SocketTimeoutError) {
       // Execution timeout - the code took too long
       await recordResearchCell(sessionId, timeoutCell('python_repl', code, executionTimeout / 1000));
+      // The bridge did not answer within the socket wait, so its own limit did not stop the code.
+      const interruptLines = await describeInterruptAfterTimeout(sessionId, socketPath);
       return [
         '=== Execution Timeout ===',
         `Session: ${sessionId}`,
         `Label: ${executionLabel || '(none)'}`,
         '',
         `The code execution exceeded the timeout of ${executionTimeout / 1000} seconds.`,
-        '',
-        'The execution is still running in the background.',
-        'Use the "interrupt" action to stop it.',
+        ...interruptLines,
       ].join('\n');
     }
 
@@ -536,17 +536,21 @@ async function handleGetState(sessionId: string, socketPath: string): Promise<st
   }
 }
 
+/** Outcome of an interrupt. requestError is set when the interrupt request itself failed. */
+type InterruptOutcome = InterruptResult & { terminationTimeMs?: number; requestError?: string };
+
 /**
- * Handle the 'interrupt' action. The bridge stops the running execute and keeps the session
- * namespace. Signal escalation is only for a bridge that does not answer or code that does not
- * stop within the grace period (for example a long C call).
+ * Interrupt the running execute and keep the session namespace. Signal escalation is only for a
+ * bridge that does not answer or code that does not stop within the grace period (for example a
+ * long C call). Throws only when the escalation itself fails.
  */
 async function handleInterrupt(
   sessionId: string,
   socketPath: string,
   gracePeriodMs: number = 5000
-): Promise<string> {
+): Promise<InterruptOutcome> {
   let result: InterruptResult | null = null;
+  let requestError: string | undefined;
   try {
     result = await sendSocketRequest<InterruptResult>(
       socketPath,
@@ -554,28 +558,58 @@ async function handleInterrupt(
       {},
       Math.min(gracePeriodMs, 5000)
     );
-  } catch {
-    result = null;
+  } catch (error) {
+    requestError = (error as Error).message;
   }
 
   if (result && result.status !== 'still_running') {
-    return formatInterruptResult(
-      result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result,
-      sessionId
-    );
+    return result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result;
   }
 
   // Graceful interrupt failed - escalate with signals
   const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
 
-  return formatInterruptResult(
-    {
-      status: 'force_killed',
-      terminatedBy: escalationResult.terminatedBy,
-      terminationTimeMs: escalationResult.terminationTimeMs,
-    },
-    sessionId
-  );
+  return {
+    status: 'force_killed',
+    terminatedBy: escalationResult.terminatedBy,
+    terminationTimeMs: escalationResult.terminationTimeMs,
+    requestError,
+  };
+}
+
+/**
+ * Interrupt the code that outlived its socket wait, and describe for the user what became of the
+ * code and the session variables. An interrupt that throws is reported with its message.
+ */
+async function describeInterruptAfterTimeout(sessionId: string, socketPath: string): Promise<string[]> {
+  let outcome: InterruptOutcome;
+  try {
+    outcome = await handleInterrupt(sessionId, socketPath);
+  } catch (error) {
+    return [`Interrupt failed: ${(error as Error).message}`, 'The state of the bridge is unknown.'];
+  }
+
+  const lines: string[] = [];
+  if (outcome.requestError !== undefined) {
+    lines.push(`Interrupt request failed: ${outcome.requestError}`);
+  }
+  switch (outcome.status) {
+    case 'interrupted':
+      lines.push('The code was interrupted. The variables of this session are kept.');
+      break;
+    case 'idle':
+      lines.push('The code had already finished before the interrupt. The variables of this session are kept.');
+      break;
+    case 'force_killed':
+      lines.push(
+        'The bridge did not stop the code, so it was killed. The variables of this session are lost; ' +
+          'the next execute starts a new bridge.'
+      );
+      break;
+    default:
+      lines.push(`Interrupt status: ${outcome.status}`);
+  }
+  return lines;
 }
 
 // =============================================================================
@@ -668,7 +702,7 @@ export async function pythonReplHandler(
         'No bridge is running for this session. Nothing to interrupt.',
       ].join('\n');
     }
-    return await handleInterrupt(sessionId, liveBridge.socketPath);
+    return formatInterruptResult(await handleInterrupt(sessionId, liveBridge.socketPath), sessionId);
   }
 
   // Step 4: Acquire session lock
