@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -25,6 +26,19 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
+
+## v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused
+
+A `{{name}}` placeholder in an OpenClaw command gateway template (the `command` of a `type: "command"` gateway) must now stand unquoted, because OMC quotes the value itself. A template that puts a placeholder inside quotes, in a comment, after a backslash or a quote, or after `$(...)`, `${...}` (other than a plain `${NAME}`, which is a normal word), `$'`, a backtick, a here-doc, `((`, `[` or `[[` is refused: the gateway returns `success: false` with an error, runs no shell, and writes one line to stderr that names the gateway. Only keys that OMC supplies are checked.
+
+| Before (refused) | After |
+| --- | --- |
+| `"mycmd \"{{instruction}}\""` | `mycmd {{instruction}}` |
+| `"curl -d '{\"text\":\"{{instruction}}\"}' http://x"` | `curl -H 'Content-Type: application/json' --data-raw {{payloadJson}} http://x` |
+
+The JSON row now sends the whole `{{payloadJson}}` (the payload), not only a `text` field. The curl rows use `--data-raw` because `-d` reads `@file` as the content of a file.
+
+A placeholder inside text that a second shell reads (`sh -c`, `ssh host`, `eval`, `tmux new`) is not made safe by this change; see [OPENCLAW-ROUTING.md](OPENCLAW-ROUTING.md).
 
 ## v5.9.0: Deprecated APIs
 
