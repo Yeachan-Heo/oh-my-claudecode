@@ -4,10 +4,7 @@
  * applies to the next session, and `list` reads the file again on every call.
  */
 
-import { join } from 'node:path';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { readUserSettingsEnv, writeUserSettingsEnv } from '../whats-new/index.js';
+import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges } from '../whats-new/index.js';
 import { FEATURE_REGISTRY } from './registry.js';
 import type { FeatureEntry, Switch } from './types.js';
 
@@ -32,8 +29,6 @@ export interface FeatureStatus {
   env: string;
   summary: string;
   state: FeatureState;
-  /** The raw value in settings.json; undefined when the switch is not set. */
-  value: unknown;
 }
 
 function statusOf(feature: FeatureEntry, value: unknown): FeatureStatus {
@@ -43,7 +38,7 @@ function statusOf(feature: FeatureEntry, value: unknown): FeatureStatus {
   else if (value === sw.on) state = 'on';
   else if (value === sw.off) state = 'off';
   else state = 'other';
-  return { id: feature.id, env: sw.env, summary: feature.summary, state, value };
+  return { id: feature.id, env: sw.env, summary: feature.summary, state };
 }
 
 function errorMessage(error: unknown): string {
@@ -59,10 +54,9 @@ export function listFeatures(options: { json?: boolean } = {}): FeatureCommandRe
   try {
     const statuses = featureStatuses();
     if (options.json) return { exitCode: 0, output: JSON.stringify({ features: statuses }, null, 2) };
-    const lines = statuses.map((status) => {
-      const state = status.state === 'other' ? `other ${JSON.stringify(status.value)}` : status.state;
-      return `${status.id.padEnd(20)} ${state.padEnd(12)} ${status.env.padEnd(26)} ${status.summary}`;
-    });
+    const lines = statuses.map(
+      (status) => `${status.id.padEnd(20)} ${status.state.padEnd(12)} ${status.env.padEnd(26)} ${status.summary}`,
+    );
     lines.push(
       '',
       'Turn one on or off with: omc features enable|disable <id>. A change applies to the next Claude Code session.',
@@ -76,8 +70,8 @@ export function listFeatures(options: { json?: boolean } = {}): FeatureCommandRe
 
 /**
  * Writes the on or off value of one feature into settings.json. A value the registry does not know (for example one the user
- * wrote by hand) is kept unless `force` is set. The file is locked across the read and the write, and it is left as it was
- * when it cannot be read.
+ * wrote by hand) is kept unless `force` is set. The write itself takes the lock and compares the value it read, so a change
+ * made by another process in between is refused, and the file is left as it was when it cannot be read.
  */
 export function setFeature(id: string, enabled: boolean, options: { force?: boolean } = {}): FeatureCommandResult {
   const feature = FEATURE_REGISTRY.find((candidate) => candidate.id === id);
@@ -86,23 +80,20 @@ export function setFeature(id: string, enabled: boolean, options: { force?: bool
   try {
     const sw = envSwitchOf(feature);
     const target = enabled ? sw.on : sw.off;
-    return withFileLockSync(
-      lockPathFor(join(getClaudeConfigDir(), 'settings.json')),
-      (): FeatureCommandResult => {
-        const current = readUserSettingsEnv(sw.env);
-        if (current === target) return { exitCode: 0, output: `${id}: already ${word}` };
-        const known = current === undefined || current === sw.on || current === sw.off;
-        if (!known && options.force !== true) {
-          return {
-            exitCode: 2,
-            output: `${sw.env} is ${JSON.stringify(current)} in settings.json; it was not changed. Run again with --force to replace it.`,
-          };
-        }
-        writeUserSettingsEnv(sw.env, target);
-        return { exitCode: 0, output: `${id}: ${word}. A change applies to the next Claude Code session.` };
-      },
-      { timeoutMs: 5000 },
-    );
+    const current = readUserSettingsEnv(sw.env);
+    if (current === target) return { exitCode: 0, output: `${id}: already ${word}` };
+    const known = current === undefined || current === sw.on || current === sw.off;
+    if (!known && options.force !== true) {
+      return {
+        exitCode: 2,
+        output: `${sw.env} is set to another value in settings.json; it was not changed. Run again with --force to replace it.`,
+      };
+    }
+    const [result] = writeUserSettingsChanges([{ kind: 'value', name: sw.env, to: target, expected: revisionOf(current) }]);
+    if (result.status === 'refused') return { exitCode: 2, output: result.message };
+    if (result.status === 'failed') return { exitCode: 1, output: result.message };
+    if (result.status === 'unchanged') return { exitCode: 0, output: `${id}: already ${word}` };
+    return { exitCode: 0, output: `${id}: ${word}. A change applies to the next Claude Code session.` };
   } catch (error) {
     return { exitCode: 1, output: errorMessage(error) };
   }

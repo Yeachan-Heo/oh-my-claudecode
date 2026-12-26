@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -139,7 +139,8 @@ describe('omc features', () => {
 
     const refused = setFeature('auto-check', true);
     expect(refused.exitCode).toBe(2);
-    expect(refused.output).toContain('"yes"');
+    expect(refused.output).toContain('set to another value');
+    expect(refused.output).not.toContain('yes');
     expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_AUTO_CHECK: 'yes' } });
     expect(stateOf('auto-check')).toBe('other');
 
@@ -155,6 +156,39 @@ describe('omc features', () => {
     expect(listFeatures().exitCode).toBe(1);
     expect(readFileSync(settings, 'utf8')).toBe(broken);
     expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('a broken settings.json gives the fixed sentence and never its text', () => {
+    writeFileSync(settings, '{ "env": { "OMC_AUTO_CHECK": "INVENTED-TOKEN-41" ');
+
+    const listed = listFeatures();
+    expect(listed).toEqual({ exitCode: 1, output: `settings.json is not valid JSON: ${settings}` });
+    expect(listFeatures({ json: true }).output).not.toContain('INVENTED-TOKEN-41');
+    const changed = setFeature('auto-check', true);
+    expect(changed).toEqual({ exitCode: 1, output: `settings.json is not valid JSON: ${settings}` });
+  });
+
+  it('a conflict never prints the value the user set by hand', () => {
+    writeFileSync(settings, JSON.stringify({ env: { OMC_AUTO_CHECK: 'INVENTED-TOKEN-41' } }));
+
+    const refused = setFeature('auto-check', true);
+    expect(refused.exitCode).toBe(2);
+    expect(refused.output).not.toContain('INVENTED-TOKEN-41');
+    expect(listFeatures().output).not.toContain('INVENTED-TOKEN-41');
+    expect(listFeatures().output).toMatch(/auto-check\s+other\s/);
+    expect(listFeatures({ json: true }).output).not.toContain('INVENTED-TOKEN-41');
+  });
+
+  it('writes through a symlinked settings.json and keeps the link', { skip: process.platform === 'win32' }, () => {
+    const dotfiles = join(home, 'dotfiles');
+    mkdirSync(dotfiles, { recursive: true });
+    const target = join(dotfiles, 'settings.json');
+    writeFileSync(target, '{\n  "theme": "dark"\n}\n');
+    symlinkSync(target, settings);
+
+    expect(setFeature('recover', true).exitCode).toBe(0);
+    expect(lstatSync(settings).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ theme: 'dark', env: { OMC_RECOVER: '1' } });
   });
 
   it('refuses an unknown feature id without writing anything', () => {
