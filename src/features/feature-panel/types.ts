@@ -86,8 +86,23 @@ export type Switch =
 
 export type WhenUnset = { state: 'on' | 'off' } | { state: 'depends'; note: string };
 
+/** Every effect kind. `entryProblems` (coverage-scan.ts) reports an effect whose kind is not listed here. */
+export const EFFECT_KINDS = [
+  'costs-money',
+  'sends-data',
+  'blocks',
+  'writes-files',
+  'git-or-github',
+  'removes-protection',
+  /** Starts another program in the background or listens on a port. */
+  'runs-program',
+  /** Claude sees a shortened or changed version of some text. */
+  'less-context',
+] as const;
+export type EffectKind = (typeof EFFECT_KINDS)[number];
+
 export interface Effect {
-  kind: 'costs-money' | 'sends-data' | 'blocks' | 'writes-files' | 'git-or-github' | 'removes-protection';
+  kind: EffectKind;
   /** One sentence, English. */
   text: string;
   /** The change that causes the effect. */

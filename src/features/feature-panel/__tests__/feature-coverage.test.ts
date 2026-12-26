@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import type { FeatureEntry, GroupFile } from '../types.js';
+import type { Effect, FeatureEntry, GroupFile, SettingEntry } from '../types.js';
 import { ENTRY_FILES, type EntryFile } from './feature-names.js';
 import {
   NAME_KINDS,
@@ -160,6 +160,40 @@ describe('the checks on sample data', () => {
     expect(entryProblems(inMemory(loop), { complete: false, docExists: () => true })).toEqual([
       'needs loop: a -> b -> a',
     ]);
+  });
+
+  it('reports an effect of an unknown kind, and accepts the new kinds', () => {
+    const effects = [
+      { kind: 'runs-program', text: 'Starts a server.', when: 'on' },
+      { kind: 'makes-coffee', text: 'Makes coffee.', when: 'on' },
+    ] as unknown as Effect[];
+    expect(entryProblems(inMemory([feature('odd', { effects })]), { complete: false, docExists: () => true })).toEqual([
+      'odd: unknown effect kind makes-coffee',
+    ]);
+  });
+
+  it('reports a setting whose feature no entry defines, only when complete', () => {
+    const group: GroupFile = { features: [feature('a')], settings: [{ kind: 'value', name: 'OMC_ORPHAN', feature: 'missing' }], internal: [] };
+    const loadedMap = new Map<EntryFile, GroupFile>([['code', group]]);
+    expect(entryProblems(loadedMap, { complete: false, docExists: () => true })).toEqual([]);
+    expect(entryProblems(loadedMap, { complete: true, docExists: () => true })).toEqual([
+      'OMC_ORPHAN: feature missing, which no entry defines',
+    ]);
+  });
+
+  it('does not count a command item as a place of its adapter', () => {
+    const policy = (item: string): SettingEntry => ({
+      kind: 'option',
+      name: `policy:${item}`,
+      feature: 'code',
+      title: item,
+      summary: item,
+      switch: { kind: 'command', adapter: 'policy', item },
+      whenUnset: { state: 'off' },
+      effects: [],
+    });
+    const group: GroupFile = { features: [], settings: [policy('a'), policy('b')], internal: [] };
+    expect(coverageProblems([], new Map<EntryFile, GroupFile>([['code', group]]))).toEqual([]);
   });
 
   it('accepts a well-formed entry', () => {

@@ -19,7 +19,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildRegistry } from '../registry.js';
-import type { FeatureEntry, GroupFile, GroupId, Switch } from '../types.js';
+import { EFFECT_KINDS, type Effect, type FeatureEntry, type GroupFile, type GroupId, type Switch } from '../types.js';
 import {
   COMMAND_IDS,
   CONFIG_COMMAND_ROWS,
@@ -449,7 +449,10 @@ export async function readInputs(root: string): Promise<Inputs> {
 
 // ----- coverage checks, used by feature-coverage.test.ts -----
 
-/** A name an entry claims. A list item shares its variable with the other items, so that claim does not count as a place. */
+/**
+ * A name an entry claims. A list item shares its variable with the other items, and a command item shares its adapter with
+ * the other items, so those claims do not count as a place.
+ */
 export interface Claim {
   name: string;
   counts: boolean;
@@ -467,7 +470,10 @@ function switchClaims(sw: Switch): Claim[] {
         ...(sw.env === undefined ? [] : [{ name: sw.env, counts: true }]),
       ];
     case 'command':
-      return [{ name: sw.adapter, counts: true }, ...(sw.env === undefined ? [] : [{ name: sw.env.env, counts: true }])];
+      return [
+        { name: sw.adapter, counts: sw.item === undefined },
+        ...(sw.env === undefined ? [] : [{ name: sw.env.env, counts: true }]),
+      ];
     case 'manual':
       return sw.env === undefined ? [] : [{ name: sw.env, counts: true }];
   }
@@ -552,8 +558,8 @@ export function needCycles(features: readonly FeatureEntry[]): string[][] {
 
 /**
  * Problems in the loaded entries: duplicate ids or variables (buildRegistry throws on the first), missing `effects`,
- * over-long titles or summaries, docs paths that do not exist, `needs` on a feature that no entry defines (only when
- * `complete`), and loops in `needs`.
+ * effects of an unknown kind, over-long titles or summaries, docs paths that do not exist, a setting whose `feature` or a
+ * `needs` target that no entry defines (only when `complete`), and loops in `needs`.
  */
 export function entryProblems(
   loaded: ReadonlyMap<EntryFile, GroupFile>,
@@ -568,16 +574,23 @@ export function entryProblems(
   }
   const features = files.flatMap((file) => file.features);
   const featureIds = new Set(features.map((feature) => feature.id));
-  const optionSettings = files.flatMap((file) =>
-    file.settings.flatMap((setting) => (setting.kind === 'option' ? [setting] : [])),
-  );
+  const settings = files.flatMap((file) => file.settings);
 
   const checkText = (owner: string, title: string, summary: string): void => {
     if (title.length > 40) problems.push(`${owner}: title is ${title.length} characters, the limit is 40`);
     if (summary.length > 110) problems.push(`${owner}: summary is ${summary.length} characters, the limit is 110`);
   };
+  const checkEffects = (owner: string, effects: unknown): void => {
+    if (!Array.isArray(effects)) {
+      problems.push(`${owner}: no effects list`);
+      return;
+    }
+    for (const effect of effects as Effect[]) {
+      if (!EFFECT_KINDS.includes(effect.kind)) problems.push(`${owner}: unknown effect kind ${effect.kind}`);
+    }
+  };
   for (const feature of features) {
-    if (!Array.isArray(feature.effects)) problems.push(`${feature.id}: no effects list`);
+    checkEffects(feature.id, feature.effects);
     checkText(feature.id, feature.title, feature.summary);
     if (!options.docExists(feature.docs.split('#')[0])) problems.push(`${feature.id}: docs ${feature.docs} does not exist`);
     for (const need of feature.needs) {
@@ -587,8 +600,12 @@ export function entryProblems(
       }
     }
   }
-  for (const setting of optionSettings) {
-    if (!Array.isArray(setting.effects)) problems.push(`${setting.name}: no effects list`);
+  for (const setting of settings) {
+    if (options.complete && !featureIds.has(setting.feature)) {
+      problems.push(`${setting.name}: feature ${setting.feature}, which no entry defines`);
+    }
+    if (setting.kind !== 'option') continue;
+    checkEffects(setting.name, setting.effects);
     checkText(setting.name, setting.title, setting.summary);
   }
   for (const cycle of needCycles(features)) problems.push(`needs loop: ${cycle.join(' -> ')}`);
