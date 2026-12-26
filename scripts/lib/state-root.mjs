@@ -92,6 +92,15 @@ function primaryGitRoot(gitRoot) {
   return gitRoot;
 }
 
+/**
+ * The primary worktree of the repository that `directory` belongs to, for any of its worktrees: one shared state root per
+ * repository, so the questions of the agents are the same wherever the work runs. A directory outside git is its own.
+ */
+export function sharedProjectDir(directory) {
+  const gitRoot = findGitRootFs(directory);
+  return gitRoot === null ? resolve(directory) : primaryGitRoot(gitRoot);
+}
+
 function findGitRootFs(directory) {
   // PATH-independent git-root discovery: walk up for a `.git` entry (a
   // directory for normal repos, a file for linked worktrees/submodules).

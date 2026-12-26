@@ -1489,6 +1489,56 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
   }
 }
 
+// The questions of the agents (ask_later, OMC_WISHLIST=1). The call of ask_later gives its question its owner, the session and
+// agent that made the call, which only the host reports. Then the answers due for this session or agent are handed over. Each is
+// confirmed only after this hook wrote its output (writeHookOutput), so an answer whose hook died goes back to the pool. The module
+// is loaded only with the switch on.
+const ASK_TOOL_RE = /(?:^|__)ask_later$/;
+let askModule = null;
+
+function askIdOf(rawResponse) {
+  const blocks = contentBlocks(rawResponse);
+  const text = typeof rawResponse === 'string'
+    ? rawResponse
+    : (blocks?.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')?.text ?? '');
+  try {
+    const parsed = JSON.parse(text);
+    return parsed?.status === 'accepted' && typeof parsed.ask_id === 'string' ? parsed.ask_id : null;
+  } catch {
+    return null;
+  }
+}
+
+async function askMessage(toolName, rawResponse, data, directory) {
+  try {
+    const sessionId = data.session_id || data.sessionId;
+    if (typeof sessionId !== 'string' || sessionId === '') return '';
+    const agentId = data.agent_id || data.agentId || null;
+    const wishlist = await import('./lib/wishlist.mjs');
+    askModule = wishlist;
+    const omcRoot = await resolveOmcStateRoot(wishlist.sharedProjectDir(directory));
+    wishlist.reviveSession(omcRoot, sessionId);
+    if (agentId) wishlist.reviveAgent(omcRoot, agentId);
+    if (ASK_TOOL_RE.test(toolName)) {
+      const askId = askIdOf(rawResponse);
+      if (askId) wishlist.stampAskOwner(omcRoot, askId, { session_id: sessionId, agent_id: agentId });
+    }
+    return wishlist.takeAskAnswers(omcRoot, { sessionId, agentId }).map(wishlist.askAnswerText).join(' | ');
+  } catch (error) {
+    // Said, not silent: the answers stay in the pool and the next call takes them.
+    return `OMC: the questions cannot be read or handed over (${error?.message ?? error}).`;
+  }
+}
+
+// Writes the hook output. With the questions module loaded, the answers taken for it are confirmed once the bytes are written.
+function writeHookOutput(text) {
+  if (askModule === null) {
+    console.log(text);
+    return;
+  }
+  process.stdout.write(`${text}\n`, () => askModule.confirmAskClaims());
+}
+
 // The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
 async function loopWarningText(data) {
   let hook = null;
@@ -2284,6 +2334,7 @@ async function main() {
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
+        process.env.OMC_WISHLIST === '1' ? await askMessage(toolName, rawResponse, data, directory) : '',
         advisorNotes,
       ),
       { contentRules, stateRoot: stateRootForCompose, pressure, literals: secretLiterals, storeUnreadable: secretNotice !== '', withheld: secretWithheld },
@@ -2326,7 +2377,7 @@ async function main() {
       import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('post-tool-use', { sessionId: data.session_id || data.sessionId, projectPath: directory, toolName: data.tool_name || data.toolName, toolInput: data.tool_input || data.toolInput }), () => {});
     }
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
-    console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
+    writeHookOutput(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
     if (advisorNoteKeys.length > 0) {
       try {
         markAdvisorDelivered(advisorStateDir, advisorNoteKeys);

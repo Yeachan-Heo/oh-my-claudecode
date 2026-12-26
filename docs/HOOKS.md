@@ -529,6 +529,8 @@ When the stop carries `agent_transcript_path`, the hook sums the token usage of 
 
 With `OMC_VERDICT_GATE=1`, `subagent-tracker.mjs stop` also checks the final report of an agent whose type is listed in `OMC_VERDICT_GATE_AGENTS` (comma separated; the namespace prefix and letter case do not count; unset or empty lists nothing). When the last assistant message has no unambiguous `VERDICT` field, the hook returns `decision: "block"` once, with a request for the field. A field is `VERDICT:` at the start of a line, or `**VERDICT:**`, or a `## VERDICT` heading with the text on the next line; it must carry exactly one verdict word (`APPROVE`, `REJECT`, `ITERATE`, `PASS`, `FAIL`, `INCOMPLETE`, `REQUEST_CHANGES` or `REQUEST CHANGES`, `NEEDS_MORE_EVIDENCE`, `COMMENT`), and several fields are accepted only when they carry the same text. The second stop of the same turn (`stop_hook_active`) is released. With the switch unset or any value other than `1`, the gate module is not loaded and the stop output is unchanged.
 
+With `OMC_WISHLIST=1`, `subagent-tracker.mjs stop` marks an agent whose stop is not blocked as ended. The answer to a question that this agent asked with `ask_later` then goes to its parent session, marked as such (see TOOLS.md, `ask_later`). The PostToolUse of `post-tool-verifier.mjs` gives the question its owner and hands over the answers due for its session or agent; the UserPromptSubmit of `keyword-detector.mjs` hands over the answers for the main conversation; the Stop of `persistent-mode.mjs` names the open questions of the session once, as a system message.
+
 ### PreCompact
 
 Fires immediately before context compaction.
