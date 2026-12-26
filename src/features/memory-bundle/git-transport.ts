@@ -56,12 +56,24 @@ export interface MemorySyncStatus {
   head: string | null;
   /** The devices with approved skills and directives, by device id. */
   approvedDevices: string[];
+  /** When the last run that did not fail finished, as an ISO time, or null. */
+  lastExchange: string | null;
+  /** The other devices in the sync checkout, by device id. */
+  devices: string[];
+  /** Conflict copies kept under `state/memory-sync/conflicts`. */
+  conflicts: number;
+  /** The lines a sync would hold, as in `held`, from the checkout. */
+  held: string[];
+  /** Whether the checkout has uncommitted files, or the sync branch is not the commit the last exchange left. Project memory is not compared. */
+  unsentChanges: boolean;
 }
 
 const REMOTE_REF = 'refs/omc/memory';
 const LOCAL_BRANCH = 'refs/heads/memory';
 const FETCHED_REF = 'refs/omc/fetched';
 const COMMIT_MESSAGE = 'omc memory sync';
+const FIRST_PUSH_NOTICE = 'first push: deletions do not travel, and git history keeps what was sent';
+const LAST_EXCHANGE = 'last-exchange.json';
 const MAX_PUSH_RETRIES = 3;
 const MAX_FILES = 20_000;
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -113,7 +125,7 @@ interface GitResult {
 }
 
 /** Removes the user and password of an address from text that may be shown. */
-function redact(text: string): string {
+export function redact(text: string): string {
   return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1***@');
 }
 
@@ -369,6 +381,37 @@ function writeApprovals(memoryDir: string, approvals: Approvals): void {
   atomicWriteFileSync(join(memoryDir, 'approved.json'), `${JSON.stringify({ devices: approvals }, null, 2)}\n`);
 }
 
+/** The commit of the local sync branch, or null when there is none. */
+function headOf(repo: string): string | null {
+  const run = git(repo, ['rev-parse', '--verify', '--quiet', LOCAL_BRANCH]);
+  return run.status === 0 ? run.stdout.trim() : null;
+}
+
+/** The time and the sync branch commit that the last run which did not fail left, or null when there was none. */
+function readLastExchange(memoryDir: string): { at: string; head: string | null } | null {
+  const file = join(memoryDir, LAST_EXCHANGE);
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { at?: unknown; head?: unknown };
+    if (typeof parsed.at !== 'string') return null;
+    return { at: parsed.at, head: typeof parsed.head === 'string' ? parsed.head : null };
+  } catch {
+    return null;
+  }
+}
+
+function recordExchange(memoryDir: string, repo: string, at: Date): void {
+  atomicWriteFileSync(join(memoryDir, LAST_EXCHANGE), `${JSON.stringify({ at: at.toISOString(), head: headOf(repo) }, null, 2)}\n`);
+}
+
+/** The device id of this project as it is recorded, without making one. Undefined when there is none yet. */
+function ownDeviceOf(projectRoot: string): string | undefined {
+  const file = join(getOmcRoot(projectRoot), 'state', 'device-id');
+  if (!existsSync(file)) return undefined;
+  const id = readFileSync(file, 'utf8').split('\n')[0].trim();
+  return id === '' ? undefined : id;
+}
+
 function sameVersions(a: Record<string, string> | undefined, b: Record<string, string>): boolean {
   if (a === undefined) return false;
   const keys = Object.keys(b);
@@ -499,6 +542,7 @@ async function attempt(ctx: RunContext): Promise<'done' | 'moved' | 'error'> {
   if (git(repo, ['add', '-A']).status !== 0) return failWith(ctx, 'cannot stage the device folder');
   const files = git(repo, ['diff', '--cached', '--name-only', '-z']).stdout.split('\0').filter((file) => file !== '');
   if (files.length === 0) return 'done';
+  if (head === null) report.messages.push(FIRST_PUSH_NOTICE);
   if (head === null && !ctx.yes) {
     report.files = files;
     ctx.firstPushWaits = true;
@@ -547,6 +591,7 @@ async function runLocked(options: MemoryGitSyncOptions, memoryDir: string): Prom
       break;
     }
   }
+  if (report.code !== 1) recordExchange(memoryDir, ctx.repo, ctx.now);
   report.approved = [...ctx.approved].sort();
   report.messages = [...new Set(report.messages)];
   if (report.code === 0) {
@@ -575,11 +620,31 @@ export function memorySyncStatus(projectRoot: string): MemorySyncStatus {
   const memoryDir = memoryDirOf(projectRoot);
   const repo = join(memoryDir, 'git');
   const initialised = existsSync(join(repo, '.git'));
-  const head = initialised ? git(repo, ['rev-parse', '--verify', '--quiet', LOCAL_BRANCH]) : undefined;
+  const head = initialised ? headOf(repo) : null;
+  const approvals = readApprovals(memoryDir);
+  const last = readLastExchange(memoryDir);
+  const devices: string[] = [];
+  const held: string[] = [];
+  let uncommitted = false;
+  if (initialised) {
+    const scratch = emptyReport();
+    for (const item of readIncoming(repo, ownDeviceOf(projectRoot) ?? '', scratch)) {
+      devices.push(item.device);
+      held.push(...heldLinesOf(item, approvals));
+    }
+    held.push(...scratch.rejected.map((entry) => `${entry.device}: ${entry.reason}`));
+    uncommitted = git(repo, ['status', '--porcelain']).stdout.trim() !== '';
+  }
+  const conflictsDir = join(memoryDir, 'conflicts');
   return {
     repo,
     initialised,
-    head: head !== undefined && head.status === 0 ? head.stdout.trim() : null,
-    approvedDevices: Object.keys(readApprovals(memoryDir)).sort(),
+    head,
+    approvedDevices: Object.keys(approvals).sort(),
+    lastExchange: last?.at ?? null,
+    devices,
+    conflicts: existsSync(conflictsDir) ? readdirSync(conflictsDir).length : 0,
+    held,
+    unsentChanges: uncommitted || head !== (last?.head ?? null),
   };
 }
