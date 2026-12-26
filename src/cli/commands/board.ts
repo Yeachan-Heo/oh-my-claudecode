@@ -5,11 +5,10 @@
  * A claim token is printed by `claim` only; no other output contains it.
  */
 
-import { readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
+import { listBoardTaskIds, parseMaxUsd, runBoardDispatcher } from '../../features/board/dispatcher.js';
 import { openBoard, type AddTaskInput, type Board, type BoardLease } from '../../features/board/store.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TeamTaskV2 } from '../../team/types.js';
 import { afkFeedbackCommands } from './ralph.js';
 
@@ -49,21 +48,14 @@ async function run(json: boolean | undefined, action: () => Promise<void>): Prom
   }
 }
 
-/** The numbers of the task files in the board folder, in order. An absent folder holds no tasks. */
-async function listTaskIds(cwd: string): Promise<string[]> {
-  let names: string[];
+/** Asks on the terminal. Only y or yes answers yes. */
+async function askYesNo(question: string): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    names = await readdir(join(getOmcRoot(cwd), 'state', 'board', 'tasks'));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
+    return /^y(es)?$/i.test((await rl.question(question)).trim());
+  } finally {
+    rl.close();
   }
-  const ids: string[] = [];
-  for (const name of names) {
-    const match = /^task-(\d+)\.json$/.exec(name);
-    if (match) ids.push(match[1]);
-  }
-  return ids.sort((a, b) => Number(a) - Number(b));
 }
 
 /** The lease a later command acts with: the owner of the claim and the token given. A task with no claim is refused. */
@@ -107,11 +99,31 @@ export function boardCommand(): Command {
       const cwd = process.cwd();
       const board = openBoard(cwd);
       const tasks: PrintedTask[] = [];
-      for (const id of await listTaskIds(cwd)) {
+      for (const id of await listBoardTaskIds(cwd)) {
         const task = await board.getTask(id);
         if (task) tasks.push(printedTask(task));
       }
       emit(options.json, tasks, tasks.length === 0 ? '(no tasks)' : tasks.map(taskLine).join('\n'));
+    }));
+
+  cmd
+    .command('run')
+    .description('Run the pending tasks one session at a time within a USD budget. Asks first unless --yes; needs --yes without a terminal')
+    .requiredOption('--max-usd <n>', 'the budget for this run in USD; a positive number')
+    .option('--yes', 'start without asking')
+    .action((options: { maxUsd: string; yes?: boolean }) => run(undefined, async () => {
+      const maxUsd = parseMaxUsd(options.maxUsd);
+      if (maxUsd === null) {
+        refuse(undefined, 'max_usd_must_be_positive');
+        return;
+      }
+      process.exitCode = await runBoardDispatcher({
+        cwd: process.cwd(),
+        maxUsd,
+        yes: options.yes === true,
+        interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
+        confirm: askYesNo,
+      });
     }));
 
   cmd
