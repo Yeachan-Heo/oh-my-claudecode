@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Deprecated Names](#unreleased-deprecated-names)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,24 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: Deprecated Names
+
+These names are deprecated and keep working until the next major release. Exports are marked `@deprecated` in the source. Skills, commands and agents are announced here only: their files stay. Move to the replacement now.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Skill `guard`, and the `OMC_SESSION_GUARD` setting | `permissions.ask` and `blockWritesOutsideWorkingDirectories` in Claude Code settings | this PR |
+| Skill `figure-it-out` | save the procedure as a project skill in `.claude/skills/` | this PR |
+| MCP tool `ssh_exec` (`ssh` tool group) | `Bash` with `ssh`; Claude Code permission rules apply. `omc ssh` still manages the host registry | this PR |
+| Export `processSetupInit` | no replacement; removed in the next major | this PR |
+| Export `processCodeSimplifier` | no API replacement; the hook in `scripts/code-simplifier.mjs` is unchanged; use `/simplify` in Claude Code | this PR |
+| Agent `code-simplifier` | `executor` for routing, or the `ai-slop-cleaner` skill | this PR |
+| Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | this PR |
+| Skill `minimal-prose-discipline` | built-in `Concise` output style (`/output-style Concise`) | this PR |
+| Skill `in-your-own-words` | state the goal in your own words in the prompt, or use plan mode | this PR |
 
 ---
 
