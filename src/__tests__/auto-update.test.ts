@@ -4,6 +4,7 @@ vi.mock('child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('child_process')>()),
   execSync: vi.fn(),
   execFileSync: vi.fn(),
+  spawnSync: vi.fn(),
 }));
 
 vi.mock('../installer/index.js', async () => {
@@ -34,7 +35,7 @@ vi.mock('fs', async () => {
   };
 });
 
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync } from 'child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
@@ -50,6 +51,17 @@ import {
 
 const mockedExecSync = vi.mocked(execSync);
 const mockedExecFileSync = vi.mocked(execFileSync);
+const mockedSpawnSync = vi.mocked(spawnSync);
+// update-reconcile runs through spawnSync; route it through the execFileSync fakes so each reconcile test keeps its scenario.
+mockedSpawnSync.mockImplementation(((command: string, args?: readonly string[], options?: object) => {
+  try {
+    (mockedExecFileSync as unknown as (...a: unknown[]) => unknown)(command, args, options);
+    return { status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: '' };
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+    return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: '', stderr: typeof e.stderr === 'string' ? e.stderr : '', error: e };
+  }
+}) as never);
 const mockedCpSync = vi.mocked(cpSync);
 const mockedExistsSync = vi.mocked(existsSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
@@ -1784,7 +1796,8 @@ describe('auto-update reconciliation', () => {
     }));
     expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       encoding: 'utf-8',
-      stdio: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: expect.any(Number),
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
@@ -1915,6 +1928,32 @@ describe('auto-update reconciliation', () => {
       );
       expect(result.errors).toEqual([TIMEOUT_MESSAGE]);
       expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
+    });
+
+    it('writes the hand-edit warning from update-reconcile stderr to the silent update log', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({ silentAutoUpdate: true })
+          : readFile(path, options)) as typeof readFileSync);
+
+      await silentAutoUpdate();
+
+      expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-update.log'), expect.stringContaining('Warning: hand edit in CLAUDE.md'), { flag: 'a' });
+    });
+
+    it('prints the hand-edit warning from update-reconcile stderr without --verbose', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith('Warning: hand edit in CLAUDE.md');
+      warnSpy.mockRestore();
     });
 
     it('bounds the child at 60 s when the unattended silent auto-update runs it', async () => {
