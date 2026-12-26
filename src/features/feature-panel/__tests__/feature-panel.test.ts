@@ -1,10 +1,19 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ADAPTERS } from '../adapters/index.js';
 import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
-import { featureStatuses, listFeatures, setFeature } from '../panel.js';
-import type { FeatureEntry, GroupFile } from '../types.js';
+import { loadPanelWith, type PanelDeps } from '../panel.js';
+import type { FeatureEntry, FeatureView, GroupFile, Source } from '../types.js';
+
+// The reader's answer is set by each test. `null` means the reader does not know.
+const reader = vi.hoisted(() => ({ answer: null as null | { on: boolean; source: Source } }));
+
+vi.mock('../readers.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../readers.js')>();
+  return { ...actual, READERS: { ...actual.READERS, AUTO_MEMORY: () => reader.answer } };
+});
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 
@@ -36,25 +45,6 @@ function sampleFeature(id: string, env: string | undefined): FeatureEntry {
 }
 
 const sampleFiles = (features: FeatureEntry[]): GroupFile[] => [{ features, settings: [], internal: [] }];
-
-interface EnvSample {
-  id: string;
-  env: string;
-  on: string;
-  off: string;
-}
-
-/** Env switches of the registry that the CLI can write: no reader, and shown in a session or both. */
-function envSamples(count: number): EnvSample[] {
-  const samples: EnvSample[] = [];
-  for (const feature of FEATURE_REGISTRY) {
-    const sw = feature.switch;
-    if (sw.kind !== 'env' || feature.reader !== undefined || feature.surface === 'cli') continue;
-    samples.push({ id: feature.id, env: sw.env, on: sw.on, off: sw.off });
-    if (samples.length === count) return samples;
-  }
-  throw new Error(`the registry needs ${count} env switches without a reader`);
-}
 
 describe('feature registry', () => {
   it('names only switches that production code reads as literals in src/ or scripts/', () => {
@@ -100,157 +90,116 @@ describe('feature registry', () => {
   });
 });
 
-describe('omc features', () => {
+describe('surface of a switch: an omc command reads settings.json and the shell, not the project files', () => {
+  const surfaceFeature = (id: string, env: string, surface: FeatureEntry['surface']): FeatureEntry => ({
+    ...sampleFeature(id, env),
+    surface,
+    whenUnset: { state: 'off' },
+  });
+  const registry = buildRegistry(
+    sampleFiles([surfaceFeature('cli-only', 'OMC_CLI_ONLY', 'cli'), surfaceFeature('both-kinds', 'OMC_BOTH', 'both')]),
+  );
+
   let home: string;
-  let config: string;
-  let settings: string;
   let saved: string | undefined;
-  let savedOmc: Record<string, string>;
-  let first: EnvSample;
-  let second: EnvSample;
 
   beforeEach(() => {
-    // The panel also reads the shell: the variables of the developer's shell must not change what these tests see.
-    savedOmc = {};
-    for (const name of Object.keys(process.env)) {
-      if (name.startsWith('OMC_')) {
-        savedOmc[name] = process.env[name] ?? '';
-        delete process.env[name];
-      }
-    }
-    home = mkdtempSync(join(tmpdir(), 'omc-feature-panel-'));
-    config = join(home, 'claude');
-    mkdirSync(config, { recursive: true });
-    settings = join(config, 'settings.json');
+    home = mkdtempSync(join(tmpdir(), 'omc-surface-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
     saved = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = config;
-    [first, second] = envSamples(2);
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
   });
 
   afterEach(() => {
     if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = saved;
-    for (const name of Object.keys(process.env)) {
-      if (name.startsWith('OMC_')) delete process.env[name];
-    }
-    Object.assign(process.env, savedOmc);
     rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
-  const stateOf = (id: string) => featureStatuses().find((status) => status.id === id)?.state;
-
-  it('enables a feature on a fresh install and reads the new state on the next call', async () => {
-    expect(await setFeature(first.id, true)).toEqual({
-      exitCode: 0,
-      output: `${first.id}: on. A change applies to the next Claude Code session.`,
-    });
-    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { [first.env]: first.on } });
-    expect(stateOf(first.id)).toBe('on');
-    expect(stateOf(second.id)).toBe('not set');
-  });
-
-  it('keeps the other keys of settings.json and copies the file once before the first change', async () => {
-    const before = JSON.stringify({ theme: 'dark', env: { OTHER: 'x' }, hooks: { Stop: [] } }, null, 2);
-    writeFileSync(settings, before);
-
-    expect((await setFeature(first.id, true)).exitCode).toBe(0);
-    expect((await setFeature(second.id, true)).exitCode).toBe(0);
-    expect((await setFeature(second.id, false)).exitCode).toBe(0);
-
-    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({
-      theme: 'dark',
-      env: { OTHER: 'x', [first.env]: first.on, [second.env]: second.off },
-      hooks: { Stop: [] },
-    });
-    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
-  });
-
-  it('disables a feature that was on, and reports a value that is already set', async () => {
-    await setFeature(first.id, true);
-    expect((await setFeature(first.id, false)).output).toBe(
-      `${first.id}: off. A change applies to the next Claude Code session.`,
+  /** The project settings.json of the working directory: omc commands must not read it. */
+  const writeProject = (env: Record<string, string>): void =>
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env }));
+  const writeUser = (env: Record<string, string>): void =>
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env }));
+  const viewOf = (id: string): FeatureView => {
+    const view = loadPanelWith({ registry, env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === id,
     );
-    expect(stateOf(first.id)).toBe('off');
-    const bytes = readFileSync(settings, 'utf8');
-    expect(await setFeature(first.id, false)).toEqual({ exitCode: 0, output: `${first.id}: already off` });
-    expect(readFileSync(settings, 'utf8')).toBe(bytes);
+    if (view === undefined) throw new Error(`no view for ${id}`);
+    return view;
+  };
+
+  it('a cli feature does not take a value that only the project file sets', () => {
+    writeProject({ OMC_CLI_ONLY: '1' });
+    expect(viewOf('cli-only')).toMatchObject({ state: 'off', source: 'default' });
   });
 
-  it('refuses a value the registry does not know, unless --force replaces it', async () => {
-    writeFileSync(settings, JSON.stringify({ env: { [first.env]: 'yes' } }));
-
-    const refused = await setFeature(first.id, true);
-    expect(refused.exitCode).toBe(2);
-    expect(refused.output).toContain('set to another value');
-    expect(refused.output).not.toContain('yes');
-    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { [first.env]: 'yes' } });
-    expect(stateOf(first.id)).toBe('other');
-
-    expect((await setFeature(first.id, true, { force: true })).exitCode).toBe(0);
-    expect(stateOf(first.id)).toBe('on');
+  it('a cli feature takes its value from the user settings.json', () => {
+    writeUser({ OMC_CLI_ONLY: '1' });
+    expect(viewOf('cli-only')).toMatchObject({ state: 'on', source: 'settings' });
   });
 
-  it('refuses a settings.json it cannot read and leaves the file as it was', async () => {
-    const broken = '{ "env": { "OTHER": "x" ';
-    writeFileSync(settings, broken);
-
-    expect((await setFeature(first.id, true)).exitCode).toBe(1);
-    expect(listFeatures().exitCode).toBe(1);
-    expect(readFileSync(settings, 'utf8')).toBe(broken);
-    expect(existsSync(`${settings}.bak`)).toBe(false);
+  it('a both feature takes the project value and notes that omc commands do not read it', () => {
+    writeProject({ OMC_BOTH: '1' });
+    const view = viewOf('both-kinds');
+    expect(view).toMatchObject({ state: 'on', source: 'project' });
+    expect(view.note).toContain('do not read the project settings file');
   });
 
-  it('a broken settings.json gives the fixed sentence and never its text', async () => {
-    writeFileSync(settings, `{ "env": { "${first.env}": "INVENTED-TOKEN-41" `);
+  it('a both feature without a project value has no such note', () => {
+    writeUser({ OMC_BOTH: '1' });
+    const view = viewOf('both-kinds');
+    expect(view).toMatchObject({ state: 'on', source: 'settings' });
+    expect(view.note).toBeUndefined();
+  });
+});
 
-    const listed = listFeatures();
-    expect(listed).toEqual({ exitCode: 1, output: `settings.json is not valid JSON: ${settings}` });
-    expect(listFeatures({ json: true }).output).not.toContain('INVENTED-TOKEN-41');
-    const changed = await setFeature(first.id, true);
-    expect(changed).toEqual({ exitCode: 1, output: `settings.json is not valid JSON: ${settings}` });
+describe('state of a switch whose reader may not know', () => {
+  const readerFeature = (id: string, env: string, whenUnset: 'on' | 'off'): FeatureEntry => ({
+    ...sampleFeature(id, env),
+    whenUnset: { state: whenUnset },
+    reader: 'AUTO_MEMORY',
+  });
+  const registry = buildRegistry(
+    sampleFiles([readerFeature('reader-on', 'OMC_READER_ON', 'on'), readerFeature('reader-off', 'OMC_READER_OFF', 'off')]),
+  );
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-reader-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
   });
 
-  it('a conflict never prints the value the user set by hand', async () => {
-    writeFileSync(settings, JSON.stringify({ env: { [first.env]: 'INVENTED-TOKEN-41' } }));
-
-    const refused = await setFeature(first.id, true);
-    expect(refused.exitCode).toBe(2);
-    expect(refused.output).not.toContain('INVENTED-TOKEN-41');
-    expect(listFeatures().output).not.toContain('INVENTED-TOKEN-41');
-    expect(listFeatures().output).toMatch(new RegExp(`${first.id}\\s+other\\s`));
-    expect(listFeatures({ json: true }).output).not.toContain('INVENTED-TOKEN-41');
+  afterEach(() => {
+    reader.answer = null;
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
-  it('writes through a symlinked settings.json and keeps the link', { skip: process.platform === 'win32' }, async () => {
-    const dotfiles = join(home, 'dotfiles');
-    mkdirSync(dotfiles, { recursive: true });
-    const target = join(dotfiles, 'settings.json');
-    writeFileSync(target, '{\n  "theme": "dark"\n}\n');
-    symlinkSync(target, settings);
+  const deps = (): PanelDeps => ({ registry, env: {}, cwd: home, home, adapters: ADAPTERS });
+  const viewOf = (id: string): FeatureView => {
+    const view = loadPanelWith(deps()).features.find((candidate) => candidate.id === id);
+    if (view === undefined) throw new Error(`no view for ${id}`);
+    return view;
+  };
 
-    expect((await setFeature(first.id, true)).exitCode).toBe(0);
-    expect(lstatSync(settings).isSymbolicLink()).toBe(true);
-    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ theme: 'dark', env: { [first.env]: first.on } });
+  it('takes the state from whenUnset when the reader answers null, not from off', () => {
+    reader.answer = null;
+    expect(viewOf('reader-on')).toMatchObject({ state: 'on', source: 'default' });
+    expect(viewOf('reader-off')).toMatchObject({ state: 'off', source: 'default' });
   });
 
-  it('refuses an unknown feature id without writing anything', async () => {
-    expect(await setFeature('no-such-feature', true)).toEqual({
-      exitCode: 2,
-      output: 'unknown feature: no-such-feature; list them with: omc features list',
-    });
-    expect(existsSync(settings)).toBe(false);
-  });
+  it('takes the state from the reader answer when it gives one', () => {
+    reader.answer = { on: false, source: 'other-file' };
+    expect(viewOf('reader-on')).toMatchObject({ state: 'off', source: 'other-file' });
 
-  it('lists every registry feature with its state, as text and as JSON', async () => {
-    await setFeature(first.id, true);
-    const text = listFeatures();
-    expect(text.exitCode).toBe(0);
-    for (const feature of FEATURE_REGISTRY) expect(text.output).toContain(feature.id);
-    expect(text.output).toMatch(new RegExp(`${first.id}\\s+on\\s`));
-
-    const json = JSON.parse(listFeatures({ json: true }).output) as { features: Array<{ id: string; state: string }> };
-    expect(json.features.map((feature) => feature.id)).toEqual(FEATURE_REGISTRY.map((feature) => feature.id));
-    expect(json.features.find((feature) => feature.id === first.id)?.state).toBe('on');
-    for (const feature of json.features) expect(['on', 'off', 'not set', 'other']).toContain(feature.state);
+    reader.answer = { on: true, source: 'other-file' };
+    expect(viewOf('reader-off')).toMatchObject({ state: 'on', source: 'other-file' });
   });
 });
