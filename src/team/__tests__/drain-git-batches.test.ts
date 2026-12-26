@@ -38,6 +38,23 @@ describe('Team drain Git batch recovery', () => {
     }
   }, 15000);
 
+  it('drains when the automatic Trace2 directory cannot be created', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'no-trace-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    for (const name of ['TMPDIR', 'TMP', 'TEMP']) vi.stubEnv(name, join(repoRoot, 'missing-tmp'));
+    try {
+      const runner = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+      try {
+        await runner.git(merger, 'read-tree', 'HEAD');
+      } finally {
+        await runner.dispose();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 15000);
+
   it('ignores open evidence left by an acknowledged batch transaction', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-drain-open-'));
     try {

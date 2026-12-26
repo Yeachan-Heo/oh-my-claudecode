@@ -374,12 +374,31 @@ function lockMatches(lock: string, expected: string): boolean {
   }
 }
 
+/** Resolved values, or the time after which a failed lookup may run again. */
+export type LookupCache = Map<string, string | { retryAt: number }>;
+
+const LOOKUP_RETRY_MS = 100;
+
+// A lookup can time out on a loaded host, so a failure is never final. Wait at
+// least as long as the failed lookup took, so retries cannot fill the scan loop.
+function cachedLookup(cache: LookupCache, key: string, lookup: () => string | undefined): string | undefined {
+  const cached = cache.get(key);
+  if (typeof cached === 'string') return cached;
+  const started = Date.now();
+  if (cached && started < cached.retryAt) return undefined;
+  const resolved = lookup();
+  if (cache.size > 1024) cache.clear();
+  const finished = Date.now();
+  cache.set(key, resolved ?? { retryAt: finished + Math.max(LOOKUP_RETRY_MS, finished - started) });
+  return resolved;
+}
+
 // A child can override core.hooksPath with -c and bypass the proxy hook.
 // Pin its active ref locks once the reservation-marked Git command proves
 // ownership by its own arguments and the lock's contents.
 export function captureActiveGitLocks(
   scratch: string, leaderRef: string, deadline: number, budget: PinBudget, rootPid?: number,
-  resolvedCache: Map<string, string | undefined> = new Map(),
+  resolvedCache: LookupCache = new Map(),
 ): void {
   if (process.platform !== 'linux') return;
   let common: string;
@@ -437,12 +456,7 @@ export function captureActiveGitLocks(
   };
   const sameRepository = (pid: number, invocation: GitInvocation): boolean => {
     const cacheKey = `repo:${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}`;
-    let resolved = resolvedCache.get(cacheKey);
-    if (!resolvedCache.has(cacheKey)) {
-      if (resolvedCache.size > 1024) resolvedCache.clear();
-      resolved = resolveChildCommonDir(pid, invocation.globalArgs, deadline);
-      resolvedCache.set(cacheKey, resolved);
-    }
+    const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveChildCommonDir(pid, invocation.globalArgs, deadline));
     if (!resolved) return false;
     try {
       return realpathSync(resolved) === realpathSync(common);
@@ -492,12 +506,7 @@ export function captureActiveGitLocks(
       const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
       if (existsSync(target)) continue;
       const cacheKey = `${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}:${value}`;
-      let resolved = resolvedCache.get(cacheKey);
-      if (!resolvedCache.has(cacheKey)) {
-        if (resolvedCache.size > 1024) resolvedCache.clear();
-        resolved = resolveRevision(pid, invocation.globalArgs, value, deadline);
-        resolvedCache.set(cacheKey, resolved);
-      }
+      const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveRevision(pid, invocation.globalArgs, value, deadline));
       if (resolved) pin(pid, name, resolved);
     }
   }

@@ -3,7 +3,7 @@ import { exited, registerWriter, reservationExited } from './drain-process.js';
 import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
 import { releaseNestedIndex } from './drain-nested-index.js';
 import {
-  captureActiveGitLocks, captureOpenLocks, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
+  captureActiveGitLocks, captureOpenLocks, type LookupCache, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
 } from './drain-platform.js';
 export { pidScanRange };
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
@@ -16,6 +16,7 @@ import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
@@ -186,7 +187,12 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   // /dev/null into the reserved device name 'nul', which Git warns about.
   // Keep the log inside an owner-only directory so automatically enabled
   // tracing cannot expose argv credentials to other local users.
-  const trace2Dir = mkdtempSync(join(tmpdir(), `omc-drain-trace2-${process.pid}-`));
+  const trace2Dir = join(tmpdir(), `omc-drain-trace2-${process.pid}-${randomUUID()}`);
+  try {
+    mkdirSync(trace2Dir, { mode: 0o700 });
+  } catch {
+    // Git skips tracing when the directory is missing, so a full disk cannot stop the drain.
+  }
   const trace2Target = join(trace2Dir, 'trace2.log');
   // Git appends to this file. Reset it before every child so a long drain
   // never accumulates trace output across commands.
@@ -225,7 +231,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let gitVersion: string | undefined;
   let terminationDeadline = Infinity;
   const cleanup = { pins: 0, exhausted: false };
-  const resolvedCache = new Map<string, string | undefined>();
+  const resolvedCache: LookupCache = new Map();
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {

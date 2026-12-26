@@ -5,12 +5,13 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import {
-  captureActiveGitLocks, captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, signalTrackedWriters, trackedWriters,
+  captureActiveGitLocks, captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, type LookupCache, signalTrackedWriters, trackedWriters,
 } from '../drain-platform.js';
 import { processTreePids } from '../drain-batch.js';
 
 const revisionQueries: Array<{ timeout?: number }> = [];
 const commonQueries: Array<{ timeout?: number }> = [];
+let failingLookup: string | undefined;
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -33,6 +34,7 @@ vi.mock('node:child_process', async importOriginal => {
       if (Array.isArray(args) && args.includes('rev-parse')) {
         if (args.includes('--verify')) revisionQueries.push({ timeout: options?.timeout as number | undefined });
         else if (args.includes('--git-common-dir')) commonQueries.push({ timeout: options?.timeout as number | undefined });
+        if (failingLookup && args.includes(failingLookup)) return { status: null, stdout: '', stderr: '', signal: 'SIGTERM' };
       }
       return actual.spawnSync(command, args as string[], options as never);
     }) as typeof actual.spawnSync,
@@ -268,6 +270,50 @@ describe('Team drain Darwin platform probes', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux').each([
+    ['repository', '--git-common-dir', commonQueries],
+    ['revision', '--verify', revisionQueries],
+  ] as const)('retries a failed %s lookup after a delay', async (_kind, flag, queries) => {
+    const { common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'retry-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then kill -STOP "$PPID"; sleep 60; fi\n', { mode: 0o755 });
+    const writer = start(['update-ref', 'refs/heads/probe', 'HEAD'], hooks);
+    try {
+      const lock = join(common, 'refs/heads/probe.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(lock)).toBe(true);
+        expect(readFileSync(lock, 'utf8')).toBe(`${sha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      const cache: LookupCache = new Map();
+      const budget = { pins: 0, exhausted: false };
+      const capture = () =>
+        captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid, cache);
+      queries.length = 0;
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        failingLookup = flag;
+        capture();
+        capture();
+        expect(queries).toHaveLength(1);
+        expect(budget.pins).toBe(0);
+        failingLookup = undefined;
+        now += 100;
+        await vi.waitFor(() => { capture(); expect(budget.pins).toBe(1); }, { timeout: 5000, interval: 10 });
+      } finally {
+        failingLookup = undefined;
+        clock.mockRestore();
+      }
+      expect(queries).toHaveLength(2);
+      expect(existsSync(join(scratch, 'refs/heads/probe.lock'))).toBe(true);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('resolves an active writer revision once and bounds the lookup', async () => {
     const { repo, common, scratch, sha, start } = activeFixture();
     const hooks = join(root!, 'revision-hooks');
@@ -286,7 +332,7 @@ describe('Team drain Darwin platform probes', () => {
       expect(second.child.exitCode).toBeNull();
       revisionQueries.length = 0;
       commonQueries.length = 0;
-      const cache = new Map<string, string | undefined>();
+      const cache: LookupCache = new Map();
       const budget = { pins: 0, exhausted: false };
       captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid, cache);
       expect(budget.pins).toBe(1);
