@@ -111,7 +111,7 @@ function select({ invocation, intent = 'help', owner }) {
   const skillName = /^name:\s*([a-z0-9][a-z0-9-]*)\s*$/m.exec(frontmatter)?.[1];
   if (!skillName) throw new Error('Missing registered skill name');
   const manual = /^disable-model-invocation:\s*true\s*$/m.test(frontmatter);
-  const dispatch = intent === 'work' && !manual ? { skill: standalone ? directory : `oh-my-claudecode:${skillName}`, args } : null;
+  const dispatch = intent === 'work' && !manual ? { skill: standalone ? skillName : `oh-my-claudecode:${skillName}`, args } : null;
   return { id, owner: recipe.owner, resource: recipe.resource, dispatch };
 }
 

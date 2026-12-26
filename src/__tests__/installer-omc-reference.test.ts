@@ -283,7 +283,35 @@ describe('installer bundled + standalone skill sync', () => {
     });
 
     expect(result.success).toBe(true);
+    expect(result.installedSkills).toContain('plan/SKILL.md');
+    expect(result.installedSkills).not.toContain('omc-plan/SKILL.md');
+    expect(existsSync(join(claudeConfigDir, 'skills', 'plan', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(claudeConfigDir, 'skills', 'omc-plan', 'SKILL.md'))).toBe(false);
     expect(existsSync(join(claudeConfigDir, 'skills', 'ultragoal', 'SKILL.md'))).toBe(true);
+
+    const mapDir = join(claudeConfigDir, 'skills', 'map');
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: claudeConfigDir, HOME: homeDir };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_PLUGIN_ROOT;
+    const { recipes } = JSON.parse(readFileSync(join(mapDir, 'playbooks', 'index.json'), 'utf8')) as {
+      recipes: Record<string, { owner: string }>;
+    };
+    for (const [id, { owner }] of Object.entries(recipes)) {
+      const args = `--playbook ${id} do this task`;
+      const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+        input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+        encoding: 'utf8',
+        env,
+      });
+      expect(run.status, `${id}: ${run.stderr}`).toBe(0);
+      const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
+      const expectedSkill = owner === 'plan' ? 'omc-plan' : owner;
+      expect(dispatch).toEqual({ skill: expectedSkill, args });
+      // The fallback layout installs raw directories; discovery registers the frontmatter name.
+      const installedSkill = readFileSync(join(claudeConfigDir, 'skills', owner, 'SKILL.md'), 'utf8');
+      expect(/^name:\s*(\S+)\s*$/m.exec(installedSkill)?.[1]).toBe(dispatch.skill);
+    }
   });
 
   it('re-syncs bundled skills on repeated noPlugin installs so local skill edits can be validated', async () => {

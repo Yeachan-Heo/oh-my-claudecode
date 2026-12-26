@@ -73,6 +73,14 @@ test('map rejects malformed and incompatible requests before handoff', () => {
   invoke('--playbook feature', { ...work, owner: 'debug' }, /Incompatible/);
 });
 
+test('map rejects control characters in invocation arguments', () => {
+  const work = { intent: 'work' };
+  for (const control of ['\u0001', '\u000b', '\u007f']) {
+    invoke(`--playbook feature do this${control} task`, work, /Control characters/);
+  }
+  invoke('--playbook feature\u0001 do this task', work, /Control characters/);
+});
+
 test('quoted, escaped and post-terminator examples stay task data', () => {
   const data = [
     '"--playbook feature"', "'--playbook feature'", '\\--playbook feature',
@@ -162,7 +170,31 @@ test('standalone skill copies resolve the helper without plugin environment meta
   assert.equal(unmanaged.stdout, '');
 });
 
-test('catalog and recipe disagreements refuse without a dispatch', (t) => {
+test('standalone fallback layout dispatches the registered skill name', (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'omc-map-fallback-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const installedSkills = join(workspace, 'skills');
+  const skillsRoot = fileURLToPath(new URL('..', root));
+  // The fallback install copies raw directory names, so plan/ holds the omc-plan frontmatter.
+  for (const name of ['map', 'plan']) {
+    cpSync(join(skillsRoot, name), join(installedSkills, name), { recursive: true });
+    writeFileSync(join(installedSkills, name, '.omc-managed'), 'omc-managed\n');
+  }
+  const env = { ...process.env };
+  delete env.CLAUDE_SKILL_DIR;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  delete env.OMC_PLUGIN_ROOT;
+  const args = '--playbook multi-phase-plan plan the release';
+  const result = spawnSync(process.execPath, [join(installedSkills, 'map', 'select.mjs')], {
+    input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).dispatch, { skill: 'omc-plan', args });
+});
+
+function createCatalogFixture(t) {
   const workspace = mkdtempSync(join(tmpdir(), 'omc-map-mismatch-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const mapDir = join(workspace, 'skills', 'map');
@@ -179,20 +211,33 @@ test('catalog and recipe disagreements refuse without a dispatch', (t) => {
       encoding: 'utf8',
     });
   };
-  const resource = 'skills/map/playbooks/fixture.md';
-  const banner = 'Native owner: [fixture-owner](../../fixture-owner/SKILL.md)';
-  const valid = run(resource, banner);
+  return {
+    run,
+    resource: 'skills/map/playbooks/fixture.md',
+    banner: 'Native owner: [fixture-owner](../../fixture-owner/SKILL.md)',
+  };
+}
+
+test('resource-path catalog disagreement refuses without a dispatch', (t) => {
+  const { run, banner } = createCatalogFixture(t);
+  const valid = run('skills/map/playbooks/fixture.md', banner);
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(JSON.parse(valid.stdout).dispatch.skill, 'oh-my-claudecode:fixture-owner');
-  for (const [path, owner] of [
-    ['skills/map/playbooks/other.md', banner],
-    [resource, 'Native owner: [debug](../../debug/SKILL.md)'],
-  ]) {
-    const refused = run(path, owner);
-    assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /Catalog and recipe disagree/);
-    assert.equal(refused.stdout, '');
-  }
+  const refused = run('skills/map/playbooks/other.md', banner);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Catalog and recipe disagree/);
+  assert.equal(refused.stdout, '');
+});
+
+test('owner-banner catalog disagreement refuses without a dispatch', (t) => {
+  const { run, resource } = createCatalogFixture(t);
+  const valid = run(resource, 'Native owner: [fixture-owner](../../fixture-owner/SKILL.md)');
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(JSON.parse(valid.stdout).dispatch.skill, 'oh-my-claudecode:fixture-owner');
+  const refused = run(resource, 'Native owner: [debug](../../debug/SKILL.md)');
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Catalog and recipe disagree/);
+  assert.equal(refused.stdout, '');
 });
 
 test('manual-only owners select their recipe while returning no dispatch', (t) => {
