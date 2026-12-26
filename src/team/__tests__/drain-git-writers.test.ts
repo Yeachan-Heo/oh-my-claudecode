@@ -527,9 +527,14 @@ describe('Team drain Git helper writers', () => {
     const exited = new Promise(resolve => child.once('exit', resolve));
     try {
       child.stdin.end(names.map(name => `${'0'.repeat(40)} ${sha} ${name}\n`).join(''));
-      const openDir = join(scratch, 'open/refs/heads/handoff');
+      const openRoot = join(scratch, 'open');
       await vi.waitFor(() => {
-        expect(existsSync(openDir) && readdirSync(openDir).length > 0).toBe(true);
+        const pinned = existsSync(openRoot) && readdirSync(openRoot, { withFileTypes: true }).some(entry => {
+          if (!entry.isDirectory() || !entry.name.startsWith('transaction-')) return false;
+          const dir = join(openRoot, entry.name, 'refs/heads/handoff');
+          return existsSync(dir) && readdirSync(dir).length > 0;
+        });
+        expect(pinned).toBe(true);
       }, { timeout: 5000, interval: 1 });
       expect(readdirSync(scratch).some(name => /^transaction-\d+\.pending$/.test(name))).toBe(true);
     } finally {

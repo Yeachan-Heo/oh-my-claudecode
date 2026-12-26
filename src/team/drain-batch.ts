@@ -155,6 +155,7 @@ export function captureBatches(scratch: string, leader: string, deadline: number
       }
       const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dir;
       const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
+      const openRoot = join(scratch, 'open', file.replace(/\.pending$/, ''));
       const pin = (source: string, target: string) => {
         if (cancelled) {
           const sourceStat = lstatSync(source, { bigint: true, throwIfNoEntry: false });
@@ -163,7 +164,7 @@ export function captureBatches(scratch: string, leader: string, deadline: number
           if (cancelStat?.isFile() && sourceStat.mtimeNs > cancelStat.mtimeNs) return;
         }
         if (sameFile(source, target)) return;
-        const evidence = join(scratch, 'open', relative(common, source));
+        const evidence = join(openRoot, relative(common, source));
         mkdirSync(dirname(target), { recursive: true });
         if (existsSync(evidence)) {
           if (!sameFile(source, evidence) && !cancelled) throw new Error('Batch lock changed before acknowledgement');
@@ -479,8 +480,10 @@ export function releaseRefPins(scratch: string, deadline: number, dir = dirname(
       if (entry.isDirectory()) releaseRefPins(scratch, deadline, dir, name);
       if (!entry.isFile() || !name.endsWith('.lock')) continue;
       // Descriptor pins mirror paths relative to the common Git directory.
+      // Batch evidence nests one transaction directory under open/ so stale
+      // pins from an earlier hook transaction cannot claim the next batch.
       const root = /^(open\/|refs\/(bisect|worktree|rewritten)\/)/.test(name) ? dir : commonDir(dir);
-      const lock = checkoutFile(root, name.replace(/^open\//, ''));
+      const lock = checkoutFile(root, name.replace(/^open\/(?:transaction-\d+\/)?/, ''));
       const pin = join(scratch, name);
       if (lock && sameFile(pin, lock)) unlinkSync(lock);
       // Consume completed pins so the next claimant resumes at remaining locks.

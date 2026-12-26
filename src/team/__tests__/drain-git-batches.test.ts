@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
-import { captureBatchIntents } from '../drain-batch.js';
+import { captureBatchIntents, captureBatches, releaseRefPins } from '../drain-batch.js';
 
 describe('Team drain Git batch recovery', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -17,6 +17,106 @@ describe('Team drain Git batch recovery', () => {
     ({ config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform === 'win32')('creates the automatic Trace2 log owner-only', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'trace-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const traceRoot = mkdtempSync(join(tmpdir(), 'omc-drain-trace-test-'));
+    vi.stubEnv('TMPDIR', traceRoot);
+    const runner = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      const traceDir = readdirSync(traceRoot).find(name => name.startsWith('omc-drain-trace2-'))!;
+      expect(traceDir).toBeTruthy();
+      expect(statSync(join(traceRoot, traceDir)).mode & 0o777).toBe(0o700);
+      expect(statSync(join(traceRoot, traceDir, 'trace2.log')).mode & 0o777).toBe(0o600);
+    } finally {
+      await runner.dispose();
+      vi.unstubAllEnvs();
+      rmSync(traceRoot, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it('ignores open evidence left by an acknowledged batch transaction', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-drain-open-'));
+    try {
+      const dir = join(root, 'gitdir');
+      const common = join(dir, 'common');
+      const scratch = join(dir, 'omc-drain-PROBE');
+      mkdirSync(join(common, 'refs/heads'), { recursive: true });
+      mkdirSync(join(scratch, 'open/refs/heads'), { recursive: true });
+      writeFileSync(join(dir, 'commondir'), 'common');
+      const sha = git(config.repoRoot, 'rev-parse', 'HEAD');
+      const lock = join(common, 'refs/heads/seq.lock');
+      writeFileSync(lock, sha);
+      const old = join(root, 'old.lock');
+      writeFileSync(old, '');
+      const leftover = join(scratch, 'open/refs/heads/seq.lock');
+      linkSync(old, leftover);
+      unlinkSync(old);
+      writeFileSync(join(scratch, 'transaction-1.writer'), '');
+      writeFileSync(join(scratch, 'transaction-1.pending'), `${'0'.repeat(40)} ${sha} refs/heads/seq\n`);
+      const budget = { pins: 0, exhausted: false };
+
+      captureBatches(scratch, 'refs/heads/leader', Date.now() + 5000, budget);
+
+      expect(existsSync(join(scratch, 'transaction-1.pinned'))).toBe(true);
+      expect(existsSync(join(scratch, 'transaction-1.cancel'))).toBe(false);
+      expect(existsSync(leftover)).toBe(true);
+      expect(statSync(join(scratch, 'refs/heads/seq.lock'), { bigint: true }).ino)
+        .toBe(statSync(lock, { bigint: true }).ino);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('releases scoped open evidence against its lock path', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-drain-open-release-'));
+    try {
+      const common = join(root, 'common');
+      const scratch = join(root, 'omc-drain-PROBE');
+      mkdirSync(join(common, 'refs/heads'), { recursive: true });
+      mkdirSync(join(scratch, 'open/transaction-7/refs/heads'), { recursive: true });
+      const lock = join(common, 'refs/heads/seq.lock');
+      writeFileSync(lock, '');
+      const pin = join(scratch, 'open/transaction-7/refs/heads/seq.lock');
+      linkSync(lock, pin);
+
+      releaseRefPins(scratch, Date.now() + 5000, common, 'open');
+
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(pin)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('accepts consecutive update-ref --stdin batches over the same refs', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'sequential-batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const names = Array.from({ length: 3000 }, (_, index) => `refs/heads/seq/${index}`);
+    const hook = installGitHook('post-index-change', [
+      'for batch in "$0.batch-0" "$0.batch-1" "$0.batch-2" "$0.batch-3" "$0.batch-4"; do',
+      '  git update-ref --stdin < "$batch" || exit 1',
+      'done',
+    ].join('\n'));
+    for (let batch = 0; batch < 5; batch++) {
+      writeFileSync(hook + `.batch-${batch}`, names.map(name =>
+        `${batch === 0 ? 'create' : 'update'} ${name} ${sha}\n`).join(''));
+    }
+    const runner = createDrainGit(Date.now() + 30000, merger, leaderRef);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+    } finally {
+      await runner.dispose();
+    }
+    expect(git(repoRoot, 'rev-parse', names[0])).toBe(sha);
+    expect(git(repoRoot, 'rev-parse', names[names.length - 1])).toBe(sha);
+  }, 90000);
 
   it.skipIf(process.platform !== 'linux')('defers reservation cleanup when proxy-style pins exceed the shutdown budget', async () => {
     const { repoRoot, leaderBranch } = config;

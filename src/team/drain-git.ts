@@ -16,7 +16,6 @@ import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
@@ -185,12 +184,24 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   const automaticTrace2 = /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '');
   // Use a real file instead of /dev/null: MSYS shell path conversion turns
   // /dev/null into the reserved device name 'nul', which Git warns about.
-  const trace2Target = join(tmpdir(), `omc-drain-trace2-${process.pid}-${randomUUID()}.log`);
+  // Keep the log inside an owner-only directory so automatically enabled
+  // tracing cannot expose argv credentials to other local users.
+  const trace2Dir = mkdtempSync(join(tmpdir(), `omc-drain-trace2-${process.pid}-`));
+  const trace2Target = join(trace2Dir, 'trace2.log');
   // Git appends to this file. Reset it before every child so a long drain
   // never accumulates trace output across commands.
   const resetTrace2Target = () => {
     try {
       rmSync(trace2Target, { force: true });
+      // Precreate owner-only so Git preserves the mode when appending.
+      writeFileSync(trace2Target, '', { mode: 0o600, flag: 'wx' });
+    } catch {
+      // Trace output is diagnostic only; never block drain progress on it.
+    }
+  };
+  const cleanupTrace2Target = () => {
+    try {
+      rmSync(trace2Dir, { recursive: true, force: true });
     } catch {
       // Trace output is diagnostic only; never block drain progress on it.
     }
@@ -489,7 +500,7 @@ exec git "$@"`;
   async function dispose(): Promise<void> {
     clearTimeout(timer);
     if (windows) await windows.stop();
-    resetTrace2Target();
+    cleanupTrace2Target();
     if (!scratch || active) return;
     // A writer killed with the group can remain visible briefly after SIGKILL.
     // Wait for it to disappear so a loaded host does not keep the reservation.

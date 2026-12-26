@@ -415,9 +415,10 @@ exec git "$@"
         esac
         path="$common/$name.lock"
         [ -f "$path" ] || continue
-        [ "$path" -ef "$scratch/open/$name.lock" ] && continue
-        destination="$scratch/open/\${name%/*}"
-        case "$name" in */*) ;; *) destination="$scratch/open" ;; esac
+        open_root="$scratch/open/transaction-$$"
+        [ "$path" -ef "$open_root/$name.lock" ] && continue
+        destination="$open_root/\${name%/*}"
+        case "$name" in */*) ;; *) destination="$open_root" ;; esac
         if [ "$destination" != "$target" ] || [ "$#" -ge 128 ]; then
           if [ "$#" -gt 0 ]; then ln -f "$@" "$target" || exit 1; fi
           if [ -e "$input.cancel" ]; then exit 1; fi
