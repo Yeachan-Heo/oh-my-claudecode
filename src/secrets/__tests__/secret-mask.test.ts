@@ -167,6 +167,39 @@ describe('PostToolUse with secrets stored', () => {
     expect(context).not.toContain('private-alphabetic-value');
   });
 
+  it('masks a stored value with a quote in a nested JSON string in the structured result when redaction is on', async () => {
+    const nested = 'violet"harbor lantern';
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'NESTED_KEY', kind: 'env', value: nested, allowedHosts: [] });
+    await writeYieldRecord('sess-yield-nested', 'agent-yield-nested', { a: JSON.stringify({ b: `see ${nested} end` }) });
+    const out = postHook({ agentId: 'agent-yield-nested' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-nested' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).toContain('Structured result of agent agent-yield-nested');
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(context).not.toContain(fragment);
+  });
+
+  it('masks a stored value with a quote in a nested JSON object response in the TaskOutput summary when redaction is on', () => {
+    const nested = 'violet"harbor lantern';
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'NESTED_RESPONSE_KEY', kind: 'env', value: nested, allowedHosts: [] });
+    const out = postHook({ stdout: JSON.stringify({ b: `see ${nested} end` }), stderr: '', interrupted: false }, true, { tool_name: 'TaskOutput', tool_input: { task_id: 't-nested' } }, { OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    for (const fragment of ['violet', 'harbor', 'lantern']) expect(context).not.toContain(fragment);
+  });
+
+  it('masks a credential named by a JSON key/value field in the structured result when redaction is on', async () => {
+    await writeYieldRecord('sess-yield-field', 'agent-yield-field', { authorization: 'Basic ZmFrZS1iYXNpYy12YWx1ZQ==' });
+    const out = postHook({ agentId: 'agent-yield-field' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-field' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('ZmFrZS1iYXNpYy12YWx1ZQ');
+  });
+
+  it('leaves no fragment when a stored literal shares a credential field with a credential pattern', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'AUTH_SCHEME_KEY', kind: 'env', value: 'Basic', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-auth-fragment', 'agent-yield-auth-fragment', { authorization: 'Basic ZmFrZS1iYXNpYy12YWx1ZQ==' });
+    const out = postHook({ agentId: 'agent-yield-auth-fragment' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-auth-fragment' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('ZmFrZS1iYXNpYy12YWx1ZQ');
+  });
+
   it('masks a stored literal inside a credential field name in a TaskOutput summary when redaction is on', () => {
     store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
     const out = postHook('curl --password=private-alphabetic-value', true, { tool_name: 'TaskOutput', tool_input: { task_id: 't-union' } }, { OMC_REDACT_TOOL_OUTPUT: '1' });

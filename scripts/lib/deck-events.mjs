@@ -82,13 +82,22 @@ export function isDeckEntry(value) {
 // so a stored value such as `CTED` cannot cut into it.
 function storedLiteralParts(text, literals) {
   if (literals.length === 0) return [];
+  const parts = secretLiteralParts(text, literals);
+  if (parts.length === 0) return parts;
   const tokens = [];
   for (let at = text.indexOf(SECRET_MASK); at !== -1; at = text.indexOf(SECRET_MASK, at + SECRET_MASK.length)) {
     tokens.push([at, at + SECRET_MASK.length]);
   }
-  const parts = secretLiteralParts(text, literals);
   if (tokens.length === 0) return parts;
-  return parts.filter(([from, to]) => !tokens.some(([tokenFrom, tokenTo]) => from < tokenTo && to > tokenFrom));
+  const kept = [];
+  let tokenAt = 0;
+  for (const part of parts) {
+    const [from, to] = part;
+    while (tokenAt < tokens.length && tokens[tokenAt][1] <= from) tokenAt++;
+    if (tokenAt < tokens.length && from < tokens[tokenAt][1] && to > tokens[tokenAt][0]) continue;
+    kept.push(part);
+  }
+  return kept;
 }
 
 /**

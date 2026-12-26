@@ -24,3 +24,6 @@ export function maskHighConfidenceSecrets(
   text: string,
   options?: { extraParts?: ReadonlyArray<readonly [number, number, string]> },
 ): string;
+
+/** The spans in `text` that maskHighConfidenceSecrets hides, in the coordinates of the original text. */
+export function highConfidenceSecretParts(text: string): Array<[number, number, string]>;

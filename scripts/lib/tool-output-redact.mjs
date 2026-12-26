@@ -55,6 +55,7 @@ function maskText(text, ctx) {
   }
   const body = maskPrivateKeys(text);
   const literalParts = ctx.literals.length > 0 ? secretLiteralParts(body, ctx.literals) : [];
+  let literalAt = 0;
   let out = '';
   for (let start = 0; start < body.length;) {
     if (Date.now() >= ctx.deadline) {
@@ -66,9 +67,11 @@ function maskText(text, ctx) {
     if (literalParts.length === 0) {
       out += maskHighConfidenceSecrets(part);
     } else {
+      while (literalAt < literalParts.length && literalParts[literalAt][1] <= start) literalAt++;
       const localParts = [];
-      for (const [from, to, replacement] of literalParts) {
-        if (from >= end || to <= start) continue;
+      for (let j = literalAt; j < literalParts.length && literalParts[j][0] < end; j++) {
+        const [from, to, replacement] = literalParts[j];
+        if (to <= start || from >= end) continue;
         const localFrom = Math.max(from, start) - start;
         const localTo = Math.min(to, end) - start;
         if (localFrom < localTo) localParts.push([localFrom, localTo, replacement]);
