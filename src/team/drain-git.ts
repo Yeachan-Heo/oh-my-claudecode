@@ -4,7 +4,7 @@ import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subt
 import { releaseNestedIndex } from './drain-nested-index.js';
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import {
-  DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, hasBatchIntents,
+  DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, countPins, hasBatchIntents,
   hasPendingBatches, releaseRefPins, remaining, sameFile,
 } from './drain-batch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -314,7 +314,7 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
       captureBatches(scratch, leaderRef, deadline, budget, true);
       captureBatchIntents(scratch, leaderRef, deadline, budget, true);
       if (budget.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) throw new DrainTimeout();
-      if (budget.pins > 4096 && Date.now() >= deadline) throw new DrainTimeout();
+      if (Date.now() >= deadline && (budget.pins > 4096 || countPins(scratch) > 4096)) throw new DrainTimeout();
       if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir, undefined, deadline);
       releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'), deadline);
     } catch (error) {
@@ -675,7 +675,7 @@ exec git "$@"`;
       // Large batches can take longer to unlink than the entire reap window.
       // Leave ownership intact for restart rather than walking the pin tree
       // after the shutdown deadline. Small batches still release immediately.
-      if (cleanup.pins > 4096 && Date.now() >= deadline) {
+      if (Date.now() >= deadline && (cleanup.pins > 4096 || countPins(scratch) > 4096)) {
         linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
         return;
       }

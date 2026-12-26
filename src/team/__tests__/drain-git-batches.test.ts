@@ -17,6 +17,40 @@ describe('Team drain Git batch recovery', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform !== 'linux')('defers reservation cleanup when proxy-style pins exceed the shutdown budget', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'uncounted-pins-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const template = join(repoRoot, 'pins-template');
+    const many = join(template, 'refs/heads/many');
+    mkdirSync(many, { recursive: true });
+    for (let index = 0; index < 4100; index++) writeFileSync(join(many, `${index}.lock`), '');
+    const ready = join(repoRoot, 'pins-ready');
+    vi.stubEnv('PIN_TEMPLATE', template);
+    vi.stubEnv('PIN_READY', ready);
+    installGitHook('post-index-change', [
+      'scratch="$OMC_DRAIN_RESERVATION"',
+      '[ -n "$scratch" ] || exit 1',
+      'cp -a "$PIN_TEMPLATE/." "$scratch/" || exit 1',
+      'touch "$PIN_READY"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(ready)).toBe(true);
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    expect(readdirSync(join(reservation, 'refs/heads/many')).filter(name => name.endsWith('.lock'))).toHaveLength(4100);
+  }, 20000);
+
   it.skipIf(process.platform !== 'linux')('settles a pending batch handoff after timeout before releasing recovery', async () => {
     const { repoRoot, leaderBranch } = config;
     const leaderRef = `refs/heads/${leaderBranch}`;

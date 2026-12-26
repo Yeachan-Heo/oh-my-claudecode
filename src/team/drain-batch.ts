@@ -291,6 +291,33 @@ export function hasBatchIntents(scratch: string): boolean {
   }
 }
 
+// Count every pin in the reservation tree, including pins created by hook
+// proxies without going through captureBatches(). Stops once the limit is
+// exceeded so the check stays bounded on a large reservation.
+export function countPins(scratch: string, limit = 4096): number {
+  let count = 0;
+  const directories = [scratch];
+  while (directories.length > 0) {
+    const directory = directories.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        directories.push(join(directory, entry.name));
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!entry.name.endsWith('.lock') && !entry.name.endsWith('-pin') && entry.name !== 'packed-refs.new') continue;
+      if (++count > limit) return count;
+    }
+  }
+  return count;
+}
+
 export function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch), prefix = 'refs'): void {
   const directory = join(scratch, prefix);
   if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
