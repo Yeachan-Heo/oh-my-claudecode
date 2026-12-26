@@ -8,8 +8,10 @@
  * `omc budget usd <amount>` (run limit file under the state root) or by OMC_RUN_BUDGET_TOKENS and
  * OMC_RUN_BUDGET_USD under OMC_BUDGET_ENFORCE=hard:
  *   90% of the limit    additionalContext once per run (the model sees it) and a systemMessage (the user sees it)
- *   100% of the limit   every tool is denied except Read, Glob, Grep, writes under the state root (budget
- *                       report, progress and mode state), Skill cancel, state_write, state_clear, AskUserQuestion
+ *   100% of the limit   every tool is denied except Read, Glob, Grep, Skill cancel, state_write, state_clear,
+ *                       AskUserQuestion, and writes under the state root (budget report, progress, mode state),
+ *                       except the files the budget judgment reads: run limit file, budget plan, budget gate state,
+ *                       usage ledger and ultragoal ledgers
  *   a plan (omc budget) that stops the running goal denies the same way
  * The spend counts from the start of the run, for the session and its subagents. The Stop hook
  * (scripts/persistent-mode.mjs) gives a run at its limit one reminder to write the report, then releases it.
@@ -38,11 +40,12 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { dirname, resolve, sep } from 'path';
+import { dirname, join, relative, resolve, sep } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
-import { sessionKey } from './lib/usage-ledger.mjs';
+import { sessionKey, usageDir } from './lib/usage-ledger.mjs';
+import { budgetPlanPath } from './lib/budget-plan.mjs';
 import { noteToolCall } from './lib/unattended-mode.mjs';
 import { assessRun, budgetEnv, budgetGateStatePath, claimOnce, positiveNumber, reached, runLimitsOf } from './lib/run-budget.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
@@ -98,8 +101,25 @@ async function loopAction(payload) {
 }
 
 /**
- * At the limit, these calls still go through: reading, the report and the run's own state (writes under the state
- * root), cancelling the run, the state tools, and asking the user (who may raise the limit).
+ * The files the budget judgment reads or keeps under the state root: the run limit file, the budget plan, the gate state
+ * (state/budget-gate/), the usage ledger (usage/: rows and cursors) and the ultragoal ledgers whose goal windows attribute
+ * the spend (ultragoal/ledger.jsonl and ultragoal/plans/<plan>/ledger.jsonl). Both paths are lower-cased by the caller.
+ */
+function isJudgedFile(root, file) {
+  if (file === join(root, 'state', 'run-limit.json')) return true;
+  if (file === budgetPlanPath(root)) return true;
+  if (file.startsWith(join(root, 'state', 'budget-gate') + sep)) return true;
+  if (file.startsWith(usageDir(root) + sep)) return true;
+  const ledger = relative(join(root, 'ultragoal'), file).split(sep);
+  if (ledger.length === 1) return ledger[0] === 'ledger.jsonl';
+  return ledger.length === 3 && ledger[0] === 'plans' && ledger[2] === 'ledger.jsonl';
+}
+
+/**
+ * At the limit, these calls still go through: reading, cancelling the run, the state tools, and asking the user (who may
+ * raise the limit). Write and Edit pass only under the state root and only for files the budget judgment does not read
+ * (isJudgedFile); the report, notes, mode state and session files there keep passing. Letter case is ignored in the
+ * comparison, as on macOS and Windows.
  */
 function isAllowedAtLimit(payload, stateRoot) {
   const name = String(payload.tool_name ?? '');
@@ -108,8 +128,9 @@ function isAllowedAtLimit(payload, stateRoot) {
   if (name !== 'Write' && name !== 'Edit') return false;
   const target = payload.tool_input?.file_path;
   if (typeof target !== 'string') return false;
-  const root = resolve(stateRoot);
-  return resolve(payload.cwd ?? process.cwd(), target).startsWith(root + sep);
+  const root = resolve(stateRoot).toLowerCase();
+  const file = resolve(payload.cwd ?? process.cwd(), target).toLowerCase();
+  return file.startsWith(root + sep) && !isJudgedFile(root, file);
 }
 
 async function main() {

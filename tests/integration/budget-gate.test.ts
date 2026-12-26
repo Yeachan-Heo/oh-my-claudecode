@@ -379,6 +379,33 @@ describe('budget-gate hook: run cost limit in USD', () => {
     expect(decisionOf(outside.stdout).permissionDecision).toBe('deny');
   });
 
+  it('at 100% denies Write and Edit of the files the budget reads, and lets the report and the run state through', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    const omc = join(fx.dir, '.omc');
+    const state = join(omc, 'state');
+    const denied = [
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'run-limit.json') } },
+      { tool_name: 'Write', tool_input: { file_path: join(omc, 'usage', `${SESSION}.jsonl`) } },
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'budget-gate', `${SESSION}.json`) } },
+      { tool_name: 'Edit', tool_input: { file_path: join(state, 'budget', 'plan.json') } },
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'RUN-LIMIT.json') } },
+    ];
+    for (const call of denied) {
+      const result = await runHook(base(fx, call), USD);
+      expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+    }
+    const allowed = [
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'budget-report.md') } },
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'sessions', SESSION, 'prd.json') } },
+      { tool_name: 'Write', tool_input: { file_path: join(state, 'ralph-state.json') } },
+    ];
+    for (const call of allowed) {
+      const result = await runHook(base(fx, call), USD);
+      expect(result.stdout.trim()).toBe('');
+    }
+  });
+
   it('names a model without a price and denies at 100% when there is no token limit', async () => {
     const fx = makeFixture([]);
     priced(fx, 'm-unknown', 1200);
