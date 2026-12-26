@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -94,8 +95,10 @@ type ServiceDescriptor = NonNullable<TeamConfig['service_descriptor']>;
 describe('auto-merge service lifecycle', () => {
   const dirs: string[] = [];
   const workdir = (teamName: string): string => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-ams-'));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-ams-')));
     dirs.push(dir);
+    // The team state root is the repository's .omc; outside a repository it falls back to the home state root.
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'pipe' });
     mkdirSync(join(dir, '.omc', 'state', 'team', teamName), { recursive: true });
     return dir;
   };
@@ -317,6 +320,8 @@ describe('auto-merge service lifecycle', () => {
       return child;
     });
 
+    // The local service of this generation must exist before the hand-off, as it does after a launch.
+    await reconcileCommittedTeamServices(lifecycleConfig('handoff', dir), dir);
     await handOffAutoMergeService('handoff', dir, 'instance-a');
 
     expect(child.unref).toHaveBeenCalledTimes(1);
