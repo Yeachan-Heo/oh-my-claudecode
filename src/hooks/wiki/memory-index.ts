@@ -397,6 +397,17 @@ function entryLines(text: string, key: string, entries: readonly unknown[]): Arr
   });
 }
 
+/**
+ * Public id of a note or directive entry: `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`.
+ */
+export function publicMemoryItemId(seenIds: Set<string>, kind: 'note' | 'directive', timestamp: number, index: number): string {
+  const plain = `${kind}:${timestamp}`;
+  const id = seenIds.has(plain) ? `${plain}:${index}` : plain;
+  seenIds.add(plain);
+  seenIds.add(id);
+  return id;
+}
+
 /** Notes and directives of the project memory file. */
 async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const memory = await loadProjectMemory(root);
@@ -409,14 +420,6 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const directiveLines = entryLines(text, 'userDirectives', memory.userDirectives);
   const docs: MemoryDoc[] = [];
   const seenIds = new Set<string>();
-  /** `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`, so every id reaches one document. */
-  const publicId = (kind: string, timestamp: number, index: number): string => {
-    const plain = `${kind}:${timestamp}`;
-    const id = seenIds.has(plain) ? `${plain}:${index}` : plain;
-    seenIds.add(plain);
-    seenIds.add(id);
-    return id;
-  };
   // An entry without a timestamp takes the modification time of the file; one without text is skipped.
   const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
   memory.customNotes.forEach((note, index) => {
@@ -428,7 +431,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({
       key: `note:${timestamp}:${index}`,
-      id: publicId('note', timestamp, index),
+      id: publicMemoryItemId(seenIds, 'note', timestamp, index),
       kind: 'note',
       scope: 'project',
       title: category,
@@ -455,7 +458,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     const timestamp = typeof directive.timestamp === 'number' ? directive.timestamp : mtime;
     docs.push({
       key: `directive:${timestamp}:${index}`,
-      id: publicId('directive', timestamp, index),
+      id: publicMemoryItemId(seenIds, 'directive', timestamp, index),
       kind: 'directive',
       scope: 'project',
       title: directive.directive,

@@ -12,9 +12,11 @@
  */
 
 import { createHash } from 'crypto';
-import { listClaims } from '../wiki/claims.js';
+import { statSync } from 'fs';
+import { listLiveClaims } from '../wiki/claims.js';
 import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
-import { loadProjectMemory } from '../project-memory/storage.js';
+import { publicMemoryItemId } from '../wiki/memory-index.js';
+import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -39,12 +41,7 @@ function expired(until: string | undefined, now: number): boolean {
 /** Every approved item of the project as it is now. A missing project memory file yields no directives or notes. */
 export async function loadApprovedCandidates(root: string, now: number): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  const usedIds = new Set<string>();
-  // Two items can share a base id (directives detected in one message get the same timestamp): the later one gets #2, #3...
-  const add = (base: string, title: string, text: string): void => {
-    let id = base;
-    for (let n = 2; usedIds.has(id); n += 1) id = `${base}#${n}`;
-    usedIds.add(id);
+  const add = (id: string, title: string, text: string): void => {
     out.push({ id, title, text, sha256: sha256Of(text) });
   };
 
@@ -56,23 +53,31 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     add(`wiki:${page.filename.replace(/\.md$/, '')}`, fm.title, summary);
   }
 
-  for (const claim of listClaims(root)) {
+  for (const claim of listLiveClaims(root)) {
     const summary = claim.frontmatter.recall_summary?.trim() ?? '';
-    if (summary === '' || claim.frontmatter.lifecycle !== 'active') continue;
+    if (summary === '') continue;
     if (expired(claim.frontmatter.valid_until, now) || expired(claim.frontmatter.expires_at, now)) continue;
     add(`claim:${claim.frontmatter.id}`, summary, summary);
   }
 
   const memory = await loadProjectMemory(root);
-  for (const directive of memory?.userDirectives ?? []) {
-    if (directive.conflicted) continue;
-    if (directive.expiresAt !== undefined && directive.expiresAt <= now) continue;
-    add(`directive:${directive.timestamp}`, directive.directive, directive.directive);
-  }
-  for (const note of memory?.customNotes ?? []) {
-    if (note.conflicted || note.content.trim() === '') continue;
-    add(`note:${note.timestamp}`, note.content, note.content);
-  }
+  const seenIds = new Set<string>();
+  const mtime = statSync(readableMemoryPath(root), { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+  const timestampOf = (timestamp: unknown): number => (typeof timestamp === 'number' ? timestamp : mtime);
+  (memory?.userDirectives ?? []).forEach((directive, index) => {
+    if (typeof directive.directive !== 'string') return;
+    // The id is assigned for every entry, before the filters, so it matches the memory index.
+    const id = publicMemoryItemId(seenIds, 'directive', timestampOf(directive.timestamp), index);
+    if (directive.conflicted) return;
+    if (directive.expiresAt !== undefined && directive.expiresAt <= now) return;
+    add(id, directive.directive, directive.directive);
+  });
+  (memory?.customNotes ?? []).forEach((note, index) => {
+    if (typeof note.content !== 'string') return;
+    const id = publicMemoryItemId(seenIds, 'note', timestampOf(note.timestamp), index);
+    if (note.conflicted || note.content.trim() === '') return;
+    add(id, note.content, note.content);
+  });
   return out;
 }
 

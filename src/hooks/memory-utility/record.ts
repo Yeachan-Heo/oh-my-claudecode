@@ -5,14 +5,14 @@
  */
 
 import { randomUUID } from 'crypto';
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { dirname } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { appendObservation, observationId } from '../../lib/memory-utility/observations.js';
 import { rebuildProjection } from '../../lib/memory-utility/projection.js';
 import { OBSERVATION_SCHEMA } from '../../lib/memory-utility/types.js';
-import { ensureSessionStateDir, getSessionStateDir } from '../../lib/worktree-paths.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { userPromptWords } from '../memory-recall/gate.js';
 import { readState as readRecallState } from '../memory-recall/state.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
@@ -70,8 +70,8 @@ function emptyUtilityState(): UtilityState {
   return { turn: 0, recallTurn: 0, failing: [], recalled: [] };
 }
 
-function statePath(root: string, sessionId: string): string {
-  return join(getSessionStateDir(sessionId, root), 'memory-utility.json');
+function statePaths(root: string, sessionId: string) {
+  return resolveSessionStatePaths('memory-utility', sessionId, root, { fileName: 'memory-utility.json' });
 }
 
 function stringsOf(value: unknown): string[] {
@@ -79,7 +79,7 @@ function stringsOf(value: unknown): string[] {
 }
 
 function readUtilityState(root: string, sessionId: string): UtilityState {
-  const path = statePath(root, sessionId);
+  const path = statePaths(root, sessionId).effectiveRead;
   if (!existsSync(path)) return emptyUtilityState();
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<UtilityState>;
@@ -95,8 +95,9 @@ function readUtilityState(root: string, sessionId: string): UtilityState {
 }
 
 function writeUtilityState(root: string, sessionId: string, state: UtilityState): void {
-  ensureSessionStateDir(sessionId, root);
-  atomicWriteFileSync(statePath(root, sessionId), JSON.stringify(state));
+  const path = statePaths(root, sessionId).effectiveWrite;
+  mkdirSync(dirname(path), { recursive: true });
+  atomicWriteFileSync(path, JSON.stringify(state));
 }
 
 function unique(values: string[]): string[] {
@@ -146,6 +147,14 @@ function claimIdsOf(responseText: string): string[] {
   });
 }
 
+/** The public ids (`**Id:**`) of the memory items a wiki_query result named, or the file-based ids of legacy results. */
+function queryIdsOf(responseText: string): string[] {
+  const parts = textPartsOf(responseText);
+  const ids = parts.flatMap(part => [...part.matchAll(/\*\*Id:\*\*\s+(\S+)/g)].map(match => normalizeItemId(match[1])));
+  if (ids.length > 0) return unique(ids);
+  return parts.flatMap(part => [...part.matchAll(/\*\*File:\*\*\s+(\S+)\.md\b/g)].map(match => `wiki:${match[1]}`));
+}
+
 /** Ids of the memory a recall tool returned: the page it read, the pages a query listed, or the claims it listed. */
 function idsOfRecallTool(event: PostToolEvent): string[] {
   const name = event.toolName.match(RECALL_TOOL)?.[1];
@@ -156,7 +165,7 @@ function idsOfRecallTool(event: PostToolEvent): string[] {
     return [];
   }
   if (name === 'wiki_claims') return claimIdsOf(event.responseText);
-  return [...event.responseText.matchAll(/\*\*File:\*\* (\S+)\.md\b/g)].map(match => `wiki:${match[1]}`);
+  return queryIdsOf(event.responseText);
 }
 
 /** Items the recall hook injected (approved, or chosen by the judge or the reranker) since the state was last counted. */
@@ -193,8 +202,9 @@ export async function recordPostTool(root: string, recallRoot: string, event: Po
   const command = event.toolName === 'Bash' ? commandOf(event.toolInput) : null;
   // Loading the project memory is asynchronous, so it runs before the lock; the state file is then updated under it.
   const watched = command ? await watchedCommands(recallRoot) : [];
-  ensureSessionStateDir(event.sessionId, root);
-  withFileLockSync(`${statePath(root, event.sessionId)}.lock`, () => {
+  const paths = statePaths(root, event.sessionId);
+  mkdirSync(dirname(paths.effectiveWrite), { recursive: true });
+  withFileLockSync(`${paths.effectiveWrite}.lock`, () => {
     const state = readUtilityState(root, event.sessionId);
     state.turn += 1;
     const fresh = recalledSince(recallRoot, event.sessionId, state);

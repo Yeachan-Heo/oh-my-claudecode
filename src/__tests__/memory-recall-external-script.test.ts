@@ -163,6 +163,33 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
+  it('keeps a private block out of the external search when OMC_PRIVATE_TAGS=1', async () => {
+    const cwd = tempDir('recall-private-prompt-');
+    const config = tempDir('recall-private-prompt-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-private-1', cwd, prompt: `${PAST_PROMPT} <private>acquisition date is Friday</private>` },
+      { OMC_MEMORY_RECALL: 'on', OMC_PRIVATE_TAGS: '1', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].body).not.toContain('acquisition date');
+    expect(service.requests[0].body).not.toContain('Friday');
+  });
+
+  it('sends nothing when the prompt is only a private block with OMC_PRIVATE_TAGS=1', async () => {
+    const cwd = tempDir('recall-private-only-');
+    const config = tempDir('recall-private-only-config-');
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-private-2', cwd, prompt: '<private>Remember the acquisition date is Friday</private>' },
+      { OMC_MEMORY_RECALL: 'on', OMC_PRIVATE_TAGS: '1', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+  });
+
   it('records an owner correction unless the utility hook is skipped by its token', async () => {
     const correction = 'wiki:deploy jest nieaktualne';
     const injected = { 'wiki:deploy': { turn: 2, sha256: 'a'.repeat(64), preview: 'Deploy notes.' } };

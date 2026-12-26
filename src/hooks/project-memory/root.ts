@@ -3,7 +3,7 @@
  * the wiki and the CLI, so that they address the same memory file.
  */
 
-import { findWorkspaceRoot, getGitTopLevel, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, resolveSessionStateAnchor, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { findProjectRoot } from '../rules-injector/finder.js';
 
 /**
@@ -15,6 +15,15 @@ import { findProjectRoot } from '../rules-injector/finder.js';
 export function resolveProjectMemoryRoot(cwd: string): string {
   if (getGitTopLevel(cwd) || findWorkspaceRoot(cwd)) return cwd;
   return findProjectRoot(cwd) ?? cwd;
+}
+
+/**
+ * Project memory root for a hook payload or CLI directory that may be a subdirectory of a repository or workspace.
+ * Anchors to the repository/worktree root first, as the session state paths do, so a hook and the memory tools
+ * address the same files.
+ */
+export function resolveAnchoredProjectMemoryRoot(cwd: string): string {
+  return resolveProjectMemoryRoot(resolveSessionStateAnchor(cwd));
 }
 
 /**

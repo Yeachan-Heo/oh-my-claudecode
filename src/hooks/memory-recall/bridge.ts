@@ -7,7 +7,7 @@
 
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
 import { recallMode } from './gate.js';
-import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -29,11 +29,11 @@ function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
 /** The text to inject for a prompt, or null. */
 export async function recallForPrompt(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
-  const root = resolveProjectMemoryRoot(target.cwd);
+  const root = resolveAnchoredProjectMemoryRoot(target.cwd);
   const result = await within(
     runRecall({
       root,
-      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      utilityRoot: resolveMemoryUtilityRoot(root),
       sessionId: target.sessionId,
       prompt: target.prompt,
       deadline,
@@ -48,7 +48,7 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
 export function recallPreCompact(target: HookTarget): string {
   if (recallMode() !== 'on') return '';
   try {
-    return preCompactText(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    return preCompactText(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return '';
   }
@@ -57,7 +57,7 @@ export function recallPreCompact(target: HookTarget): string {
 /** Clears the dedupe state after a compaction. */
 export function recallPostCompact(target: HookTarget): void {
   try {
-    postCompactClear(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    postCompactClear(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     // Fail-open: a state file that cannot be written leaves the dedupe as it was.
   }

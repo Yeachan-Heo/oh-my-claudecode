@@ -3,20 +3,23 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { deletePage, serializePage, writePage } from '../../wiki/storage.js';
-import { globalWikiDir } from '../../wiki/memory-index.js';
+import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
+import { findMemoryDoc, globalWikiDir } from '../../wiki/memory-index.js';
+import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { isPastQuestion, isUserPrompt, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState } from '../state.js';
-import { judgeConfigFrom } from '../judge.js';
+import { askJudge, judgeConfigFrom, rerankScores } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -382,8 +385,59 @@ describe('approved items, reminders and the deadline', () => {
     expect(result.context).toContain('Deploy only on Thursdays');
     expect(result.context).toContain('Deploy never on Fridays');
     const summary = preCompactText(root, SESSION);
-    expect(summary).toContain('directive:1#2');
+    expect(summary).toContain('directive:1:1');
+    expect(summary).not.toContain('directive:1#2');
     expect(summary).toContain('Deploy never on Fridays');
+    expect((await findMemoryDoc(root, 'directive:1:1'))?.content).toContain('Deploy never on Fridays');
+  });
+
+  it('attenuates a duplicate-timestamp directive with the id the memory index uses', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [
+        { id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' },
+        { id: 'd2', timestamp: 1, directive: 'Deploy never on Fridays', source: 'explicit', priority: 'high' },
+      ],
+    }));
+    recordFeedback(root, { id: 'directive:1:1', verdict: 'harmful' });
+    const result = await runRecall({
+      root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+      env: { ...ON, OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
+    });
+    expect(result.context).toContain('Deploy only on Thursdays');
+    expect(result.context ?? '').not.toContain('Deploy never on Fridays');
+  });
+
+  it('does not recall a reaffirms annotation after its target claim is withdrawn', async () => {
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    const base = {
+      format: 1 as const,
+      revision: 1,
+      subject: 'deploy.md',
+      claim_kind: 'fact',
+      assertion_origin: 'source' as const,
+      evidence: ['e1'],
+      recorded_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+    const target = { frontmatter: { ...base, id: '11111111-1111-4111-8111-111111111111', lifecycle: 'withdrawn' as const }, text: 'Deploy is on Thursday.' };
+    const annotation = {
+      frontmatter: {
+        ...base,
+        id: '22222222-2222-4222-8222-222222222222',
+        lifecycle: 'active' as const,
+        annotates: target.frontmatter.id,
+        relation: 'reaffirms' as const,
+        recall_summary: 'Deploy is on Thursday',
+      },
+      text: target.text,
+    };
+    await fsp.writeFile(path.join(claimsDir, `${target.frontmatter.id}.md`), serializeClaim(target));
+    await fsp.writeFile(path.join(claimsDir, `${annotation.frontmatter.id}.md`), serializeClaim(annotation));
+
+    expect(listLiveClaims(root)).toEqual([]);
+    const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
   });
 
   it('reports an edited page once, with its recalled and its current text', async () => {
@@ -509,6 +563,28 @@ describe('approved items, reminders and the deadline', () => {
       else process.env.OMC_MEMORY_RECALL = savedMode;
     }
   });
+
+  it('reads the repository wiki and state for a hook cwd inside a git subdirectory', async () => {
+    const repo = path.join(root, 'repo');
+    const sub = path.join(repo, 'src');
+    await fsp.mkdir(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    clearWorktreeCache();
+    writePage(repo, deployPage());
+    const savedMode = process.env.OMC_MEMORY_RECALL;
+    process.env.OMC_MEMORY_RECALL = 'on';
+    try {
+      const text = await recallForPrompt({ cwd: sub, sessionId: SESSION, prompt: PAST_PROMPT });
+      expect(text).toContain('czwartek');
+      expect(existsSync(path.join(sub, '.omc'))).toBe(false);
+      expect(readState(repo, SESSION).injected).toHaveProperty('wiki:deploy');
+      expect(existsSync(path.join(repo, '.omc', 'state', 'sessions', SESSION, 'memory-recall.json'))).toBe(true);
+    } finally {
+      if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
+      else process.env.OMC_MEMORY_RECALL = savedMode;
+      clearWorktreeCache();
+    }
+  });
 });
 
 describe('memory utility effects on recall', () => {
@@ -562,6 +638,60 @@ describe('approval, past questions and secrets', () => {
     expect(sanitizeQuery('password = "a b c" tail')).toBe('[redacted] tail');
     expect(sanitizeQuery('{"password": "a,b c"}')).toBe('{"[redacted]}');
     expect(sanitizeQuery('token: abc,def ghi')).toBe('[redacted] ghi');
+  });
+
+  it('keeps private blocks out of the query sent to the judge when OMC_PRIVATE_TAGS=1', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    let body = '';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      body = String(init?.body ?? '');
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"verdicts":[]}' } }] }));
+    });
+    try {
+      await runRecall({
+        root,
+        utilityRoot: root,
+        sessionId: SESSION,
+        prompt: `${PAST_PROMPT} <private>acquisition date is Friday</private>`,
+        env: { ...ON, OMC_PRIVATE_TAGS: '1', OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body).not.toContain('acquisition date');
+      expect(body).not.toContain('Friday');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('cancels a failed judge or reranker response body before returning', async () => {
+    let judgeCancelled = false;
+    const failingJudge = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('stalled')); },
+      cancel() { judgeCancelled = true; },
+    }), { status: 503 });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(failingJudge);
+    const answer = await askJudge(
+      { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai', mode: 'select' },
+      'system', 'user', 100,
+    );
+    expect(answer).toEqual({ ok: false, reason: 'error' });
+    expect(judgeCancelled).toBe(true);
+
+    let rerankCancelled = false;
+    const failingRerank = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('stalled')); },
+      cancel() { rerankCancelled = true; },
+    }), { status: 503 });
+    fetchSpy.mockResolvedValueOnce(failingRerank);
+    const scores = await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'query', ['doc'], 100);
+    fetchSpy.mockRestore();
+    expect(scores).toEqual({ ok: false, reason: 'error' });
+    expect(rerankCancelled).toBe(true);
   });
 
   it('drops a reranked hit below the default threshold of 0.6 when the threshold is unset', async () => {

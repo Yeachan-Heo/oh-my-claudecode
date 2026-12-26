@@ -119,6 +119,33 @@ describe('post-tool observations', () => {
     });
   });
 
+  it('attributes an indexed wiki_query result by its returned public id, including global and memory entries', async () => {
+    await saveProjectMemory(root, projectMemory());
+    const indexedEvent: PostToolEvent = {
+      sessionId: SESSION,
+      toolName: WIKI_QUERY,
+      toolInput: { query: 'deploy' },
+      responseText: [
+        '### 1. Global deploy (decision, high)',
+        '**File:** deploy.md | **Tags:** deploy | **Score:** 1',
+        '**Id:** global:deploy',
+        '**Preview:** Global deploy notes.',
+        '',
+        '### 2. Deploy directive (uncategorized, unknown)',
+        '**File:** project-memory.json | **Tags:** deploy | **Score:** 0.9',
+        '**Id:** directive:1700000000000',
+      ].join('\n'),
+      bashOutcome: 'inconclusive',
+    };
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, indexedEvent);
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([
+      ['directive:1700000000000', 'global:deploy'],
+    ]);
+  });
+
   it('records nothing when the command passes without an earlier failure, or no recall came in between', async () => {
     await saveProjectMemory(root, projectMemory());
     await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));

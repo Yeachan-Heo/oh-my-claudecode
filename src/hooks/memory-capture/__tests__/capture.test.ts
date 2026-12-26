@@ -290,7 +290,7 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     }
   });
 
-  it('keeps one checkpoint for a session when the working directory changes inside the repository', async () => {
+  it('keeps one checkpoint and one inbox for a session when the working directory changes inside the repository', async () => {
     const repo = join(tempDir, 'repo');
     const sub = join(repo, 'src');
     mkdirSync(sub, { recursive: true });
@@ -302,6 +302,8 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
 
     expect(existsSync(join(repo, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(true);
     expect(existsSync(join(sub, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(false);
+    expect(readInbox(repo).map(row => row.text)).toEqual(['zapamiętaj regułę repozytorium']);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('reads omc: off-record from the first line of a message that also has untrusted data', async () => {
@@ -393,6 +395,20 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     ]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
+  });
+
+  it('removes private blocks before extracting candidates when OMC_PRIVATE_TAGS=1', async () => {
+    process.env.OMC_PRIVATE_TAGS = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('zapamiętaj: deploy w czwartek <private>kod dostępu 1234</private>'),
+        userLine('<private>zapamiętaj tajną notatkę</private>'),
+      ]);
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy w czwartek']);
+    } finally {
+      delete process.env.OMC_PRIVATE_TAGS;
+    }
   });
 
   it('checks a stored secret that crosses the candidate character cap on the full line', async () => {

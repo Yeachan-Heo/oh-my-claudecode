@@ -21,6 +21,7 @@ import {
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
 import { externalRecallText } from './external.js';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
@@ -202,7 +203,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const env = input.env ?? process.env;
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
-  if (!isUserPrompt(input.prompt) || isNoRecallTurn(input.prompt, env)) return { mode, context: null };
+  const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
+  if (!isUserPrompt(prompt) || isNoRecallTurn(prompt, env)) return { mode, context: null };
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
@@ -216,8 +218,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId);
-  const pastOK = recallGate(env) === 'always' || isPastQuestion(input.prompt);
-  const query = sanitizeQuery(input.prompt);
+  const pastOK = recallGate(env) === 'always' || isPastQuestion(prompt);
+  const query = sanitizeQuery(prompt);
   const queryWords = wordsOf(query);
   const scored = pastOK
     ? candidates

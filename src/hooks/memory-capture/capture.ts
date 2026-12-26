@@ -15,8 +15,9 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
 import { redactSecrets } from '../memory-recall/gate.js';
 import { captureTriggerPatterns } from './triggers.js';
@@ -122,7 +123,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
   const secrets = loadSecretLiterals();
   if (secrets.notice) return { added: 0 };
 
-  const root = resolveProjectMemoryRoot(input.cwd);
+  const root = resolveAnchoredProjectMemoryRoot(input.cwd);
   const everyTurns = captureEveryTurns();
   return withInboxLock(root, () => {
     const statePaths = resolveSessionStatePaths('memory-capture', input.sessionId, root, { fileName: 'memory-capture.json' });
@@ -166,8 +167,9 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
       }
       // Off-record lines are passed over; they do not come back after `omc: on-record`.
       if (marked || off) continue;
-      const words = userWordsOf(raw);
-      if (words === null) continue;
+      const rawWords = userWordsOf(raw);
+      if (rawWords === null) continue;
+      const words = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(rawWords) : rawWords;
       const items = triggerLines(words, triggers);
       for (let at = index === 0 ? firstSkip : 0; at < items.length; at += 1) {
         if (rows.length === cap) {
