@@ -114,13 +114,13 @@ async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Prom
   mutateRecord(record.owner, record.repo, record.number, (locked) => {
     const nowMs = ctx.nowMs();
     const { events, memory } = transitionPr(locked.number, locked, facts, { nowMs, localHead });
+    Object.assign(locked, memory);
     if (facts.state === 'OPEN') {
       const gapExceeded = isGapExceeded(locked.lastPollMs, nowMs, ctx.config.cycleMs);
       events.push(...commentsEvents({ number: locked.number, comments, postedKeys: new Set(locked.postedCommentIds), gapExceeded }));
       locked.commentCursor = newestUpdate(comments) ?? locked.commentCursor;
     }
     locked.pending.push(...events);
-    Object.assign(locked, memory);
     locked.lastPollMs = nowMs;
   }, ctx.root);
 }
