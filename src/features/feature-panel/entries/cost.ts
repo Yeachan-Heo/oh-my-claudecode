@@ -20,7 +20,7 @@ const file: GroupFile = {
         off: 'off',
         modes: [{ value: 'shadow', label: 'logs only' }],
       },
-      whenUnset: { state: 'depends', note: 'Logs only (shadow) unless a run limit file makes it hard.' },
+      whenUnset: { state: 'depends', note: 'Does nothing without a run budget. With a budget from the environment it only logs; a run limit file makes it hard.' },
       reader: 'BUDGET_ENFORCE',
       effects: [
         {
@@ -37,8 +37,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          mode: 'shadow',
-          text: 'In shadow mode, would-deny decisions are written to the enforcement log in the OMC state directory.',
+          text: 'Writes budget judgments to the enforcement log and each session tool activity to the OMC state directory.',
         },
       ],
       surface: 'session',
@@ -62,14 +61,14 @@ const file: GroupFile = {
       ],
       surface: 'session',
       appliesNow: true,
-      needs: [],
+      needs: [{ kind: 'feature', anyOf: ['hud'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
       id: 'model-cost',
       group: 'cost',
       title: 'Cost per model from CodexBar',
-      summary: 'Print the cost of each model from the CodexBar cost report, with omc model-cost.',
+      summary: 'Print the cost of the current model from the CodexBar cost report; --mode all lists every model.',
       switch: { kind: 'env', env: 'OMC_MODEL_COST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -86,20 +85,20 @@ const file: GroupFile = {
     {
       id: 'compact-state',
       group: 'cost',
-      title: 'Prompt journal for compaction',
-      summary: 'Keep the prompts you type in a journal that comes back after compaction.',
+      title: 'Session journal for compaction',
+      summary: 'Keep your prompts, edited files, failed commands, tasks and git commands in a journal used after compaction.',
       switch: { kind: 'env', env: 'OMC_COMPACT_STATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the prompts you type to a session journal in the OMC state directory.',
+          text: 'Writes your prompts, edited file paths, failed commands with their errors, open tasks and git commands to a session journal in the OMC state directory.',
         },
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md',
     },
     {
       id: 'precompact-modes',
@@ -130,7 +129,7 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The model reads a cut version of long Bash output; the rest is kept on disk.',
+          text: 'Outside shadow mode, the model reads a cut version of long Bash output; the rest is kept on disk.',
         },
         {
           kind: 'writes-files',
@@ -154,7 +153,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'feature', anyOf: ['output-index'] },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/HOOKS.md',
     },
     {
       id: 'pressure-output',
@@ -176,7 +175,10 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_PRESSURE_WINDOW_TOKENS'] }],
+      needs: [
+        { kind: 'env', anyOf: ['OMC_PRESSURE_WINDOW_TOKENS'] },
+        { kind: 'feature', anyOf: ['hud'] },
+      ],
       docs: 'docs/HOOKS.md',
     },
     {
@@ -190,12 +192,12 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The model reads MCP search results with the path shown once per file heading, not on each line.',
+          text: 'The model reads search, replace and LSP results with one heading per file, not a full path on each line.',
         },
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'mcp-payload-filter',
@@ -212,7 +214,10 @@ const file: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'command', run: 'omc mcp-filter -- <server command>' }],
+      needs: [
+        { kind: 'command', run: 'omc mcp-filter -- <server command>' },
+        { kind: 'command', run: 'list the terms in mcp-payload-filter.json in the OMC config folder' },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -250,6 +255,11 @@ const file: GroupFile = {
           kind: 'runs-program',
           when: 'on',
           text: 'Starts a headroom proxy on 127.0.0.1 and routes this session API calls through it.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes the proxy pid and port to proxy.json in the OMC state directory.',
         },
       ],
       surface: 'cli',
@@ -354,10 +364,16 @@ const file: GroupFile = {
           when: 'on',
           text: 'A team pane waits until its quota resets before the continue key is sent.',
         },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each pane resumed after a reset spends its provider quota again.',
+        },
       ],
       surface: 'cli',
       needs: [
         { kind: 'env', anyOf: ['OMC_PANEL_QUOTA_READ_URL'] },
+        { kind: 'env', anyOf: ['OMC_PANEL_QUOTA_KEY_FILE'] },
         { kind: 'program', anyOf: ['tmux'] },
         { kind: 'command', run: 'omc wait start' },
       ],
@@ -375,6 +391,16 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'Writes the time of the last packet sent, per session, in the OMC state directory.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes horizon-recovery.json in the ultragoal folder when a goal start is refused as stale.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'With --basis, omc ultragoal start-next refuses a goal whose basis is not the current one.',
         },
       ],
       surface: 'session',
@@ -402,6 +428,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'The guard writes a pause file when the threshold is reached.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs a background guard process that you start yourself; it reads OMC usage data.',
+        },
       ],
       surface: 'session',
       needs: [
@@ -417,7 +448,13 @@ const file: GroupFile = {
       summary: 'Skip hook context that the transcript already holds, so it is not added twice.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_DEDUP', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Hook text that the transcript already holds is not added to the context again.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/HOOKS.md',
@@ -426,14 +463,14 @@ const file: GroupFile = {
       id: 'context-text-sanitize',
       group: 'cost',
       title: 'Clean hook text before it is added',
-      summary: 'Remove invisible and control characters from hook text, so the model may see less of it.',
+      summary: 'Remove invisible and control characters from hook text and cut very long texts, so the model may see less.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_TEXT_SANITIZE', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The model reads hook text without invisible and control characters, and with envelope closing tags broken.',
+          text: 'The model reads hook text without invisible and control characters, with envelope closing tags broken, and cut to 20000 characters per field.',
         },
       ],
       surface: 'session',
@@ -476,25 +513,6 @@ const file: GroupFile = {
       needs: [],
       docs: 'docs/PROVIDER-WORKERS.md',
     },
-    {
-      id: 'workflow-registry',
-      group: 'planning',
-      title: 'Workflow aliases from the registry',
-      summary: 'Resolve workflow aliases through the workflow registry; when off, the older alias table is used.',
-      switch: {
-        kind: 'env',
-        env: 'OMC_WORKFLOW_REGISTRY',
-        on: '1',
-        off: '0',
-        onAlso: ['true', 'on', 'enabled'],
-        offAlso: ['false', 'off', 'disabled'],
-      },
-      whenUnset: { state: 'on' },
-      effects: [],
-      surface: 'both',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
   ],
   settings: [
     {
@@ -513,7 +531,7 @@ const file: GroupFile = {
       feature: 'tools-compress',
       title: 'Context stats tool',
       summary: 'Offer the ctx_stats tool, which reports the output compression statistics.',
-      switch: { kind: 'env', env: 'OMC_COMPRESS_STATS', on: '1', off: 'off' },
+      switch: { kind: 'env', env: 'OMC_COMPRESS_STATS', on: '1', off: 'off', onAlso: ['0', 'true', 'on'] },
       whenUnset: { state: 'on' },
       effects: [],
     },
@@ -566,6 +584,11 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'rtk rewrite may record a tee-read entry, as the rtk-check command says.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the rtk program on each omc rtk-check call to show how it would rewrite a command.',
         },
       ],
     },
@@ -725,6 +748,11 @@ const file: GroupFile = {
       name: 'OMC_WORKFLOW_TEST_FLOCK_AVAILABLE',
       reason:
         'Overrides the flock check of the workflow runtime (read in isWorkflowRuntimeSupported); the workflow tests set it.',
+    },
+    {
+      name: 'OMC_WORKFLOW_REGISTRY',
+      reason:
+        'Read only by isRegistryEnabled, whose caller registryAliasLookup has no caller outside the tests, so the variable changes nothing at run time.',
     },
   ],
 };
