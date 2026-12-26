@@ -144,6 +144,23 @@ describe('session-events deck entry (hook side)', () => {
     expect(entry.question).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123456789');
     expect(entry.question).toContain('for the push?');
   });
+
+  it('masks a credential pattern before a stored secret literal inside its field name', async () => {
+    enableDeck(true);
+    const { setSecret } = await import('../../scripts/lib/secret-store.mjs');
+    setSecret(join(sandbox.omcHome, 'secrets'), { name: 'DECK_PASS', kind: 'env', value: 'PASS', allowedHosts: [] });
+    runHook('pre-tool-enforcer.mjs', [], {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_input: { questions: [{ question: 'Use PASSWORD=private-alphabetic-value?' }] },
+      tool_use_id: 'toolu_mask',
+    }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+    const raw = readFileSync(entryPath(), 'utf8');
+    expect(raw).not.toContain('private-alphabetic-value');
+    const entry = JSON.parse(raw);
+    expect(entry.question).not.toContain('private-alphabetic-value');
+    expect(entry.question).toContain('***');
+  });
 });
 
 describe('session-events deck entry (cleanup in the existing hooks)', () => {

@@ -7,7 +7,7 @@
  * remove it when the session moves on. `omc deck reply` reads it before it sends any key to the cmux surface.
  *
  * One file holds one pending action per session: a second request in the same session replaces the first. Text in an
- * entry goes through the secret mask (maskSecrets). The host PID comes from resolveHostPid.
+ * entry goes through the secret mask (maskSecrets) first, then the stored secret literals. The host PID comes from resolveHostPid.
  */
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -77,16 +77,25 @@ export function isDeckEntry(value) {
   );
 }
 
-/** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
-export function deckMatchText(text) {
+/**
+ * Text with credential patterns masked first, then stored secret literals. Credential patterns run first so a stored
+ * literal inside a credential field name (PASS in PASSWORD=...) cannot hide the value from maskSecrets. Existing
+ * [REDACTED] tokens stay intact when literals are applied: masking them again would let a stored value such as `CTED` cut
+ * into a token the hook already masked.
+ */
+function maskDeckText(text, { literals: useStoredLiterals = true } = {}) {
+  const credentialMasked = maskSecrets(String(text));
+  if (!useStoredLiterals) return credentialMasked;
   const { literals } = loadSecretLiterals();
-  // Existing [REDACTED] tokens stay intact: masking the whole text again would let a stored value such as `CTED` cut into
-  // a question the hook already masked, and the two sides would no longer match.
-  const literalMasked = String(text)
+  return credentialMasked
     .split(SECRET_MASK)
     .map((part) => maskStoredSecretsIn(part, literals))
     .join(SECRET_MASK);
-  return maskSecrets(literalMasked).replace(/\s+/g, ' ').trim();
+}
+
+/** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
+export function deckMatchText(text, options = {}) {
+  return maskDeckText(text, options).replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -127,7 +136,7 @@ export function writeDeckEntry({
     tool_name: toolName,
     tool_use_id: typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : null,
     tool_input_digest: deckInputDigest(toolInput),
-    question: typeof question === 'string' && question !== '' ? maskSecrets(question).slice(0, QUESTION_MAX_CHARS) : null,
+    question: typeof question === 'string' && question !== '' ? maskDeckText(question).slice(0, QUESTION_MAX_CHARS) : null,
     cmux: cmuxVariables(env),
     host_pid: resolveHostPid(env),
     created_at: new Date().toISOString(),

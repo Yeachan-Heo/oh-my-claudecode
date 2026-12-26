@@ -318,6 +318,37 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  it('matches a question when a stored secret literal sits inside a credential field name', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_LABEL', kind: 'env', value: 'PASS', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use PASSWORD=private-alphabetic-value?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).not.toContain('private-alphabetic-value');
+    expect(deckStatus()[0].question).not.toContain('private-alphabetic-value');
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use PASSWORD=private-alphabetic-value?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('matches a permission when the tool name is also a stored secret literal', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOOL', kind: 'env', value: 'Bash', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry();
+    process.env.FAKE_CMUX_SCREEN = 'Bash(npm publish) needs permission';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
   it('sends to an idle session when the screen is an idle prompt', async () => {
     writeEntry({ kind: 'idle', tool_name: null });
     setAgents([{ sessionId: SESSION, status: 'idle' }]);
