@@ -339,6 +339,58 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  describe('credential and stored secret masks keep the union in deckStatus and reply matching', () => {
+    const cases = [
+      { label: 'a space in the stored value', secrets: ['violet harbor lantern'], question: 'Use PASSWORD=violet harbor lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a semicolon and ampersand in the stored value', secrets: ['violet;harbor&lantern'], question: 'Use PASSWORD=violet;harbor&lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a comma and quote in the stored value', secrets: ['violet,harbor"lantern'], question: 'Use TOKEN=violet,harbor"lantern ok?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'several stored secrets at once', secrets: ['violet harbor', 'harbor lantern', 'amber cedar'], question: 'Use PASSWORD=violet harbor lantern and TOKEN=amber cedar?', fragments: ['violet', 'harbor', 'lantern', 'amber', 'cedar'] },
+    ];
+
+    it.each(cases)('lists and stores no fragment for $label', async ({ secrets, question, fragments }) => {
+      secrets.forEach((value, index) => {
+        secretStore.setSecret(join(root, 'omc', 'secrets'), { name: `DECK_STATUS_${index}`, kind: 'env', value, allowedHosts: [] });
+      });
+      process.env.OMC_ENABLE_TOOLS = 'secrets';
+      const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+      const entry = writeDeckEntry({
+        sessionId: SESSION,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question,
+        env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+      });
+      expect(entry).not.toBeNull();
+      const raw = readFileSync(entryFile(), 'utf8');
+      const row = deckStatus()[0];
+      expect(row).toBeDefined();
+      for (const fragment of fragments) {
+        expect(raw).not.toContain(fragment);
+        expect(entry!.question).not.toContain(fragment);
+        expect(row.question).not.toContain(fragment);
+      }
+    });
+
+    it('still matches the reply screen when the question and the screen hold a union-masked value', async () => {
+      secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_UNION_SCREEN', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+      process.env.OMC_ENABLE_TOOLS = 'secrets';
+      const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+      const entry = writeDeckEntry({
+        sessionId: SESSION,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question: 'Use PASSWORD=violet harbor lantern?\nSecond question?',
+        env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+      });
+      expect(entry).not.toBeNull();
+      setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+      process.env.FAKE_CMUX_SCREEN = 'Use PASSWORD=violet harbor lantern?\n  1. yes';
+      const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+      expect(result.exitCode).toBe(0);
+      expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+    });
+  });
+
   it('matches a permission when the tool name is also a stored secret literal', async () => {
     secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_TOOL', kind: 'env', value: 'Bash', allowedHosts: [] });
     process.env.OMC_ENABLE_TOOLS = 'secrets';

@@ -49,6 +49,12 @@ describe('the masking literals', () => {
     expect(maskSecretLiterals('REDA CTED', ['REDA', 'CTED'])).toBe('[REDACTED] [REDACTED]');
   });
 
+  it('masks the union of a stored value and a credential pattern on the original text', async () => {
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
+    expect(maskStoredSecretsWith('curl --password=private-alphabetic-value', ['pass'], maskHighConfidenceSecrets)).toBe('curl --[REDACTED]word=***');
+  });
+
   it('takes the longest literal at a position, whatever the order of the list', () => {
     expect(maskSecretLiterals('x SECRETLONG y', ['SECRET', 'SECRETLONG'])).toBe('x [REDACTED] y');
   });
@@ -135,6 +141,21 @@ describe('PostToolUse with secrets stored', () => {
     const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
     expect(context).toContain('[REDACTED]');
     expect(JSON.stringify(out)).not.toContain('ss-value');
+  });
+
+  it('masks the union of a stored literal and a credential pattern in the structured result when redaction is on', async () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    await writeYieldRecord('sess-yield-union', 'agent-yield-union', { note: 'curl --password=private-alphabetic-value' });
+    const out = postHook({ agentId: 'agent-yield-union' }, true, { tool_name: 'Agent', tool_input: { prompt: 'work' }, session_id: 'sess-yield-union' }, { OMC_AGENT_YIELD: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('private-alphabetic-value');
+  });
+
+  it('masks a stored literal inside a credential field name in a TaskOutput summary when redaction is on', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    const out = postHook('curl --password=private-alphabetic-value', true, { tool_name: 'TaskOutput', tool_input: { task_id: 't-union' } }, { OMC_REDACT_TOOL_OUTPUT: '1' });
+    const context = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(context).not.toContain('private-alphabetic-value');
   });
 
   it('masks a stored value in the structured result of an agent, and keeps the rest of the result', async () => {

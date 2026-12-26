@@ -161,6 +161,94 @@ describe('session-events deck entry (hook side)', () => {
     expect(entry.question).not.toContain('private-alphabetic-value');
     expect(entry.question).toContain('***');
   });
+
+  describe('credential and stored secret masks keep the union of covered characters', () => {
+    const cases = [
+      { label: 'a space in the stored value', secrets: ['violet harbor lantern'], question: 'Use PASSWORD=violet harbor lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a semicolon and ampersand in the stored value', secrets: ['violet;harbor&lantern'], question: 'Use PASSWORD=violet;harbor&lantern?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a comma and quote in the stored value', secrets: ['violet,harbor"lantern'], question: 'Use TOKEN=violet,harbor"lantern ok?', fragments: ['violet', 'harbor', 'lantern'] },
+      { label: 'a stored literal inside a credential field name', secrets: ['PASS'], question: 'Use PASSWORD=private-alphabetic-value?', fragments: ['private-alphabetic-value'] },
+    ];
+
+    it.each(cases)('masks the whole secret for $label', async ({ secrets, question, fragments }) => {
+      enableDeck(true);
+      const { setSecret } = await import('../../scripts/lib/secret-store.mjs');
+      secrets.forEach((value, index) => {
+        setSecret(join(sandbox.omcHome, 'secrets'), { name: `DECK_UNION_${index}`, kind: 'env', value, allowedHosts: [] });
+      });
+      runHook('pre-tool-enforcer.mjs', [], {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_input: { questions: [{ question }] },
+        tool_use_id: 'toolu_union',
+      }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+      const raw = readFileSync(entryPath(), 'utf8');
+      const entry = JSON.parse(raw);
+      for (const fragment of fragments) {
+        expect(raw).not.toContain(fragment);
+        expect(entry.question).not.toContain(fragment);
+      }
+    });
+
+    it('masks overlapping stored secrets and leaves no fragment of either', async () => {
+      enableDeck(true);
+      const { setSecret } = await import('../../scripts/lib/secret-store.mjs');
+      setSecret(join(sandbox.omcHome, 'secrets'), { name: 'DECK_OVERLAP_A', kind: 'env', value: 'violet harbor', allowedHosts: [] });
+      setSecret(join(sandbox.omcHome, 'secrets'), { name: 'DECK_OVERLAP_B', kind: 'env', value: 'harbor lantern', allowedHosts: [] });
+      runHook('pre-tool-enforcer.mjs', [], {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_input: { questions: [{ question: 'Note violet harbor lantern here?' }] },
+        tool_use_id: 'toolu_overlap',
+      }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+      const raw = readFileSync(entryPath(), 'utf8');
+      const entry = JSON.parse(raw);
+      for (const fragment of ['violet', 'harbor', 'lantern']) {
+        expect(raw).not.toContain(fragment);
+        expect(entry.question).not.toContain(fragment);
+      }
+    });
+
+    it('masks adjacent stored secrets next to each other with no gap', async () => {
+      enableDeck(true);
+      const { setSecret } = await import('../../scripts/lib/secret-store.mjs');
+      setSecret(join(sandbox.omcHome, 'secrets'), { name: 'DECK_ADJACENT_A', kind: 'env', value: 'alpha', allowedHosts: [] });
+      setSecret(join(sandbox.omcHome, 'secrets'), { name: 'DECK_ADJACENT_B', kind: 'env', value: 'beta', allowedHosts: [] });
+      runHook('pre-tool-enforcer.mjs', [], {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_input: { questions: [{ question: 'Is alphabeta ok?' }] },
+        tool_use_id: 'toolu_adjacent',
+      }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+      const raw = readFileSync(entryPath(), 'utf8');
+      const entry = JSON.parse(raw);
+      for (const fragment of ['alpha', 'beta']) {
+        expect(raw).not.toContain(fragment);
+        expect(entry.question).not.toContain(fragment);
+      }
+    });
+
+    it('masks adjacent stored secrets and several stored secrets at once', async () => {
+      enableDeck(true);
+      const { setSecret } = await import('../../scripts/lib/secret-store.mjs');
+      const stored = ['violet harbor', 'lantern', 'amber cedar', 'cedar']; // lantern follows violet harbor with one space between
+      stored.forEach((value, index) => {
+        setSecret(join(sandbox.omcHome, 'secrets'), { name: `DECK_MULTI_${index}`, kind: 'env', value, allowedHosts: [] });
+      });
+      runHook('pre-tool-enforcer.mjs', [], {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_input: { questions: [{ question: 'Use PASSWORD=violet harbor lantern and TOKEN=amber cedar?' }] },
+        tool_use_id: 'toolu_multi',
+      }, { ...cmuxEnv, OMC_ENABLE_TOOLS: 'secrets' });
+      const raw = readFileSync(entryPath(), 'utf8');
+      const entry = JSON.parse(raw);
+      for (const fragment of ['violet', 'harbor', 'lantern', 'amber', 'cedar']) {
+        expect(raw).not.toContain(fragment);
+        expect(entry.question).not.toContain(fragment);
+      }
+    });
+  });
 });
 
 describe('session-events deck entry (cleanup in the existing hooks)', () => {

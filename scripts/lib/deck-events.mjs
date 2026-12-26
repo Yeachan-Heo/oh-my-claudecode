@@ -7,7 +7,8 @@
  * remove it when the session moves on. `omc deck reply` reads it before it sends any key to the cmux surface.
  *
  * One file holds one pending action per session: a second request in the same session replaces the first. Text in an
- * entry goes through the secret mask (maskSecrets) first, then the stored secret literals. The host PID comes from resolveHostPid.
+ * entry goes through the secret mask (maskSecrets) and the stored secret literals together, so every character either one
+ * covers is masked. The host PID comes from resolveHostPid.
  */
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,8 +17,8 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { maskSecrets } from './jev-mask.mjs';
-import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
-import { SECRET_MASK } from './secret-mask.mjs';
+import { loadSecretLiterals } from './secret-literals.mjs';
+import { SECRET_MASK, secretLiteralParts } from './secret-mask.mjs';
 import { resolveHostPid } from './session-owner.mjs';
 
 export const DECK_KINDS = ['permission', 'question', 'idle'];
@@ -77,20 +78,32 @@ export function isDeckEntry(value) {
   );
 }
 
+// The spans of the stored secret literals that do not touch an [REDACTED] token the hook already wrote. A token stays whole,
+// so a stored value such as `CTED` cannot cut into it.
+function storedLiteralParts(text, literals) {
+  if (literals.length === 0) return [];
+  const tokens = [];
+  for (let at = text.indexOf(SECRET_MASK); at !== -1; at = text.indexOf(SECRET_MASK, at + SECRET_MASK.length)) {
+    tokens.push([at, at + SECRET_MASK.length]);
+  }
+  const parts = secretLiteralParts(text, literals);
+  if (tokens.length === 0) return parts;
+  return parts.filter(([from, to]) => !tokens.some(([tokenFrom, tokenTo]) => from < tokenTo && to > tokenFrom));
+}
+
 /**
- * Text with credential patterns masked first, then stored secret literals. Credential patterns run first so a stored
- * literal inside a credential field name (PASS in PASSWORD=...) cannot hide the value from maskSecrets. Existing
- * [REDACTED] tokens stay intact when literals are applied: masking them again would let a stored value such as `CTED` cut
- * into a token the hook already masked.
+ * Text with the credential patterns and the stored secret literals masked on the original text and their union replaced
+ * once. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS in
+ * PASSWORD=...) from hiding the value, and keeps a credential replacement from breaking a stored literal that holds a
+ * separator and leaving its tail behind. Existing [REDACTED] tokens stay intact: a stored literal that touches one is left
+ * out, so a stored value such as `CTED` cannot cut into a token the hook already masked.
  */
 function maskDeckText(text, { literals: useStoredLiterals = true } = {}) {
-  const credentialMasked = maskSecrets(String(text));
-  if (!useStoredLiterals) return credentialMasked;
+  const source = String(text);
+  if (!useStoredLiterals) return maskSecrets(source);
   const { literals } = loadSecretLiterals();
-  return credentialMasked
-    .split(SECRET_MASK)
-    .map((part) => maskStoredSecretsIn(part, literals))
-    .join(SECRET_MASK);
+  const parts = storedLiteralParts(source, literals);
+  return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
 }
 
 /** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
