@@ -527,9 +527,12 @@ describe("notification outbox", () => {
     expect(queuedFiles()).toHaveLength(1);
   });
 
-  it("runs the CLI relay flush from the bundle and imports the dist module elsewhere", () => {
+  it("runs the CLI relay flush from the CLI and MCP bundles and imports the dist module elsewhere", () => {
     const bundle = join(home, "bridge", "cli.cjs");
     expect(flushChildArgs(pathToFileURL(bundle).href)).toEqual([bundle, "relay", "flush"]);
+
+    const mcpBundle = join(home, "bridge", "mcp-server.cjs");
+    expect(flushChildArgs(pathToFileURL(mcpBundle).href)).toEqual([bundle, "relay", "flush"]);
 
     const dist = join(home, "dist", "notifications", "outbox.js");
     const [flag, script] = flushChildArgs(pathToFileURL(dist).href);

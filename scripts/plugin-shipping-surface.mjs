@@ -41,6 +41,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/lib/presence.js',
   'dist/notifications/outbox.js',
   'dist/policy/session-drift.js',
+  'dist/tools/oc-path/oc-path.js',
 ]);
 
 function fail(message) {

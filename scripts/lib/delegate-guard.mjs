@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfigPath, readDelegateConfig } from './delegate-config.mjs';
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
@@ -22,7 +23,8 @@ import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 // The oc_path parser comes from the built dist/ tree, which may be missing (a source checkout or an install without the build).
 // The guard then still runs and refuses oc_path set without dryRun true, since it cannot tell whether that call writes the delegate
 // file. The failed import stays here, so the hook's import of this module never fails on it.
-const ocPathModule = await import('../../dist/tools/oc-path/oc-path.js').catch(() => null);
+const OC_PATH_MODULE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'tools', 'oc-path', 'oc-path.js');
+const ocPathModule = await import(pathToFileURL(OC_PATH_MODULE).href).catch(() => null);
 const parseOcPath = typeof ocPathModule?.parseOcPath === 'function' ? ocPathModule.parseOcPath : null;
 
 const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
