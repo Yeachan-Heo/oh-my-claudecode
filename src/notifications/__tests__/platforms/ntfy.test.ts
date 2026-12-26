@@ -302,7 +302,7 @@ describe("ntfy inbound delivery", () => {
     const received: string[] = [];
     const fetchImpl = vi.fn(async () =>
       streamResponse([
-        `{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"own","tags":["omc"]}\n`,
+        `{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"own","tags":["omc-own"]}\n`,
         `{"id":"m4","time":4,"event":"message","topic":"omc-topic","message":"from the owner"}\n`,
       ]),
     );
