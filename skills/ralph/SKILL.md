@@ -126,6 +126,7 @@ Rules:
 - Read `docs/shared/agent-tiers.md` before first delegation to select correct agent tiers
 - Deliver the full implementation: no scope reduction, no partial completion, no deleting tests to make them pass
 - If a Claude Code `/goal` is mentioned, treat it as a native session-loop handoff/evidence source only and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. Ralph remains the OMC loop authority for this run; do not claim `/goal` independently ran tests or read files, and do not treat evaluator success as a substitute for Ralph reviewer verification.
+- When `OMC_RALPH_LOOP=1`, use `omc ralph loop "<task>"` for long work that needs a fresh context per attempt.
   </Execution_Policy>
 
 <Escalation_And_Stop_Conditions>
