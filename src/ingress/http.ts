@@ -70,7 +70,12 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
     server.on('upgrade', (request, socket, head) => {
-      upgrade(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
+      const pathname = requestPath(request.url ?? '/');
+      if (pathname === undefined) {
+        socket.destroy();
+        return;
+      }
+      upgrade(pathname, request, socket, head);
     });
   }
   return new Promise((resolve, reject) => {
@@ -98,7 +103,12 @@ async function serve(
   maxBytes: number,
 ): Promise<void> {
   const target = request.url ?? '/';
-  const path = new URL(target, 'http://127.0.0.1').pathname;
+  const path = requestPath(target);
+  if (path === undefined) {
+    request.resume();
+    send(response, 400, { Connection: 'close' });
+    return;
+  }
   const onPath = routes.filter((route) => route.path === path);
   const needsBearer =
     onPath.length === 0 ? expected !== undefined : onPath.some((route) => (route.auth ?? 'bearer') === 'bearer');
@@ -164,6 +174,15 @@ function readBody(request: IncomingMessage, maxBytes: number): Promise<string | 
     request.on('end', () => resolve(tooLarge ? 'too-large' : Buffer.concat(chunks).toString('utf8')));
     request.on('error', reject);
   });
+}
+
+/** The path of a request target, or undefined when the target is not a URL, such as `//[`. */
+function requestPath(target: string): string | undefined {
+  try {
+    return new URL(target, 'http://127.0.0.1').pathname;
+  } catch {
+    return undefined;
+  }
 }
 
 function sameToken(header: string, expected: Buffer): boolean {

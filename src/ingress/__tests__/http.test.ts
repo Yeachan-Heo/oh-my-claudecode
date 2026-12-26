@@ -25,6 +25,24 @@ async function start(maxBodyBytes?: number): Promise<IngressServer> {
 
 let server: IngressServer | undefined;
 
+/** Sends raw bytes and returns what the server wrote before it closed the connection. */
+function rawExchange(port: number, text: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1', () => socket.write(text));
+    let data = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('the server kept the connection open'));
+    }, 2000);
+    socket.on('data', (chunk) => (data += chunk));
+    socket.on('error', reject);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+  });
+}
+
 afterEach(async () => {
   calls.length = 0;
   await server?.close();
@@ -96,6 +114,43 @@ describe('ingress receiver', () => {
     });
     expect(response.status).toBe(202);
     expect(calls).toEqual([{ messages: [{ id: 'm2' }] }]);
+  });
+
+  it('answers 400 and closes the connection for a target that is not a URL, and keeps serving', async () => {
+    server = await start();
+    const answer = await rawExchange(server.port, 'GET //[ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+    expect(answer.startsWith('HTTP/1.1 400 ')).toBe(true);
+    expect(answer).toMatch(/\r\nConnection: close\r\n/i);
+    const response = await fetch(`http://127.0.0.1:${server.port}/hook/mail`, {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ id: 'm3' }] }),
+      headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+    });
+    expect(response.status).toBe(202);
+  });
+
+  it('destroys an upgrade whose target is not a URL, and passes a valid target to the upgrade handler', async () => {
+    const paths: string[] = [];
+    server = await startIngress({
+      port: 0,
+      token: TOKEN,
+      routes: [{ method: 'POST', path: '/hook/mail', handle: async () => ({ status: 202 }) }],
+      upgrade: (pathname, _request, socket) => {
+        paths.push(pathname);
+        socket.destroy();
+      },
+    });
+    const upgrade = 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n';
+    expect(await rawExchange(server.port, `GET //[ HTTP/1.1\r\nHost: 127.0.0.1\r\n${upgrade}\r\n`)).toBe('');
+    expect(paths).toEqual([]);
+    await rawExchange(server.port, `GET /ws?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n${upgrade}\r\n`);
+    expect(paths).toEqual(['/ws']);
+    const response = await fetch(`http://127.0.0.1:${server.port}/hook/mail`, {
+      method: 'POST',
+      body: '{}',
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(response.status).toBe(202);
   });
 
   it('refuses to start with a bearer route and no token', async () => {

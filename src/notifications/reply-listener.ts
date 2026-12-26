@@ -1064,11 +1064,23 @@ export async function deliverRoutedMessages(
         for (const waiting of injections.slice(index)) retryRouted(waiting.messages, "rate limit");
         break;
       }
-      const success = await injectReply(paneId, composeInboundText(injection.text, []), label, injectionConfig);
-      if (success) {
+      const outcome = await injectReplyOutcome(
+        paneId,
+        composeInboundText(injection.text, []),
+        label,
+        injectionConfig,
+        undefined,
+        (pane, value) => sendToPaneOutcome(pane, value, true),
+      );
+      if (outcome === "delivered") {
         state.messagesInjected++;
         setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");
+      } else if (outcome === "unconfirmed") {
+        // The text is typed and only its Enter failed: a retry would type the text again and could submit it twice.
+        state.errors++;
+        log(`WARN: Routed reply for pane ${paneId} may have reached the pane, not retried`);
+        markDeadRouted(injection.messages, "typed, Enter unconfirmed, not retried");
       } else {
         state.errors++;
         retryRouted(injection.messages, "pane injection failed");
@@ -1101,6 +1113,17 @@ function retryRouted(messages: readonly InboundMessage[], error: string): void {
     routing?.batcher.forget(message);
     adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
     ingress().markFailed(message.row, error, Date.now());
+  }
+}
+
+/**
+ * Ends the queue rows of messages whose text was typed while its Enter is unconfirmed. They are not retried, so the text is
+ * not typed again. The message ids stay known to the deduper and the batcher, so a redelivery is not taken as new.
+ */
+function markDeadRouted(messages: readonly InboundMessage[], error: string): void {
+  for (const message of messages) {
+    if (message.row === undefined) continue;
+    ingress().markDead(message.row, error);
   }
 }
 

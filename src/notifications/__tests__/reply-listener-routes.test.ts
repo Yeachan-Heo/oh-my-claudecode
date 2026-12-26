@@ -22,7 +22,7 @@ import {
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
+import { sendToPane, sendToPaneOutcome } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 import { readRoomEvents } from "../room-events.js";
 import { openIngressQueue } from "../ingress-queue.js";
@@ -71,11 +71,18 @@ vi.mock("../../utils/paths.js", async (importOriginal) => ({
   getGlobalOmcStateRoot: () => sandbox.root,
 }));
 
-vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: vi.fn(() => "pane content"),
-  sendToPane: vi.fn(() => true),
-}));
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => {
+  const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
+  return {
+    ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+    capturePaneContent: vi.fn(() => "pane content"),
+    sendToPane,
+    // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+    sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter?: boolean) =>
+      sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
+    ),
+  };
+});
 
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
@@ -943,6 +950,7 @@ describe("durable chat rows in the reply listener", () => {
     }
   };
   const injectionsTo = (pane: string) => vi.mocked(sendToPane).mock.calls.filter(([target]) => target === pane);
+  const sendsTo = (pane: string) => vi.mocked(sendToPaneOutcome).mock.calls.filter(([target]) => target === pane);
   const enqueueSlack = (messageId: string, text: string, chat: string, senderId = "U1") => {
     const queue = openIngressQueue(ingressQueuePath());
     try {
@@ -995,6 +1003,39 @@ describe("durable chat rows in the reply listener", () => {
     expect(injectionsTo("%81")).toHaveLength(1);
     expect(injectionsTo("%81")[0][1]).toContain("alpha / beta / gamma");
     expect(counts()).toEqual({ ...before, done: before.done + 3 });
+  });
+
+  it("ends a row whose text was typed with an unconfirmed Enter as dead, and does not type it again", async () => {
+    const config = configFor(slackRoutes("D5", "%87"));
+    const state = daemonState();
+    const before = counts();
+    vi.mocked(sendToPaneOutcome).mockImplementationOnce(() => "unconfirmed");
+    enqueueSlack("d-5", "rm the branch", "D5");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendsTo("%87")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, dead: before.dead + 1 });
+  });
+
+  it("types three messages with an unconfirmed Enter once, and ends all three rows as dead", async () => {
+    const config = configFor(slackRoutes("D6", "%88"));
+    const state = daemonState();
+    const before = counts();
+    vi.mocked(sendToPaneOutcome).mockImplementationOnce(() => "unconfirmed");
+    enqueueSlack("d-6a", "alpha", "D6");
+    enqueueSlack("d-6b", "beta", "D6");
+    enqueueSlack("d-6c", "gamma", "D6");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendsTo("%88")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, dead: before.dead + 3 });
   });
 
   it("leaves a refused text pending, and the queue retries it once", async () => {
