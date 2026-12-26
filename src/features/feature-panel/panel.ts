@@ -257,11 +257,6 @@ function isAlsoOnReader(reader: ReaderName | undefined): reader is AlsoOnReader 
   return reader !== undefined && Object.hasOwn(ALSO_ON, reader);
 }
 
-/** True when a second source keeps the feature on, so the state does not follow its own switch alone. */
-export function isAlsoOn(view: SwitchView): boolean {
-  return view.note?.includes(ALSO_ON_START) === true;
-}
-
 /** The second source of a switch: the reader says on. Undefined when the reader is not in ALSO_ON or does not say on. */
 function secondOn(reader: ReaderName | undefined, name: string, ctx: Ctx): { source: Source; note: string } | undefined {
   if (!isAlsoOnReader(reader)) return undefined;
@@ -581,35 +576,134 @@ interface CommandRun {
   featureId?: string;
 }
 
-/** The surface of the feature that a change is made on: its own, or the feature of a setting. */
-function surfaceOf(target: Change['target'], registry: Registry): FeatureEntry['surface'] {
-  const id =
-    'feature' in target
-      ? target.feature
-      : registry.settings.find((setting) => setting.kind === 'option' && setting.name === target.option)?.feature;
-  return registry.features.find((feature) => feature.id === id)?.surface ?? 'session';
+/** The place that keeps a feature in its state against a change, and the panel command that removes it when there is one. */
+export interface Keeper {
+  /** A variable with its value, `item in VARIABLE` for a list item, or `VARIABLE without item`. */
+  name: string;
+  /** The layer that sets it. */
+  source: Source;
+  /** The panel command that removes it. Only for a layer that the panel writes: settings.json. */
+  command?: string;
+}
+
+function isListVariable(registry: Registry, variable: string): boolean {
+  return registry.features.some((feature) => feature.switch.kind === 'list' && feature.switch.env === variable);
+}
+
+/** The panel command that switches off the feature that owns a variable, or a list item of it. Undefined when no feature owns it. */
+function commandFor(registry: Registry, variable: string, item?: string): string | undefined {
+  const owner = registry.features.find((feature) => {
+    const sw = feature.switch;
+    if (sw.kind === 'env') return item === undefined && sw.env === variable;
+    if (sw.kind === 'list') return sw.env === variable && sw.item === item;
+    return false;
+  });
+  return owner === undefined ? undefined : `omc features disable ${owner.id}`;
+}
+
+/** A keeper from a layer. The command is added only when the layer is settings.json, the one the panel writes. */
+function keeperOf(registry: Registry, name: string, source: Source, variable: string, item?: string): Keeper {
+  const command = source === 'settings' ? commandFor(registry, variable, item) : undefined;
+  return command === undefined ? { name, source } : { name, source, command };
+}
+
+/** The keepers of an env switch: its variable, in the layer that sets it, when it holds the state the change does not ask for. */
+function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 'on' | 'off', layers: Layers): Keeper[] {
+  const found = layers.lookup(variable);
+  if (found === undefined) return [];
+  const state = classify(found.value, onOff).state;
+  if (wanted === 'off' && state !== 'on') return [];
+  if (wanted === 'on' && state === 'on') return [];
+  return [keeperOf(registry, wanted === 'off' ? `${variable}=${onOff.on}` : variable, found.source, variable)];
+}
+
+/** The keepers of the switch itself: its own variable or list item, in the layer that sets it. */
+function ownKeepers(registry: Registry, sw: Switch, wanted: 'on' | 'off', layers: Layers): Keeper[] {
+  switch (sw.kind) {
+    case 'env':
+      return envKeepers(registry, sw.env, sw, wanted, layers);
+    case 'command':
+      return sw.env === undefined ? [] : envKeepers(registry, sw.env.env, sw.env, wanted, layers);
+    case 'list': {
+      const found = layers.lookup(sw.env);
+      const listed = found !== undefined && typeof found.value === 'string' && itemsOf(found.value).includes(sw.item);
+      const keepers: Keeper[] = [];
+      if (wanted === 'off' && found !== undefined && listed) {
+        keepers.push(keeperOf(registry, `${sw.item} in ${sw.env}`, found.source, sw.env, sw.item));
+      }
+      if (wanted === 'on' && found !== undefined && !listed) {
+        keepers.push(keeperOf(registry, `${sw.env} without ${sw.item}`, found.source, sw.env));
+      }
+      if (wanted === 'on' && sw.env === 'OMC_ENABLE_TOOLS') {
+        const disabled = layers.lookup('OMC_DISABLE_TOOLS');
+        if (disabled !== undefined && typeof disabled.value === 'string' && itemsOf(disabled.value).includes(sw.item)) {
+          keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, disabled.source, 'OMC_DISABLE_TOOLS'));
+        }
+      }
+      return keepers;
+    }
+    default:
+      return [];
+  }
 }
 
 /**
- * True when a change to off or reset finds the own switch with nothing to write: its variable is not set, or (for off) already off,
- * or the list does not name the item. Only env and list switches have such a state; other kinds are never away.
+ * The keepers that a second source gives: each variable, or list item, whose value on its own makes the reader of the feature say
+ * on. The reader itself decides, with only that value visible, so the answer is the one the state uses.
  */
-function isAlreadyAway(sw: Switch, to: Change['to'], layers: Layers): boolean {
-  if (to === 'on') return false;
-  switch (sw.kind) {
-    case 'env': {
-      const found = layers.lookup(sw.env);
-      return found === undefined || (to === 'off' && found.value === sw.off);
+function secondKeepers(registry: Registry, reader: AlsoOnReader, own: string | undefined, ctx: Ctx): Keeper[] {
+  const read = READERS[reader];
+  if (read === undefined) return [];
+  const keepers: Keeper[] = [];
+  for (const variable of ctx.variables) {
+    if (variable === own) continue;
+    const found = ctx.layers.lookup(variable);
+    if (found === undefined || typeof found.value !== 'string') continue;
+    const list = isListVariable(registry, variable);
+    for (const item of itemsOf(found.value)) {
+      const alone = read({
+        env: {},
+        lookup: (name) => (name === variable ? { value: item, source: found.source } : undefined),
+        cwd: ctx.deps.cwd,
+        home: ctx.deps.home,
+      });
+      if (alone?.on !== true) continue;
+      keepers.push(
+        keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, found.source, variable, list ? item : undefined),
+      );
     }
-    case 'list': {
-      const found = layers.lookup(sw.env);
-      const listed =
-        found === undefined ? (sw.unsetItems ?? []).includes(sw.item) : typeof found.value === 'string' && itemsOf(found.value).includes(sw.item);
-      return !listed;
-    }
-    default:
-      return false;
   }
+  return keepers;
+}
+
+/**
+ * The places that keep a switch in the state the change does not ask for. `wanted` is the state of the change: `on` for an enable,
+ * `off` for a disable or a reset. Read from the same layers as the state, so it names what the state is made of.
+ */
+export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on' | 'off'): Keeper[] {
+  const subject = subjectOf(target, deps.registry);
+  if (subject === undefined) return [];
+  const ctx = contextFor(subject.surface, contextOf(deps));
+  const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers);
+  const ownVariable = variableOf(subject.sw);
+  const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
+  return [...own, ...second];
+}
+
+/** The switch of a change, the reader that gives its second source, and the surface it is read on. */
+function subjectOf(
+  target: Change['target'],
+  registry: Registry,
+): { sw: Switch; reader: ReaderName | undefined; surface: FeatureEntry['surface'] } | undefined {
+  if ('feature' in target) {
+    const entry = registry.features.find((candidate) => candidate.id === target.feature);
+    if (entry === undefined) return undefined;
+    return { sw: entry.switch, reader: entry.reader, surface: entry.surface };
+  }
+  const setting = registry.settings.find((candidate) => candidate.kind === 'option' && candidate.name === target.option);
+  if (setting === undefined || setting.kind !== 'option') return undefined;
+  const owner = registry.features.find((feature) => feature.id === setting.feature);
+  return { sw: setting.switch, reader: undefined, surface: owner?.surface ?? 'session' };
 }
 
 async function applyWith(
@@ -618,7 +712,6 @@ async function applyWith(
   onResult: ((result: ChangeResult) => void) | undefined,
 ): Promise<ChangeResult[]> {
   const { model } = buildPanel(deps);
-  const ctx = contextOf(deps);
   const results: Array<ChangeResult | undefined> = changes.map(() => undefined);
   const finish = (index: number, status: ChangeResult['status'], message: string): void => {
     const result: ChangeResult = { target: changes[index].target, status, message };
@@ -642,11 +735,6 @@ async function applyWith(
     const block = blockOf(change, label, sw, view);
     if (block !== undefined) {
       finish(index, 'refused', block);
-      return;
-    }
-    // A feature that a second source keeps on: its own switch is already away, so nothing is written.
-    if (isAlsoOn(view) && isAlreadyAway(sw, change.to, contextFor(surfaceOf(change.target, deps.registry), ctx).layers)) {
-      finish(index, 'unchanged', `${label} was not written: its switch is already off or not set.`);
       return;
     }
     switch (sw.kind) {

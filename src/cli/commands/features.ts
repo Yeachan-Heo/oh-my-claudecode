@@ -6,7 +6,7 @@
 
 import { Command } from 'commander';
 import { diagnoseFeature } from '../../features/feature-panel/diagnose.js';
-import { applyChangesWith, defaultDeps, isAlsoOn, loadPanelWith, type PanelDeps } from '../../features/feature-panel/panel.js';
+import { applyChangesWith, defaultDeps, keepersOf, loadPanelWith, type Keeper, type PanelDeps } from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import type {
   Change,
@@ -332,10 +332,8 @@ function show(id: string, options: { json?: boolean }): void {
 interface Intent {
   /** Printed in the messages: a feature id, or the name of a setting. */
   label: string;
-  /** The variable that the switch writes, named when another source still decides the state. */
-  variable: string;
-  /** True when the change writes settings.json (an env or list switch); adapters and config keys write elsewhere. */
-  settingsJson: boolean;
+  /** What the change writes to settings.json; undefined when it writes elsewhere (an adapter or a config key). */
+  written?: string;
   target: Change['target'];
   /** The view the change is made on: the feature, or the switch of a setting. */
   view: SwitchView;
@@ -376,8 +374,17 @@ function reportFailure(result: ChangeResult, intent: Intent): void {
   fail(result.message === '' ? `${intent.label}: the change did not finish.` : result.message, 1);
 }
 
-/** A change that was saved, or that was already in the state it asks for. */
-function reportSaved(result: ChangeResult, intent: Intent): void {
+/** The first part of a report: what was written to settings.json, or that nothing had to change. It never says the state. */
+function reportWritten(result: ChangeResult, intent: Intent): void {
+  if (intent.written !== undefined) {
+    if (result.status === 'changed') {
+      say(`${intent.label}: saved to settings.json: ${intent.written}. ${APPLY_NOTE[intent.appliesAfter]}`);
+      if (result.message !== '') say(result.message);
+      return;
+    }
+    say(`${intent.label}: nothing to change in settings.json.`);
+    return;
+  }
   if (result.status === 'changed') {
     say(`${intent.label}: ${intent.to === 'reset' ? 'reset to its default' : intent.to}. ${APPLY_NOTE[intent.appliesAfter]}`);
     if (result.message !== '') say(result.message);
@@ -386,45 +393,33 @@ function reportSaved(result: ChangeResult, intent: Intent): void {
   say(`${intent.label}: already ${intent.to === 'reset' ? 'at its default' : intent.to}`);
 }
 
-/** The switch of a change as it is now: read again after the save, so that a source that still decides shows. */
+/** The switch of a change as it is now, read again after the save. */
 function switchAfter(deps: PanelDeps, target: Change['target']): SwitchView | undefined {
   const model = loadPanelWith(deps);
   if ('feature' in target) return model.features.find((view) => view.id === target.feature);
   return model.features.flatMap((view) => view.settings).find((setting) => setting.name === target.option)?.control;
 }
 
-/**
- * True when the state after the change is not the one it asked for. After a reset, the settings.json value of the switch is
- * its own (the other items of a list, for example), so only another source counts: the shell, the project files, a reader or a note.
- */
-function leftoverOf(intent: Intent, after: SwitchView): boolean {
-  if (intent.to !== 'reset') return after.state !== intent.to;
-  return after.note !== undefined || (after.source !== 'default' && after.source !== 'settings');
+/** One keeper as a line: its name, the place it sits in, and what removes it. */
+function keeperLine(keeper: Keeper): string {
+  const place = SOURCE_TEXT[keeper.source];
+  if (keeper.command !== undefined) return `${keeper.name} (${place}): run ${keeper.command}.`;
+  if (keeper.source === 'shell' || keeper.source === 'project') return `${keeper.name} (${place}): change it there.`;
+  return `${keeper.name} (${place}): change it by hand.`;
 }
 
-/** The feature stays on through another variable: the own switch was turned off or reset, but the feature still works. */
-function reportKeptOn(result: ChangeResult, intent: Intent, after: SwitchView): void {
-  const note = after.note ?? '';
-  if (result.status === 'unchanged') {
-    const state = intent.to === 'reset' ? 'not set' : 'off';
-    say(`${intent.label}: ${intent.variable} is already ${state}, so nothing was saved, and the feature is still on. ${note}`);
+/** The second part of a report: the state is not the one the change asks for, and these places hold it. */
+function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted: 'on' | 'off'): void {
+  const keepers = keepersOf(deps, intent.target, wanted);
+  if (keepers.length === 0) {
+    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}.`);
     return;
   }
-  say(`${intent.label}: its own switch is ${intent.to === 'reset' ? 'reset' : 'off'} now, but the feature is still on. ${note}`);
+  say(`${intent.label} is still ${stateWord(after)} because of:`);
+  for (const keeper of keepers) say(`  - ${keeperLine(keeper)}`);
 }
 
-/** Another source decides the state: the shell, the project files, OMC_DISABLE_TOOLS or a reader. */
-function reportOtherSource(result: ChangeResult, intent: Intent, after: SwitchView): void {
-  const note = after.note === undefined ? '' : ` ${after.note}`;
-  const decides = `${SOURCE_TEXT[after.source]} still decides it: ${stateWord(after)} (${intent.variable}).${note}`;
-  if (result.status === 'changed' && intent.settingsJson) {
-    say(`${intent.label}: saved to settings.json, but ${decides}`);
-    return;
-  }
-  say(`${intent.label}: ${decides}`);
-}
-
-/** Prints the effects and what is missing, saves the change, reports its result, and reports a source that still decides. */
+/** Prints the effects and what is missing, saves the change, then reports what was written and what still holds the state. */
 async function change(intent: Intent): Promise<void> {
   say(previewLines(intent).join('\n'));
   const deps = commandDeps();
@@ -441,17 +436,11 @@ async function change(intent: Intent): Promise<void> {
     reportFailure(result, intent);
     return;
   }
+  reportWritten(result, intent);
   const after = switchAfter(deps, intent.target);
-  if (after === undefined || !leftoverOf(intent, after)) {
-    reportSaved(result, intent);
-    return;
-  }
-  if (isAlsoOn(after)) {
-    reportKeptOn(result, intent, after);
-    return;
-  }
-  reportSaved(result, intent);
-  reportOtherSource(result, intent, after);
+  const wanted = intent.to === 'on' ? 'on' : 'off';
+  if (after === undefined || after.state === wanted) return;
+  reportKeptBy(deps, intent, after, wanted);
 }
 
 interface FeatureChangeOptions {
@@ -466,8 +455,7 @@ async function switchFeature(id: string, to: Change['to'], options: FeatureChang
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
   await change({
     label: id,
-    variable: switchLabelOf(id),
-    settingsJson: writesSettingsJson(REGISTRY.features.find((candidate) => candidate.id === id)?.switch),
+    written: writtenOf(REGISTRY.features.find((candidate) => candidate.id === id)?.switch, to, options.mode),
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
@@ -485,9 +473,18 @@ function optionSwitchOf(name: string): Switch {
   return setting.switch;
 }
 
-/** True when a change to the switch writes settings.json: an env or list switch, or a command that sets an env variable first. */
-function writesSettingsJson(sw: Switch | undefined): boolean {
-  return sw?.kind === 'env' || sw?.kind === 'list' || (sw?.kind === 'command' && sw.env !== undefined);
+/** What a change writes to settings.json, for the first line of its report. Undefined when it writes elsewhere. */
+function writtenOf(sw: Switch | undefined, to: Change['to'], mode: string | undefined): string | undefined {
+  if (sw?.kind === 'list') return `${sw.item} ${to === 'on' ? 'added to' : 'removed from'} ${sw.env}`;
+  const named =
+    sw?.kind === 'env'
+      ? { variable: sw.env, onOff: sw }
+      : sw?.kind === 'command' && sw.env !== undefined
+        ? { variable: sw.env.env, onOff: sw.env }
+        : undefined;
+  if (named === undefined) return undefined;
+  if (to === 'reset') return `${named.variable} removed`;
+  return `${named.variable}=${to === 'off' ? named.onOff.off : (mode ?? named.onOff.on)}`;
 }
 
 /** The switch of a setting of the feature. Prints an error and returns undefined for a value or an unknown name. */
@@ -526,8 +523,7 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    variable: switchLabel(optionSwitchOf(name)),
-    settingsJson: writesSettingsJson(optionSwitchOf(name)),
+    written: writtenOf(optionSwitchOf(name), value === 'off' ? 'off' : 'on', mode),
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
@@ -547,8 +543,7 @@ async function unsetSetting(id: string, name: string, options: { force?: boolean
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    variable: switchLabel(optionSwitchOf(name)),
-    settingsJson: writesSettingsJson(optionSwitchOf(name)),
+    written: writtenOf(optionSwitchOf(name), 'reset', undefined),
     to: 'reset',
     force: options.force === true,
   });

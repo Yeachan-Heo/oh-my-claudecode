@@ -526,7 +526,7 @@ describe('second sources, and the variable of a command', () => {
     expect(viewIn(deps, 'ha-notify').state).toBe('on');
   });
 
-  it('a tool group that only OMC_HOMEASSISTANT=1 switches on: disable writes nothing, the feature stays on, and the note names that variable alone', async () => {
+  it('a tool group that only OMC_HOMEASSISTANT=1 switches on: its own list has nothing to remove, and the note names that variable alone', async () => {
     userSettings({ OMC_HOMEASSISTANT: '1' });
     const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     const view = viewIn(deps, 'ha-group');
@@ -537,7 +537,6 @@ describe('second sources, and the variable of a command', () => {
     const before = settingsText();
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-group' }, to: 'off', expected: view.revision }]);
     expect(result.status).toBe('unchanged');
-    expect(result.message).toContain('was not written');
     expect(settingsText()).toBe(before);
     expect(viewIn(deps, 'ha-group').state).toBe('on');
   });
