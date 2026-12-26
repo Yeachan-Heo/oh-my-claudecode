@@ -1,5 +1,5 @@
 /**
- * offload_task: one named task of the profile's offload.tasks table (a summary, a log digest, or a generated file) on a
+ * offload_task: one named task (a built-in summary or log digest, a task of the profile's offload.tasks table, or a generated file) on a
  * cheaper model. The offload worker (scripts/provider/provider-offload.cjs) reads the files, so their text does not enter
  * the context of the agent. The answer comes back as untrusted output, and its last line is the cost of the call.
  * Registered only when the offload group is named in OMC_ENABLE_TOOLS.
@@ -24,11 +24,13 @@ interface WorkerAnswer {
   kind?: string;
   text?: string;
   usage?: { input: number; output: number };
+  host?: string;
+  model?: string;
   error?: string;
 }
 
 const inputShape = {
-  task: z.string().min(1).describe('Name of a task in offload.tasks'),
+  task: z.string().min(1).describe('Name of a built-in task (summary, log-digest) or of a task in offload.tasks'),
   text: z.string().optional().describe('Question, or specification for generate'),
   files: z.array(z.string()).optional().describe('Files relative to the project root'),
   target: z.string().optional().describe('File to write (generate), relative to the project root'),
@@ -109,15 +111,17 @@ async function offloadTask(args: unknown) {
     return singleErrorBlock(`offload_task: ${answer.error ?? 'the offload worker gave no text'}${cost}`);
   }
   const framed = frameUntrusted(capToolText(answer.text, RESULT_BYTES), { tool: 'offload_task', source: input.task });
+  // The host and the model are reported when the worker returns them (a built-in task, or OMC_OFFLOAD_PROFILE set).
+  const sentTo = answer.host !== undefined && answer.model !== undefined ? `sent to: ${answer.host} (${answer.model})\n` : '';
   return {
-    content: [{ type: 'text' as const, text: `${framed}\nworker: in ${answer.usage.input} / out ${answer.usage.output} tokens` }],
+    content: [{ type: 'text' as const, text: `${framed}\n${sentTo}worker: in ${answer.usage.input} / out ${answer.usage.output} tokens` }],
   };
 }
 
 export const offloadTools: ToolDef[] = [
   {
     name: 'offload_task',
-    description: 'Runs a named offload task on a cheaper model. The worker reads the files, so their text stays out of the context; the answer and its cost come back.',
+    description: 'Runs a named offload task on a cheaper model. The worker reads the files, so their text stays out of the context; the answer and its cost come back. Built-in tasks: "summary" answers a question about the files; "log-digest" condenses a log, keeping names, numbers, paths and error lines as written. Tasks of offload.tasks in the profile add more, and replace a built-in one of the same name.',
     schema: inputShape,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     handler: offloadTask,
