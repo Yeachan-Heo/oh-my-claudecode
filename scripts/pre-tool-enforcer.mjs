@@ -3385,10 +3385,21 @@ function withPendingMemoryAsk(output) {
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
 let secretCommandRules = null;
 
+// The notice of an automatic checkpoint that the snapshot could not take in time: it rides on the next output of the hook, once.
+let checkpointNotice = '';
+function withCheckpointNotice(output) {
+  if (!checkpointNotice || !output || typeof output !== 'object') return output;
+  const merged = { ...output, systemMessage: output.systemMessage ? `${checkpointNotice}\n${output.systemMessage}` : checkpointNotice };
+  delete merged.suppressOutput; // the notice is meant to be seen
+  checkpointNotice = '';
+  return merged;
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
+  output = withCheckpointNotice(output);
   output = withToolPolicyContext(output);
   output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
@@ -5014,13 +5025,15 @@ async function main() {
       }
     }
 
-    // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
+    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
-    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+    const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
       try {
         const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
-        await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, cwd: directory, stateDir });
+        const notice = await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir });
+        if (notice) checkpointNotice = notice;
       } catch { /* fail-open */ }
     }
 

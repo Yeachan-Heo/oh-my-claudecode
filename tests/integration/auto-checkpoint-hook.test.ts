@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,8 +15,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createCheckpoint,
   listCheckpoints,
+  recordTurnPoint,
   rollbackToCheckpoint,
 } from '../../src/features/checkpoint/index.js';
+import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
+import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
 
 const root = process.cwd();
 const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
@@ -124,11 +129,11 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     expect(labels).toEqual(['auto t1 s1/ag1: fix bug', 'auto t1 s1/main: fix bug']);
   });
 
-  it('creates nothing while the switch is off', async () => {
+  it('creates nothing while OMC_AUTO_CHECKPOINT=0', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
 
-    await userTurn(dir, home, {}, 'fix bug', [WRITE_A, BASH_AG1]);
+    await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '0' }, 'fix bug', [WRITE_A, BASH_AG1]);
 
     expect(listCheckpoints(dir)).toHaveLength(0);
   });
@@ -171,6 +176,246 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '1', OMC_AUTO_CHECKPOINT_KEEP: '2' }, 'last', [WRITE_A]);
 
     expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('auto '))).toHaveLength(2);
+  });
+});
+
+describe('automatic checkpoint switch, read-only skip, secrets and undo', () => {
+  it('reads OMC_AUTO_CHECKPOINT: 0 turns it off, 1 turns it on outside git, unset is on only in git', () => {
+    const repo = gitRepo();
+    const plain = tempDir('omc-auto-plain-');
+    expect(autoCheckpointsOn(repo, {})).toBe(true);
+    expect(autoCheckpointsOn(repo, { OMC_AUTO_CHECKPOINT: '0' })).toBe(false);
+    expect(autoCheckpointsOn(plain, {})).toBe(false);
+    expect(autoCheckpointsOn(plain, { OMC_AUTO_CHECKPOINT: '1' })).toBe(true);
+  });
+
+  it('is on by default in a git repository', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t1 s1/main: fix bug']);
+  });
+
+  it('takes no point for a read-only Bash call; the turn takes its point at its first write', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const readOnly = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'cat a.txt' } };
+    const writing = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'echo x > a.txt' } };
+
+    await userTurn(dir, home, {}, 'look', [readOnly]);
+    expect(listCheckpoints(dir)).toHaveLength(0);
+    await userTurn(dir, home, {}, 'fix', [readOnly, writing]);
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t2 s1/ag1: fix']);
+  });
+
+  it('matches read-only Bash texts: reads and descriptor redirections only', () => {
+    expect(bashOnlyReads('cat a.txt')).toBe(true);
+    expect(bashOnlyReads('grep -r foo . 2>/dev/null')).toBe(true);
+    expect(bashOnlyReads('cat a.txt > x')).toBe(false);
+    expect(bashOnlyReads('ls | sh')).toBe(false);
+    expect(bashOnlyReads('echo $(rm x)')).toBe(false);
+  });
+
+  it('leaves untracked files that look like secrets out of the snapshot', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, '.env'), 'TOKEN=abc\n');
+    writeFileSync(join(dir, 'notes.txt'), 'notes\n');
+
+    await userTurn(dir, home, {}, 'notes', [{ tool_name: 'Write', tool_input: { file_path: 'notes.txt' } }]);
+
+    const [point] = listCheckpoints(dir);
+    const files = git(dir, ['ls-tree', '-r', '--name-only', point.id]).split('\n');
+    expect(files).toContain('notes.txt');
+    expect(files).not.toContain('.env');
+  });
+
+  it('gives the timeout notice once per session', async () => {
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-auto-state-');
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+    const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir, timeoutMs: 0 });
+    await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+    const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir, timeoutMs: 0 });
+
+    expect(first).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+    expect(second).toBeUndefined();
+  });
+
+  it('undoes a subagent rewrite of a file and keeps a later edit of the user in another file', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, 'b.txt'), 'b original\n');
+    git(dir, ['add', 'b.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'b']);
+
+    await userTurn(dir, home, {}, 'rewrite a.txt', [
+      { tool_name: 'Bash', agent_id: 'sub1', tool_input: { command: 'rm -f a.txt && echo "agent" > a.txt' } },
+    ]);
+    execFileSync('sh', ['-c', 'rm -f a.txt && echo "agent" > a.txt'], { cwd: dir });
+    writeFileSync(join(dir, 'b.txt'), 'b edited by the user\n');
+
+    const point = listCheckpoints(dir).find((entry) => entry.label === 'auto t1 s1/sub1: rewrite a.txt');
+    expect(point).toBeDefined();
+    rollbackToCheckpoint(dir, point!.id, false, { paths: ['a.txt'] });
+
+    expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('a\n');
+    expect(readFileSync(join(dir, 'b.txt'), 'utf8')).toBe('b edited by the user\n');
+  });
+});
+
+describe('automatic checkpoints: whole-tree rollback, index, merges, filters, secrets and home', () => {
+  it('a whole-tree rollback keeps untracked secrets and removes only the files the snapshot holds', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, '.env'), 'TOKEN=abc\n');
+    writeFileSync(join(dir, 'server.pem'), 'pem\n');
+    mkdirSync(join(dir, 'config'));
+    writeFileSync(join(dir, 'config', 'master.key'), 'key\n');
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+    const [point] = listCheckpoints(dir);
+    writeFileSync(join(dir, 'created.txt'), 'later\n');
+    writeFileSync(join(dir, 'a.txt'), 'changed\n');
+
+    rollbackToCheckpoint(dir, point.id, true);
+
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('TOKEN=abc\n');
+    expect(existsSync(join(dir, 'server.pem'))).toBe(true);
+    expect(readFileSync(join(dir, 'config', 'master.key'), 'utf8')).toBe('key\n');
+    expect(existsSync(join(dir, 'created.txt'))).toBe(false);
+    expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('a\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('a snapshot that runs out of time leaves no lock or copy, and the next one works', () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, '.gitattributes'), '*.slow filter=slow\n');
+    git(dir, ['config', 'filter.slow.clean', 'sh -c "sleep 5; cat"']);
+    writeFileSync(join(dir, 'big.slow'), 'payload\n');
+
+    expect(() => createCheckpoint(dir, 'slow', { timeoutMs: 800 })).toThrow(/timed out|time limit/);
+    expect(readdirSync(join(dir, '.git')).filter((name) => name.startsWith('omc-checkpoint-index'))).toEqual([]);
+
+    git(dir, ['config', '--unset', 'filter.slow.clean']);
+    createCheckpoint(dir, 'after');
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['after']);
+  }, 60_000);
+
+  it('a merge conflict does not break the next snapshot, and the conflicted file is taken as it is', () => {
+    const dir = gitRepo();
+    git(dir, ['checkout', '-q', '-b', 'side']);
+    writeFileSync(join(dir, 'a.txt'), 'side\n');
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'side']);
+    git(dir, ['checkout', '-q', '-']);
+    writeFileSync(join(dir, 'a.txt'), 'main\n');
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'main']);
+    expect(() => git(dir, ['merge', '-q', 'side'])).toThrow();
+
+    expect(() => createCheckpoint(dir, 'conflict')).not.toThrow();
+    writeFileSync(join(dir, 'a.txt'), 'resolved\n');
+    git(dir, ['add', 'a.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'merged']);
+    const id = createCheckpoint(dir, 'after merge');
+
+    expect(git(dir, ['show', `${id}:a.txt`])).toBe('resolved');
+  });
+
+  it('takes no automatic checkpoint while a clean filter is configured, and says so once per session', async () => {
+    const dir = gitRepo();
+    git(dir, ['config', 'filter.plain.clean', 'cat']);
+    const stateDir = tempDir('omc-auto-state-');
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+    const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+    await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+    const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+
+    expect(first).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+    expect(second).toBeUndefined();
+    expect(listCheckpoints(dir)).toHaveLength(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('takes no automatic checkpoint in a repository that holds the home directory', () => {
+    const home = gitRepo();
+    const project = join(home, 'project');
+    mkdirSync(join(home, 'sub'));
+    mkdirSync(project);
+    git(project, ['init', '-q']);
+    const previous = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      expect(autoCheckpointsOn(home, {})).toBe(false);
+      expect(autoCheckpointsOn(join(home, 'sub'), {})).toBe(false);
+      expect(autoCheckpointsOn(home, { OMC_AUTO_CHECKPOINT: '1' })).toBe(false);
+      // A manual point, a list and a rollback in the home directory work as in any repository; only the automatic point is refused.
+      expect(createCheckpoint(home, 'manual')).toMatch(/^[0-9a-f]{12}$/);
+      expect(() => recordTurnPoint(home, 's1', 1, 'auto t1 s1/main: fix bug')).toThrow(/refusing an automatic checkpoint/);
+      expect(autoCheckpointsOn(project, {})).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it('takes no automatic checkpoint when the repository filter comes from include.path or from a worktree config, and says so once', async () => {
+    for (const source of ['include', 'worktree'] as const) {
+      const dir = gitRepo();
+      writeFileSync(join(dir, '.gitattributes'), '* filter=plain\n');
+      git(dir, ['add', '.gitattributes']);
+      git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'attributes']);
+      if (source === 'include') {
+        writeFileSync(join(dir, '.git', 'extra.cfg'), '[filter "plain"]\n\tclean = cat\n');
+        git(dir, ['config', 'include.path', 'extra.cfg']);
+      } else {
+        git(dir, ['config', 'extensions.worktreeConfig', 'true']);
+        git(dir, ['config', '--worktree', 'filter.plain.clean', 'cat']);
+      }
+      const stateDir = tempDir('omc-auto-state-');
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+      const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+      await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+      const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+
+      expect(first).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect(second).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('takes no automatic checkpoint in a repository that a link to the home directory reaches', () => {
+    const real = gitRepo();
+    mkdirSync(join(real, 'proj'));
+    const link = join(tempDir('omc-auto-link-'), 'home');
+    symlinkSync(real, link);
+    const previous = process.env.HOME;
+    process.env.HOME = link;
+    try {
+      expect(autoCheckpointsOn(join(real, 'proj'), {})).toBe(false);
+      expect(autoCheckpointsOn(join(link, 'proj'), { OMC_AUTO_CHECKPOINT: '1' })).toBe(false);
+      expect(() => recordTurnPoint(join(real, 'proj'), 's1', 1, 'auto t1 s1/main: fix bug')).toThrow(/refusing an automatic checkpoint/);
+      expect(createCheckpoint(join(real, 'proj'), 'manual')).toMatch(/^[0-9a-f]{12}$/);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it('leaves untracked secret names out of automatic checkpoints and keeps them in manual ones', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const secretNames = ['api.key', 'credentials.json', 'secrets.yaml', '.htpasswd', 'prod.tfvars', 'terraform.tfstate'];
+    for (const name of [...secretNames, 'plain.txt']) writeFileSync(join(dir, name), `${name}\n`);
+
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+    const [automatic] = listCheckpoints(dir);
+    const automaticFiles = git(dir, ['ls-tree', '-r', '--name-only', automatic.id]).split('\n');
+    const manual = createCheckpoint(dir, 'manual');
+    const manualFiles = git(dir, ['ls-tree', '-r', '--name-only', manual]).split('\n');
+
+    expect(automaticFiles).toContain('plain.txt');
+    for (const name of secretNames) expect(automaticFiles).not.toContain(name);
+    expect(manualFiles).toContain('api.key');
   });
 });
 

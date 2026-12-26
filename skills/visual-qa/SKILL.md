@@ -22,7 +22,7 @@ Use this skill to review a visible change before calling it done. The result is 
 ## Evidence
 
 - Terminal: `omc capture-terminal --run '<command>' --out <dir>` runs the command in a private tmux pane and writes `terminal.txt`, `terminal-ansi.txt`, `terminal-raw.ansi`, `terminal.html`, `metadata.json`, and `terminal.png` (the styled render). `--no-browser` skips the PNG. `--pane <id>` and `--from-file <file>` capture a live pane or saved ANSI text and write no PNG.
-- Web and desktop UI: full-page screenshots from a browser tool (the `omc-browser` MCP from the `browser` skill, or Chrome Claude Code), one per page, state, width, and theme in scope.
+- Web and desktop UI: full-page screenshots from a browser tool (for example Chrome Claude Code), one per page, state, width, and theme in scope.
 - Plain text is not visual proof. Where color, emphasis, layout, or wrapping matters, `terminal.png` or the page screenshot is the evidence; `terminal.txt` and `tui-check` only support it. Before you judge color in `terminal.png`, read `ansi` in `metadata.json`: when it is `false`, the sanitizer removed the color from the capture, so color-dependent items are UNVERIFIED with reason `blocked_capability`.
 
 ## Procedure

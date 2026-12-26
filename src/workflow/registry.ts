@@ -154,6 +154,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   // Internal lanes / optional modules (not Tier-0 public workflows)
   entry({ name: 'team', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional coordinated execution; an implementation detail of execute.' }),
   entry({ name: 'research', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional research lane absorbing deep-dive/sciomc/autoresearch.' }),
+  entry({ name: 'undo', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Restores agent changes from automatic checkpoints; a whole-tree rollback runs only after the user confirms.' }),
 
   // Retired in 5.0.0 under the major-version carve-out (policy.isMajorBoundaryRemoval).
   // The following names were removed outright rather than kept as aliases:
@@ -281,7 +282,6 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'council', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual multi-model council behind OMC_COUNCIL=1: seats run read-only, the chair synthesis is read from the run directory.' }),
   entry({ name: 'media-gen', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): routes one speech, music or video request to the tts, generate_music or video_generate tool of Letta Cloud.' }),
   entry({ name: 'hook-author', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in hook authoring and debugging guide with a sample-event probe (idea credit: crush); never edits settings.' }),
-  entry({ name: 'browser', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in controlled Chrome through Playwright MCP with named profiles and a dialog guard; registered only by an explicit enable command.' }),
   entry({ name: 'effort-estimate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in SMALL/MEDIUM/LARGE effort estimate with OMC categories; read-only, never SMALL for intermittent or platform-bound bugs (rules credit: gemini-cli, Apache-2.0).' }),
   entry({ name: 'issue-create', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in issue drafting from the repository template; a public issue is created only after the user agrees (rules credit: gemini-cli, Apache-2.0).' }),
   entry({ name: 'contribute-fix', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual: routes a defect to its owning repository and prepares an upstream fix; nothing is pushed or opened until the user agrees (rules credit: loom and qwen-code, Apache-2.0).' }),

@@ -765,6 +765,14 @@ describe('omc doctor mcp', () => {
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
+  it('names the removal command for an orphaned omc-browser entry, and keeps exit 0 for it', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({}));
+    const bin = fakeClaude(root, 'bin-doctor-orphan', "printf '%s\\n' 'Checking MCP server health...' 'omc-browser: node /old/browser-mcp.mjs run - ✘ Failed to connect'\nexit 0");
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(0);
+    expect(stdout).toContain('claude mcp remove --scope user omc-browser');
+  }, 180_000);
+
   it('exits 1 and prints the table when a required server failed', () => {
     writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({ mcp: { required: ['gh'] } }));
     const bin = fakeClaude(root, 'bin-doctor', `cat "${FIXTURE}"\nexit 0`);

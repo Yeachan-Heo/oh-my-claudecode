@@ -18,7 +18,7 @@ Find friction, not only bugs. Play the worst realistic user of the product, let 
 
 ## Requirements
 
-- A browser tool that can navigate, read a page snapshot, click, read console messages and take screenshots: the `browser` skill (`omc-browser`) or Chrome Claude Code.
+- A browser tool that can navigate, read a page snapshot, click, read console messages and take screenshots: one that the session already has, for example Chrome Claude Code.
 - If no such tool is available, stop and say which tool is missing. Do not simulate the session.
 - Test a deployed or staging app, not a local dev server with seeded admin accounts.
 

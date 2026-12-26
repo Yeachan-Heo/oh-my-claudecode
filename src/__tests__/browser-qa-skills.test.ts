@@ -37,14 +37,6 @@ describe('browser QA skills', () => {
     expect(text).toContain('Do not create issues from this skill');
   });
 
-  it('browser skill is manual and names every dialog policy the launcher accepts', () => {
-    const text = read('browser', 'SKILL.md');
-    expect(text).toMatch(/^disable-model-invocation: true$/m);
-    for (const policy of ['must_respond', 'auto_dismiss', 'auto_accept']) {
-      expect(text, policy).toContain(policy);
-    }
-  });
-
   it('report template matches the report structure the skill asks for', () => {
     const text = read('web-dogfood', 'references', 'report-template.md');
     for (const token of [
