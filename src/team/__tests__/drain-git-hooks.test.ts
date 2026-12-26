@@ -55,6 +55,17 @@ describe('Team drain Git hook configuration', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it.each([
+    ['pipe', `printf 'create refs/hook/%s/1 SHA\\n' "$$" | git update-ref --stdin || exit 1`],
+    ['heredoc', 'git update-ref --stdin <<EOF || exit 1\ncreate refs/hook/$$/1 SHA\nEOF'],
+  ])('writes refs from a %s hook stdin', async (_mode, body) => {
+    const handle = await start(); await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    installGitHook('pre-merge-commit', body.replace('SHA', sha));
+    expect((await drain(handle)).unmerged).toEqual([]);
+    expect(git(config.repoRoot, 'for-each-ref', '--format=%(objectname)', 'refs/hook').trim()).toBe(sha);
+  });
+
   it('does not launch an fsmonitor installed by a rejecting pre-merge-commit during failed-merge diagnosis', async () => {
     const { repoRoot } = config;
     const handle = await start();

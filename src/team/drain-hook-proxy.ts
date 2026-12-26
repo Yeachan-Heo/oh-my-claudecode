@@ -81,14 +81,25 @@ esac`;
                 exit "$capture_status"
               fi
               if mkfifo "$capture_pipe" 2>/dev/null; then
-                tee "$capture_intent" <&0 > "$capture_pipe" &
-                capture_tee=$!
-                git "$@" < "$capture_pipe"
-                capture_status=$?
-                kill "$capture_tee" 2>/dev/null || :
-                wait "$capture_tee" 2>/dev/null || :
-                rm -f "$capture_pipe" "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
-                exit "$capture_status"
+                # dash and bash give a background job /dev/null as stdin before its
+                # redirections run, so copy the caller's stdin to a free descriptor first.
+                # The copy is closed here and in tee, so git never inherits it.
+                capture_fd=9
+                while [ -e "/dev/fd/$capture_fd" ] && [ "$capture_fd" -lt 63 ]; do
+                  capture_fd=$((capture_fd + 1))
+                done
+                if [ -e /dev/fd/0 ] && [ ! -e "/dev/fd/$capture_fd" ]; then
+                  eval "exec $capture_fd<&0"
+                  eval "tee \\"\\$capture_intent\\" <&$capture_fd $capture_fd<&- > \\"\\$capture_pipe\\" &"
+                  capture_tee=$!
+                  eval "exec $capture_fd<&-"
+                  git "$@" < "$capture_pipe"
+                  capture_status=$?
+                  kill "$capture_tee" 2>/dev/null || :
+                  wait "$capture_tee" 2>/dev/null || :
+                  rm -f "$capture_pipe" "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
+                  exit "$capture_status"
+                fi
               fi
             fi
             rm -f "$capture_intent.prefix" "$capture_intent.start" "$capture_owner" "$capture_pipe"
