@@ -1,8 +1,7 @@
 /**
  * The state and the changes of the feature panel. `loadPanel` reads every switch of the registry and says where its value comes
- * from. `applyChanges` writes a batch in the order the plan sets: settings.json first, then the config files, then the commands,
- * and every change gets its own result. `listFeatures`, `setFeature` and `featureStatuses` are the `omc features` commands on
- * top of both.
+ * from. `applyChanges` writes a batch in a fixed order: settings.json first, then the config files, then the commands,
+ * and every change gets its own result. The `omc features` commands in `commands/features.ts` are built on top of both.
  *
  * Values from files never reach a message or a result: an unknown value shows as `other` or `custom`, nothing more.
  */
@@ -22,6 +21,7 @@ import type {
   Change,
   ChangeResult,
   ConfigFile,
+  Effect,
   FeatureAdapter,
   FeatureEntry,
   FeatureView,
@@ -60,31 +60,10 @@ export function defaultDeps(): PanelDeps {
   return { registry: REGISTRY, env: process.env, cwd: process.cwd(), home: homedir(), adapters: ADAPTERS };
 }
 
-export interface FeatureCommandResult {
-  exitCode: number;
-  output: string;
-}
-
-/** `on` and `off` are the registry values; `not set` leaves the code default; `other` is a value the registry does not know. */
-export type FeatureState = 'on' | 'off' | 'not set' | 'other';
-
-export interface FeatureStatus {
-  id: string;
-  env: string;
-  summary: string;
-  state: FeatureState;
-}
-
 const SHELL_NOTE = 'settings.json holds another value; omc commands use the shell value.';
 const DISABLED_NOTE = 'Turned off by OMC_DISABLE_TOOLS.';
 const UNREADABLE_CONFIG = 'The config file cannot be read.';
 const UNREADABLE_STATE = 'The state cannot be read.';
-
-const APPLY_NOTE: Record<FeatureView['appliesAfter'], string> = {
-  restart: 'A change applies to the next Claude Code session.',
-  'next-command': 'A change applies to the next omc command.',
-  now: 'A change applies now.',
-};
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -124,7 +103,7 @@ function projectEnv(path: string): { env: Record<string, unknown>; problem?: str
   return typeof env === 'object' && env !== null && !Array.isArray(env) ? { env: env as Record<string, unknown> } : { env: {} };
 }
 
-function layersOf(deps: PanelDeps): Layers {
+function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   const local = projectEnv(join(deps.cwd, '.claude', 'settings.local.json'));
   const project = projectEnv(join(deps.cwd, '.claude', 'settings.json'));
   const cache = new Map<string, unknown>();
@@ -143,28 +122,38 @@ function layersOf(deps: PanelDeps): Layers {
   };
   // The first read of the user file decides whether it can be read at all.
   user('OMC_PANEL_PROBE');
-  const lookup = (name: string): Lookup | undefined => {
+  // An omc command reads the shell and the user settings only; the project files are read for a session feature.
+  const lookupIn = (name: string, withProject: boolean): Lookup | undefined => {
     if (Object.hasOwn(deps.env, name)) return { value: deps.env[name], source: 'shell' };
-    if (Object.hasOwn(local.env, name)) return { value: local.env[name], source: 'project' };
-    if (Object.hasOwn(project.env, name)) return { value: project.env[name], source: 'project' };
+    if (withProject && Object.hasOwn(local.env, name)) return { value: local.env[name], source: 'project' };
+    if (withProject && Object.hasOwn(project.env, name)) return { value: project.env[name], source: 'project' };
     const value = user(name);
     return value === undefined ? undefined : { value, source: 'settings' };
   };
-  return { problem: userProblem ?? local.problem ?? project.problem, lookup, user };
+  const problem = userProblem ?? local.problem ?? project.problem;
+  return {
+    session: { problem, lookup: (name) => lookupIn(name, true), user },
+    command: { problem, lookup: (name) => lookupIn(name, false), user },
+  };
 }
 
 interface Ctx {
   deps: PanelDeps;
+  /** The layers of a session feature. */
   layers: Layers;
+  /** The layers of an omc command: no project files. See `contextFor`. */
+  commandLayers: Layers;
   /** Reads a config key once per panel load. */
   config(file: ConfigFile, path: string): ConfigRead;
 }
 
 function contextOf(deps: PanelDeps): Ctx {
   const cache = new Map<string, ConfigRead>();
+  const layers = layersOf(deps);
   return {
     deps,
-    layers: layersOf(deps),
+    layers: layers.session,
+    commandLayers: layers.command,
     config(file, path) {
       const key = `${file}\n${path}`;
       let read = cache.get(key);
@@ -175,6 +164,19 @@ function contextOf(deps: PanelDeps): Ctx {
       return read;
     },
   };
+}
+
+/** The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files. */
+function contextFor(feature: FeatureEntry, ctx: Ctx): Ctx {
+  return feature.surface === 'cli' ? { ...ctx, layers: ctx.commandLayers } : ctx;
+}
+
+const PROJECT_NOTE = 'omc commands do not read the project settings file; they read settings.json and the shell.';
+
+/** A `both` feature whose value comes from a project file: the session uses it, the omc commands do not, so the note says so. */
+function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): Resolved {
+  if (surface !== 'both' || resolved.source !== 'project') return resolved;
+  return { ...resolved, note: resolved.note === undefined ? PROJECT_NOTE : `${resolved.note} ${PROJECT_NOTE}` };
 }
 
 /** The state of a switch as the panel shows it. `revision` is what a change must still find in the user settings. */
@@ -204,13 +206,17 @@ function booleanText(value: unknown): ViewState {
   return 'custom';
 }
 
-/** The state of a variable that no layer sets: the second source of its reader when it has one, else `whenUnset`. */
+/**
+ * The state of a variable that no layer sets: the answer of its reader when it has one, else `whenUnset`. A reader that answers
+ * `null` does not know, so `whenUnset` decides.
+ */
 function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source'> {
   const read = reader === undefined ? undefined : READERS[reader];
   if (read !== undefined) {
     const env = { ...ctx.deps.env };
     delete env[name];
     const outcome = read({ env, cwd: ctx.deps.cwd, home: ctx.deps.home });
+    if (outcome === null) return { state: whenUnset.state, source: 'default' };
     return { state: outcome.on ? 'on' : 'off', source: outcome.source };
   }
   return { state: whenUnset.state, source: 'default' };
@@ -334,12 +340,12 @@ function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effe
   return { ...resolved, modes: modesOf(sw), whenUnset, effects };
 }
 
-function settingViewOf(setting: SettingEntry, ctx: Ctx): SettingView {
+function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['surface']): SettingView {
   if (setting.kind === 'value') {
     return { name: setting.name, kind: 'value', isSet: ctx.layers.lookup(setting.name) !== undefined };
   }
   const control = switchViewOf(
-    resolveSwitch(setting.switch, setting.whenUnset, undefined, ctx),
+    withProjectNote(surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, ctx)),
     setting.switch,
     setting.whenUnset,
     setting.effects,
@@ -367,20 +373,24 @@ interface Built {
 /** Reads every switch of the registry. It starts no program: a program is only looked for on PATH. */
 function buildPanel(deps: PanelDeps): Built {
   const ctx = contextOf(deps);
-  const pairs = deps.registry.features.map((feature) => ({
-    feature,
-    resolved: resolveSwitch(feature.switch, feature.whenUnset, feature.reader, ctx),
-  }));
-  const needs: NeedContext = {
+  const pairs = deps.registry.features.map((feature) => {
+    const featureCtx = contextFor(feature, ctx);
+    return {
+      feature,
+      ctx: featureCtx,
+      resolved: withProjectNote(feature.surface, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+    };
+  });
+  const needsOf = (featureCtx: Ctx): NeedContext => ({
     valueOf(name) {
-      const found = ctx.layers.lookup(name);
+      const found = featureCtx.layers.lookup(name);
       return found !== undefined && typeof found.value === 'string' ? found.value : undefined;
     },
     processEnv: deps.env,
     featureOn: (id) => pairs.some((pair) => pair.feature.id === id && pair.resolved.state === 'on'),
-    config: ctx.config,
-  };
-  const features: FeatureView[] = pairs.map(({ feature, resolved }) => {
+    config: featureCtx.config,
+  });
+  const features: FeatureView[] = pairs.map(({ feature, ctx: featureCtx, resolved }) => {
     const settings = deps.registry.settings.filter((setting) => setting.feature === feature.id);
     const variable = variableOf(feature.switch);
     return {
@@ -389,9 +399,9 @@ function buildPanel(deps: PanelDeps): Built {
       title: feature.title,
       summary: feature.summary,
       group: feature.group,
-      missing: missingNeeds(feature.needs, needs),
+      missing: missingNeeds(feature.needs, needsOf(featureCtx)),
       appliesAfter: appliesAfterOf(feature),
-      settings: settings.map((setting) => settingViewOf(setting, ctx)),
+      settings: settings.map((setting) => settingViewOf(setting, featureCtx, feature.surface)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
       docs: feature.docs,
     };
@@ -653,83 +663,3 @@ export function applyChangesWith(
   return applyWith(deps, changes, onResult);
 }
 
-/** The state of every registry feature. Throws when a settings file cannot be read. */
-export function featureStatuses(): FeatureStatus[] {
-  const model = loadPanel();
-  if (model.problem !== undefined) throw new Error(model.problem);
-  return statusesOf(model);
-}
-
-function switchLabel(sw: Switch): string {
-  switch (sw.kind) {
-    case 'env':
-      return sw.env;
-    case 'list':
-      return `${sw.env}:${sw.item}`;
-    case 'config':
-      return `${sw.file}:${sw.path}`;
-    case 'command':
-      return sw.env?.env ?? `adapter:${sw.adapter}`;
-    case 'manual':
-      return sw.env ?? 'by hand';
-  }
-}
-
-/** `on` and `off` show what the state is; `not set` means the code default decides, whatever the default is. */
-function stateWordOf(view: FeatureView): FeatureState {
-  if (view.state === 'custom') return 'other';
-  if (view.state === 'depends' || view.source === 'default') return 'not set';
-  return view.state;
-}
-
-function statusesOf(model: PanelModel): FeatureStatus[] {
-  return model.features.map((view) => {
-    const entry = REGISTRY.features.find((candidate) => candidate.id === view.id);
-    if (entry === undefined) throw new Error(`internal: no registry entry for ${view.id}`);
-    return { id: view.id, env: switchLabel(entry.switch), summary: view.summary, state: stateWordOf(view) };
-  });
-}
-
-export function listFeatures(options: { json?: boolean } = {}): FeatureCommandResult {
-  try {
-    const model = loadPanel();
-    if (model.problem !== undefined) return { exitCode: 1, output: model.problem };
-    const statuses = statusesOf(model);
-    if (options.json) return { exitCode: 0, output: JSON.stringify({ features: statuses }, null, 2) };
-    const lines = statuses.map(
-      (status) => `${status.id.padEnd(20)} ${status.state.padEnd(12)} ${status.env.padEnd(26)} ${status.summary}`,
-    );
-    lines.push(
-      '',
-      'Turn one on or off with: omc features enable|disable <id>. A change applies to the next Claude Code session.',
-      '"not set" leaves the default of the code.',
-    );
-    return { exitCode: 0, output: lines.join('\n') };
-  } catch (error) {
-    return { exitCode: 1, output: errorMessage(error) };
-  }
-}
-
-/**
- * Switches one feature on or off. Async because a command switch runs its command. `force` replaces a value the registry does not
- * know. Output and exit codes: 0 changed or already set, 2 refused (unknown feature, another value, changed under us), 1 failed.
- */
-export async function setFeature(id: string, enabled: boolean, options: { force?: boolean } = {}): Promise<FeatureCommandResult> {
-  const word = enabled ? 'on' : 'off';
-  const view = loadPanel().features.find((candidate) => candidate.id === id);
-  if (view === undefined) return { exitCode: 2, output: `unknown feature: ${id}; list them with: omc features list` };
-  const [result] = await applyChanges([
-    { target: { feature: id }, to: word, expected: view.revision, force: options.force === true },
-  ]);
-  switch (result.status) {
-    case 'changed':
-      return { exitCode: 0, output: `${id}: ${word}. ${APPLY_NOTE[view.appliesAfter]}` };
-    case 'unchanged':
-      return { exitCode: 0, output: `${id}: already ${word}` };
-    case 'refused':
-      return { exitCode: 2, output: result.message };
-    case 'failed':
-    case 'skipped':
-      return { exitCode: 1, output: result.message };
-  }
-}

@@ -3,7 +3,7 @@
 
 # skills
 
-48 skill directories for workflow automation and specialized behaviors.
+197 skill directories for workflow automation and specialized behaviors.
 
 ## Purpose
 

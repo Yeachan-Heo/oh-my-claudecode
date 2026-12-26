@@ -105,6 +105,7 @@ const file: GroupFile = {
           when: 'on',
           text: 'Post links and search queries are sent to xAI to be answered.',
         },
+        { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
       ],
       surface: 'session',
       needs: [{ kind: 'env', anyOf: ['OMC_X_API_KEY', 'XAI_API_KEY'] }],
@@ -309,7 +310,10 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'Host details read by a probe are saved to the host registry.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['ssh'] }],
+      needs: [
+        { kind: 'program', anyOf: ['ssh'] },
+        { kind: 'command', run: 'omc ssh add <name> <host>' },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -324,7 +328,10 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'Writes and edits change files on the remote host.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['ssh'] }],
+      needs: [
+        { kind: 'program', anyOf: ['ssh'] },
+        { kind: 'command', run: 'omc ssh add <name> <host>' },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -341,7 +348,10 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'The remote run can change files in the remote workspace.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['ssh'] }],
+      needs: [
+        { kind: 'program', anyOf: ['ssh'] },
+        { kind: 'command', run: 'omc ssh add <name> <host>' },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -353,6 +363,7 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Prompts and input images are sent to the image provider.' },
+        { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
         { kind: 'writes-files', when: 'on', text: 'Images are saved under .omc/artifacts/images.' },
       ],
       surface: 'session',
@@ -492,7 +503,10 @@ const file: GroupFile = {
       summary: 'Searches the web through one configured provider and returns the results as untrusted text.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'web' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Search queries are sent to the chosen search provider.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Search queries are sent to the chosen search provider.' },
+        { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
+      ],
       surface: 'session',
       needs: [
         {
@@ -509,7 +523,10 @@ const file: GroupFile = {
       summary: 'Describes images and PDF pages with a vision model from your provider profile.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'vision' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Image or PDF bytes are sent to the vision model provider.' }],
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Image or PDF bytes are sent to the vision model provider.' },
+        { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
+      ],
       surface: 'session',
       needs: [{ kind: 'check', name: 'vision-model' }],
       docs: 'docs/TOOLS.md',
@@ -576,6 +593,7 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The text is sent to the speech endpoint.' },
+        { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
         { kind: 'writes-files', when: 'on', text: 'The audio file is written into the project.' },
       ],
       surface: 'session',
@@ -1010,6 +1028,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Originals and savings are kept under the OMC state directory.',
         },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude reads the cut text in place of the original; output_fetch returns the original by its hash.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -1025,6 +1048,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'sends-data', when: 'on', text: "File text is sent to the offload model's provider." },
         { kind: 'costs-money', when: 'on', text: 'Each call is billed; its cost is printed on the last line.' },
+        { kind: 'writes-files', when: 'on', text: 'Each call appends a row to the offload ledger in the profile state folder.' },
       ],
       surface: 'session',
       needs: [],

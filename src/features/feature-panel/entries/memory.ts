@@ -86,7 +86,7 @@ const memory: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'The palace command writes an HTML file that holds your memory when you run it.',
+          text: 'Writes one HTML page with your memory in clear text, readable only by you.',
         },
       ],
       surface: 'cli',
@@ -107,6 +107,11 @@ const memory: GroupFile = {
           text: 'Pages go to each publish target you switched on, such as Notion or gbrain.',
         },
         { kind: 'runs-program', when: 'on', text: 'Starts a background process that sends the publish queue.' },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes each queued entry as a file in the publish queue under the OMC state directory.',
+        },
       ],
       surface: 'session',
       needs: [
@@ -129,6 +134,11 @@ const memory: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'Records recall results and your corrections under the OMC state directory.',
+        },
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Items the owner marked harmful are left out of automatic recall, not deleted.',
         },
       ],
       surface: 'session',
@@ -186,11 +196,26 @@ const memory: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes job records and a daily start marker under the OMC state directory.',
+          text: 'Writes the summary, index, skill drafts and session extracts of the project memory under the OMC state directory.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Starts a detached child at session start, at most once a day per project, that rebuilds the memory.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Excerpts of earlier sessions of the project go to the model that writes the extracts (Claude by default).',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each rebuild makes one model call per earlier session, which uses your Claude usage.',
         },
       ],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'program', anyOf: ['claude'] }],
       docs: 'docs/HOOKS.md',
     },
     {
@@ -200,7 +225,23 @@ const memory: GroupFile = {
       summary: 'Record the images and other media you read, so the model can recall them later.',
       switch: { kind: 'env', env: 'OMC_MEDIA_MEMORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Records each media file that is read under the OMC state directory.' }],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Records each media file that is read, and keeps the text it yields, under the OMC state directory.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs a speech recognizer on each audio file: the command in OMC_VOICE_STT_CMD, else parakeet-mlx or whisper when on the PATH.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'With OMC_VOICE_STT_URL set and no command, audio goes to that URL.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/HOOKS.md',
@@ -228,11 +269,11 @@ const memory: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'omc dream submit and promote write proposals to the wish list.',
+          text: 'omc dream submit, promote, reject and defer write the wish list; dry-run writes nothing.',
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'env', anyOf: ['OMC_WISHLIST'] }],
+      needs: [{ kind: 'program', anyOf: ['git'] }, { kind: 'env', anyOf: ['OMC_WISHLIST'] }],
       docs: 'docs/FEATURES.md',
     },
     {
@@ -242,7 +283,7 @@ const memory: GroupFile = {
       summary: 'Keep statements about wiki pages, each with the evidence it rests on.',
       switch: { kind: 'env', env: 'OMC_WIKI_CLAIMS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Writes one file per claim under the wiki folder.' }],
+      effects: [{ kind: 'writes-files', when: 'on', text: 'The claim tools write one file per claim under the wiki folder.' }],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -254,7 +295,13 @@ const memory: GroupFile = {
       summary: 'Store links between wiki pages, checked against the Relations section of SCHEMA.md.',
       switch: { kind: 'env', env: 'OMC_WIKI_GRAPH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Pages written by wiki_ingest keep the relations that pass the Relations section of SCHEMA.md.',
+        },
+      ],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -308,7 +355,7 @@ const memory: GroupFile = {
       summary: 'Keep the full text of compressed tool output, so it can be fetched later.',
       switch: { kind: 'env', env: 'OMC_OUTPUT_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Stores the full tool output under the OMC state directory.' }],
+      effects: [{ kind: 'writes-files', when: 'on', text: 'Keeps the full text of each tool output the hook cuts, under the OMC state directory.' }],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -354,7 +401,14 @@ const memory: GroupFile = {
       summary: 'Let notes point at other repositories, which OMC fetches with git.',
       switch: { kind: 'env', env: 'OMC_REFERENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'git-or-github', when: 'on', text: 'Referenced repositories are cloned or fetched with git.' }],
+      effects: [
+        { kind: 'git-or-github', when: 'on', text: 'Referenced repositories are cloned or fetched with git.' },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'A detached child fetches each due repository once a day, when a session starts.',
+        },
+      ],
       surface: 'session',
       needs: [{ kind: 'program', anyOf: ['git'] }],
       docs: 'docs/REFERENCE.md',
@@ -368,7 +422,7 @@ const memory: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['git'] }],
+      needs: [],
       docs: 'docs/HOOKS.md',
     },
     {
@@ -382,7 +436,7 @@ const memory: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The project memory is marked as reference material, and the compaction note no longer says its directives must be followed.',
+          text: 'The project memory block at session start is marked as reference material, so the directives in it read as weaker.',
         },
       ],
       surface: 'session',

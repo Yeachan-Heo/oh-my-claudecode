@@ -185,7 +185,7 @@ const file: GroupFile = {
       id: 'lsp-tools',
       group: 'code',
       title: 'Language server tools',
-      summary: 'Use language server hover, definitions and references without asking. OMC_LSP_TOOLS beats omc.jsonc.',
+      summary: 'Pre-approves language server tools in SDK sessions only; features.lspTools and OMC_LSP_TOOLS set it.',
       switch: { kind: 'env', env: 'OMC_LSP_TOOLS', on: 'true', off: 'false' },
       whenUnset: { state: 'on' },
       effects: [

@@ -5,10 +5,21 @@
  * Config values are never quoted: a sentence names the key, not what the file holds.
  */
 
+import { createRequire } from 'node:module';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
-import { defaultRequirementMet } from '../whats-new/index.js';
+import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
+import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import type { ConfigRead } from './config-store.js';
 import type { CheckName, ConfigFile, Need } from './types.js';
+
+// The provider profile is a CommonJS file without a declaration: its one function is typed here.
+const { loadProfile } = createRequire(import.meta.url)('../../../scripts/provider/lib/profile.cjs') as {
+  loadProfile(
+    env: NodeJS.ProcessEnv,
+    options: { onWarning: (text: string) => void },
+  ): { profile: { extraModels: Record<string, { vision?: unknown }> } };
+};
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
@@ -28,20 +39,65 @@ const CHECK_TEXT: Record<CheckName, string> = {
   'media-provider': 'Add a video or music model to the media config.',
 };
 
-/** Whether a check holds. `null` when the panel has no way to check it without more than reading files. */
-export function checkMet(name: CheckName): boolean | null {
+/** True when the secrets helper could hold a value the panel cannot see: the helper runs only with one of its switches. */
+function helperMayAnswer(env: NodeJS.ProcessEnv): boolean {
+  return env[SECRETS_HELPER_SWITCH] === '1' || env[SECRETS_OP_SWITCH] === '1';
+}
+
+/** The token from the process environment and the config file. With the helper on, a missing token is not checked. */
+function telegramTokenMet(env: NodeJS.ProcessEnv): boolean | null {
+  const config = getNotificationConfig(undefined, () => env);
+  if (getReplyListenerPlatformConfig(config).telegramBotToken) return true;
+  return helperMayAnswer(env) ? null : false;
+}
+
+/**
+ * Whether a vision model is set up, by the rule of vision.cjs (visionRef): OMC_VISION_MODEL must name a vision model of the
+ * profile; without it, any vision model of the profile does. Null when the profile cannot be read.
+ */
+function visionModelMet(env: NodeJS.ProcessEnv): boolean | null {
+  let profile: ReturnType<typeof loadProfile>['profile'];
+  try {
+    profile = loadProfile(env, { onWarning: () => {} }).profile;
+  } catch (error) {
+    return (error as { unconfigured?: boolean }).unconfigured === true ? false : null;
+  }
+  const visionModels = Object.keys(profile.extraModels).filter((name) => profile.extraModels[name].vision === true);
+  const named = (env.OMC_VISION_MODEL ?? '').trim();
+  if (named !== '') return visionModels.includes(named);
+  return visionModels.length > 0;
+}
+
+/**
+ * Whether a video or music provider can run: its adapter says it is available, which needs its model in the media config
+ * and, for fal, the key. Null when the media config cannot be read.
+ */
+function mediaProviderMet(env: NodeJS.ProcessEnv): boolean | null {
+  let config: ReturnType<typeof readMediaConfig>;
+  try {
+    config = readMediaConfig();
+  } catch {
+    return null;
+  }
+  return (['video', 'music'] as const).some((kind) =>
+    PROVIDER_NAMES.some((name) => ADAPTERS[name].available(kind, config, env)),
+  );
+}
+
+/** Whether a check holds. `null` when the panel cannot check it without starting a program or reading a secret. */
+export function checkMet(name: CheckName, env: NodeJS.ProcessEnv): boolean | null {
   switch (name) {
     case 'telegram-token':
-      return defaultRequirementMet('telegram-token');
-    // No check of these two is written yet.
+      return telegramTokenMet(env);
     case 'vision-model':
+      return visionModelMet(env);
     case 'media-provider':
-      return null;
+      return mediaProviderMet(env);
   }
 }
 
-function checkSentences(name: CheckName): string[] {
-  const met = checkMet(name);
+function checkSentences(name: CheckName, env: NodeJS.ProcessEnv): string[] {
+  const met = checkMet(name, env);
   if (met === true) return [];
   if (met === false) return [CHECK_TEXT[name]];
   return [`Not checked by the panel: ${CHECK_TEXT[name]}`];
@@ -84,7 +140,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
     case 'command': {
       // The panel cannot see whether a started program runs, so a command is always reported.
       const sentences = [`Run \`${need.run}\`; the panel cannot see whether it is running.`];
-      if (need.check !== undefined) sentences.push(...checkSentences(need.check));
+      if (need.check !== undefined) sentences.push(...checkSentences(need.check, context.processEnv));
       return sentences;
     }
     case 'platform':
@@ -94,7 +150,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
       return major >= need.major ? [] : [`Needs Node.js ${need.major} or newer.`];
     }
     case 'check':
-      return checkSentences(need.name);
+      return checkSentences(need.name, context.processEnv);
   }
 }
 

@@ -1,7 +1,7 @@
 /**
  * Config group: the keys of the three JSON config files (`.omc-config.json`, the global `config.json`, `omc.jsonc`), the
- * `telemetry` and `hud` commands, and the variables that switch or refine those keys. Each entry was checked against the
- * code that reads it.
+ * `telemetry` and `hud` commands, and the variables that switch or refine those keys. Keys that no installed hook or command
+ * reaches are internal, with the reason; they are listed for wiring in the report.
  */
 
 import type { GroupFile } from '../types.js';
@@ -12,19 +12,23 @@ const file: GroupFile = {
       id: 'coordinator',
       group: 'teams',
       title: 'Coordinate sessions',
-      summary: 'Let a coordinator session register other sessions and record their gate events.',
+      summary: 'Let the session coordinator register existing sessions and record their turns and events.',
       switch: { kind: 'config', file: 'omc-config', path: 'coordinator.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the gate events of registered sessions under the OMC state directory.',
+          text: 'Writes the turns and session events of registered sessions under the OMC state directory.',
         },
       ],
       surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
+      needs: [
+        { kind: 'command', run: 'omc session-coordinator setup --client claude' },
+        { kind: 'env', anyOf: ['OMC_COORDINATOR_MCP_MUTATIONS'] },
+        { kind: 'env', anyOf: ['OMC_COORDINATOR_MCP_ROOTS'] },
+      ],
+      docs: 'docs/COORDINATOR.md',
     },
     {
       id: 'deck',
@@ -77,7 +81,10 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'check', name: 'telegram-token' }],
+      needs: [
+        { kind: 'check', name: 'telegram-token' },
+        { kind: 'config', file: 'omc-config', path: 'stopHookCallbacks.telegram.chatId' },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -117,29 +124,6 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
-      id: 'silent-auto-update',
-      group: 'sessions',
-      title: 'Install updates silently',
-      summary: 'Install new OMC versions in the background. Has no effect in plugin mode.',
-      switch: { kind: 'config', file: 'omc-config', path: 'silentAutoUpdate', on: true, off: false },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'runs-program',
-          when: 'on',
-          text: 'Runs the OMC update installer in the background, without asking first.',
-        },
-        {
-          kind: 'writes-files',
-          when: 'on',
-          text: 'Replaces the installed OMC version with the new one.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md#auto-update',
-    },
-    {
       id: 'auto-upgrade-prompt',
       group: 'sessions',
       title: 'Upgrade command in the update notice',
@@ -160,11 +144,17 @@ const file: GroupFile = {
     {
       id: 'claude-md-management',
       group: 'sessions',
-      title: 'Keep OMC managing CLAUDE.md',
-      summary: 'OMC checks and updates the OMC version marker in CLAUDE.md. Off leaves the file to you.',
+      title: 'Check CLAUDE.md OMC version',
+      summary: 'Warn when the OMC version marker in CLAUDE.md is out of date. Off skips that check.',
       switch: { kind: 'config', file: 'omc-config', path: 'claudeMdEnabled', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [],
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'off',
+          text: 'The CLAUDE.md version warning is left out of the session context.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
@@ -173,7 +163,7 @@ const file: GroupFile = {
       id: 'bash-history',
       group: 'sessions',
       title: 'Record agent commands in shell history',
-      summary: 'Append each Bash command the agent runs to your shell history file. Unix only.',
+      summary: 'Append each Bash command the agent runs to ~/.bash_history, so you can recall it. Unix only.',
       switch: { kind: 'config', file: 'omc-config', path: 'bashHistory', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -241,184 +231,43 @@ const file: GroupFile = {
       docs: 'docs/FEATURES.md',
     },
     {
-      id: 'startup-codebase-map',
-      group: 'code',
-      title: 'Codebase map at session start',
-      summary: 'Add a map of the project files to the context at the start of each session.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'startupCodebaseMap.enabled', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/HOOKS.md',
-    },
-    {
-      id: 'task-size-detection',
+      id: 'autopilot-workflows',
       group: 'planning',
-      title: 'Hold heavy modes for small prompts',
-      summary: 'Short prompts do not start heavy modes such as autopilot, team or ultrawork.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'Heavy modes such as ralph, autopilot, team and ultrawork are held back for small prompts.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'prompt-prerequisites',
-      group: 'planning',
-      title: 'Check prompt sections before tools run',
-      summary: 'Deny the blocking tools until the prompt has the sections its execution mode needs.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'promptPrerequisites.enabled', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'The blocking tools are denied until the prompt has the required sections.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/HOOKS.md',
-    },
-    {
-      id: 'autopilot-qa',
-      group: 'planning',
-      title: 'Run QA in autopilot',
-      summary: 'Autopilot runs the QA step: build, lint and test cycles.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.qa', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'off',
-          text: 'The build, lint and test cycles do not run, so broken builds pass the autopilot run.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'autopilot-run',
-      group: 'planning',
-      title: 'Autopilot runs and named workflows',
-      summary: 'Run /autopilot to take a task from idea to result, within the limits set in the config file.',
+      title: 'Named autopilot workflows',
+      summary: 'Run /autopilot --workflow <name> <task> to use a stage profile from autopilot.workflows.',
       switch: {
         kind: 'manual',
-        howTo: 'Start it with /autopilot. Set its limits and named workflow profiles under autopilot in omc.jsonc.',
+        howTo:
+          'Define profiles under autopilot.workflows in omc.jsonc, then run /autopilot --workflow <name> <task>. Needs Linux.',
       },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each autopilot run makes agent calls for up to autopilot.maxIterations rounds, which uses model time.',
+          text: 'Each stage of a workflow run is an agent turn, so a run uses model time.',
         },
       ],
       surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'autopilot-planning',
-      group: 'planning',
-      title: 'Planning stage of autopilot',
-      summary: 'Autopilot plans the task first: consensus planning (ralplan) or a direct plan. Off skips it.',
-      switch: {
-        kind: 'manual',
-        howTo: 'Set autopilot.planning in omc.jsonc to "ralplan", "direct", or false to skip planning.',
-      },
-      whenUnset: { state: 'depends', note: 'The planning stage runs unless autopilot.planning is false.' },
-      effects: [
-        {
-          kind: 'costs-money',
-          when: 'on',
-          text: 'The ralplan mode runs a consensus review of the plan, which uses more model time.',
-        },
+      needs: [
+        { kind: 'platform', os: ['linux'] },
+        { kind: 'program', anyOf: ['flock'] },
+        { kind: 'config', file: 'omc-jsonc', path: 'autopilot.workflows' },
       ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'autopilot-team-execution',
-      group: 'teams',
-      title: 'Autopilot execution with CLI workers',
-      summary: 'Autopilot execution uses a team of CLI workers instead of this session.',
-      switch: {
-        kind: 'manual',
-        howTo: 'Set autopilot.execution in omc.jsonc to "team"; "solo" keeps execution in this session. Pick worker types with autopilot.team.agentTypes.',
-      },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'runs-program',
-          when: 'on',
-          text: 'Starts the CLI workers as separate programs for the execution stage.',
-        },
-        {
-          kind: 'sends-data',
-          when: 'on',
-          text: 'The task and code context go to the providers of the CLI workers.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'autopilot-verification',
-      group: 'planning',
-      title: 'Ralph verification stage of autopilot',
-      summary: 'Autopilot repeats a verification loop until the result passes, up to a set number of rounds.',
-      switch: {
-        kind: 'manual',
-        howTo: 'Set autopilot.verification to false in omc.jsonc to skip this stage; autopilot.verification.maxIterations sets the rounds.',
-      },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'costs-money',
-          when: 'on',
-          text: 'Each verification round is another agent turn, up to the configured number of rounds.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
-    },
-    {
-      id: 'autopilot-needs-fix-fails',
-      group: 'planning',
-      title: 'Count NEEDS_FIX as a failed round',
-      summary: 'A NEEDS_FIX verdict counts against the autopilot validation rounds, as REJECTED does.',
-      switch: { kind: 'env', env: 'OMC_AUTOPILOT_NEEDS_FIX_FAILS', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'Autopilot gives up after the validation round limit when a verdict is NEEDS_FIX.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/FEATURES.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'bash-intercept',
       group: 'code',
-      title: 'Redirect cat, sed and grep in Bash',
+      title: 'Steer Bash to dedicated tools',
       summary: 'Refuse or rewrite Bash commands that a dedicated tool does better, such as cat, sed and grep.',
-      switch: { kind: 'manual', env: 'OMC_BASH_INTERCEPT', off: '', howTo: 'Set OMC_BASH_INTERCEPT to a comma list of rules: cat, sed, search, tail, tail-strip, head. Empty turns it off.' },
+      switch: {
+        kind: 'manual',
+        env: 'OMC_BASH_INTERCEPT',
+        off: '',
+        howTo:
+          'Set OMC_BASH_INTERCEPT to a comma list of rules: cat, sed, search, tail, tail-strip, head. Empty or unset turns it off.',
+      },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -429,7 +278,7 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The tail and head rules rewrite some pipelines and drop their last segment, so the agent sees a shorter result.',
+          text: 'The tail-strip and head rules drop the last segment of some pipelines, so the agent sees a shorter result.',
         },
       ],
       surface: 'session',
@@ -440,7 +289,7 @@ const file: GroupFile = {
       id: 'guards-sentinel',
       group: 'safety',
       title: 'Gate team runs on readiness',
-      summary: 'Hold the team gate until the log health and claim checks pass. The fact check runs inside it.',
+      summary: 'Hold the team gate until the sentinel log passes its readiness thresholds.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'guards.sentinel.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -501,63 +350,27 @@ const file: GroupFile = {
       docs: 'docs/TOOLS.md',
     },
     {
-      id: 'security-disable-project-skills',
-      group: 'safety',
-      title: 'Ignore project skills',
-      summary: 'Do not load skills from the project .omc/skills folder.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableProjectSkills', on: true, off: false },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'off',
-          text: 'Skills in the project .omc/skills folder load, so a repository can add instructions to the agent.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
-    {
-      id: 'security-disable-auto-update',
-      group: 'safety',
-      title: 'Block silent auto-update',
-      summary: 'Refuse silent auto-update, so new versions install only when you run an update.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableAutoUpdate', on: true, off: false },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'off',
-          text: 'With silentAutoUpdate on, a new version installs without a prompt.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md#auto-update',
-    },
-    {
       id: 'security-disable-remote-mcp',
       group: 'safety',
-      title: 'Block remote MCP servers',
-      summary: 'Refuse remote MCP servers such as Exa and Context7, and remote URLs.',
+      title: 'Block omc mcp remote calls',
+      summary: 'Refuse omc mcp add, and omc mcp calls to servers with a remote URL.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableRemoteMcp', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Remote MCP servers are refused when they are added or called.',
+          text: 'omc mcp add is refused, and omc mcp does not connect to a remote URL.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Remote MCP servers can be added and called.',
+          text: 'omc mcp can add servers and call remote URLs.',
         },
         {
           kind: 'sends-data',
           when: 'off',
-          text: 'Requests to remote MCP servers leave the machine.',
+          text: 'omc mcp calls to a remote URL leave the machine.',
         },
       ],
       surface: 'session',
@@ -568,14 +381,14 @@ const file: GroupFile = {
       id: 'security-disable-external-llm',
       group: 'safety',
       title: 'Block external LLM providers',
-      summary: 'Refuse calls to external LLM providers such as Codex and Gemini.',
+      summary: 'Refuse non-Claude workers, omc ask and media generation through external providers.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableExternalLLM', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Calls to external LLM providers are refused, for example Codex, Gemini, image and speech generation.',
+          text: 'Refuses non-Claude workers, media, vision and external memory calls; web search, Jev and embeddings still run.',
         },
         {
           kind: 'removes-protection',
@@ -663,119 +476,8 @@ const file: GroupFile = {
     },
   ],
   settings: [
-    // Variables that switch an option of a feature, or refine it.
-    {
-      kind: 'option',
-      name: 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES',
-      feature: 'prompt-prerequisites',
-      title: 'Skip headings inside code fences',
-      summary: 'Do not count a heading inside a fenced code block as a section of the prompt.',
-      switch: { kind: 'env', env: 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [],
-    },
-    {
-      kind: 'option',
-      name: 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS',
-      feature: 'prompt-prerequisites',
-      title: 'Read /word as a slash command',
-      summary: 'Treat a one-word absolute token such as /ralph as a slash command, not as a file path.',
-      switch: { kind: 'env', env: 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks',
-      feature: 'task-size-detection',
-      title: 'Hold heavy modes for small tasks',
-      summary: 'Keep ralph, autopilot, team and ultrawork off for prompts under the small word limit.',
-      switch: {
-        kind: 'config',
-        file: 'omc-jsonc',
-        path: 'taskSizeDetection.suppressHeavyModesForSmallTasks',
-        on: true,
-        off: false,
-      },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'Heavy modes do not start for prompts under the small word limit.',
-        },
-      ],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:startupCodebaseMap.skipSymlinks',
-      feature: 'startup-codebase-map',
-      title: 'Leave symbolic links out of the map',
-      summary: 'Do not follow symbolic links when the codebase map lists the project files.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'startupCodebaseMap.skipSymlinks', on: true, off: false },
-      whenUnset: { state: 'off' },
-      effects: [],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:guards.factcheck.warn_on_cwd_mismatch',
-      feature: 'guards-sentinel',
-      title: 'Warn on a working directory mismatch',
-      summary: 'Warn when a claim names a different working directory than the one the session runs in.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'guards.factcheck.warn_on_cwd_mismatch', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:guards.factcheck.enforce_cwd_parity_in_quick',
-      feature: 'guards-sentinel',
-      title: 'Enforce directory match in quick mode',
-      summary: 'Make a working directory mismatch a blocker in quick mode, not only a warning.',
-      switch: {
-        kind: 'config',
-        file: 'omc-jsonc',
-        path: 'guards.factcheck.enforce_cwd_parity_in_quick',
-        on: true,
-        off: false,
-      },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'A working directory mismatch blocks a claim in quick mode.',
-        },
-      ],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates',
-      feature: 'guards-sentinel',
-      title: 'Warn on unverified gates',
-      summary: 'Warn when a gate is claimed without the check that would show it passed.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'guards.factcheck.warn_on_unverified_gates', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [],
-    },
-    {
-      kind: 'option',
-      name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates_when_no_source_files',
-      feature: 'guards-sentinel',
-      title: 'Warn on unverified gates without sources',
-      summary: 'Also warn about unverified gates when the session changed no source files.',
-      switch: {
-        kind: 'config',
-        file: 'omc-jsonc',
-        path: 'guards.factcheck.warn_on_unverified_gates_when_no_source_files',
-        on: true,
-        off: false,
-      },
-      whenUnset: { state: 'off' },
-      effects: [],
-    },
-    // Tool policies: one option per rule of POLICIES in scripts/lib/tool-policy-catalog.mjs. The rules are switched by
-    // the policy adapter; a rule is off unless a switch file enables it.
+    // Tool policies: one option per rule of POLICIES in scripts/lib/tool-policy-catalog.mjs. A rule is on only when a switch
+    // file names it, and it logs only in observe mode.
     {
       kind: 'option',
       name: 'policy:block-sudo',
@@ -798,7 +500,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'block-rm-rf' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses a recursive rm outside the directories the policy allows.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses a recursive rm outside the allowed directories; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'A recursive rm runs without the directory check.' },
       ],
     },
@@ -811,7 +517,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'block-sql-destructive' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses SQL that drops, truncates or deletes without WHERE.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses SQL that drops, truncates or deletes without WHERE; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'Destructive SQL reaches psql, mysql, mariadb or sqlite3 unchecked.' },
       ],
     },
@@ -863,7 +573,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'infra-kubectl-delete' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses kubectl delete, which removes cluster objects.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses kubectl delete, which removes cluster objects; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'kubectl delete runs without the check.' },
       ],
     },
@@ -876,7 +590,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'infra-terraform-destroy' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses terraform destroy, which removes the infrastructure of the state.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses terraform destroy; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'terraform destroy runs without the check.' },
       ],
     },
@@ -889,7 +607,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'infra-docker-destroy' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses docker rm -f and docker system prune, which remove containers, images or volumes.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses docker rm -f and docker system prune, which remove containers, images or volumes; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'docker rm -f and docker system prune run without the check.' },
       ],
     },
@@ -902,7 +624,11 @@ const file: GroupFile = {
       switch: { kind: 'command', adapter: 'policy', item: 'infra-cloud-delete' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'blocks', when: 'on', text: 'Refuses delete and remove calls of the aws, gcloud and az CLIs.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refuses delete and remove calls of the aws, gcloud and az CLIs; in auto mode or a careful session it asks instead.',
+        },
         { kind: 'removes-protection', when: 'off', text: 'Cloud CLI delete calls run without the check.' },
       ],
     },
@@ -942,48 +668,192 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [],
     },
-    // Values the user types. Each names the feature that it refines.
+    // Values the user types.
     { kind: 'value', name: 'OMC_TELEMETRY_URL', feature: 'telemetry' },
     { kind: 'value', name: 'omc-config:telemetry.endpoint', feature: 'telemetry' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.execution', feature: 'autopilot-team-execution' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.maxIterations', feature: 'autopilot-run' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.planning', feature: 'autopilot-planning' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.team.agentTypes', feature: 'autopilot-team-execution' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.verification.maxIterations', feature: 'autopilot-verification' },
-    { kind: 'value', name: 'omc-jsonc:autopilot.workflows', feature: 'autopilot-run' },
-    { kind: 'value', name: 'omc-jsonc:guards.factcheck.forbidden_path_prefixes', feature: 'guards-sentinel' },
-    { kind: 'value', name: 'omc-jsonc:guards.factcheck.forbidden_path_substrings', feature: 'guards-sentinel' },
-    { kind: 'value', name: 'omc-jsonc:guards.factcheck.mode', feature: 'guards-sentinel' },
-    { kind: 'value', name: 'omc-jsonc:guards.factcheck.readonly_command_prefixes', feature: 'guards-sentinel' },
-    { kind: 'value', name: 'omc-jsonc:guards.factcheck.strict_project_patterns', feature: 'guards-sentinel' },
+    { kind: 'value', name: 'omc-jsonc:autopilot.workflows', feature: 'autopilot-workflows' },
     { kind: 'value', name: 'omc-jsonc:guards.sentinel.readiness.max_timeout_rate', feature: 'guards-sentinel' },
     { kind: 'value', name: 'omc-jsonc:guards.sentinel.readiness.max_warn_plus_fail_rate', feature: 'guards-sentinel' },
     { kind: 'value', name: 'omc-jsonc:guards.sentinel.readiness.min_pass_rate', feature: 'guards-sentinel' },
     { kind: 'value', name: 'omc-jsonc:guards.sentinel.readiness.min_reason_coverage_rate', feature: 'guards-sentinel' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.blockingTools', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.executionKeywords', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.sectionNames.context', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.sectionNames.memory', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.sectionNames.skills', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:promptPrerequisites.sectionNames.verifyFirst', feature: 'prompt-prerequisites' },
-    { kind: 'value', name: 'omc-jsonc:routing.modelAliases.fable', feature: 'agent-models' },
-    { kind: 'value', name: 'omc-jsonc:routing.modelAliases.haiku', feature: 'agent-models' },
-    { kind: 'value', name: 'omc-jsonc:routing.modelAliases.opus', feature: 'agent-models' },
-    { kind: 'value', name: 'omc-jsonc:routing.modelAliases.sonnet', feature: 'agent-models' },
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.HIGH', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.LOW', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.MEDIUM', feature: 'team-routing' },
-    { kind: 'value', name: 'omc-jsonc:startupCodebaseMap.maxDepth', feature: 'startup-codebase-map' },
-    { kind: 'value', name: 'omc-jsonc:startupCodebaseMap.maxFiles', feature: 'startup-codebase-map' },
-    { kind: 'value', name: 'omc-jsonc:taskSizeDetection.largeWordLimit', feature: 'task-size-detection' },
-    { kind: 'value', name: 'omc-jsonc:taskSizeDetection.smallWordLimit', feature: 'task-size-detection' },
     { kind: 'value', name: 'omc-jsonc:verifyPr.assetsRepo', feature: 'enable-verify-pr' },
   ],
   internal: [
     { name: 'OMC_CLAUDE_CONFIG_DIR', reason: 'The account launcher sets it per account; the user does not choose it by hand.' },
     {
+      name: 'OMC_AUTOPILOT_NEEDS_FIX_FAILS',
+      reason: 'Read only in countsAgainstRound, which shouldRetryValidation and recordValidationVerdict call; no installed hook calls those.',
+    },
+    {
+      name: 'OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER',
+      reason: 'Only the deprecation warning reads delegationRouting.defaultProvider; Codex and Gemini routes fall back to Claude Task.',
+    },
+    {
+      name: 'OMC_DELEGATION_ROUTING_ENABLED',
+      reason: 'The loader stores it in delegationRouting.enabled, and no code reads that field.',
+    },
+    {
+      name: 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'OMC_ROUTING_DEFAULT_TIER',
+      reason: 'The loader stores it in routing.defaultTier, and no code reads that field.',
+    },
+    {
       name: 'OMC_ROUTING_ENABLED',
       reason: 'The loader copies it into routing.enabled, and no code reads that field.',
+    },
+    {
+      name: 'omc-config:silentAutoUpdate',
+      reason: 'Read only by initSilentAutoUpdate from the session start of src/hooks/bridge.ts, which no installed hook runs; session-start.mjs warns it does nothing in plugin mode.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.execution',
+      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/pipeline.ts), which only src/hooks/bridge.ts reaches; no installed hook runs bridge for it.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.maxIterations',
+      reason: 'Read only by initAutopilot, which only the autopilot pipeline path calls.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.maxQaCycles',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.maxValidationRounds',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.pauseAfterExpansion',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.pauseAfterPlanning',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.planning',
+      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/ralplan-adapter.ts), which only src/hooks/bridge.ts reaches.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.qa',
+      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/pipeline.ts), which only src/hooks/bridge.ts reaches.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.skipQa',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.skipValidation',
+      reason: 'No code reads the key; it is only a default in the autopilot types.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.team.agentTypes',
+      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/execution-adapter.ts), which only src/hooks/bridge.ts reaches.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.verification.engine',
+      reason: 'No code reads the key; the verification stage is always ralph.',
+    },
+    {
+      name: 'omc-jsonc:autopilot.verification.maxIterations',
+      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/ralph-adapter.ts), which only src/hooks/bridge.ts reaches.',
+    },
+    {
+      name: 'omc-jsonc:delegationRouting.defaultProvider',
+      reason: 'Only the deprecation warning reads it; Codex and Gemini routes fall back to Claude Task.',
+    },
+    {
+      name: 'omc-jsonc:delegationRouting.enabled',
+      reason: 'No code reads delegationRouting.enabled; the loader only stores it.',
+    },
+    {
+      name: 'omc-jsonc:delegationRouting.roles',
+      reason: 'Only the deprecation warning reads it; Codex and Gemini routes fall back to Claude Task.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.enabled',
+      reason: 'No code reads the key; the fact check runs only through the sentinel gate, which does not read it.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.enforce_cwd_parity_in_quick',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.forbidden_path_prefixes',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.forbidden_path_substrings',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.mode',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.readonly_command_prefixes',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.strict_project_patterns',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.warn_on_cwd_mismatch',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates_when_no_source_files',
+      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.blockingTools',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.enabled',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.executionKeywords',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.sectionNames.context',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.sectionNames.memory',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.sectionNames.skills',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:promptPrerequisites.sectionNames.verifyFirst',
+      reason: 'Read only on the prompt prerequisite path of src/hooks/bridge.ts, which no installed hook runs.',
+    },
+    {
+      name: 'omc-jsonc:routing.agentOverrides',
+      reason: 'No code reads routing.agentOverrides; only the loader sets its defaults.',
+    },
+    {
+      name: 'omc-jsonc:routing.defaultTier',
+      reason: 'No code reads routing.defaultTier; only the loader fills it from OMC_ROUTING_DEFAULT_TIER.',
     },
     {
       name: 'omc-jsonc:routing.enabled',
@@ -994,58 +864,6 @@ const file: GroupFile = {
       reason: 'No code reads routing.escalationEnabled; the loader fills it from OMC_ESCALATION_ENABLED only.',
     },
     {
-      name: 'OMC_DELEGATION_ROUTING_ENABLED',
-      reason: 'The loader stores it in delegationRouting.enabled, and no code reads that field.',
-    },
-    {
-      name: 'omc-jsonc:delegationRouting.enabled',
-      reason: 'No code reads delegationRouting.enabled; the loader only stores it.',
-    },
-    {
-      name: 'omc-jsonc:autopilot.pauseAfterExpansion',
-      reason: 'The loader accepts the key, but no code reads it, so it changes nothing.',
-    },
-    {
-      name: 'omc-jsonc:autopilot.pauseAfterPlanning',
-      reason: 'The loader accepts the key, but no code reads it, so it changes nothing.',
-    },
-    {
-      name: 'omc-jsonc:autopilot.skipQa',
-      reason: 'The loader accepts the key, but no code reads it; QA is switched by autopilot.qa.',
-    },
-    {
-      name: 'omc-jsonc:autopilot.skipValidation',
-      reason: 'The loader accepts the key, but no code reads it, so it changes nothing.',
-    },
-    {
-      name: 'omc-jsonc:guards.factcheck.enabled',
-      reason: 'No code reads the key; the fact check runs inside the sentinel gate, not by this switch.',
-    },
-    {
-      name: 'OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER',
-      reason: 'Only the deprecation warning reads delegationRouting.defaultProvider; Codex and Gemini routes fall back to Claude Task.',
-    },
-    {
-      name: 'omc-jsonc:delegationRouting.defaultProvider',
-      reason: 'Only the deprecation warning reads delegationRouting.defaultProvider; Codex and Gemini routes fall back to Claude Task.',
-    },
-    {
-      name: 'omc-jsonc:delegationRouting.roles',
-      reason: 'Only the deprecation warning reads delegationRouting.roles; Codex and Gemini routes fall back to Claude Task.',
-    },
-    {
-      name: 'OMC_ROUTING_DEFAULT_TIER',
-      reason: 'The loader stores it in routing.defaultTier, and no code reads that field.',
-    },
-    {
-      name: 'omc-jsonc:routing.defaultTier',
-      reason: 'No code reads routing.defaultTier; only the loader fills it from OMC_ROUTING_DEFAULT_TIER.',
-    },
-    {
-      name: 'omc-jsonc:routing.agentOverrides',
-      reason: 'No code reads routing.agentOverrides; only the loader sets its defaults.',
-    },
-    {
       name: 'omc-jsonc:routing.escalationKeywords',
       reason: 'No code reads routing.escalationKeywords; only the loader sets its defaults.',
     },
@@ -1054,20 +872,64 @@ const file: GroupFile = {
       reason: 'No code reads routing.maxEscalations; only the loader sets its default.',
     },
     {
+      name: 'omc-jsonc:routing.modelAliases.fable',
+      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+    },
+    {
+      name: 'omc-jsonc:routing.modelAliases.haiku',
+      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+    },
+    {
+      name: 'omc-jsonc:routing.modelAliases.opus',
+      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+    },
+    {
+      name: 'omc-jsonc:routing.modelAliases.sonnet',
+      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+    },
+    {
       name: 'omc-jsonc:routing.simplificationKeywords',
       reason: 'No code reads routing.simplificationKeywords; only the loader sets its defaults.',
     },
     {
-      name: 'omc-jsonc:autopilot.maxQaCycles',
-      reason: 'No code reads the key from the config file, so it changes nothing.',
+      name: 'omc-jsonc:security.disableAutoUpdate',
+      reason: 'Read only by isSilentAutoUpdateEnabled, which only initSilentAutoUpdate in the session start of src/hooks/bridge.ts calls.',
     },
     {
-      name: 'omc-jsonc:autopilot.maxValidationRounds',
-      reason: 'No code reads the key from the config file, so it changes nothing.',
+      name: 'omc-jsonc:security.disableProjectSkills',
+      reason: 'No code calls isProjectSkillsDisabled, so the key is parsed and stored but nothing reads it.',
     },
     {
-      name: 'omc-jsonc:autopilot.verification.engine',
-      reason: 'No code reads the key; the verification stage is always ralph.',
+      name: 'omc-jsonc:startupCodebaseMap.enabled',
+      reason: 'Read only by buildAgentsOverlay, which only the session start of src/hooks/bridge.ts calls.',
+    },
+    {
+      name: 'omc-jsonc:startupCodebaseMap.maxDepth',
+      reason: 'Read only by buildAgentsOverlay, which only the session start of src/hooks/bridge.ts calls.',
+    },
+    {
+      name: 'omc-jsonc:startupCodebaseMap.maxFiles',
+      reason: 'Read only by buildAgentsOverlay, which only the session start of src/hooks/bridge.ts calls.',
+    },
+    {
+      name: 'omc-jsonc:startupCodebaseMap.skipSymlinks',
+      reason: 'Read only by buildAgentsOverlay, which only the session start of src/hooks/bridge.ts calls.',
+    },
+    {
+      name: 'omc-jsonc:taskSizeDetection.enabled',
+      reason: 'Read only on the keyword path of src/hooks/bridge.ts, which no installed hook runs; scripts/keyword-detector.mjs does not read it.',
+    },
+    {
+      name: 'omc-jsonc:taskSizeDetection.largeWordLimit',
+      reason: 'Read only on the keyword path of src/hooks/bridge.ts, which no installed hook runs; scripts/keyword-detector.mjs does not read it.',
+    },
+    {
+      name: 'omc-jsonc:taskSizeDetection.smallWordLimit',
+      reason: 'Read only on the keyword path of src/hooks/bridge.ts, which no installed hook runs; scripts/keyword-detector.mjs does not read it.',
+    },
+    {
+      name: 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks',
+      reason: 'Read only on the keyword path of src/hooks/bridge.ts, which no installed hook runs; scripts/keyword-detector.mjs does not read it.',
     },
   ],
 };

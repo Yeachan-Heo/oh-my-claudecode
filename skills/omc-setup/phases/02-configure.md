@@ -248,6 +248,23 @@ node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-memory.mjs" c
 echo "Autonomous memory for this project set to: AUTO_MEMORY_CHOICE"
 ```
 
+## Step 2.9: Optional Features
+
+On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
+
+This step changes nothing without the user's yes. Some features are on by default; this step does not change their defaults. Before each question, show the effects, the missing parts and when the change applies. Run the commands from the project directory. If `omc` is not in `PATH`, replace `omc` with `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/bridge/cli.cjs"`. These are the only `omc features` commands this step uses: `list --group <id> --json`, `show <id> --json`, `enable <id>`, `enable <id> --mode <value>` and `doctor <id> --json`.
+
+Never print a value read from a settings or config file; report only `set` or `not set`. Never ask the user to paste a key, token or secret.
+
+1. **Browser.** Run `omc features show browser --json` and `omc features doctor browser --json`. Tell the user the effects, the missing parts and whether it works now. Then use AskUserQuestion: "Turn on browser control?" Options: **No (default)** - Nothing changes. **Yes** - Turn the browser switch on now. Run `omc features enable browser` only after Yes, and show its output. If its `show` output lists `modes`, ask for the mode as in item 4 instead.
+2. **Areas.** Use AskUserQuestion with multiSelect in three questions, four areas each. Question A: Memory and knowledge (`memory`), Messages and notifications (`messages`), Browser, media and tools (`browser`), Teams and agents (`teams`). Question B: Planning and tasks (`planning`), Long-running work (`long-running`), Safety and privacy (`safety`), Code and skills (`code`). Question C: Git and pull requests (`git`), Cost and context (`cost`), Models and providers (`models`), Sessions and diagnostics (`sessions`). If nothing is selected, skip steps 3 to 5.
+3. **Features in each chosen area.** For each chosen area, run `omc features list --group <id> --json` and show a numbered list with the title, the state and the number of missing parts. The user answers with numbers. Choosing a number only picks the feature to look at; nothing is changed here.
+4. **Consent per feature.** For each chosen feature, run `omc features show <id> --json` and show its effects, its missing parts and its `appliesAfter`.
+   - No `modes` in the output: use AskUserQuestion (at most 4 per call): **No (default)** - Nothing changes. **Yes** - Turn it on. Run `omc features enable <id>` only after Yes, and show the output of each one.
+   - `modes` in the output: show the effects of each mode first; an effect with `mode` applies only in that mode. Then use AskUserQuestion with one option per entry of `modes`, labeled with its `label`, plus **No (default)** - Nothing changes. Run `omc features enable <id> --mode <value>` only after the user picks that mode, and show its output. If there are more modes than one question holds, ask in several calls. Never run `enable` without `--mode` for such a feature.
+   - Show a non-zero exit output verbatim.
+5. **Restart.** Tell the user which changed features apply after a restart (`appliesAfter` is `restart`) and which apply to the next `omc` command (`next-command`).
+
 ## Save Progress
 
 ```bash
