@@ -327,6 +327,112 @@ describe('omc features', () => {
     });
   });
 
+  describe('Home Assistant: the tool group and the channel, both on', () => {
+    const TOOL_GROUP = 'tools-homeassistant';
+    const CHANNEL = 'homeassistant';
+
+    /** The state of a feature as `list --json` shows it now. */
+    async function stateOfNow(id: string): Promise<string | undefined> {
+      stdout = [];
+      await run('list', '--json');
+      const features = (JSON.parse(stdout.join('\n')) as { features: Array<{ id: string; state: string }> }).features;
+      return features.find((feature) => feature.id === id)?.state;
+    }
+    /** The env object of settings.json now. */
+    const envNow = (): Record<string, unknown> =>
+      (JSON.parse(readFileSync(settings, 'utf8')) as { env?: Record<string, unknown> }).env ?? {};
+    const listedItems = (): string[] =>
+      String(envNow().OMC_ENABLE_TOOLS ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item !== '');
+    /** Turns both on: the group names the item in OMC_ENABLE_TOOLS, the channel sets OMC_HOMEASSISTANT=1. */
+    async function enableBoth(): Promise<void> {
+      await run('enable', TOOL_GROUP);
+      await run('enable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      stdout = [];
+    }
+
+    it('disabling the group first and then the channel turns both off, and both values are off in the file', async () => {
+      await enableBoth();
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('its own switch is off now, but the feature is still on');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+
+      stdout = [];
+      await run('disable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBe('0');
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('disabling the channel first and then the group turns both off, and both values are off in the file', async () => {
+      await enableBoth();
+      await run('disable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('still on');
+      expect(output()).toContain('OMC_ENABLE_TOOLS');
+      expect(await stateOfNow(CHANNEL)).toBe('on');
+
+      stdout = [];
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBe('0');
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('resetting the channel first and then the group removes both values', async () => {
+      await enableBoth();
+      await run('reset', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('its own switch is reset now, but the feature is still on');
+      expect(await stateOfNow(CHANNEL)).toBe('on');
+
+      stdout = [];
+      await run('reset', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('resetting the group first and then the channel removes both values', async () => {
+      await enableBoth();
+      await run('reset', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('its own switch is reset now, but the feature is still on');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+
+      stdout = [];
+      await run('reset', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('disabling the group while only OMC_HOMEASSISTANT=1 keeps it on writes nothing and does not say it was saved', async () => {
+      await run('enable', CHANNEL);
+      stdout = [];
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      const text = output();
+      expect(text).toContain('already off, so nothing was saved, and the feature is still on');
+      expect(text).toContain('OMC_HOMEASSISTANT=1');
+      expect(text).not.toContain('saved to settings.json');
+      expect(envNow().OMC_ENABLE_TOOLS).toBeUndefined();
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+    });
+  });
+
   describe('changes', () => {
     it('disable prints its effects, saves the switch as off and exits 0', async () => {
       await run('enable', 'telegram');

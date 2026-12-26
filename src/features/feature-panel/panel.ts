@@ -183,8 +183,8 @@ function contextOf(deps: PanelDeps): Ctx {
 }
 
 /** The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files. */
-function contextFor(feature: FeatureEntry, ctx: Ctx): Ctx {
-  return feature.surface === 'cli' ? { ...ctx, layers: ctx.commandLayers } : ctx;
+function contextFor(surface: FeatureEntry['surface'], ctx: Ctx): Ctx {
+  return surface === 'cli' ? { ...ctx, layers: ctx.commandLayers } : ctx;
 }
 
 const PROJECT_NOTE = 'omc commands do not read the project settings file; they read settings.json and the shell.';
@@ -257,6 +257,11 @@ function isAlsoOnReader(reader: ReaderName | undefined): reader is AlsoOnReader 
   return reader !== undefined && Object.hasOwn(ALSO_ON, reader);
 }
 
+/** True when a second source keeps the feature on, so the state does not follow its own switch alone. */
+export function isAlsoOn(view: SwitchView): boolean {
+  return view.note?.includes(ALSO_ON_START) === true;
+}
+
 /** The second source of a switch: the reader says on. Undefined when the reader is not in ALSO_ON or does not say on. */
 function secondOn(reader: ReaderName | undefined, name: string, ctx: Ctx): { source: Source; note: string } | undefined {
   if (!isAlsoOnReader(reader)) return undefined;
@@ -267,8 +272,8 @@ function secondOn(reader: ReaderName | undefined, name: string, ctx: Ctx): { sou
 
 /**
  * The state of a switch with its own value, and the second source of its reader. A switch that its own value turns off is on
- * when the second source says on. A switch that is on keeps its state, and its note names the other variable: turning it off
- * would leave it on.
+ * when the second source says on. A switch that is on keeps its state, and its note says the feature stays on after the switch
+ * is turned off.
  */
 function withSecondSource(own: Resolved, reader: ReaderName | undefined, name: string, ctx: Ctx): Resolved {
   if (own.state !== 'on' && own.state !== 'off') return own;
@@ -457,7 +462,7 @@ interface Built {
 function buildPanel(deps: PanelDeps): Built {
   const ctx = contextOf(deps);
   const pairs = deps.registry.features.map((feature) => {
-    const featureCtx = contextFor(feature, ctx);
+    const featureCtx = contextFor(feature.surface, ctx);
     return {
       feature,
       ctx: featureCtx,
@@ -540,10 +545,6 @@ function blockOf(change: Change, label: string, sw: Switch, view: SwitchView): s
   if (!view.canToggle) {
     return view.howTo === undefined ? `${label} cannot be switched from here.` : `${label} is switched by hand: ${view.howTo}`;
   }
-  // A feature on through another variable stays on after an off or a reset: the change would only report a state it does not have.
-  if (change.to !== 'on' && view.note?.includes(ALSO_ON_START) === true) {
-    return `${label} is still on after this change, so it was not changed. ${view.note}`;
-  }
   if (change.to === 'reset' && sw.kind === 'command') return `${label} has no reset; switch it on or off.`;
   if (view.state === 'custom' && change.force !== true) {
     return `${label} is set to another value; it was not changed. Run again with --force to replace it.`;
@@ -580,12 +581,44 @@ interface CommandRun {
   featureId?: string;
 }
 
+/** The surface of the feature that a change is made on: its own, or the feature of a setting. */
+function surfaceOf(target: Change['target'], registry: Registry): FeatureEntry['surface'] {
+  const id =
+    'feature' in target
+      ? target.feature
+      : registry.settings.find((setting) => setting.kind === 'option' && setting.name === target.option)?.feature;
+  return registry.features.find((feature) => feature.id === id)?.surface ?? 'session';
+}
+
+/**
+ * True when a change to off or reset finds the own switch with nothing to write: its variable is not set, or (for off) already off,
+ * or the list does not name the item. Only env and list switches have such a state; other kinds are never away.
+ */
+function isAlreadyAway(sw: Switch, to: Change['to'], layers: Layers): boolean {
+  if (to === 'on') return false;
+  switch (sw.kind) {
+    case 'env': {
+      const found = layers.lookup(sw.env);
+      return found === undefined || (to === 'off' && found.value === sw.off);
+    }
+    case 'list': {
+      const found = layers.lookup(sw.env);
+      const listed =
+        found === undefined ? (sw.unsetItems ?? []).includes(sw.item) : typeof found.value === 'string' && itemsOf(found.value).includes(sw.item);
+      return !listed;
+    }
+    default:
+      return false;
+  }
+}
+
 async function applyWith(
   deps: PanelDeps,
   changes: readonly Change[],
   onResult: ((result: ChangeResult) => void) | undefined,
 ): Promise<ChangeResult[]> {
   const { model } = buildPanel(deps);
+  const ctx = contextOf(deps);
   const results: Array<ChangeResult | undefined> = changes.map(() => undefined);
   const finish = (index: number, status: ChangeResult['status'], message: string): void => {
     const result: ChangeResult = { target: changes[index].target, status, message };
@@ -609,6 +642,11 @@ async function applyWith(
     const block = blockOf(change, label, sw, view);
     if (block !== undefined) {
       finish(index, 'refused', block);
+      return;
+    }
+    // A feature that a second source keeps on: its own switch is already away, so nothing is written.
+    if (isAlsoOn(view) && isAlreadyAway(sw, change.to, contextFor(surfaceOf(change.target, deps.registry), ctx).layers)) {
+      finish(index, 'unchanged', `${label} was not written: its switch is already off or not set.`);
       return;
     }
     switch (sw.kind) {
