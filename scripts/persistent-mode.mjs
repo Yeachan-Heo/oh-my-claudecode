@@ -2046,9 +2046,27 @@ function recordTurnEnd() {
   if (recoveryRoot) recordRecoveryTurnEnd(recoveryRoot, stopInput.session_id || stopInput.sessionId || '');
 }
 
+// The questions of this session that no Stop named yet, as one line (OMC_WISHLIST=1; set at the start of a Stop). A block keeps
+// the turn running, so it names nothing.
+let askStop = null;
+
+function askStopMessage() {
+  if (!askStop) return "";
+  try {
+    const named = askStop.wishlist.claimOpenAskStopList(askStop.omcRoot, askStop.sessionId);
+    return named.length > 0 ? askStop.wishlist.askStopText(named) : '';
+  } catch {
+    return "";
+  }
+}
+
 function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
+  if (turnEnds && !stopBlocking) {
+    const askLine = askStopMessage();
+    if (askLine) output = { ...(output ?? {}), systemMessage: [output?.systemMessage, askLine].filter(Boolean).join("\n") };
+  }
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
   if (turnEnds && stopInput && output?.decision !== "block") recordChannelStopRow();
   // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
@@ -2185,6 +2203,10 @@ async function main() {
     const hasValidSessionId = isValidSessionId(sessionIdRaw);
     const omcRoot = await resolveOmcStateRoot(directory);
     recoveryRoot = omcRoot;
+    if (process.env.OMC_WISHLIST === "1" && hasValidSessionId) {
+      // The raw id: the asks are owned by the session id the PostToolUse hook saw, which sanitizing could change.
+      askStop = { omcRoot, sessionId: sessionIdRaw, wishlist: await import("./lib/wishlist.mjs") };
+    }
     const stateDir = join(omcRoot, "state");
     const globalStateDir = join(homedir(), ".omc", "state");
     const stateSessionId = hasValidSessionId ? sessionId : undefined;

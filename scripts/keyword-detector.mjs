@@ -2538,6 +2538,19 @@ async function answerSkipped(fallback) {
 }
 
 // Main
+// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation, each once.
+// Loaded only with the switch on; a failure leaves the prompt without the answers.
+async function askAnswerNotice(omcRoot, sessionId) {
+  if (process.env.OMC_WISHLIST !== '1' || !sessionId) return '';
+  try {
+    const { askAnswerText, takeAskAnswers } = await import('./lib/wishlist.mjs');
+    const due = takeAskAnswers(omcRoot, { sessionId, agentId: null });
+    return due.length > 0 ? `[OMC ANSWERS]\n${due.map(askAnswerText).join('\n')}\n\n` : '';
+  } catch {
+    return '';
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3221,7 +3234,8 @@ async function main() {
         }
       }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
-      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+      const idleAskNotes = await askAnswerNotice(omcRoot, sessionId);
+      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, idleAskNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
@@ -3284,7 +3298,8 @@ async function main() {
 
     // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    const askNotes = await askAnswerNotice(omcRoot, sessionId);
+    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes, askNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

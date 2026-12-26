@@ -1476,6 +1476,43 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
   }
 }
 
+// The questions of the agents (ask_later, OMC_WISHLIST=1). The call of ask_later gives its question its owner, the session and
+// agent that made the call, which only the host reports. Then the answers due for this session or agent are handed over,
+// each once (lib/wishlist.mjs). The module is loaded only with the switch on.
+const ASK_TOOL_RE = /(?:^|__)ask_later$/;
+
+function askIdOf(rawResponse) {
+  let text = typeof rawResponse === 'string' ? rawResponse : '';
+  if (Array.isArray(rawResponse?.content)) {
+    const block = rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string');
+    text = block?.text ?? '';
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return parsed?.status === 'accepted' && typeof parsed.ask_id === 'string' ? parsed.ask_id : null;
+  } catch {
+    return null;
+  }
+}
+
+async function askMessage(toolName, rawResponse, data, directory) {
+  try {
+    const sessionId = data.session_id || data.sessionId;
+    if (typeof sessionId !== 'string' || sessionId === '') return '';
+    const agentId = data.agent_id || data.agentId || null;
+    const wishlist = await import('./lib/wishlist.mjs');
+    const omcRoot = await resolveOmcStateRoot(directory);
+    if (ASK_TOOL_RE.test(toolName)) {
+      const askId = askIdOf(rawResponse);
+      if (askId) wishlist.stampAskOwner(omcRoot, askId, { session_id: sessionId, agent_id: agentId });
+    }
+    return wishlist.takeAskAnswers(omcRoot, { sessionId, agentId }).map(wishlist.askAnswerText).join(' | ');
+  } catch {
+    // Best-effort: a failure here never drops the rest of the hook's output.
+    return '';
+  }
+}
+
 // The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
 async function loopWarningText(data) {
   let hook = null;
@@ -2183,6 +2220,7 @@ async function main() {
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
+        process.env.OMC_WISHLIST === '1' ? await askMessage(toolName, rawResponse, data, directory) : '',
         advisorNotes,
       ),
       { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals },
