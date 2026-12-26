@@ -10,7 +10,7 @@ import {
   LEDGER_STATE_RELATIVE_PATH,
   readLedger,
   renderLedgerCell,
-} from '../ledger.js';
+} from '../index.js';
 
 function tempLedger(): string {
   return join(mkdtempSync(join(tmpdir(), 'omc-ledger-')), 'verification-ledger.tsv');

@@ -282,6 +282,57 @@ describe('verification receipts', () => {
   });
 
   it.each([
+    ['unknown verdict', (cells: string[]) => { cells[4] = 'unknown'; }],
+    ['blank verdict', (cells: string[]) => { cells[4] = ' '; }],
+    ['blank timestamp', (cells: string[]) => { cells[0] = ' '; }],
+    ['blank evidence', (cells: string[]) => { cells[5] = ''; }],
+    ['whitespace evidence', (cells: string[]) => { cells[5] = ' '; }],
+    ['missing verifier cell', (cells: string[]) => { cells.pop(); }],
+    ['truncated after kind', (cells: string[]) => { cells.splice(2); }],
+    ['extra cell', (cells: string[]) => { cells.push('extra'); }],
+    ['evidence-only tag with unknown verdict', (cells: string[]) => {
+      cells[1] = 'verify';
+      cells[4] = 'unknown';
+    }],
+    ['evidence-only tag with missing verifier cell', (cells: string[]) => {
+      cells[1] = 'verify';
+      cells.pop();
+    }],
+  ] satisfies [string, (cells: string[]) => void][])('rejects a raw receipt with %s among mixed rows', async (_name, corrupt) => {
+    await appendVerificationReceipt(ledgerPath, receipt(), context());
+    const validRow = readFileSync(ledgerPath, 'utf8').trimEnd().split('\n')[1];
+    const cells = validRow.split('\t');
+    corrupt(cells);
+    const legacyRow = '2026-12-13T10:02:00Z\tverify\t\t\ttype-check-only\ttsc --noEmit\t';
+    writeFileSync(ledgerPath, [
+      LEDGER_HEADER, legacyRow, validRow, 'malformed legacy row', cells.join('\t'), validRow, '',
+    ].join('\n'));
+
+    // The general ledger remains tolerant, but cannot hide a damaged receipt.
+    expect(await readLedger(ledgerPath)).toHaveLength(3);
+    await expect(readVerificationReceipts(ledgerPath)).rejects.toThrow();
+  });
+
+  it('ignores malformed nonreceipt rows while reading receipts from a CRLF ledger', async () => {
+    await appendVerificationReceipt(ledgerPath, receipt(), context());
+    const validRow = readFileSync(ledgerPath, 'utf8').trimEnd().split('\n')[1];
+    writeFileSync(ledgerPath, [
+      LEDGER_HEADER,
+      'malformed legacy row',
+      '2026-12-13T10:02:00Z\tverify\t\t\tunknown\tlegacy evidence\t',
+      '2026-12-13T10:02:00Z\tverify\t\t\ttype-check-only\t \t',
+      validRow,
+      '',
+    ].join('\r\n'));
+    expect(await readLedger(ledgerPath)).toHaveLength(1);
+    expect(await readVerificationReceipts(ledgerPath)).toEqual([receipt()]);
+  });
+
+  it('returns no receipts for a missing ledger', async () => {
+    expect(await readVerificationReceipts(ledgerPath)).toEqual([]);
+  });
+
+  it.each([
     [0, '2026-12-13T10:03:00Z'],
     [1, 'verify'],
     [2, 'repo:other'],
