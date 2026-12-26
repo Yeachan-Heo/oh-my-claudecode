@@ -10,7 +10,9 @@ const GROUPS = readFileSync(join(REPO_ROOT, 'src', 'features', 'feature-panel', 
 const STEP_START = '## Step 2.9: Optional Features';
 const SAVE_PROGRESS = '## Save Progress';
 const QUESTION = 'AskUserQuestion';
-const ALLOWED_SUBCOMMANDS = ['list', 'show', 'enable', 'doctor'];
+const NO_DEFAULT = '**No (default)**';
+const SETUP_SUBCOMMANDS = ['list', 'show', 'enable', 'doctor'];
+const SKILL_SUBCOMMANDS = ['list', 'show', 'enable', 'disable', 'doctor'];
 
 function setupStep(): string {
   const start = SETUP.indexOf(STEP_START);
@@ -34,53 +36,66 @@ function lineAt(text: string, at: number): string {
   return text.slice(at, end === -1 ? text.length : end);
 }
 
-/** Every `omc features <sub>` and `cli.cjs" features <sub>` call with its subcommand and index. */
+/** Every `omc features <sub>` and `cli.cjs" features <sub>` call with its subcommand, index and rest of line. */
 function featureCalls(text: string): { sub: string; index: number; command: string }[] {
   return [...text.matchAll(/(?:\bomc|cli\.cjs"?)\s+features\s+([a-z][a-z-]*)/g)].map((match) => {
     const index = match.index!;
-    const end = text.indexOf('\n', index);
-    return { sub: match[1]!, index, command: text.slice(index, end === -1 ? text.length : end) };
+    return { sub: match[1]!, index, command: lineAt(text, index) };
   });
 }
 
-/** The questions that offer a yes: each must have a `features show` call since the previous question. */
-function expectEffectsBeforeYesQuestions(text: string, label: string): void {
+/**
+ * Where the evidence for a question may start: the numbered item that holds it, or the end of the previous
+ * question, whichever comes later. A mode question sits in the same item as the Yes question before it.
+ */
+function evidenceStart(text: string, at: number, previousEnd: number): number {
+  const items = [...text.slice(0, at).matchAll(/^\d+\. \*\*/gm)];
+  const itemStart = items.length > 0 ? items[items.length - 1]!.index! : 0;
+  return Math.max(previousEnd, itemStart);
+}
+
+/** Every question that offers a change (it has the No default) must have a `features show` before it in its item. */
+function expectEffectsBeforeChangeQuestions(text: string, label: string): void {
   let previousEnd = 0;
-  let questions = 0;
+  let changeQuestions = 0;
   for (let at = text.indexOf(QUESTION); at !== -1; at = text.indexOf(QUESTION, at + QUESTION.length)) {
     const line = lineAt(text, at);
-    questions += 1;
-    if (line.includes('**Yes**')) {
-      const since = text.slice(previousEnd, at);
+    if (line.includes(NO_DEFAULT)) {
+      changeQuestions += 1;
+      const since = text.slice(evidenceStart(text, at, previousEnd), at);
       expect(
         /features show\s/.test(since),
-        `${label}: a question with a Yes answer comes before any \`features show\` for its effects`,
+        `${label}: a question that can change a switch comes before any \`features show\` for its effects`,
       ).toBe(true);
     }
     previousEnd = at + line.length;
   }
-  expect(questions, `${label} must ask at least one question`).toBeGreaterThan(0);
+  expect(changeQuestions, `${label} must ask at least one question that can change a switch`).toBeGreaterThan(0);
 }
 
-/** Every `features enable` call must sit inside or after a question that offers a yes. */
-function expectEnableAfterYes(text: string, label: string): void {
-  const enables = featureCalls(text).filter((call) => call.sub === 'enable');
-  expect(enables.length, `${label} must show how a feature is turned on`).toBeGreaterThan(0);
-  for (const call of enables) {
+/**
+ * Every `enable` and `disable` call must come after a question that has the No default. A plain switch needs a
+ * Yes option in that question; an enable with `--mode` needs the question to offer the modes.
+ */
+function expectChangesAnswered(text: string, label: string): void {
+  const changes = featureCalls(text).filter((call) => call.sub === 'enable' || call.sub === 'disable');
+  expect(changes.length, `${label} must show how a switch is changed`).toBeGreaterThan(0);
+  for (const call of changes) {
     const question = text.lastIndexOf(QUESTION, call.index);
     expect(question, `${label}: \`${call.command}\` runs with no question before it`).toBeGreaterThan(-1);
-    expect(
-      lineAt(text, question).includes('**Yes**'),
-      `${label}: \`${call.command}\` runs without a Yes answer in its question`,
-    ).toBe(true);
+    const line = lineAt(text, question);
+    expect(line, `${label}: the question for \`${call.command}\` has no ${NO_DEFAULT} answer`).toContain(NO_DEFAULT);
+    if (call.command.includes('--mode')) {
+      expect(line, `${label}: \`${call.command}\` is not asked among the modes`).toContain('`modes`');
+    } else {
+      expect(line, `${label}: \`${call.command}\` runs without a Yes answer in its question`).toContain('**Yes**');
+    }
   }
 }
 
-function expectOnlyAllowedSubcommands(text: string, label: string): void {
+function expectOnlySubcommands(text: string, allowed: readonly string[], label: string): void {
   for (const call of featureCalls(text)) {
-    expect(ALLOWED_SUBCOMMANDS, `${label}: \`${call.command}\` uses a command outside the four allowed`).toContain(
-      call.sub,
-    );
+    expect(allowed, `${label}: \`${call.command}\` uses a command that is not allowed here`).toContain(call.sub);
   }
 }
 
@@ -112,20 +127,34 @@ describe('setup step 2.9: optional features', () => {
     expect(step).not.toContain('setup-progress.sh');
   });
 
-  it('shows effects before every question that offers a yes', () => {
-    expectEffectsBeforeYesQuestions(setupStep(), 'setup step 2.9');
+  it('changes nothing without a yes and does not claim that every switch is off', () => {
+    const step = setupStep();
+    expect(step).toContain("This step changes nothing without the user's yes.");
+    expect(step).toContain('Some features are on by default; this step does not change their defaults.');
+    expect(step).not.toContain('Every switch in this step is off');
   });
 
-  it('turns a feature on only after a yes', () => {
-    expectEnableAfterYes(setupStep(), 'setup step 2.9');
+  it('shows effects before every question that can change a switch', () => {
+    expectEffectsBeforeChangeQuestions(setupStep(), 'setup step 2.9');
+  });
+
+  it('turns a switch on or off only after the question it is answered in', () => {
+    expectChangesAnswered(setupStep(), 'setup step 2.9');
+  });
+
+  it('turns a feature with modes on only in a mode the user picks', () => {
+    const step = setupStep();
+    expect(step).toContain('`omc features enable <id> --mode <value>`');
+    expect(step).toContain('Never run `enable` without `--mode` for such a feature.');
+    expect(step).not.toContain('set its mode in');
   });
 
   it('gives every list call a --group', () => {
     expectListWithGroup(setupStep(), 'setup step 2.9');
   });
 
-  it('uses only the four allowed omc features commands', () => {
-    expectOnlyAllowedSubcommands(setupStep(), 'setup step 2.9');
+  it('uses only the allowed omc features commands', () => {
+    expectOnlySubcommands(setupStep(), SETUP_SUBCOMMANDS, 'setup step 2.9');
   });
 
   it('asks the twelve areas, each named by its id', () => {
@@ -152,26 +181,40 @@ describe('features skill', () => {
     expect(registry).toMatch(/entry\(\{ name: 'features', kind: 'skill'/);
   });
 
-  it('describes the four commands before its steps', () => {
+  it('describes the five commands before its steps, including disable and --mode', () => {
     const commands = SKILL.slice(0, SKILL.indexOf('## Steps'));
-    expect(commands).toContain('Use only these four commands');
-    expect(commands).toContain('only after the user says yes');
+    expect(commands).toContain('Use only these five commands');
+    expect(commands).toContain('`omc features disable <id>`');
+    expect(commands).toContain('`omc features enable <id> --mode <value>`');
   });
 
-  it('shows effects before every question that offers a yes', () => {
-    expectEffectsBeforeYesQuestions(skillSteps(), 'features skill');
+  it('shows effects before every question that can change a switch', () => {
+    expectEffectsBeforeChangeQuestions(skillSteps(), 'features skill');
   });
 
-  it('turns a feature on only after a yes', () => {
-    expectEnableAfterYes(skillSteps(), 'features skill');
+  it('turns a switch on or off only after the question it is answered in', () => {
+    expectChangesAnswered(skillSteps(), 'features skill');
+  });
+
+  it('disables a feature with its effects for when off, after a Yes', () => {
+    const steps = skillSteps();
+    expect(steps).toContain('with `when` `off`');
+    expect(steps).toContain('Run `omc features disable <id>` only after Yes, and show its output.');
+  });
+
+  it('turns a feature with modes on only with --mode, in a mode the user picks', () => {
+    const steps = skillSteps();
+    expect(steps).toContain('Run `omc features enable <id> --mode <value>` only after the user picks that mode');
+    expect(steps).toContain('Never run `enable` without `--mode` for such a feature.');
+    expect(SKILL).not.toContain('is not changed here');
   });
 
   it('gives every list call a --group', () => {
     expectListWithGroup(SKILL, 'features skill');
   });
 
-  it('uses only the four allowed omc features commands', () => {
-    expectOnlyAllowedSubcommands(SKILL, 'features skill');
+  it('uses only the allowed omc features commands', () => {
+    expectOnlySubcommands(SKILL, SKILL_SUBCOMMANDS, 'features skill');
   });
 
   it('never asks for a secret and never prints a settings value', () => {
