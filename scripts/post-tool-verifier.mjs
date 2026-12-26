@@ -1635,27 +1635,36 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
  * The pressure stage (OMC_PRESSURE_OUTPUT=1, after the cut): a Bash result longer than the budget that the free share of the context
  * window leaves is cut to it. The full text goes to the store of the compression and the cut keeps the head with a marker that
  * names that file. Every result the stage passes adds to the accepted count of the session. Only Bash results are cut, and only
- * their stdout: a stderr passes whole and is not counted. `maskedValue` is the masked result, the base when no earlier part changed
- * it, so the stored original holds only masked text.
+ * their stdout: a stderr passes whole and is not counted. `maskedValue` is the masked result, stored as the original when no earlier
+ * stage published a replacement, so the stored original holds only masked text. `deliveredValue` is the unchanged response that is
+ * delivered when no earlier stage replaced it, so the budget and the accepted count follow what is actually delivered. Image-valued
+ * results carry encoded image data and are left alone.
  */
-function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
+function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliveredValue) {
   const session = data.session_id || data.sessionId || 'unknown';
-  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : maskedValue;
+  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : deliveredValue;
   const shape = resultText('Bash', base);
   // The original is the masked result before compression: the stored file and the marker name it; the cut applies to `base`.
   const original = resultText('Bash', maskedValue);
   if (!shape || !original) return;
+  if ((isPlainObject(base) && base.isImage === true) || (isPlainObject(maskedValue) && maskedValue.isImage === true)) return;
   const { totalInputTokens, windowTokens } = pressure;
   // The count is read, used and written under the state lock; a result whose lock is not acquired passes as it was.
   withPressureLock(stateRoot, session, () => {
     const accepted = readAcceptedTokens(stateRoot, session, totalInputTokens);
     const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
-    let text = shape.text;
-    if (budget < pressureStaticChars() && text.length > budget) {
+    let delivered = shape.text;
+    if (budget < pressureStaticChars() && delivered.length > budget) {
       const { path } = storeOriginal(stateRoot, session, original.text);
       const before = Buffer.byteLength(shape.text, 'utf8');
-      text = fitToBudget(shape.text, budget, path);
-      composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
+      // When no earlier stage replaced the result, the host response is what is delivered without this cut; the replacement
+      // then comes from the masked result, so the stored original and the replacement agree and no raw text is published.
+      const replaced = composed.updatedToolOutput !== undefined;
+      const source = replaced ? shape : original;
+      const replacementBase = replaced ? base : maskedValue;
+      const text = fitToBudget(source.text, budget, path);
+      composed.updatedToolOutput = source.key === null ? text : { ...replacementBase, [source.key]: text };
+      delivered = text;
       composed.savings.push({
         ts: new Date().toISOString(),
         session,
@@ -1668,7 +1677,7 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
         shadow: false,
       });
     }
-    recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(text));
+    recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(delivered));
   });
 }
 
@@ -1700,7 +1709,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const mode = compressMode();
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
-  const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && pressure !== null && Boolean(stateRoot) && toolName === 'Bash';
+  const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && pressure !== null && Boolean(stateRoot) && toolName === 'Bash'
+    && !data.agent_id && !data.agentId;
   const notices = [];
   let ruleNotice = null;
   // Set for a computer-use result while OMC_COMPUTER=1, whatever the tree cut did: the compression leaves such a result alone,
@@ -1783,9 +1793,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (pressureOn && masked && !NO_REPLACE.has(toolName)) {
+  // A masked text that ran out of time is not cut: the stored original would hold only the scanned prefix.
+  if (pressureOn && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName)) {
     try {
-      pressureStage(composed, data, pressure, stateRoot, masked.value);
+      pressureStage(composed, data, pressure, stateRoot, masked.value, rawResponse);
     } catch {
       // fail-open: the result stays as it was
     }
@@ -2198,7 +2209,8 @@ async function main() {
     } catch { /* never breaks the hook */ }
 
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
-    const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1';
+    // Subagents have their own context: their output does not spend the parent session's pressure budget.
+    const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && !data.agent_id && !data.agentId;
     const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pressure = pressureOn ? await resolveAutoCompactAnchor(data, directory) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;

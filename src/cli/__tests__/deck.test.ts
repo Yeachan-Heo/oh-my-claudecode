@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deckCommand, deckReply, deckStatus } from '../commands/deck.js';
+import * as secretStore from '../../../scripts/lib/secret-store.mjs';
 
 // Fake binaries on PATH: `cmux` logs every call's argv and prints FAKE_CMUX_SCREEN for read-screen; `claude agents --json`
 // prints FAKE_CLAUDE_AGENTS. No test reaches a real cmux or a real Claude Code host.
@@ -27,7 +28,7 @@ let binDir: string;
 let logPath: string;
 let saved: Record<string, string | undefined>;
 
-const ENV_NAMES = ['PATH', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'FAKE_CMUX_LOG', 'FAKE_CMUX_SCREEN', 'FAKE_CLAUDE_AGENTS'];
+const ENV_NAMES = ['PATH', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'FAKE_CMUX_LOG', 'FAKE_CMUX_SCREEN', 'FAKE_CLAUDE_AGENTS'];
 
 function entryFile(session = SESSION): string {
   return join(root, 'omc', 'state', 'deck', `${session}.json`);
@@ -288,6 +289,18 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?\nWhich env?' });
     setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
     process.env.FAKE_CMUX_SCREEN = 'Which branch?\n  1. main\n  2. dev';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('matches a stored-secret question when the screen still shows the original literal', async () => {
+    const value = 'stored-deck-value-42';
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_KEY', kind: 'env', value, allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] now?\nSecond question?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = `Use ${value} now?\n  1. yes`;
     const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
     expect(result.exitCode).toBe(0);
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);

@@ -46,13 +46,15 @@ export function pressureBudgetChars({ totalInputTokens, windowTokens, autoCompac
  */
 export function fitToBudget(text, budget, path) {
   if (text.length <= budget) return text;
-  if (budget < POINTER_BELOW_CHARS) {
-    const pointer = `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`;
-    return pointer.length < text.length ? pointer : text;
-  }
+  const pointer = `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`;
+  const pointerOrText = pointer.length < text.length ? pointer : text;
+  if (budget < POINTER_BELOW_CHARS) return pointerOrText;
   const markerFor = (kept) => `\n${MARKER}: kept ${kept} of ${text.length} chars, full output: ${path}`;
+  // A deep state path can make the marker alone longer than the budget: below zero kept, slice(0, kept) would keep
+  // almost the whole text. Use the pointer fallback whenever even an empty prefix does not fit.
+  if (markerFor(0).length > budget) return pointerOrText;
   let kept = budget;
-  while (kept + markerFor(kept).length > budget) kept--;
+  while (kept > 0 && kept + markerFor(kept).length > budget) kept--;
   return text.slice(0, kept) + markerFor(kept);
 }
 

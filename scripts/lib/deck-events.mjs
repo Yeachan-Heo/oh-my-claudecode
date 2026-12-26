@@ -16,6 +16,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 import { resolveHostPid } from './session-owner.mjs';
 
 export const DECK_KINDS = ['permission', 'question', 'idle'];
@@ -75,9 +76,10 @@ export function isDeckEntry(value) {
   );
 }
 
-/** Text as the operator compares it on a screen: secrets masked, runs of whitespace collapsed, ends trimmed. */
+/** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
 export function deckMatchText(text) {
-  return maskSecrets(String(text)).replace(/\s+/g, ' ').trim();
+  const literalMasked = maskStoredSecretsIn(String(text), loadSecretLiterals().literals);
+  return maskSecrets(literalMasked).replace(/\s+/g, ' ').trim();
 }
 
 /**

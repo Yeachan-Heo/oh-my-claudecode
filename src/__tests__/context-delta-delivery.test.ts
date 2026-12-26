@@ -24,53 +24,64 @@ afterEach(() => {
   rmSync(stateRoot, { recursive: true, force: true });
 });
 
-const deliver = (fixed: string, key = 'stage') => deliverContext({ stateRoot, session, key, fixed }) as string;
+const deliver = (fixed: string, key = 'stage') => deliverContext({ stateRoot, session, key, fixed }) as Promise<string>;
+const sessionStateDir = (sessionId = session) => join(stateRoot, 'state', 'sessions', sessionId);
 const measureRows = () =>
-  readFileSync(join(stateRoot, 'state', 'context-delivery', `${session}.jsonl`), 'utf8')
+  readFileSync(join(sessionStateDir(), 'context-delivery.jsonl'), 'utf8')
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line) as { epoch: number; key: string; bytes: number; sha256: string });
 
 describe('deliverContext', () => {
-  it('delivers the full text first, then a reminder of 135 to 220 bytes after the baseline is approved', () => {
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
-    const reminder = deliver(STAGE_PROMPT);
+  it('delivers the full text first, then a reminder of 135 to 220 bytes after the baseline is approved', async () => {
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
+    const reminder = await deliver(STAGE_PROMPT);
     const bytes = Buffer.byteLength(reminder, 'utf8');
     expect(bytes).toBeGreaterThanOrEqual(135);
     expect(bytes).toBeLessThanOrEqual(220);
     expect(reminder).toContain(sha256(STAGE_PROMPT).slice(0, 8));
   });
 
-  it('sends the full text again when one character changed', () => {
-    deliver(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
+  it('keeps session state apart when two valid ids share their first 80 characters', async () => {
+    const first = `${'s'.repeat(80)}-a`;
+    const second = `${'s'.repeat(80)}-b`;
+    session = first;
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
+    expect(await deliverContext({ stateRoot, session: second, key: 'stage', fixed: STAGE_PROMPT }) as string).toBe(STAGE_PROMPT);
+    expect(await deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
+  });
+
+  it('sends the full text again when one character changed', async () => {
+    await deliver(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
     const changed = STAGE_PROMPT.replace('Stage two', 'Stage 2');
-    expect(deliver(changed)).toBe(changed);
+    expect(await deliver(changed)).toBe(changed);
   });
 
-  it('sends the full text when no event came between two deliveries', () => {
-    deliver(STAGE_PROMPT);
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+  it('sends the full text when no event came between two deliveries', async () => {
+    await deliver(STAGE_PROMPT);
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
   });
 
-  it('sends the full text after a SessionStart compact or clear', () => {
-    deliver(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
-    bumpContextEpoch({ stateRoot, session, source: 'compact' });
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
-    bumpContextEpoch({ stateRoot, session, source: 'clear' });
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+  it('sends the full text after a SessionStart compact or clear', async () => {
+    await deliver(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
+    await bumpContextEpoch({ stateRoot, session, source: 'compact' });
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
+    await bumpContextEpoch({ stateRoot, session, source: 'clear' });
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
   });
 
-  it('sends the full text when a newer compaction record is in the compaction spool of the Jev log', () => {
+  it('sends the full text when a newer compaction record is in the compaction spool of the Jev log', async () => {
     // The compaction module writes its records to <Jev log dir>/compaction-spool; the Jev log dir is set inside the state root.
     const previous = process.env.OMC_JEV_LOG_DIR;
     process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
     try {
-      deliver(STAGE_PROMPT);
-      approveContextBaselines({ stateRoot, session });
+      await deliver(STAGE_PROMPT);
+      await approveContextBaselines({ stateRoot, session });
       const future = new Date(Date.now() + 60_000);
       // A record under the state root is not the compaction module's spool, so it does not count.
       const wrongSpool = join(stateRoot, 'state', 'compaction-spool');
@@ -78,33 +89,53 @@ describe('deliverContext', () => {
       const wrongRecord = join(wrongSpool, `${session}--old.json`);
       writeFileSync(wrongRecord, '{}');
       utimesSync(wrongRecord, future, future);
-      expect(deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
-      approveContextBaselines({ stateRoot, session });
+      expect(await deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
+      await approveContextBaselines({ stateRoot, session });
       const spool = join(stateRoot, 'jev-log', 'compaction-spool');
       mkdirSync(spool, { recursive: true });
       const record = join(spool, `${session}--x.json`);
       writeFileSync(record, '{}');
       utimesSync(record, future, future);
-      expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
     } finally {
       if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
       else process.env.OMC_JEV_LOG_DIR = previous;
     }
   });
 
-  it('reads the compaction spool from the default Jev log dir when OMC_JEV_LOG_DIR is unset', () => {
+  it('sends the full text when a compaction record is written between two Stops before the baseline approval', async () => {
+    const previous = process.env.OMC_JEV_LOG_DIR;
+    process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
+    try {
+      await deliver(STAGE_PROMPT);
+      const spool = join(stateRoot, 'jev-log', 'compaction-spool');
+      mkdirSync(spool, { recursive: true });
+      const record = join(spool, `${session}--between.json`);
+      writeFileSync(record, '{}');
+      // The record is written in real time, between the Stop that delivered and the next Stop that approves.
+      const written = new Date();
+      utimesSync(record, written, written);
+      await approveContextBaselines({ stateRoot, session });
+      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
+      else process.env.OMC_JEV_LOG_DIR = previous;
+    }
+  });
+
+  it('reads the compaction spool from the default Jev log dir when OMC_JEV_LOG_DIR is unset', async () => {
     const previous = process.env.OMC_JEV_LOG_DIR;
     delete process.env.OMC_JEV_LOG_DIR;
     session = 'default-spool';
     const record = join(homedir(), '.omc', 'state', 'jev', 'compaction-spool', `${session}--default.json`);
     try {
-      deliver(STAGE_PROMPT);
-      approveContextBaselines({ stateRoot, session });
+      await deliver(STAGE_PROMPT);
+      await approveContextBaselines({ stateRoot, session });
       mkdirSync(dirname(record), { recursive: true });
       writeFileSync(record, '{}');
       const future = new Date(Date.now() + 60_000);
       utimesSync(record, future, future);
-      expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
     } finally {
       rmSync(record, { force: true });
       if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
@@ -112,34 +143,34 @@ describe('deliverContext', () => {
     }
   });
 
-  it('sends the full text when the stored full text is damaged', () => {
-    deliver(STAGE_PROMPT);
-    approveContextBaselines({ stateRoot, session });
-    const file = join(stateRoot, 'state', 'context-delivery', session, `${sha256(STAGE_PROMPT)}.txt`);
+  it('sends the full text when the stored full text is damaged', async () => {
+    await deliver(STAGE_PROMPT);
+    await approveContextBaselines({ stateRoot, session });
+    const file = join(sessionStateDir(), `${sha256(STAGE_PROMPT)}.txt`);
     expect(existsSync(file)).toBe(true);
     writeFileSync(file, 'damaged');
-    expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
   });
 
-  it('stores the full text with owner-only permissions', () => {
-    deliver(STAGE_PROMPT);
-    const file = join(stateRoot, 'state', 'context-delivery', session, `${sha256(STAGE_PROMPT)}.txt`);
+  it('stores the full text with owner-only permissions', async () => {
+    await deliver(STAGE_PROMPT);
+    const file = join(sessionStateDir(), `${sha256(STAGE_PROMPT)}.txt`);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
-  it('writes one measurement row per delivery with the epoch, the key, the bytes and the hash', () => {
-    deliver(STAGE_PROMPT, 'workflow-stage');
+  it('writes one measurement row per delivery with the epoch, the key, the bytes and the hash', async () => {
+    await deliver(STAGE_PROMPT, 'workflow-stage');
     expect(measureRows()).toEqual([
       { epoch: 0, key: 'workflow-stage', bytes: Buffer.byteLength(STAGE_PROMPT, 'utf8'), sha256: sha256(STAGE_PROMPT) },
     ]);
   });
 
-  it('raises the epoch on every SessionStart compact and clear, so the rows carry a growing epoch', () => {
-    deliver(STAGE_PROMPT);
-    bumpContextEpoch({ stateRoot, session, source: 'clear' });
-    deliver(STAGE_PROMPT);
-    bumpContextEpoch({ stateRoot, session, source: 'compact' });
-    deliver(STAGE_PROMPT);
+  it('raises the epoch on every SessionStart compact and clear, so the rows carry a growing epoch', async () => {
+    await deliver(STAGE_PROMPT);
+    await bumpContextEpoch({ stateRoot, session, source: 'clear' });
+    await deliver(STAGE_PROMPT);
+    await bumpContextEpoch({ stateRoot, session, source: 'compact' });
+    await deliver(STAGE_PROMPT);
     expect(measureRows().map((row) => row.epoch)).toEqual([0, 1, 2]);
   });
 });
@@ -284,7 +315,7 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
   });
 
   it('raises the epoch of the Stop state root at a SessionStart compact, and only with the switch on', () => {
-    const epochFile = join(omcStateDir, 'non-git', 'state', 'context-delivery', 'delta-bump', 'state.json');
+    const epochFile = join(omcStateDir, 'non-git', 'state', 'sessions', 'delta-bump', 'context-delivery-state.json');
     sessionStart('delta-bump', 'compact', OFF);
     expect(existsSync(epochFile)).toBe(false);
     sessionStart('delta-bump', 'compact', ON);
@@ -293,8 +324,8 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
 
   it('sends the full ralph text when the delta state cannot be written, so the Stop still continues the loop', () => {
     writeRalphState('delta-broken');
-    // A file where the delta directory belongs: the delivery throws, and the Stop answers with the full text.
-    writeFileSync(join(omcStateDir, 'non-git', 'state', 'context-delivery'), 'not a directory');
+    // A directory where the delta state file belongs: the delivery throws, and the Stop answers with the full text.
+    mkdirSync(join(omcStateDir, 'non-git', 'state', 'sessions', 'delta-broken', 'context-delivery-state.json'));
     expect(stopReason('delta-broken', ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
   });
 });
