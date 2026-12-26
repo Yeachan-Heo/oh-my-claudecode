@@ -13,6 +13,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
 - [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
+- [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
@@ -97,6 +98,16 @@ These symbols are deprecated in the next release and are removed in the next maj
 | Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212 |
 | Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | the plugin's `commands/` and `skills/` directories, which Claude Code loads; removed in the next major | #6212 |
 | CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill (`skills/autoresearch/`); removed in the next major | #6212 |
+
+---
+
+## Unreleased: babysit Skill Deprecated
+
+The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both still run in this release and are removed in the next major release. Their name is kept as a pointer until then.
+
+| Deprecated | Replacement |
+| --- | --- |
+| `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts (merge commit only), and `stacked-delivery` for queued stacks. Round recording: `fix-ci` records the CI rounds; `babysit` keeps recording the review-thread and conflict rounds of its host driver, and the `map` readiness loop records the same lanes, so no round is counted twice. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
 
 ---
 

@@ -63,7 +63,7 @@ Update the skill and feature map in place with the date, revision, executed comm
 
 ## 6. Record and hand off
 
-Use `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. `babysit` demonstrates the exact invocation. Write through `appendLedgerEntry(defaultLedgerPath(), entry)`, never raw TSV rows or a hard-coded state directory. The writer owns locking, header creation, and cell sanitization.
+Use `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. `kind` names the workflow that ran the check, for example `fix-ci`. Write through `appendLedgerEntry(defaultLedgerPath(), entry)`, never raw TSV rows or a hard-coded state directory. The writer owns locking, header creation, and cell sanitization.
 
 Record the verdict actually earned with the commands and retained evidence. `live-ui-verified` requires a real UI flow, `unit-test-verified` requires an executed suite, and `type-check-only` covers build, lint, or typecheck alone. Describe CLI and API live evidence without mislabeling it a UI run. Use `verifier-failed` for a failed check and `verifier-blocked` for a missing prerequisite. No unrun journey earns a positive row.
 

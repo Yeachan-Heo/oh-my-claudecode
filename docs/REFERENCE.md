@@ -1391,7 +1391,7 @@ omc integration-branch sync --execute  # move the local integration branch
 
 `--repo` takes `[HOST/]OWNER/REPO`. Without a host it resolves like gh: `GH_HOST`, else the only host in gh's `hosts.yml`, else `github.com`. Every registry key, lock key and gh call uses the canonical `HOST/owner/repo` (lowercase), so `o/r`, `github.com/O/R` and a GHES host never split one PR into two entries. `list` and `sweep` without `--repo` use the repository gh resolves in the working directory, with its host.
 
-Registry of PRs under babysit. A PR that babysit stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
+Registry of PRs under the PR fix loop. Rounds are recorded by `fix-ci`. A PR the fix loop stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
 
 ```bash
 OMC_FLEET=1 omc fleet record --repo owner/repo --pr 123 --round 3 --verdict progress
@@ -1975,7 +1975,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ask-navigator`           | Shipyard navigator: chart foggy efforts into decision-ticket maps, hand off to launch | `/oh-my-claudecode:ask-navigator`    |
 | `autopilot`               | Full autonomous execution from idea to working code                            | `/oh-my-claudecode:autopilot`               |
 | `autoresearch`            | Stateful evaluator-driven improvement loop                                     | `/oh-my-claudecode:autoresearch`            |
-| `babysit`                 | Drive an open PR to merge-ready: watch-pr verdicts, fix CI, address comments; never merges | `/oh-my-claudecode:babysit`       |
+| `babysit`                 | Deprecated, removed in the next major (see [MIGRATION](MIGRATION.md#unreleased-babysit-skill-deprecated)); drives an open PR to merge-ready; never merges | `/oh-my-claudecode:babysit`       |
 | `bash-stats`              | Show the tool-result compression savings (`omc compress stats`); manual only                  | `/oh-my-claudecode:bash-stats`    |
 | `beads`                   | Persistent task memory with the bd tracker for multi-session work, dependencies and compaction recovery | `/oh-my-claudecode:beads`        |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
@@ -2189,7 +2189,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:blast-radius [path]`                  | Map what a change could break and prove safety by running code                                |
 | `/oh-my-claudecode:brainstorm <topic> [--team]`          | Explore one idea through questions and export the session; `--team` adds a multi-provider round |
 | `/oh-my-claudecode:bro`                                  | Restate the last message in plain language                                                    |
-| `/oh-my-claudecode:babysit <PR>`                         | Drive an open PR to merge-ready; watch verdicts, fix CI, never merges                          |
+| `/oh-my-claudecode:babysit <PR>`                         | Deprecated, removed in the next major (see [MIGRATION](MIGRATION.md#unreleased-babysit-skill-deprecated)); never merges |
 | `/oh-my-claudecode:bash-stats`                           | Show the tool-result compression savings; manual only                                         |
 | `/oh-my-claudecode:beads [task or command]`             | Track multi-session work in bd: ready tasks, claims, compaction recovery, Dolt conflicts       |
 | `/oh-my-claudecode:benchmark-checklist`                  | Vet a measured number before reporting or acting on it                                        |

@@ -435,7 +435,7 @@ Durable, append-only record of verification verdicts at
 import { appendLedgerEntry, readLedger } from './features/verification-ledger/index.js';
 
 await appendLedgerEntry(path, {
-  ts: '2026-10-26T00:00:00Z', kind: 'babysit', verdict: 'unit-test-verified', evidence: 'npm test',
+  ts: '2026-10-26T00:00:00Z', kind: 'fix-ci', verdict: 'unit-test-verified', evidence: 'npm test',
 });
 const entries = await readLedger(path);
 ```
@@ -711,7 +711,7 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 
 ## PR Fleet
 
-Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+Registry of the PRs that the PR fix loop keeps moving, and escalation to a human when the fix loop stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
 
 ### Configuration
 

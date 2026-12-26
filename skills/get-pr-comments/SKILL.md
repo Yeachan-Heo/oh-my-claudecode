@@ -61,7 +61,10 @@ Bring the review surface into one list a human (or a fix lane) can act on.
 ## Rules
 
 - Every recommendation names its thread; nothing silently dropped.
-- "Address the review comments" hands this list to `babysit` or `execute`;
+- "Address the review comments" hands this list to `execute`;
   this skill reports, it does not edit.
+- Replying in a thread or resolving it happens only when the PR owner
+  authorizes it for that PR. The agent that acts on the finding does it; this
+  skill never posts or resolves.
 - Reviewer intent is quoted verbatim when the interpretation matters
   (`why` skill epistemics).

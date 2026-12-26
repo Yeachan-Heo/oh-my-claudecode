@@ -60,7 +60,7 @@ When the `conflict` tool group is on (`OMC_ENABLE_TOOLS=conflict`), `conflict_li
    `git rebase --continue` repeatedly until `git status` shows no active
    rebase. Validate that final tree before pushing. Then commit the resolution with a message naming what each side
    wanted. No force-push to shared branches, ever; a rebased own-branch
-   uses `--force-with-lease` — unless a caller (e.g. `babysit`) forbids
+   uses `--force-with-lease` — unless a caller forbids
    rebase and force-push entirely, in which case merge-commit resolution is
    the only path.
 
