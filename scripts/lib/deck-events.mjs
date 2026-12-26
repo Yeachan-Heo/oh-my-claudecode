@@ -7,7 +7,8 @@
  * remove it when the session moves on. `omc deck reply` reads it before it sends any key to the cmux surface.
  *
  * One file holds one pending action per session: a second request in the same session replaces the first. Text in an
- * entry goes through the secret mask (maskSecrets). The host PID comes from resolveHostPid.
+ * entry goes through the secret mask (maskSecrets) and the stored secret literals together, so every character either one
+ * covers is masked. The host PID comes from resolveHostPid.
  */
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,6 +17,8 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { loadSecretLiterals } from './secret-literals.mjs';
+import { SECRET_MASK, secretLiteralParts } from './secret-mask.mjs';
 import { resolveHostPid } from './session-owner.mjs';
 
 export const DECK_KINDS = ['permission', 'question', 'idle'];
@@ -75,9 +78,46 @@ export function isDeckEntry(value) {
   );
 }
 
-/** Text as the operator compares it on a screen: secrets masked, runs of whitespace collapsed, ends trimmed. */
-export function deckMatchText(text) {
-  return maskSecrets(String(text)).replace(/\s+/g, ' ').trim();
+// The spans of the stored secret literals that do not touch an [REDACTED] token the hook already wrote. A token stays whole,
+// so a stored value such as `CTED` cannot cut into it.
+function storedLiteralParts(text, literals) {
+  if (literals.length === 0) return [];
+  const parts = secretLiteralParts(text, literals);
+  if (parts.length === 0) return parts;
+  const tokens = [];
+  for (let at = text.indexOf(SECRET_MASK); at !== -1; at = text.indexOf(SECRET_MASK, at + SECRET_MASK.length)) {
+    tokens.push([at, at + SECRET_MASK.length]);
+  }
+  if (tokens.length === 0) return parts;
+  const kept = [];
+  let tokenAt = 0;
+  for (const part of parts) {
+    const [from, to] = part;
+    while (tokenAt < tokens.length && tokens[tokenAt][1] <= from) tokenAt++;
+    if (tokenAt < tokens.length && from < tokens[tokenAt][1] && to > tokens[tokenAt][0]) continue;
+    kept.push(part);
+  }
+  return kept;
+}
+
+/**
+ * Text with the credential patterns and the stored secret literals masked on the original text and their union replaced
+ * once. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS in
+ * PASSWORD=...) from hiding the value, and keeps a credential replacement from breaking a stored literal that holds a
+ * separator and leaving its tail behind. Existing [REDACTED] tokens stay intact: a stored literal that touches one is left
+ * out, so a stored value such as `CTED` cannot cut into a token the hook already masked.
+ */
+function maskDeckText(text, { literals: useStoredLiterals = true } = {}) {
+  const source = String(text);
+  if (!useStoredLiterals) return maskSecrets(source);
+  const { literals } = loadSecretLiterals();
+  const parts = storedLiteralParts(source, literals);
+  return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
+}
+
+/** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
+export function deckMatchText(text, options = {}) {
+  return maskDeckText(text, options).replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -118,7 +158,7 @@ export function writeDeckEntry({
     tool_name: toolName,
     tool_use_id: typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : null,
     tool_input_digest: deckInputDigest(toolInput),
-    question: typeof question === 'string' && question !== '' ? maskSecrets(question).slice(0, QUESTION_MAX_CHARS) : null,
+    question: typeof question === 'string' && question !== '' ? maskDeckText(question).slice(0, QUESTION_MAX_CHARS) : null,
     cmux: cmuxVariables(env),
     host_pid: resolveHostPid(env),
     created_at: new Date().toISOString(),

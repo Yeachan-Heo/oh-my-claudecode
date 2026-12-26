@@ -18,13 +18,13 @@
  *
  * No imports and no Node APIs.
  */
-export function maskSecrets(text, { keepGitHashes = false } = {}) {
+export function maskSecrets(text, { keepGitHashes = false, extraParts = null } = {}) {
   // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
   // leave. Every other rule then reads that same text and only reports what it would mask, so none can erase the field name, the
   // separator, the quote or the marker that another one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with
   // keys that start with each kind of token). What each rule masks is joined with the rest, and a part masked twice is masked once.
   // Then the long-string rule reads the result, and the whole is read once more, which only adds masking.
-  return maskRules(maskSplitValues(maskPrivateKeys(text)), [
+  const rules = [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
     [urlPasswordParts],
@@ -55,11 +55,15 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
     [KEYWORD_ASSIGNMENT, undefined, (m) => m[2] || m[3] ? '*** ***' : '***'],
     [NAMED_VALUE],
-  ], [
+  ];
+  const lastRules = [
     // The long mixed letter-digit strings, read on what the rules above made: `sk-***` is not one.
     [/(^|[^A-Za-z0-9+_-])(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])([A-Za-z0-9+_-]{32,}={0,2})/g, (m) =>
       keepGitHashes && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(m[2]) ? Infinity : m[1].length],
-  ]);
+  ];
+  const source = String(text ?? '');
+  if (extraParts && extraParts.length > 0) return maskSecretsUnion(source, extraParts, rules, lastRules);
+  return maskRules(maskSplitValues(maskPrivateKeys(source)), rules, lastRules);
 }
 
 /**
@@ -558,6 +562,247 @@ function pairParts(source) {
 }
 export { maskSplitValues, SPLIT_BREAK };
 
+// Tracked masking for the union of the credential rules and extra parts (the stored secret literals of the deck). The extra
+// parts are matched on the original text, as the credential rules are; the parts each hides are mapped back to their original
+// characters and the union is masked once. A part a rule already hid is never uncovered, and an extra part is never broken by
+// a credential replacement in front of it.
+function trackedMaskApply(state, edits) {
+  if (edits.length === 0) return state;
+  const text = state.text;
+  const origins = state.origins;
+  let out = '';
+  const nextOrigins = [];
+  let at = 0;
+  for (const [from, to, replacement] of edits) {
+    if (from > at) {
+      out += text.slice(at, from);
+      for (let i = at; i < from; i++) nextOrigins.push(origins[i]);
+    }
+    out += replacement;
+    for (let i = 0; i < replacement.length; i++) nextOrigins.push(-1);
+    at = to;
+  }
+  if (at < text.length) {
+    out += text.slice(at);
+    for (let i = at; i < text.length; i++) nextOrigins.push(origins[i]);
+  }
+  return { text: out, origins: nextOrigins };
+}
+
+// The span maskPrivateKeys hides in each private key block: the same rule as maskPrivateKeys, with the body between the two
+// groups replaced by *** (an empty body inserts *** at the same point).
+function trackedPrivateKeyEdits(text) {
+  const edits = [];
+  const keyBlock = /(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g;
+  for (const match of text.matchAll(keyBlock)) {
+    const end = match.index + match[0].length - (match[2]?.length ?? 0);
+    edits.push([match.index + match[1].length, end, '***']);
+  }
+  return edits;
+}
+
+// The edits maskSplitValues makes, in the coordinates of its input. Every line is masked at most once, so the edits of the
+// original lines stay in order; the masked line text is kept for the name test of a later line as maskSplitValues does.
+function trackedSplitEdits(state) {
+  const text = state.text;
+  if (!/[=:]/.test(text)) return [];
+  const lines = text.split(SPLIT_BREAK);
+  const starts = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length;
+  }
+  const edits = [];
+  for (let i = 0; i + 2 < lines.length; i += 2) {
+    if (!SPLIT_NAME.test(lines[i])) continue;
+    let at = i + 2;
+    while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2;
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const line = lines[at];
+    const rest = line.slice(keyHead.length);
+    const runs = [...rest.matchAll(SPLIT_VALUE_RUN)];
+    const words = runs.filter((run) => SPLIT_VALUE_WORD.test(run[0]));
+    if (words.length) {
+      const kept = new Set([words[0], words[words.length - 1]]);
+      const base = starts[at] + keyHead.length;
+      for (const run of runs) {
+        if (!kept.has(run) && !(run[0].length >= 4 && /[0-9]/.test(run[0]) && /[A-Za-z]/.test(run[0]))) continue;
+        edits.push([base + run.index, base + run.index + run[0].length, '***']);
+      }
+    }
+    const masked = keyHead + splitValueLineMasked(rest);
+    if (masked !== line) lines[at] = masked;
+  }
+  return edits;
+}
+
+// maskParts with the masked spans tracked back to the original text.
+function trackedMaskParts(state, rules, scan) {
+  const source = state.text;
+  const parts = [];
+  for (const [pattern, keep = (m) => m[1].length, replacement = '***'] of rules) {
+    if (typeof pattern === 'function') {
+      for (const part of pattern(source)) parts.push(part);
+      continue;
+    }
+    for (const match of source.matchAll(pattern)) {
+      const from = match.index + (typeof keep === 'function' ? keep(match) : keep);
+      const to = match.index + match[0].length;
+      if (from < to) parts.push([from, to, typeof replacement === 'function' ? replacement(match) : replacement]);
+    }
+  }
+  const all = parts.concat(scan(source));
+  if (all.length === 0) return state;
+  all.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const edits = [];
+  for (let i = 0; i < all.length;) {
+    const [from, , replacement] = all[i];
+    let to = all[i][1];
+    for (i++; i < all.length && all[i][0] <= to; i++) to = Math.max(to, all[i][1]);
+    edits.push([from, to, replacement]);
+  }
+  return trackedMaskApply(state, edits);
+}
+
+// maskSecrets with the origins of its output characters: a kept character maps to its index in the original text, a mask
+// marker to -1.
+function trackedMaskSecrets(text, rules, lastRules) {
+  let state = { text, origins: Array.from({ length: text.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(text));
+  state = trackedMaskApply(state, trackedSplitEdits(state));
+  const scan = (source) => pairParts(source).concat(keyParts(source));
+  const pass = (current) => trackedMaskParts(trackedMaskParts(current, rules, scan), lastRules, () => []);
+  const once = pass(state);
+  return once.text === state.text ? once : pass(once);
+}
+
+// The original text and its masked output as pieces in output order. A kept piece maps one to one to its original span; a
+// masked piece is a mask marker and owns the original span between the kept pieces around it.
+function trackedPieces(text, state) {
+  const pieces = [];
+  let at = 0;
+  let origin = 0;
+  while (at < state.text.length) {
+    const mapped = state.origins[at];
+    if (mapped >= 0) {
+      const startAt = at;
+      const startOrigin = mapped;
+      while (at < state.text.length && state.origins[at] === startOrigin + (at - startAt)) at++;
+      const length = at - startAt;
+      pieces.push({ text: state.text.slice(startAt, at), origStart: startOrigin, origEnd: startOrigin + length, masked: false });
+      origin = startOrigin + length;
+    } else {
+      const startAt = at;
+      while (at < state.text.length && state.origins[at] < 0) at++;
+      const nextOrigin = at < state.text.length ? state.origins[at] : text.length;
+      pieces.push({ text: state.text.slice(startAt, at), origStart: origin, origEnd: nextOrigin, masked: true });
+      origin = nextOrigin;
+    }
+  }
+  let outPos = 0;
+  for (const piece of pieces) {
+    piece.outStart = outPos;
+    outPos += piece.text.length;
+    piece.outEnd = outPos;
+  }
+  return pieces;
+}
+
+// The text masked with the credential rules and the extra parts together: the extra parts are found on the original text, the
+// credential spans are tracked back to it, and the union of both sets of spans is replaced once. A span all of whose
+// characters a credential rule already hides keeps that rule's marker. Any other span takes the replacement of its extra part,
+// or '***' where a credential rule widened it beyond that part. Adjacent extra spans are merged.
+function mergeTrackedExtraParts(text, state, extraParts) {
+  const extras = extraParts
+    .map((part) => (Array.isArray(part)
+      ? { from: part[0], to: part[1], replacement: part[2] ?? '***' }
+      : { from: part.from, to: part.to, replacement: part.replacement ?? '***' }))
+    .filter((part) => Number.isInteger(part.from) && Number.isInteger(part.to) && part.from >= 0 && part.from < part.to && part.to <= text.length)
+    .sort((a, b) => a.from - b.from || b.to - a.to);
+  if (extras.length === 0) return state.text;
+  const mergedExtras = [];
+  for (const extra of extras) {
+    const last = mergedExtras[mergedExtras.length - 1];
+    if (last && extra.from <= last.to) last.to = Math.max(last.to, extra.to);
+    else mergedExtras.push({ ...extra });
+  }
+  const pieces = trackedPieces(text, state);
+  const credPieces = pieces.filter((piece) => piece.masked && piece.origEnd > piece.origStart);
+  // Both lists are ordered and their pieces do not overlap, so the expansion is one forward pass over the credential pieces.
+  const expanded = [];
+  let credAt = 0;
+  for (const extra of mergedExtras) {
+    while (credAt < credPieces.length && credPieces[credAt].origEnd <= extra.from) credAt++;
+    const range = { ...extra };
+    let pieceAt = credAt;
+    while (pieceAt < credPieces.length && credPieces[pieceAt].origStart < range.to) {
+      const piece = credPieces[pieceAt++];
+      if (piece.origEnd <= range.from) continue;
+      range.from = Math.min(range.from, piece.origStart);
+      range.to = Math.max(range.to, piece.origEnd);
+    }
+    credAt = pieceAt;
+    range.widened = range.from < extra.from || range.to > extra.to;
+    expanded.push(range);
+  }
+  expanded.sort((a, b) => a.from - b.from || a.to - b.to);
+  const intervals = [];
+  for (const range of expanded) {
+    const last = intervals[intervals.length - 1];
+    if (last && range.from <= last.to) {
+      last.to = Math.max(last.to, range.to);
+      last.widened = true;
+    } else intervals.push(range);
+  }
+  // The pieces and the intervals are both ordered and disjoint, so each interval's output span is found with a forward pass.
+  const replacements = [];
+  let pieceAt = 0;
+  for (const interval of intervals) {
+    while (pieceAt < pieces.length && pieces[pieceAt].origEnd <= interval.from) pieceAt++;
+    let outStart = Infinity;
+    let outEnd = -1;
+    let hasPreserved = false;
+    for (let j = pieceAt; j < pieces.length; j++) {
+      const piece = pieces[j];
+      if (piece.origStart >= interval.to) break;
+      if (piece.origEnd === piece.origStart) {
+        if (interval.from < piece.origStart && piece.origStart < interval.to) {
+          outStart = Math.min(outStart, piece.outStart);
+          outEnd = Math.max(outEnd, piece.outEnd);
+        }
+        continue;
+      }
+      if (piece.origEnd <= interval.from) continue;
+      if (piece.masked) {
+        outStart = Math.min(outStart, piece.outStart);
+        outEnd = Math.max(outEnd, piece.outEnd);
+      } else {
+        hasPreserved = true;
+        const from = Math.max(interval.from, piece.origStart);
+        const to = Math.min(interval.to, piece.origEnd);
+        outStart = Math.min(outStart, piece.outStart + (from - piece.origStart));
+        outEnd = Math.max(outEnd, piece.outStart + (to - piece.origStart));
+      }
+    }
+    if (outEnd < 0 || !hasPreserved) continue;
+    replacements.push({ from: outStart, to: outEnd, token: interval.widened ? '***' : interval.replacement });
+  }
+  let result = '';
+  let at = 0;
+  for (const replacement of replacements) {
+    result += state.text.slice(at, replacement.from) + replacement.token;
+    at = replacement.to;
+  }
+  return result + state.text.slice(at);
+}
+
+function maskSecretsUnion(text, extraParts, rules, lastRules) {
+  return mergeTrackedExtraParts(text, trackedMaskSecrets(text, rules, lastRules), extraParts);
+}
+
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
 // at the end). A bare drive ("C:", "/c", "/mnt/c") has the same three spellings and names the whole drive. Shared by the path
@@ -627,6 +872,26 @@ const HIGH_CONFIDENCE_RULES = [
  * bearer tokens, password flags in commands, token prefixes, AWS access key ids, JWTs and environment assignments of a
  * credential name. Returns the text with each such value replaced; ordinary text comes back unchanged.
  */
-export function maskHighConfidenceSecrets(text) {
-  return maskParts(maskPrivateKeys(String(text ?? '')), HIGH_CONFIDENCE_RULES, () => []);
+export function maskHighConfidenceSecrets(text, { extraParts = null } = {}) {
+  const source = String(text ?? '');
+  if (!extraParts || extraParts.length === 0) return maskParts(maskPrivateKeys(source), HIGH_CONFIDENCE_RULES, () => []);
+  let state = { text: source, origins: Array.from({ length: source.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
+  state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
+  return mergeTrackedExtraParts(source, state, extraParts);
+}
+
+/**
+ * The spans in `text` that maskHighConfidenceSecrets hides, in the coordinates of the original text: [from, to, '***'].
+ * Used where those spans are combined with the stored literals per string before serialization (the structured result).
+ */
+export function highConfidenceSecretParts(text) {
+  const source = String(text ?? '');
+  let state = { text: source, origins: Array.from({ length: source.length }, (_, index) => index) };
+  state = trackedMaskApply(state, trackedPrivateKeyEdits(source));
+  state = trackedMaskParts(state, HIGH_CONFIDENCE_RULES, () => []);
+  if (state.text === source) return [];
+  return trackedPieces(source, state)
+    .filter((piece) => piece.masked && piece.origEnd > piece.origStart)
+    .map((piece) => [piece.origStart, piece.origEnd, '***']);
 }
