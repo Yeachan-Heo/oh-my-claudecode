@@ -4,7 +4,7 @@
  * scripts/lib/delegate-guard.mjs; the hook test runs scripts/pre-tool-enforcer.mjs as Claude Code does.
  */
 import { execFile, execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
@@ -368,6 +368,23 @@ describe('delegate file lookup and self-protection', () => {
     const set = { action: 'set', address: 'oc://".omc/delegate.jsonc"/level', value: '1' };
     expect(delegateGuardDenial('mcp__t__oc_path', { tool_input: set }, options(project))).toContain('changed outside the session only');
     expect(delegateGuardDenial('mcp__t__oc_path', { tool_input: { ...set, action: 'resolve' } }, options(project))).toBeNull();
+  });
+
+  it('refuses a write through a hard link to the delegate file, which is the same file under another name', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    linkSync(join(project.cwd, '.omc', 'delegate.jsonc'), join(project.cwd, 'notes.jsonc'));
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(project.cwd, 'notes.jsonc') } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('refuses a write through a dangling symlink whose target is the delegate file', () => {
+    const project = makeProject(undefined);
+    symlinkSync(join(project.cwd, '.omc', 'delegate.jsonc'), join(project.cwd, 'notes.jsonc'));
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(project.cwd, 'notes.jsonc') } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('passes a write to a neighbouring file in .omc', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(project.cwd, '.omc', 'notes.md') } }, options(project))).toBeNull();
   });
 
   it('does not read a delegate file above a directory outside any working tree', () => {
