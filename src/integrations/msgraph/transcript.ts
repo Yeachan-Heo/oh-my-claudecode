@@ -24,6 +24,8 @@ export type JobOutcome = 'delivered' | 'skipped' | 'failed';
 export interface MsgraphJob {
   state: JobState;
   meetingId: string;
+  /** The notification resource, so a nonterminal job can be resumed after a restart. */
+  resource?: string;
   transcriptPath?: string;
   reason?: string;
   updatedAt: string;
@@ -59,8 +61,8 @@ export interface TranscriptDeps {
  */
 export const TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 600_000];
 
-/** Notification ids whose job runs in this process. A repeat of one of them is skipped, not run again. */
-const inFlight = new Set<string>();
+/** Notification ids whose job runs in this process, with the signal that owns the run. A repeat of a live one is skipped. */
+const inFlight = new Map<string, AbortSignal | null>();
 
 const TRANSCRIPT_RESOURCE = /^communications\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
 
@@ -85,13 +87,61 @@ export async function handleTranscriptNotification(
   const resource = parseTranscriptResource(notification.resource);
   if (!resource) throw new Error(`not a transcript resource: ${notification.resource}`);
   const previous = readJobs(deps.omcRoot)[notification.id];
-  if (inFlight.has(notification.id) || previous?.state === 'delivered') return 'skipped';
-  inFlight.add(notification.id);
+  const running = inFlight.get(notification.id);
+  if ((running !== undefined && !running?.aborted) || previous?.state === 'delivered') return 'skipped';
+  const owner = deps.signal ?? null;
+  inFlight.set(notification.id, owner);
   try {
-    return await runWithRetries(notification.id, resource, deps);
+    return await runWithRetries(notification.id, resource, notification.resource, deps);
   } finally {
-    inFlight.delete(notification.id);
+    // An aborted earlier run may already have been replaced by a resumed one; only the owner clears the entry.
+    if (inFlight.get(notification.id) === owner) inFlight.delete(notification.id);
   }
+}
+
+/**
+ * Records a transcript notification as pending in jobs.json, before the receiver answers Graph, so a restart can resume
+ * it. A delivered job is left untouched. Returns false when the resource is not a transcript or the job is delivered.
+ */
+export function enqueueTranscriptNotification(
+  notification: { id: string; resource: string },
+  omcRoot: string,
+): boolean {
+  const resource = parseTranscriptResource(notification.resource);
+  if (!resource) return false;
+  const previous = readJobs(omcRoot)[notification.id];
+  if (previous?.state === 'delivered') return false;
+  if (previous === undefined) {
+    saveJob(omcRoot, notification.id, {
+      state: 'pending',
+      meetingId: resource.meetingId,
+      resource: notification.resource,
+    });
+  } else if (previous.resource !== notification.resource) {
+    const { updatedAt: _updatedAt, ...job } = previous;
+    saveJob(omcRoot, notification.id, { ...job, resource: notification.resource });
+  }
+  return true;
+}
+
+/**
+ * Resumes transcript jobs that were accepted but did not reach a terminal state before a restart. Jobs recorded without a
+ * resource cannot be reconstructed and are left as they are.
+ */
+export async function resumeTranscriptJobs(deps: TranscriptDeps): Promise<JobOutcome[]> {
+  const outcomes: JobOutcome[] = [];
+  for (const [id, job] of Object.entries(readJobs(deps.omcRoot))) {
+    if (deps.signal?.aborted) break;
+    if (job.state === 'delivered' || job.state === 'failed') continue;
+    if (typeof job.resource !== 'string' || parseTranscriptResource(job.resource) === null) continue;
+    try {
+      outcomes.push(await handleTranscriptNotification({ id, resource: job.resource }, deps));
+    } catch (error) {
+      console.error(`[omc-channel] msgraph resume of ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+      outcomes.push('failed');
+    }
+  }
+  return outcomes;
 }
 
 /** The transcript text of a job that already has it, so a retry of the emit does not fetch or transcribe again. */
@@ -106,11 +156,16 @@ interface Attempt {
   stored?: Stored;
 }
 
-async function runWithRetries(id: string, resource: TranscriptResource, deps: TranscriptDeps): Promise<JobOutcome> {
+async function runWithRetries(
+  id: string,
+  resource: TranscriptResource,
+  rawResource: string,
+  deps: TranscriptDeps,
+): Promise<JobOutcome> {
   const delays = deps.retryDelaysMs ?? [];
   let stored: Stored | undefined;
   for (let retry = 0; ; retry += 1) {
-    const attempt = await runJob(id, resource, deps, stored);
+    const attempt = await runJob(id, resource, deps, stored, rawResource);
     stored = attempt.stored;
     if (attempt.outcome !== 'failed' || !attempt.retryable || retry >= delays.length || deps.signal?.aborted) return attempt.outcome;
     await wait(delays[retry], deps.signal);
@@ -131,16 +186,23 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-async function runJob(id: string, resource: TranscriptResource, deps: TranscriptDeps, stored: Stored | undefined): Promise<Attempt> {
+async function runJob(
+  id: string,
+  resource: TranscriptResource,
+  deps: TranscriptDeps,
+  stored: Stored | undefined,
+  rawResource: string,
+): Promise<Attempt> {
   const { meetingId } = resource;
   const dir = join(deps.omcRoot, 'msgraph', safeDirName(meetingId), safeDirName(resource.transcriptId));
-  saveJob(deps.omcRoot, id, { state: 'pending', meetingId });
+  saveJob(deps.omcRoot, id, { state: 'pending', meetingId, resource: rawResource });
   let transcript: Stored;
   try {
-    transcript = stored ?? (await fetchTranscript(id, resource, deps, dir));
+    transcript = stored ?? (await fetchTranscript(id, resource, deps, dir, rawResource));
   } catch (error) {
-    return fail(deps, id, meetingId, error, isTransient(error));
+    return fail(deps, id, meetingId, rawResource, error, isTransient(error));
   }
+  if (deps.signal?.aborted) return { outcome: 'failed', retryable: false, stored: transcript };
   let delivered: boolean;
   try {
     delivered = await deps.emit(id, {
@@ -149,26 +211,32 @@ async function runJob(id: string, resource: TranscriptResource, deps: Transcript
     });
   } catch (error) {
     // Only a clean refusal is retried: an emit that threw may already have delivered the event.
-    return fail(deps, id, meetingId, error, false, transcript);
+    return fail(deps, id, meetingId, rawResource, error, false, transcript);
   }
-  if (!delivered) return fail(deps, id, meetingId, new Error('the channel did not take the event'), true, transcript);
-  saveJob(deps.omcRoot, id, { state: 'delivered', meetingId, transcriptPath: transcript.transcriptPath });
+  if (!delivered) return fail(deps, id, meetingId, rawResource, new Error('the channel did not take the event'), true, transcript);
+  saveJob(deps.omcRoot, id, { state: 'delivered', meetingId, resource: rawResource, transcriptPath: transcript.transcriptPath });
   return { outcome: 'delivered', retryable: false };
 }
 
 /** The VTT from Graph, or the speech-to-text of the recording when Graph has no transcript. The result is stored. */
-async function fetchTranscript(id: string, resource: TranscriptResource, deps: TranscriptDeps, dir: string): Promise<Stored> {
+async function fetchTranscript(
+  id: string,
+  resource: TranscriptResource,
+  deps: TranscriptDeps,
+  dir: string,
+  rawResource: string,
+): Promise<Stored> {
   const { meetingId } = resource;
   const vtt = await deps.graph.transcriptContent(meetingId, resource.transcriptId);
   if (vtt !== null) {
     const transcriptPath = join(dir, 'transcript.vtt');
     writeFile(transcriptPath, dir, vtt);
-    saveJob(deps.omcRoot, id, { state: 'fetched', meetingId, transcriptPath });
+    saveJob(deps.omcRoot, id, { state: 'fetched', meetingId, resource: rawResource, transcriptPath });
     return { text: vtt, transcriptPath };
   }
   // No transcript: fall back to the recording and speech-to-text.
   const transcript = await transcribeRecording(deps.graph, meetingId, dir, deps.env);
-  saveJob(deps.omcRoot, id, { state: 'stt', meetingId, transcriptPath: transcript.path });
+  saveJob(deps.omcRoot, id, { state: 'stt', meetingId, resource: rawResource, transcriptPath: transcript.path });
   return { text: transcript.text, transcriptPath: transcript.path };
 }
 
@@ -179,8 +247,21 @@ function isTransient(error: unknown): boolean {
   return error instanceof TypeError || name === 'TimeoutError' || name === 'AbortError';
 }
 
-function fail(deps: TranscriptDeps, id: string, meetingId: string, error: unknown, retryable: boolean, stored?: Stored): Attempt {
-  saveJob(deps.omcRoot, id, { state: 'failed', meetingId, reason: error instanceof Error ? error.message : String(error) });
+function fail(
+  deps: TranscriptDeps,
+  id: string,
+  meetingId: string,
+  rawResource: string,
+  error: unknown,
+  retryable: boolean,
+  stored?: Stored,
+): Attempt {
+  saveJob(deps.omcRoot, id, {
+    state: 'failed',
+    meetingId,
+    resource: rawResource,
+    reason: error instanceof Error ? error.message : String(error),
+  });
   return { outcome: 'failed', retryable, stored };
 }
 

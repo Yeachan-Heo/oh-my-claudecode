@@ -11,7 +11,15 @@ import { dirname, join } from 'node:path';
 import { startIngress } from '../../ingress/http.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { registerSourceReply } from '../../notifications/channel-actions.js';
-import { mailStateDir, mailWebhookRoute, notifyOwner, readTriggerConfig, runTriggerPoll, type MailTrigger } from '../../mail/trigger.js';
+import {
+  mailStateDir,
+  mailWebhookRoute,
+  notifyOwner,
+  readTriggerConfig,
+  resumePendingPushes,
+  runTriggerPoll,
+  type MailTrigger,
+} from '../../mail/trigger.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -320,6 +328,7 @@ function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailT
     notify: notifyOwner,
     log,
   };
+  void resumePendingPushes(trigger).catch((error: unknown) => log(`push resume failed: ${errorMessage(error)}`));
   const ingress = triggerConfig.ingress;
   if (ingress !== undefined) {
     startIngress({ port: ingress.port, token: ingress.token, routes: [mailWebhookRoute(trigger)] })

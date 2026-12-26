@@ -118,10 +118,15 @@ export async function runTriggerPoll(
     if (plan.base !== stored) writeCursor(file, plan.base);
     let cursor: MailCursor = plan.base;
     for (const item of plan.fresh) {
+      let handled = true;
       try {
-        await handleMail(trigger, run, item.uid, item.key);
+        handled = await handleMail(trigger, run, item.uid, item.key);
       } catch (error) {
         trigger.log(`mail ${item.uid} failed: ${errorMessage(error)}`);
+      }
+      if (!handled) {
+        trigger.log(`mail ${item.uid} kept for the next poll`);
+        break;
       }
       cursor = markHandled(cursor, item);
       writeCursor(file, cursor);
@@ -130,27 +135,36 @@ export async function runTriggerPoll(
 }
 
 /** Admits one mail by its UID and delivers it. The account lock holds until an isolated run ends. */
-async function handleMail(trigger: MailTrigger, run: RunHimalaya, uid: number, key: string): Promise<void> {
+async function handleMail(trigger: MailTrigger, run: RunHimalaya, uid: number, key: string): Promise<boolean> {
   const raw = await run(['message', 'export', String(uid), '--full']);
   const decision = await admitMail(raw, trigger.config.admit, Date.now());
   if (!decision.admitted) {
     trigger.log(`mail ${uid} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-    return;
+    return true;
   }
   const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-  await deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key);
+  return deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key, decision.sender);
 }
 
-/** Hands one admitted mail, already wrapped in the envelope, to the configured delivery. */
-export async function deliverMail(trigger: MailTrigger, envelope: string, key: string): Promise<void> {
+/** Hands one admitted mail, already wrapped in the envelope, to the configured delivery. False when the gate refuses it. */
+export async function deliverMail(trigger: MailTrigger, envelope: string, key: string, sender: string): Promise<boolean> {
   if (trigger.config.delivery === 'inject') {
-    await trigger.emit({ content: redactTokens(envelope), eventId: key });
-    return;
+    let accepted = false;
+    try {
+      accepted = await trigger.emit({ content: redactTokens(envelope), eventId: key, sender });
+    } catch (error) {
+      trigger.log(`${key} emit failed: ${errorMessage(error)}`);
+    }
+    if (!accepted) {
+      trigger.log(`${key} refused by the channel gate: list email:${sender} in OMC_CHANNEL_ALLOWED_SENDERS`);
+    }
+    return accepted;
   }
   const file = await runIsolated({ key, prompt: mailPrompt(envelope), outDir: join(trigger.stateDir, 'out') });
   if (trigger.config.deliver) {
     await trigger.notify(redactTokens(readFileSync(file, 'utf8').trimEnd()));
   }
+  return true;
 }
 
 /** Sends a text to the owner over the enabled Telegram and Discord bot channels. Throws when none is enabled. */
@@ -183,9 +197,20 @@ interface PushMessage {
   raw: string | undefined;
 }
 
+interface PendingPush {
+  key: string;
+  message: PushMessage;
+}
+
+interface PushState {
+  seen: string[];
+  pending: PendingPush[];
+}
+
 /**
- * Takes the mail of one push. A mail id seen before answers 200 and runs nothing. New mail answers 202 and is admitted and
- * delivered in the background. The ids live in their own file, so a push never creates the mailbox cursor.
+ * Takes the mail of one push. A mail id already delivered answers 200 and runs nothing. New mail, or mail whose earlier
+ * delivery did not settle, answers 202 and stays pending in the state file until it is delivered. The ids live in their
+ * own file, so a push never creates the mailbox cursor.
  */
 export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<IngressResult> {
   let messages: PushMessage[];
@@ -198,15 +223,15 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
   assertSafeAccount(trigger.account);
   const fresh = await withAccountLock(trigger.account, async () => {
     const file = pushSeenFile(trigger.stateDir, trigger.account);
-    let seen = readPushSeen(file);
-    const items: Array<{ key: string; message: PushMessage }> = [];
+    const state = readPushState(file);
+    const items: PendingPush[] = [];
     for (const message of messages) {
       const key = `mail:${trigger.account}:push:${message.id}`;
-      if (seen.includes(key)) continue;
-      seen = [...seen, key].slice(-SEEN_LIMIT);
+      if (state.seen.includes(key)) continue;
+      if (!state.pending.some((entry) => entry.key === key)) state.pending.push({ key, message });
       items.push({ key, message });
     }
-    if (items.length > 0) writeJsonFile(file, { seen });
+    if (items.length > 0) writeJsonFile(file, { seen: state.seen, pending: state.pending });
     return items;
   });
   if (fresh.length === 0) return { status: 200 };
@@ -216,7 +241,29 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
   return { status: 202 };
 }
 
-async function processPush(trigger: MailTrigger, items: Array<{ key: string; message: PushMessage }>): Promise<void> {
+/** Retries the mail of an earlier push that was accepted but never settled, so a restart does not lose it. */
+export async function resumePendingPushes(trigger: MailTrigger): Promise<void> {
+  assertSafeAccount(trigger.account);
+  const pending = await withAccountLock(trigger.account, async () => {
+    return readPushState(pushSeenFile(trigger.stateDir, trigger.account)).pending;
+  });
+  if (pending.length > 0) await processPush(trigger, pending);
+}
+
+/** Marks one push delivered: it leaves pending and enters seen, so a later delivery of the same id answers 200. */
+async function completePush(trigger: MailTrigger, key: string): Promise<void> {
+  await withAccountLock(trigger.account, async () => {
+    const file = pushSeenFile(trigger.stateDir, trigger.account);
+    const state = readPushState(file);
+    const next: PushState = {
+      seen: [...state.seen, key].slice(-SEEN_LIMIT),
+      pending: state.pending.filter((entry) => entry.key !== key),
+    };
+    writeJsonFile(file, next);
+  });
+}
+
+async function processPush(trigger: MailTrigger, items: PendingPush[]): Promise<void> {
   for (const { key, message } of items) {
     try {
       // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
@@ -224,10 +271,21 @@ async function processPush(trigger: MailTrigger, items: Array<{ key: string; mes
       const decision = await admitMail(raw, trigger.config.admit, Date.now());
       if (!decision.admitted) {
         trigger.log(`push ${message.id} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
+        await completePush(trigger, key);
         continue;
       }
       const subject = headerValue(parseMessage(raw).headers, 'subject') ?? '';
-      await deliverMail(trigger, mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }), key);
+      const delivered = await deliverMail(
+        trigger,
+        mailEnvelopeText({ from: decision.sender, subject, body: bodyText(raw) }),
+        key,
+        decision.sender,
+      );
+      if (!delivered) {
+        trigger.log(`push ${message.id} kept pending: the channel gate refused it`);
+        continue;
+      }
+      await completePush(trigger, key);
     } catch (error) {
       trigger.log(`push ${message.id} failed: ${errorMessage(error)}`);
     }
@@ -277,10 +335,21 @@ function pushSeenFile(stateDir: string, account: string): string {
   return join(stateDir, 'push', `${account}.json`);
 }
 
-function readPushSeen(file: string): string[] {
-  if (!existsSync(file)) return [];
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as { seen?: unknown };
-  return Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
+function readPushState(file: string): PushState {
+  if (!existsSync(file)) return { seen: [], pending: [] };
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as { seen?: unknown; pending?: unknown };
+  const seen = Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
+  const pending = Array.isArray(parsed.pending)
+    ? parsed.pending.filter(
+        (entry): entry is PendingPush =>
+          typeof entry === 'object' &&
+          entry !== null &&
+          typeof (entry as PendingPush).key === 'string' &&
+          typeof (entry as PendingPush).message === 'object' &&
+          (entry as PendingPush).message !== null,
+      )
+    : [];
+  return { seen, pending };
 }
 
 function assertSafeAccount(account: string): void {

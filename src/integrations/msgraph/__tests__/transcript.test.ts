@@ -1,11 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GraphError, type GraphClient } from '../client.js';
 import {
+  enqueueTranscriptNotification,
   handleTranscriptNotification,
   parseTranscriptResource,
+  resumeTranscriptJobs,
   TRANSCRIPT_EXCERPT_BYTES,
   type TranscriptEvent,
 } from '../transcript.js';
@@ -164,6 +166,34 @@ describe('transcript job', () => {
     expect(emit).toHaveBeenCalledTimes(2);
     expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
     expect(jobs()['n-9']?.state).toBe('delivered');
+  });
+
+  it('records a pending job with its resource before the job runs', () => {
+    expect(enqueueTranscriptNotification({ id: 'e-1', resource: RESOURCE }, omcRoot)).toBe(true);
+    const stored = JSON.parse(readFileSync(join(omcRoot, 'msgraph', 'jobs.json'), 'utf8')) as Record<
+      string,
+      { state: string; resource?: string }
+    >;
+    expect(stored['e-1']).toMatchObject({ state: 'pending', resource: RESOURCE });
+  });
+
+  it('resumes a nonterminal job on startup and does not repeat a delivered one', async () => {
+    mkdirSync(join(omcRoot, 'msgraph'), { recursive: true });
+    writeFileSync(
+      join(omcRoot, 'msgraph', 'jobs.json'),
+      JSON.stringify({
+        'r-1': { state: 'pending', meetingId: 'MEET-1', resource: RESOURCE, updatedAt: new Date().toISOString() },
+        'r-done': { state: 'delivered', meetingId: 'MEET-1', resource: RESOURCE, updatedAt: new Date().toISOString() },
+      }),
+    );
+    const { emit, graph, deps } = harness();
+
+    expect(await resumeTranscriptJobs(deps)).toEqual(['delivered']);
+
+    expect(graph.transcriptContent).toHaveBeenCalledWith('MEET-1', 'TR-1');
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0][0]).toBe('r-1');
+    expect(jobs()['r-1']?.state).toBe('delivered');
   });
 
   it('keeps the transcript inside the msgraph folder when the meeting id has path characters', async () => {
