@@ -6,7 +6,15 @@
 
 import { Command } from 'commander';
 import { diagnoseFeature } from '../../features/feature-panel/diagnose.js';
-import { applyChangesWith, defaultDeps, keepersOf, loadPanelWith, type Keeper, type PanelDeps } from '../../features/feature-panel/panel.js';
+import {
+  applyChangesWith,
+  defaultDeps,
+  defaultStateOf,
+  keepersOf,
+  loadPanelWith,
+  type Keeper,
+  type PanelDeps,
+} from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import type {
   Change,
@@ -15,6 +23,7 @@ import type {
   FeatureView,
   Finding,
   Mode,
+  OnOff,
   PanelModel,
   SettingView,
   Source,
@@ -22,6 +31,7 @@ import type {
   SwitchView,
   WhenUnset,
 } from '../../features/feature-panel/types.js';
+import { readUserSettingsEnv } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
 
 /** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
@@ -332,8 +342,8 @@ function show(id: string, options: { json?: boolean }): void {
 interface Intent {
   /** Printed in the messages: a feature id, or the name of a setting. */
   label: string;
-  /** What the change writes to settings.json; undefined when it writes elsewhere (an adapter or a config key). */
-  written?: string;
+  /** The switch the change writes. Its variable is compared in settings.json before and after the save. */
+  sw: Switch | undefined;
   target: Change['target'];
   /** The view the change is made on: the feature, or the switch of a setting. */
   view: SwitchView;
@@ -374,15 +384,68 @@ function reportFailure(result: ChangeResult, intent: Intent): void {
   fail(result.message === '' ? `${intent.label}: the change did not finish.` : result.message, 1);
 }
 
-/** The first part of a report: what was written to settings.json, or that nothing had to change. It never says the state. */
-function reportWritten(result: ChangeResult, intent: Intent): void {
-  if (intent.written !== undefined) {
-    if (result.status === 'changed') {
-      say(`${intent.label}: saved to settings.json: ${intent.written}. ${APPLY_NOTE[intent.appliesAfter]}`);
-      if (result.message !== '') say(result.message);
-      return;
-    }
+/** What a change did to the variable of its switch in settings.json: a write with its text, nothing, or no write (adapters, config keys). */
+type FileChange = { kind: 'elsewhere' } | { kind: 'none' } | { kind: 'wrote'; text: string };
+
+/** The variable that a switch writes to settings.json; undefined for a switch that writes elsewhere. */
+function variableOfSwitch(sw: Switch | undefined): string | undefined {
+  if (sw?.kind === 'env' || sw?.kind === 'list') return sw.env;
+  if (sw?.kind === 'command') return sw.env?.env;
+  return undefined;
+}
+
+/** The value of a variable in the user's settings.json. Undefined when it is not set, or when the file cannot be read. */
+function savedValueOf(name: string | undefined): unknown {
+  if (name === undefined) return undefined;
+  try {
+    return readUserSettingsEnv(name);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether an item is listed in a list variable value; an unset variable lists the items of unsetItems. */
+function listedIn(value: unknown, item: string, unsetItems: readonly string[]): boolean {
+  if (value === undefined) return unsetItems.includes(item);
+  return typeof value === 'string' && value.split(',').some((token) => token.trim() === item);
+}
+
+/** The value of an on/off switch that the registry names, or undefined: a value the user typed is never printed. */
+function knownValueOf(onOff: OnOff, value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const known = [onOff.on, onOff.off, ...(onOff.onAlso ?? []), ...(onOff.offAlso ?? []), ...(onOff.modes ?? []).map((mode) => mode.value)];
+  return known.includes(value) ? value : undefined;
+}
+
+/** Compares the variable of a switch in settings.json before and after the save: what the file holds now, not what was asked. */
+function fileChangeOf(sw: Switch | undefined, before: unknown, after: unknown): FileChange {
+  const name = variableOfSwitch(sw);
+  if (sw === undefined || name === undefined) return { kind: 'elsewhere' };
+  if (before === after) return { kind: 'none' };
+  if (after === undefined) return { kind: 'wrote', text: `${name} removed` };
+  if (sw.kind === 'list') {
+    const unsetItems = sw.unsetItems ?? [];
+    const was = listedIn(before, sw.item, unsetItems);
+    const now = listedIn(after, sw.item, unsetItems);
+    return { kind: 'wrote', text: was === now ? `${name} set` : `${sw.item} ${now ? 'added to' : 'removed from'} ${name}` };
+  }
+  let onOff: OnOff | undefined;
+  if (sw.kind === 'env') onOff = sw;
+  else if (sw.kind === 'command') onOff = sw.env;
+  const shown = onOff === undefined ? undefined : knownValueOf(onOff, after);
+  return { kind: 'wrote', text: shown === undefined ? `${name} set` : `${name}=${shown}` };
+}
+
+/** The first part of a report: what settings.json now holds for the switch, or that nothing had to change. It never says the state. */
+function reportWritten(result: ChangeResult, intent: Intent, file: FileChange): void {
+  if (file.kind === 'wrote') {
+    say(`${intent.label}: saved to settings.json: ${file.text}. ${APPLY_NOTE[intent.appliesAfter]}`);
+    if (result.message !== '') say(result.message);
+    return;
+  }
+  if (file.kind === 'none') {
     say(`${intent.label}: nothing to change in settings.json.`);
+    if (result.status === 'changed' && result.message !== '') say(result.message);
     return;
   }
   if (result.status === 'changed') {
@@ -408,11 +471,12 @@ function keeperLine(keeper: Keeper): string {
   return `${keeper.name} (${place}): change it by hand.`;
 }
 
-/** The second part of a report: the state is not the one the change asks for, and these places hold it. */
+/** The second part of a report: the state is not the one the change leads to, and these places hold it. */
 function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted: 'on' | 'off'): void {
   const keepers = keepersOf(deps, intent.target, wanted);
   if (keepers.length === 0) {
-    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}.`);
+    const note = after.note === undefined ? '' : ` ${after.note}`;
+    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}.${note}`);
     return;
   }
   say(`${intent.label} is still ${stateWord(after)} because of:`);
@@ -423,6 +487,8 @@ function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted
 async function change(intent: Intent): Promise<void> {
   say(previewLines(intent).join('\n'));
   const deps = commandDeps();
+  const name = variableOfSwitch(intent.sw);
+  const before = savedValueOf(name);
   const [result] = await applyChangesWith(deps, [
     {
       target: intent.target,
@@ -436,10 +502,11 @@ async function change(intent: Intent): Promise<void> {
     reportFailure(result, intent);
     return;
   }
-  reportWritten(result, intent);
+  reportWritten(result, intent, fileChangeOf(intent.sw, before, savedValueOf(name)));
   const after = switchAfter(deps, intent.target);
-  const wanted = intent.to === 'on' ? 'on' : 'off';
-  if (after === undefined || after.state === wanted) return;
+  // The state the change leads to: its own state, or for a reset the code default (unknown when it depends on something else).
+  const wanted = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : intent.to;
+  if (after === undefined || wanted === undefined || after.state === wanted) return;
   reportKeptBy(deps, intent, after, wanted);
 }
 
@@ -455,7 +522,7 @@ async function switchFeature(id: string, to: Change['to'], options: FeatureChang
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
   await change({
     label: id,
-    written: writtenOf(REGISTRY.features.find((candidate) => candidate.id === id)?.switch, to, options.mode),
+    sw: REGISTRY.features.find((candidate) => candidate.id === id)?.switch,
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
@@ -471,20 +538,6 @@ function optionSwitchOf(name: string): Switch {
   const setting = REGISTRY.settings.find((candidate) => candidate.kind === 'option' && candidate.name === name);
   if (setting === undefined || setting.kind !== 'option') throw new Error(`internal: no registry option for ${name}`);
   return setting.switch;
-}
-
-/** What a change writes to settings.json, for the first line of its report. Undefined when it writes elsewhere. */
-function writtenOf(sw: Switch | undefined, to: Change['to'], mode: string | undefined): string | undefined {
-  if (sw?.kind === 'list') return `${sw.item} ${to === 'on' ? 'added to' : 'removed from'} ${sw.env}`;
-  const named =
-    sw?.kind === 'env'
-      ? { variable: sw.env, onOff: sw }
-      : sw?.kind === 'command' && sw.env !== undefined
-        ? { variable: sw.env.env, onOff: sw.env }
-        : undefined;
-  if (named === undefined) return undefined;
-  if (to === 'reset') return `${named.variable} removed`;
-  return `${named.variable}=${to === 'off' ? named.onOff.off : (mode ?? named.onOff.on)}`;
 }
 
 /** The switch of a setting of the feature. Prints an error and returns undefined for a value or an unknown name. */
@@ -523,7 +576,7 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    written: writtenOf(optionSwitchOf(name), value === 'off' ? 'off' : 'on', mode),
+    sw: optionSwitchOf(name),
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
@@ -543,7 +596,7 @@ async function unsetSetting(id: string, name: string, options: { force?: boolean
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    written: writtenOf(optionSwitchOf(name), 'reset', undefined),
+    sw: optionSwitchOf(name),
     to: 'reset',
     force: options.force === true,
   });

@@ -614,7 +614,9 @@ function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 
   const state = classify(found.value, onOff).state;
   if (wanted === 'off' && state !== 'on') return [];
   if (wanted === 'on' && state === 'on') return [];
-  return [keeperOf(registry, wanted === 'off' ? `${variable}=${onOff.on}` : variable, found.source, variable)];
+  // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
+  const shown = state === 'custom' ? variable : `${variable}=${String(found.value)}`;
+  return [keeperOf(registry, shown, found.source, variable)];
 }
 
 /** The keepers of the switch itself: its own variable or list item, in the layer that sets it. */
@@ -690,20 +692,39 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   return [...own, ...second];
 }
 
+/**
+ * The state a switch has when no layer sets its variable: the code default. Undefined when that default depends on something the
+ * panel cannot read, and for a command, whose default is the state of its adapter.
+ */
+export function defaultStateOf(deps: PanelDeps, target: Change['target']): 'on' | 'off' | undefined {
+  const subject = subjectOf(target, deps.registry);
+  if (subject === undefined) return undefined;
+  const { sw, reader } = subject;
+  const read = reader === undefined ? undefined : READERS[reader];
+  if (read !== undefined) {
+    const answer = read({ env: {}, lookup: () => undefined, cwd: deps.cwd, home: deps.home });
+    if (answer === null) return undefined;
+    return answer.on ? 'on' : 'off';
+  }
+  if (sw.kind === 'list') return (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off';
+  if (sw.kind === 'command') return undefined;
+  return subject.whenUnset.state === 'depends' ? undefined : subject.whenUnset.state;
+}
+
 /** The switch of a change, the reader that gives its second source, and the surface it is read on. */
 function subjectOf(
   target: Change['target'],
   registry: Registry,
-): { sw: Switch; reader: ReaderName | undefined; surface: FeatureEntry['surface'] } | undefined {
+): { sw: Switch; reader: ReaderName | undefined; surface: FeatureEntry['surface']; whenUnset: WhenUnset } | undefined {
   if ('feature' in target) {
     const entry = registry.features.find((candidate) => candidate.id === target.feature);
     if (entry === undefined) return undefined;
-    return { sw: entry.switch, reader: entry.reader, surface: entry.surface };
+    return { sw: entry.switch, reader: entry.reader, surface: entry.surface, whenUnset: entry.whenUnset };
   }
   const setting = registry.settings.find((candidate) => candidate.kind === 'option' && candidate.name === target.option);
   if (setting === undefined || setting.kind !== 'option') return undefined;
   const owner = registry.features.find((feature) => feature.id === setting.feature);
-  return { sw: setting.switch, reader: undefined, surface: owner?.surface ?? 'session' };
+  return { sw: setting.switch, reader: undefined, surface: owner?.surface ?? 'session', whenUnset: setting.whenUnset };
 }
 
 async function applyWith(
