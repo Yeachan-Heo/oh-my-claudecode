@@ -11,6 +11,7 @@ const mergeMocks = vi.hoisted(() => ({
   registerWorker: vi.fn(async (_worker: string) => undefined),
   unregisterWorker: vi.fn(async (_worker: string) => undefined),
   drainAndStop: vi.fn(async () => ({ unmerged: [] as Array<{ workerName: string; reason: string }> })),
+  setPaused: vi.fn(),
   startMergeOrchestrator: vi.fn(),
 }));
 const cadenceMocks = vi.hoisted(() => ({
@@ -135,6 +136,7 @@ describe('auto-merge service lifecycle', () => {
       registerWorker: mergeMocks.registerWorker,
       unregisterWorker: mergeMocks.unregisterWorker,
       drainAndStop: mergeMocks.drainAndStop,
+      setPaused: mergeMocks.setPaused,
     });
   });
 
@@ -353,6 +355,7 @@ describe('runtime-v2 committed service reconciliation', () => {
       registerWorker: mergeMocks.registerWorker,
       unregisterWorker: mergeMocks.unregisterWorker,
       drainAndStop: mergeMocks.drainAndStop,
+      setPaused: mergeMocks.setPaused,
     });
   });
 

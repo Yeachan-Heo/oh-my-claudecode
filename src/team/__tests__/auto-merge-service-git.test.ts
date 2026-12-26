@@ -11,11 +11,16 @@ import { startMergeOrchestrator } from '../merge-orchestrator.js';
 import { runAutoMergeServiceLoop, type AutoMergeServiceInput } from '../runtime-v2.js';
 
 const git = (cwd: string, ...args: string[]): string =>
-  execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.com', ...args], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-  }).trim();
+  execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
+
+function isOnLeader(repo: string, sha: string): boolean {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', sha, 'lead'], { cwd: repo, stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -23,6 +28,25 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<vo
     if (Date.now() >= deadline) throw new Error('waitFor timed out');
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+/** A repo on branch `lead` with one named worker worktree that started from the first commit. */
+function createTeamRepo(base: string, team: string, worker: string): { repo: string; worktree: string; root: string } {
+  const repo = join(base, 'repo');
+  mkdirSync(repo);
+  git(repo, 'init', '-q');
+  // The merge in this repo needs an identity, as in a user's checkout.
+  git(repo, 'config', 'user.name', 'omc');
+  git(repo, 'config', 'user.email', 'omc@example.com');
+  writeFileSync(join(repo, '.gitignore'), '.omc/\n.claude/\n');
+  writeFileSync(join(repo, 'f'), 'base\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'init');
+  git(repo, 'checkout', '-qb', 'lead');
+  ensureWorkerWorktree(team, worker, repo, { mode: 'named', baseRef: 'lead' });
+  const root = join(repo, '.omc', 'state', 'team', team);
+  mkdirSync(root, { recursive: true });
+  return { repo, worktree: getWorktreePath(repo, team, worker), root };
 }
 
 describe('auto-merge service with real git', () => {
@@ -34,21 +58,9 @@ describe('auto-merge service with real git', () => {
   it('merges a commit made between the hand-off and the service registration, then ends on the shutdown drain', async () => {
     const base = mkdtempSync(join(tmpdir(), 'omc-ams-git-'));
     dirs.push(base);
-    const repo = join(base, 'repo');
-    mkdirSync(repo);
-    git(repo, 'init', '-q');
-    writeFileSync(join(repo, '.gitignore'), '.omc/\n.claude/\n');
-    writeFileSync(join(repo, 'f'), 'base\n');
-    git(repo, 'add', '-A');
-    git(repo, 'commit', '-qm', 'init');
-    git(repo, 'checkout', '-qb', 'lead');
-
     const team = 'git-team';
     const worker = 'worker-1';
-    ensureWorkerWorktree(team, worker, repo, { mode: 'named', baseRef: 'lead' });
-    const worktree = getWorktreePath(repo, team, worker);
-    const root = join(repo, '.omc', 'state', 'team', team);
-    mkdirSync(root, { recursive: true });
+    const { repo, worktree, root } = createTeamRepo(base, team, worker);
     const instanceId = randomUUID();
     const writeConfig = (lifecycle: 'active' | 'shutting_down'): void => {
       const config = {
@@ -101,7 +113,7 @@ describe('auto-merge service with real git', () => {
       teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo, serviceGeneration: 1, serviceAttemptId: 'a1',
     });
     await launcher.registerWorker(worker, workerWorktreeBaseCommit(repo, team, worker));
-    await launcher.drainAndStop();
+    await launcher.drainAndStop({ handOff: true });
 
     // The commit of the hand-off window: made after the launcher released the work, before the service registers it.
     writeFileSync(join(worktree, 'w1'), 'x\n');
@@ -125,7 +137,41 @@ describe('auto-merge service with real git', () => {
     }));
     await service;
 
-    expect(git(repo, 'merge-base', '--is-ancestor', commit, 'lead')).toBe('');
+    expect(isOnLeader(repo, commit)).toBe(true);
     expect(status()).toMatchObject({ state: 'drained', unmerged: [] });
+  });
+
+  it('adopts a rebase paused across the registration, so its resolution and the commit after it merge', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-ams-rebase-'));
+    dirs.push(base);
+    const team = 'rebase-team';
+    const worker = 'worker-1';
+    const { repo, worktree } = createTeamRepo(base, team, worker);
+    // The leader and the worker both change f; the worker's rebase onto the leader stops on the conflict.
+    writeFileSync(join(repo, 'f'), 'leader\n');
+    git(repo, 'commit', '-qam', 'leader');
+    writeFileSync(join(worktree, 'f'), 'worker\n');
+    git(worktree, 'commit', '-qam', 'worker');
+    expect(() => git(worktree, 'rebase', 'lead')).toThrow();
+
+    const handle = await startMergeOrchestrator({ teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo });
+    // The hand-off registers the worker while its rebase is paused.
+    await handle.registerWorker(worker, workerWorktreeBaseCommit(repo, team, worker));
+
+    // The worker resolves the conflict, continues the rebase, and makes one more commit.
+    writeFileSync(join(worktree, 'f'), 'resolved\n');
+    git(worktree, 'add', 'f');
+    execFileSync('git', ['rebase', '--continue'], {
+      cwd: worktree, stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' },
+    });
+    writeFileSync(join(worktree, 'later.txt'), 'later\n');
+    git(worktree, 'add', 'later.txt');
+    git(worktree, 'commit', '-qm', 'later');
+    const later = git(worktree, 'rev-parse', 'HEAD');
+
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(isOnLeader(repo, later)).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
   });
 });

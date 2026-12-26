@@ -33,6 +33,7 @@ import {
 } from "fs/promises";
 import { performance } from "perf_hooks";
 import { atomicWriteJson } from "./fs-utils.js";
+import { removeHarnessMergeAttributes } from "./merge-coordinator.js";
 import {
   parseRecoveryGateRefusalTerminal,
   parseRecoveryPaneRollbackEvidence,
@@ -966,9 +967,26 @@ export async function flushAutoMergeServiceAtShutdown(
   if (!config || !descriptor?.auto_merge_enabled || getTeamOrchestrator(teamName)) return [];
   requestAutoMergeServiceDrain(teamName, cwd, descriptor);
   const flush = await awaitAutoMergeServiceFlush(teamName, cwd, descriptor);
-  const unmerged = flush.state === "drained"
-    ? flush.unmerged.map((u) => ({ workerName: u.workerName, branch: getBranchName(teamName, u.workerName), reason: u.reason }))
-    : unmergedWorkerBranches(config, flush.state === "timeout" ? "drain-timeout" : "service-not-running");
+  if (flush.state === "not_running") {
+    // No live owner: release the dead leases so the repo keeps only its own attributes. Best effort; the next run prunes them too.
+    try {
+      removeHarnessMergeAttributes(descriptor.workspace_root, "");
+    } catch {
+      // The workspace may be gone.
+    }
+  }
+  // Worker branches are named from git too: a service that never registered its workers reports nothing.
+  const named = new Map<string, { workerName: string; branch: string; reason: string }>();
+  if (flush.state === "drained") {
+    for (const u of flush.unmerged) {
+      named.set(u.workerName, { workerName: u.workerName, branch: getBranchName(teamName, u.workerName), reason: u.reason });
+    }
+  }
+  const fallbackReason = flush.state === "timeout" ? "drain-timeout" : flush.state === "not_running" ? "service-not-running" : "not-merged";
+  for (const u of unmergedWorkerBranches(config, fallbackReason)) {
+    if (!named.has(u.workerName)) named.set(u.workerName, u);
+  }
+  const unmerged = [...named.values()];
   if (unmerged.length === 0) return unmerged;
   process.stderr.write(`[team/runtime-v2] WARNING: auto-merge left worker branches unmerged at shutdown: ${unmerged.map((u) => `${u.branch} (${u.reason})`).join(", ")}; the branches are kept\n`);
   await appendTeamEvent(teamName, {
@@ -996,6 +1014,8 @@ function recordAutoMergeServiceSuperseded(input: AutoMergeServiceInput): void {
   appendFileSync(join(dir, AUTO_MERGE_SERVICE_SUPERSEDED_LOG), `${JSON.stringify(row)}\n`);
 }
 
+export type AutoMergeHandOff = { ready: true } | { ready: false; reason: string };
+
 /**
  * Hands the merge service of a freshly started team to a detached owner, so
  * `omc team --auto-merge` returns while merging goes on. The launcher drains and
@@ -1005,14 +1025,15 @@ export async function handOffAutoMergeService(
   teamName: string,
   cwd: string,
   instanceId: string,
-): Promise<void> {
+): Promise<AutoMergeHandOff> {
   const current = await readRevisionedTeamConfig(teamName, cwd);
   const descriptor = current?.config.service_descriptor;
   const local = orchestratorByTeam.get(teamName);
   if (!local || !current || !descriptor?.auto_merge_enabled) {
     throw new Error("auto_merge_service_missing");
   }
-  await local.handle.drainAndStop();
+  // The work moves to the detached owner: a rebase paused here is adopted there, so nothing is reported as left at shutdown.
+  await local.handle.drainAndStop({ handOff: true });
   await stopTeamCadence(teamName, true);
   unregisterTeamOrchestrator(teamName);
 
@@ -1048,21 +1069,30 @@ export async function handOffAutoMergeService(
       state: "starting",
       unmerged: [],
     });
-    // Control returns once the detached owner reports ready. A failure, or no ready report within the limit, is an error the caller shows.
+    // Control returns once the detached owner reports ready. A failure to start is an error; a ready report that does not come in time is a
+    // warning, since the owner keeps running and reports ready later.
     const deadline = Date.now() + AUTO_MERGE_SERVICE_READY_WAIT_MS;
     for (;;) {
       const status = readAutoMergeServiceStatus(teamName, cwd);
-      if (ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) && status.pid === childPid && status.state === "ready") return;
+      if (ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) && status.pid === childPid && status.state === "ready") return { ready: true };
       if (exited) throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
       if (Date.now() >= deadline) {
-        const reason = ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) ? status.reason : undefined;
-        throw new Error(`auto_merge_service_not_ready: ${reason ?? "no ready report"} (see ${logPath})`);
+        const last = ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) ? status.reason : undefined;
+        return {
+          ready: false,
+          reason: `readiness not confirmed after ${AUTO_MERGE_SERVICE_READY_WAIT_MS / 1000} s (last report: ${last ?? "none"}); the service process ${childPid} is still running; check: omc team status ${teamName}`,
+        };
       }
       await new Promise<void>((resolve) => setTimeout(resolve, AUTO_MERGE_SERVICE_READY_POLL_MS));
     }
   } finally {
     closeSync(logFd);
   }
+}
+
+/** Holds or resumes the merges of this process while the team state cannot be read. */
+function setAutoMergePaused(teamName: string, paused: boolean): void {
+  orchestratorByTeam.get(teamName)?.handle.setPaused(paused);
 }
 
 /**
@@ -1118,6 +1148,8 @@ export async function runAutoMergeServiceLoop(
       current = await readRevisionedTeamConfig(input.teamName, input.cwd);
     } catch (error) {
       failures += 1;
+      // Merges stop at the first unreadable read: the team may be closing, and a commit must not reach the leader meanwhile.
+      setAutoMergePaused(input.teamName, true);
       if (stalledFor("state unreadable") >= AUTO_MERGE_SERVICE_STALL_LIMIT_MS) {
         endAutoMergeServiceWithoutMerge(input, `state unreadable for ${AUTO_MERGE_SERVICE_STALL_LIMIT_MS / 1000} s`);
         return;
@@ -1126,6 +1158,7 @@ export async function runAutoMergeServiceLoop(
       await sleep(autoMergeServiceRetryDelayMs(pollIntervalMs, failures));
       continue;
     }
+    setAutoMergePaused(input.teamName, false);
     if (!current) {
       await endAutoMergeService(input);
       return;
