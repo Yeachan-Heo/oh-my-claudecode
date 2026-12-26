@@ -24,6 +24,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
+  { name: 'browser', maxBytes: 6000 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'code-wiki', maxBytes: 8000 },
@@ -74,7 +75,9 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'test-failures', maxBytes: 4000 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
+  { name: 'ux-adversary', maxBytes: 5000 },
   { name: 'visual-qa', maxBytes: 8000 },
+  { name: 'web-dogfood', maxBytes: 5500 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },
 ];

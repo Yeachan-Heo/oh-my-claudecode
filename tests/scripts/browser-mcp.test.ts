@@ -2209,3 +2209,198 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
     await waitFor(() => !isAlive(chromePid));
   }, 180_000);
 });
+
+describe('omc.jsonc parsing', () => {
+  it('reads omc.jsonc with comments, trailing commas and comment-like text inside strings', async () => {
+    const profiles = await loadBrowserProfiles(`// header
+{
+  /* block comment */
+  "browser": {
+    "profiles": {
+      "work": {
+        "headless": false, // comment, with a comma
+        "allowedOrigins": ["https://example.com//a,]"],
+      },
+    },
+  },
+}`);
+    expect(profiles.get('work')).toMatchObject({
+      headless: false,
+      allowedOrigins: ['https://example.com//a,]'],
+    });
+  });
+
+  it('keeps // inside a string that holds an escaped quote', async () => {
+    const text = JSON.stringify({ browser: { profiles: { work: { allowedOrigins: ['https://a.com/"//x'] } } } });
+    expect((await loadBrowserProfiles(text)).get('work')?.allowedOrigins).toEqual(['https://a.com/"//x']);
+  });
+
+  it('strips a leading byte order mark', async () => {
+    const text = `\uFEFF${JSON.stringify({ browser: { profiles: { work: { headless: false } } } })}`;
+    expect((await loadBrowserProfiles(text)).get('work')?.headless).toBe(false);
+  });
+
+  it('reads CRLF line endings', async () => {
+    const text = '// header\r\n{\r\n  "browser": {\r\n    "profiles": {\r\n      "work": { "headless": false } // note\r\n    }\r\n  }\r\n}\r\n';
+    expect((await loadBrowserProfiles(text)).get('work')?.headless).toBe(false);
+  });
+
+  it('rejects an unterminated block comment and broken JSON with the JSONC message', async () => {
+    await expect(loadBrowserProfiles('{ "browser": {} /* never closed')).rejects.toThrow('browser config is not valid JSONC');
+    await expect(loadBrowserProfiles('{"browser": ')).rejects.toThrow('browser config is not valid JSONC');
+  });
+});
+
+// Preloaded into the launcher and its children: /proc reads fail and the platform reads as macOS, so start times come from ps.
+const NO_PROC_PRELOAD = `
+const fs = require('fs');
+const Module = require('module');
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+const readFileSyncReal = fs.readFileSync;
+fs.readFileSync = function readFileSync(file, ...rest) {
+  if (String(file).startsWith('/proc/')) throw Object.assign(new Error('ENOENT: no such file or directory, open ' + file), { code: 'ENOENT' });
+  return readFileSyncReal.call(this, file, ...rest);
+};
+Module.syncBuiltinESMExports();
+`;
+
+const PS = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout?.trim() || undefined;
+
+describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('browser launcher start identity', () => {
+  const profile = { name: 'omc', mode: 'managed', headless: true, dialogPolicy: 'must_respond', allowedOrigins: [] };
+
+  function recordManagedState(sb: Sandbox, chromePid: number, chromeStart: string): void {
+    mkdirSync(browserStateDir(sb), { recursive: true });
+    writeFileSync(join(browserStateDir(sb), 'omc.json'), JSON.stringify({
+      chromePid,
+      chromeStart,
+      port: 1,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+      startedAt: new Date().toISOString(),
+    }));
+  }
+
+  it.runIf(PS !== undefined)('without /proc the start identity comes from ps: two sessions share one Chrome and the last one stops it', async () => {
+    const sb = makeSandbox({ chrome: true });
+    symlinkSync(PS as string, join(sb.bin, 'ps'));
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    const extra = { NODE_OPTIONS: `--require "${preload}"` };
+    const first = startSession(sb, { ...extra, FAKE_NPX_ID: 'p1', FAKE_NPX_RELEASE: join(sb.root, 'release-1') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-p1.json')));
+    const second = startSession(sb, { ...extra, FAKE_NPX_ID: 'p2', FAKE_NPX_RELEASE: join(sb.root, 'release-2') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-p2.json')));
+
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    const chromePid = stateFile(sb).chromePid;
+
+    writeFileSync(join(sb.root, 'release-1'), '');
+    expect(await first.done).toBe(0);
+    expect(isAlive(chromePid)).toBe(true);
+
+    writeFileSync(join(sb.root, 'release-2'), '');
+    expect(await second.done).toBe(0);
+    await waitFor(() => !isAlive(chromePid));
+  }, 90_000);
+
+  it('releasing the last lease does not signal a recorded pid with another start identity', async () => {
+    const sb = makeSandbox({ chrome: true });
+    vi.stubEnv('HOME', sb.home);
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      recordManagedState(sb, pid, 'not-the-recorded-start');
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        await releaseBrowser({ profile, ownerPid: process.pid });
+        expect(kill).not.toHaveBeenCalledWith(pid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('a release whose identity probe fails keeps the Chrome and its state; the next run reuses that Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // The profile directory and the state live under the home directory the sandbox names.
+    vi.stubEnv('HOME', sb.home);
+    vi.stubEnv('NODE_ENV', 'test');
+    let chromePid = 0;
+    try {
+      ({ chromePid } = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) }));
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      // The start-identity probe of the recorded pid returns null at release (the test hook of state-lock.mjs).
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', String(chromePid));
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        expect(await releaseBrowser({ profile, ownerPid: process.pid })).toEqual({
+          stopped: false,
+          unstoppedPid: chromePid,
+          unstoppedFile: join(browserStateDir(sb), 'omc.json'),
+        });
+        expect(kill).not.toHaveBeenCalledWith(chromePid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
+      expect(isAlive(chromePid)).toBe(true);
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(true);
+
+      // The probe works again: the next run recognises the recorded Chrome and does not start a second one.
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', '');
+      const again = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(again.chromePid).toBe(chromePid);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      expect((await releaseBrowser({ profile, ownerPid: process.pid })).stopped).toBe(true);
+      await waitFor(() => !isAlive(chromePid));
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      if (chromePid) {
+        try {
+          process.kill(chromePid, 'SIGTERM');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 90_000);
+
+  it('a recorded Chrome whose start identity cannot be read and whose endpoint does not answer fails the run: it is neither signalled nor replaced', () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      // Port 1 answers nothing, so the recorded endpoint is unreachable. The identity probe of this pid returns null (the test hook of state-lock.mjs).
+      recordManagedState(sb, pid, 'recorded-start');
+      const result = launcher(sb, ['run'], {
+        FAKE_NPX_ID: 'un',
+        NODE_ENV: 'test',
+        OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID: String(pid),
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(`Chrome ${pid} of browser profile omc has no readable start identity and does not answer`);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(0);
+      expect(isAlive(pid)).toBe(true);
+      expect(stateFile(sb).chromePid).toBe(pid);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('a Chrome started without a readable start identity is stopped and the run fails, so no state is recorded', () => {
+    const sb = makeSandbox({ chrome: true });
+    // Without /proc and without ps on the PATH, the start identity of the new Chrome cannot be read.
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'st', NODE_OPTIONS: `--require "${preload}"` });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('cannot read the start identity of the new Chrome');
+    expect(result.stderr).toContain('it was stopped and not recorded');
+    expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+  }, 90_000);
+});
