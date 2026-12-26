@@ -11,6 +11,19 @@ import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
 const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
+describe('maskHighConfidenceSecrets: a password in quotes', () => {
+  it('masks a quoted password with spaces up to the closing quote, escaped quotes included', () => {
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="Zlote Haslo 2026!"')).toBe('echo DB_PASSWORD="***"');
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="say \\"hi\\" 2026x!" tail')).toBe('echo DB_PASSWORD="***" tail');
+    expect(maskHighConfidenceSecrets("echo DB_PASSWD='two words 7'")).toBe("echo DB_PASSWD='***'");
+  });
+
+  it('keeps a quoted password that is a type name or has no digit and no special character', () => {
+    expect(maskHighConfidenceSecrets('password: "string"')).toBe('password: "string"');
+    expect(maskHighConfidenceSecrets('password: "abcdefgh"')).toBe('password: "abcdefgh"');
+  });
+});
+
 describe('maskHighConfidenceSecrets: shapes it masks', () => {
   it('masks the AWS key ids ABIA and ACCA and the Google key AIza', () => {
     for (const key of ['ABIAIOSFODNN7EXAMPLE', 'ACCAIOSFODNN7EXAMPLE', `AIza${'Ab1-_'.repeat(7)}`]) {

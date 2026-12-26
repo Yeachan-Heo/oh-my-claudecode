@@ -2233,7 +2233,7 @@ Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret prox
 
 ### Masking
 
-While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
+While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. The credential patterns are on by default; `OMC_REDACT_TOOL_OUTPUT=0` turns them off. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
 
 ### Owner probe
 

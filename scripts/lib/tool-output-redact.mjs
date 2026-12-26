@@ -1,5 +1,5 @@
 /**
- * Masking of tool results for the PostToolUse hook (OMC_REDACT_TOOL_OUTPUT=1). The result keeps its shape: a string stays a
+ * Masking of tool results for the PostToolUse hook (on by default; OMC_REDACT_TOOL_OUTPUT=0 turns it off). The result keeps its shape: a string stays a
  * string, an array stays an array and an object keeps its keys and their types. Only the text leaves are masked, with the
  * narrow profile of maskHighConfidenceSecrets.
  *
@@ -8,17 +8,130 @@
  * WITHHELD_MARKER, and the number of characters left out is reported.
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
 
-export const WITHHELD_MARKER = '[output withheld: not scanned]';
 export const REDACT_BUDGET_MS = 3000;
+export const WITHHELD_MARKER = `[output withheld: masking time budget (${REDACT_BUDGET_MS / 1000} s) ran out before this part was scanned]`;
 // Tools whose host rejects a replacement of their result (the shape probe names them). Their result is never replaced; a
 // credential found in it is reported instead.
 export const NO_REPLACE = new Set();
+
+/**
+ * The value a memory tool stores: masked with the tool-output profile, under the same switch (OMC_REDACT_TOOL_OUTPUT=0 turns it off).
+ * A masking that fails throws, so nothing is stored unmasked.
+ */
+export function maskForStorage(value, budgetMs = REDACT_BUDGET_MS) {
+  if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return value;
+  const masked = redactToolResponse('memory-store', value, { budgetMs });
+  if (masked.unscanned > 0) {
+    throw new Error(`the text was not fully scanned (${masked.unscanned} characters withheld), so nothing is stored`);
+  }
+  return masked.value;
+}
+
+// The warning every masked result carries: a masked line written back would overwrite the real value, so such a write is refused.
+export const MASKED_WRITE_WARNING = 'Do not write masked text back into a file: a Write, Edit or MultiEdit whose new text repeats a masked line is refused, because it would overwrite the real value. Change only the other lines, with Edit.';
+
+// The texts a Write, Edit or MultiEdit writes, each with the text it replaces. A Write replaces the whole file (`replaced` is null).
+function writesOf(toolName, toolInput) {
+  if (toolName === 'Write') return typeof toolInput.content === 'string' ? [{ written: toolInput.content, replaced: null }] : [];
+  const edits = toolName === 'Edit' ? [toolInput] : Array.isArray(toolInput.edits) ? toolInput.edits : [];
+  return edits
+    .filter((edit) => typeof edit?.new_string === 'string')
+    .map((edit) => ({ written: edit.new_string, replaced: typeof edit.old_string === 'string' ? edit.old_string : '' }));
+}
+
+const withoutCr = (line) => line.replace(/\r$/, '');
+// A line as it is compared: without the indent, the line end and a trailing comma or semicolon.
+const comparable = (line) => withoutCr(line).trim().replace(/[,;]$/, '').trimEnd();
+
+/**
+ * Refuses a Write, Edit or MultiEdit whose new text holds a line of the file in masked form (`DB_PASSWORD=***`) that the file does not
+ * hold as it is: the write would put the masked text in place of the real value. Returns the refusal, or null when the write may go on.
+ * A file that does not exist yet has no line to compare. A masked assignment (`NAME=***`) of a name that the file holds with a real value
+ * is refused when the write holds more of them than the text it replaces (a Write replaces the whole file).
+ */
+export function maskedLineWriteRefusal(toolName, toolInput) {
+  if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return null;
+  if (!['Write', 'Edit', 'MultiEdit'].includes(toolName) || typeof toolInput?.file_path !== 'string') return null;
+  const writes = writesOf(toolName, toolInput);
+  if (writes.length === 0) return null;
+  let file;
+  try {
+    file = readFileSync(toolInput.file_path, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = file.split('\n').map(withoutCr);
+  const maskedText = maskHighConfidenceSecrets(file);
+  const masked = maskedText.split('\n').map(withoutCr);
+  const raw = new Set(lines.map(comparable));
+  const forms = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    // Masking that drops lines (a private key block) leaves the lines after it without a counterpart: they are not compared.
+    if (masked[i] === undefined) continue;
+    const form = comparable(masked[i]);
+    if (masked[i] !== lines[i] && form && !raw.has(form)) forms.add(form);
+  }
+  const lengths = new Set([...forms].map((form) => form.length));
+  const realNames = realNamesOf(file, maskedText);
+  if (forms.size === 0 && realNames.size === 0) return null;
+  for (const { written } of writes) {
+    for (const line of written.split('\n').map(withoutCr)) {
+      const compared = comparable(line);
+      if (compared && maskedFormOf(compared, forms, lengths)) {
+        return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${toolInput.file_path.slice(0, 300)} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
+      }
+    }
+  }
+  for (const { written, replaced } of writes) {
+    const replacedCounts = maskedCounts(replaced ?? file);
+    for (const [name, count] of maskedCounts(written)) {
+      if (realNames.has(name) && count > (replacedCounts.get(name) ?? 0)) {
+        return `[REDACT] Refused: the new text writes ${name}=*** in masked form, and ${toolInput.file_path.slice(0, 300)} holds the real value of ${name}. Writing it would overwrite that value. Write the real value from its source, or change only the other lines, with Edit.`;
+      }
+    }
+  }
+  return null;
+}
+
+// The names of the masked assignments (`NAME=***`, `NAME="***"`) in a text. A name is read after a line start, a space or a `;`, as the
+// masking reads it, so a quoted assignment such as `-e "API_KEY=x"` is not a name here.
+const MASKED_ASSIGNMENT = /(?<![^\s;])([A-Za-z0-9_]+)=(["']?)\*\*\*\2/g;
+function namesMaskedIn(text) {
+  return [...text.matchAll(MASKED_ASSIGNMENT)].map((match) => match[1]);
+}
+
+// How many times each name is written as a masked assignment in a text.
+function maskedCounts(text) {
+  const counts = new Map();
+  for (const match of text.matchAll(MASKED_ASSIGNMENT)) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+  return counts;
+}
+
+// The names the file holds with a real value: masking writes more `NAME=***` than the file holds as it is. The file is masked once,
+// as a whole: masking line by line is too slow for a large file, and a private key block does not shift the lines compared.
+function realNamesOf(file, maskedText) {
+  const held = maskedCounts(file);
+  const names = new Set();
+  for (const [name, count] of maskedCounts(maskedText)) if (count > (held.get(name) ?? 0)) names.add(name);
+  return names;
+}
+
+// A line that is a masked form of a file line, or starts with one and then a space, a `;` or a `,` (`DB_PASSWORD=*** # db`). A line that
+// masking changes, because it holds a real value of its own (such as `API_KEY=*** DB_PASSWORD=<value>`), is not masked text.
+// `lengths` are the lengths of the forms: a prefix is looked up by length, so the check stays linear in the number of forms.
+function maskedFormOf(line, forms, lengths) {
+  if (forms.has(line)) return true;
+  for (const length of lengths) {
+    if (length < line.length && /[\s;,]/.test(line[length]) && forms.has(line.slice(0, length)) && maskHighConfidenceSecrets(line) === line) return true;
+  }
+  return false;
+}
 
 const SEGMENT_CHARS = 64 * 1024;
 
