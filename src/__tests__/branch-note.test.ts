@@ -239,6 +239,10 @@ describe("per-branch note of the last turn", () => {
     const fx = makeFixture();
     mkdirSync(join(fx.project, ".omc", "plans"), { recursive: true });
     writeFileSync(join(fx.project, ".omc", "plans", "plan.md"), "# Plan\n\n- [ ] next step\n");
+    // The plan was written on feat/a by another session: the pointer names that branch, so the plan is offered in full.
+    mkdirSync(join(fx.project, ".omc", "state"), { recursive: true });
+    const pointer = { path: join(fx.project, ".omc", "plans", "plan.md"), session_id: "s-0", branch: "feat/a", recorded_at: new Date().toISOString() };
+    writeFileSync(join(fx.project, ".omc", "state", "plan-pointer.jsonl"), `${JSON.stringify(pointer)}\n`);
     stop(fx, "s-1", "Work on feat/a.");
     const ctx = start(fx, "s-2", "startup", { OMC_HANDOFF: "1", OMC_PLAN_REMINDER: "1" });
     expect(ctx).toMatch(PLAN_BLOCK);
