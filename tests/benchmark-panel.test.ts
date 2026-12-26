@@ -76,6 +76,14 @@ describe("panel benchmark: cost and solo output", () => {
     expect(panelCost([{ provider: "claude", cost_usd: 0.1 }, { provider: "codex", cost_usd: 0.2 }])).toEqual({ usd: expect.closeTo(0.3, 10) });
   });
 
+  it("sums a council round whose seats are all claude, failed calls included", () => {
+    expect(panelCost([
+      { provider: "claude", phase: "advice", cost_usd: 0.25 },
+      { provider: "claude", phase: "advice", cost_usd: 0.25 },
+      { provider: "claude", phase: "chair", cost_usd: 0.5 },
+    ])).toEqual({ usd: expect.closeTo(1, 10) });
+  });
+
   it("reads the answer and cost of claude's JSON result", () => {
     const parsed = parseSoloOutput('{"type":"result","is_error":false,"result":"answer","total_cost_usd":0.5}');
     expect(parsed).toEqual({ ok: true, text: "answer", cost: { usd: 0.5 } });

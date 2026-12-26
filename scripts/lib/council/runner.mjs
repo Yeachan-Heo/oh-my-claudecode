@@ -79,6 +79,37 @@ function killProcessTree(child, signal) {
   }
 }
 
+const isCost = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+// The answer of one claude call run with `--output-format json`. The result message of that JSON gives the answer, its `result`
+// text (the text claude prints without the flag), and the cost in USD, its `total_cost_usd`. An `is_error` result or one without a
+// text `result` fails the call; a cost it states is kept either way. Output without a result message, such as an answer from an older
+// claude, is the answer as it is, with no cost.
+export function claudeOutputOf(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch {
+    return { stdout, ok: true, costUsd: undefined };
+  }
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  const message = [...messages].reverse().find((item) => item !== null && typeof item === 'object' && item.type === 'result');
+  if (!message) return { stdout, ok: true, costUsd: undefined };
+  const answered = typeof message.result === 'string';
+  return {
+    stdout: answered ? message.result : '',
+    ok: answered && message.is_error !== true,
+    costUsd: isCost(message.total_cost_usd) ? message.total_cost_usd : undefined,
+  };
+}
+
+// The claude result is read where the call ends, so every caller gets the answer text and the cost of the call.
+function readOutcome(provider, result) {
+  if (provider !== 'claude') return result;
+  const output = claudeOutputOf(result.stdout);
+  return { ...result, ok: result.ok && output.ok, stdout: output.stdout, costUsd: output.costUsd };
+}
+
 // One provider CLI call with the read-only argv. Resolves with the outcome; never rejects. A dispatch that runs past
 // timeoutMs is killed with its process tree and resolves as failed, even when a child it started keeps stdout open.
 export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIMEOUT_MS }) {
@@ -87,6 +118,8 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
     const windows = process.platform === 'win32';
     const pipe = windows || shouldPipePromptViaStdin(provider, prompt);
     const args = buildProviderArgs(provider, prompt, { pipePromptViaStdin: pipe, readOnly: true });
+    // claude answers in JSON so that the cost of the call is stated; readOutcome reads the answer from it.
+    if (provider === 'claude') args.unshift('--output-format', 'json');
     const started = Date.now();
     let stdout = '';
     let stderr = '';
@@ -100,7 +133,7 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
       settled = true;
       clearTimeout(timer);
       clearTimeout(bound);
-      resolve({ ...result, ms: Date.now() - started });
+      resolve({ ...readOutcome(provider, result), ms: Date.now() - started });
     };
     try {
       const options = {
@@ -323,6 +356,7 @@ function recordingDispatch(runDir, usage, cwd, env) {
       ms: result.ms,
       ok: answer !== null,
     };
+    if (result.costUsd !== undefined) entry.cost_usd = result.costUsd;
     usage.push(entry);
     appendFileSync(join(runDir, 'usage.jsonl'), `${JSON.stringify(entry)}\n`);
     if (answer === null) {
