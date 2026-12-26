@@ -136,22 +136,53 @@ export function captureBatches(scratch: string, leader: string, deadline: number
   }
 }
 
-function parseBatchRefs(input: string): string[] {
-  const refs = new Set<string>();
+// Parse the new value Git will write into each lock file. Only refs whose
+// exact lock contents are known can provide ownership evidence.
+function parseBatchRefs(input: string): Map<string, string> {
+  const refs = new Map<string, string>();
   for (const raw of input.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
-    const [command, name] = line.split(/\s+/);
-    if (!name) continue;
-    if (['update', 'create', 'delete', 'verify',
-      'symref-update', 'symref-create', 'symref-delete', 'symref-verify'].includes(command)) {
-      refs.add(name);
-    }
+    const [command, name, value] = line.split(/\s+/);
+    if (!name || !/^[0-9a-fA-F]{40,64}$/.test(value ?? '')) continue;
+    if (command === 'update' || command === 'create') refs.set(name, value);
   }
-  return [...refs];
+  return refs;
+}
+
+function intentWriterAlive(intent: string): boolean {
+  try {
+    const [pid, start] = readFileSync(intent + '.owner', 'utf8').trim().split(' ');
+    if (!/^\d+$/.test(pid ?? '') || !/^\d+$/.test(start ?? '')) return false;
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return fields[0] !== 'Z' && fields[19] === start;
+  } catch {
+    return false;
+  }
+}
+
+function lockContentsMatch(lock: string, newOid: string): boolean {
+  try {
+    const raw = readFileSync(lock, 'utf8');
+    return raw === newOid || raw === newOid + '\n';
+  } catch {
+    return false;
+  }
+}
+
+function removeIntentMetadata(intent: string): void {
+  for (const suffix of ['', '.prefix', '.start', '.owner']) {
+    try { unlinkSync(intent + suffix); } catch { /* Metadata already consumed. */ }
+  }
 }
 
 function captureIntentFile(scratch: string, leader: string, intent: string, checkBudget: () => void, budget: PinBudget, removeCompleted: boolean): void {
+  if (!intentWriterAlive(intent)) {
+    // A finished or crashed writer cannot prove ownership of surviving locks.
+    removeIntentMetadata(intent);
+    return;
+  }
   const prefix = readFileSync(intent + '.prefix', 'utf8');
   if (prefix && prefix !== 'main/' && !/^worktrees\/(?!\.{1,2}\/)[^/\\]+\/$/.test(prefix)) {
     throw new Error('Invalid batch worktree');
@@ -193,18 +224,18 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
       throw error;
     }
   };
-  for (const name of parseBatchRefs(readFileSync(intent, 'utf8'))) {
+  for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'))) {
     checkBudget();
     if (operationRefs.includes(name)) {
       const lock = checkoutFile(writer, name + '.lock');
-      if (lock) capture(lock, join(scratch, pseudoPrefix + name + '-pin'));
+      if (lock && lockContentsMatch(lock, newOid)) capture(lock, join(scratch, pseudoPrefix + name + '-pin'));
       continue;
     }
     if (!name.startsWith('refs/')) continue;
     const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
     const root = privateRef ? writer : common;
     const lock = checkoutFile(root, name + '.lock');
-    if (!lock || !lstatSync(lock, { throwIfNoEntry: false })) continue;
+    if (!lock || !lockContentsMatch(lock, newOid)) continue;
     capture(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
     if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
         (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
@@ -212,11 +243,7 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     }
   }
   checkBudget();
-  if (removeCompleted) {
-    for (const suffix of ['', '.prefix', '.start']) {
-      try { unlinkSync(intent + suffix); } catch { /* Metadata already consumed. */ }
-    }
-  }
+  if (removeCompleted) removeIntentMetadata(intent);
 }
 
 // The hook proxy records each update-ref --stdin batch before Git acquires
@@ -243,9 +270,7 @@ export function captureBatchIntents(scratch: string, leader: string, deadline: n
       captureIntentFile(scratch, leader, intent, checkBudget, budget, removeCompleted);
     } catch (error) {
       if (error instanceof DrainTimeout) return; // Keep intent metadata for recovery.
-      for (const suffix of ['', '.prefix', '.start']) {
-        try { unlinkSync(intent + suffix); } catch { /* Invalid metadata cannot be resumed. */ }
-      }
+      removeIntentMetadata(intent);
     }
   }
 }

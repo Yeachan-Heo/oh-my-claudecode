@@ -64,20 +64,22 @@ esac`;
           fi
           if [ -d "$capture_scratch" ]; then
             capture_intent="$capture_scratch/transaction-$$.input"
+            capture_owner="$capture_intent.owner"
             capture_pipe="$capture_scratch/transaction-$$.pipe"
-            rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_pipe"
+            rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner" "$capture_pipe"
             if printf %s "$capture_prefix" > "$capture_intent.prefix"; then
+              { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
+              capture_owner_line=$(awk -v pid="$$" '{print pid, $22}' "/proc/$$/stat" 2>/dev/null) || :
+              if [ -n "$capture_owner_line" ]; then
+                printf %s "$capture_owner_line" > "$capture_owner" 2>/dev/null || rm -f "$capture_owner"
+              fi
               if [ -f /proc/$$/fd/0 ]; then
                 cat /proc/$$/fd/0 > "$capture_intent" 2>/dev/null || :
-                { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
                 git "$@"
                 capture_status=$?
-                if [ "$capture_status" = 0 ]; then
-                  rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start"
-                fi
+                rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
                 exit "$capture_status"
               fi
-              { date +%s%N > "$capture_intent.start" 2>/dev/null || :; }
               if mkfifo "$capture_pipe" 2>/dev/null; then
                 tee "$capture_intent" <&0 > "$capture_pipe" &
                 capture_tee=$!
@@ -85,14 +87,11 @@ esac`;
                 capture_status=$?
                 kill "$capture_tee" 2>/dev/null || :
                 wait "$capture_tee" 2>/dev/null || :
-                rm -f "$capture_pipe"
-                if [ "$capture_status" = 0 ]; then
-                  rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.start"
-                fi
+                rm -f "$capture_pipe" "$capture_intent" "$capture_intent.prefix" "$capture_intent.start" "$capture_owner"
                 exit "$capture_status"
               fi
             fi
-            rm -f "$capture_intent.prefix" "$capture_intent.start" "$capture_pipe"
+            rm -f "$capture_intent.prefix" "$capture_intent.start" "$capture_owner" "$capture_pipe"
           fi
         fi
 ` : '';
