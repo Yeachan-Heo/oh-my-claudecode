@@ -14,6 +14,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
 - [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
 - [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
+- [Unreleased: Deprecated Names](#unreleased-deprecated-names)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
@@ -108,6 +109,18 @@ The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both sti
 | Deprecated | Replacement |
 | --- | --- |
 | `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts (merge commit only), and `stacked-delivery` for queued stacks. Round recording: `fix-ci` records the CI rounds; `babysit` keeps recording the review-thread and conflict rounds of its host driver, and the `map` readiness loop records the same lanes, so no round is counted twice. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
+
+---
+
+## Unreleased: Deprecated Names
+
+These names are deprecated and keep working until the next major release. Exports are marked `@deprecated` in the source. Skills, commands and agents are announced here only: their files stay. Move to the replacement now.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Export `processSetupInit` | `processSetup({ trigger: 'init', ... })`, which calls the same function | #6221 |
+| Command `/oh-my-claudecode:compact` | built-in `/compact [instructions]` | #6221 |
+| Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
 
 ---
 

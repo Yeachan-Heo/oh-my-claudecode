@@ -249,6 +249,8 @@ export function ensureStdinSymlink(pluginRoot: string): void {
 
 /**
  * Process setup init trigger
+ *
+ * @deprecated Use `processSetup({ trigger: 'init', ... })`; removed in the next major. See docs/MIGRATION.md.
  */
 /** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
