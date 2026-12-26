@@ -9,14 +9,123 @@ import { checkoutFile, commonDir, sameFile } from './drain-batch.js';
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
 
 export const DARWIN_CAPTURE_BUDGET_MS = 250;
-const RESERVATION_ENV = 'OMC_DRAIN_RESERVATION';
+export const RESERVATION_ENV = 'OMC_DRAIN_RESERVATION';
 
 export interface PlatformProbeOptions {
   platform?: NodeJS.Platform;
   spawnSync?: typeof nodeSpawnSync;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
   now?: () => number;
   budgetMs?: number;
   probeTimeoutMs?: number;
+  psTimeoutMs?: number;
+}
+
+export interface TrackedWriter { pid: number; start: string; group?: number }
+
+function hasReservationMarker(pid: string, scratch: string): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/environ`).includes(Buffer.from(`${RESERVATION_ENV}=${scratch}\0`));
+  } catch {
+    return false;
+  }
+}
+
+// Linux allocates PIDs upwards, so a command's descendants have PIDs above the
+// command's own PID. Scanning only that window keeps finish() independent of the
+// number of host processes. Returns undefined when a full scan is required.
+const RECENT_PID_SCAN_LIMIT = 4096;
+export function pidScanRange(since: number, lastPid: number | undefined): string[] | undefined {
+  if (lastPid === undefined || !Number.isSafeInteger(since) || since <= 0) return undefined;
+  // A PID below the command's own PID means the counter wrapped since it started.
+  if (lastPid < since || lastPid - since > RECENT_PID_SCAN_LIMIT) return undefined;
+  const ids: string[] = [];
+  for (let pid = since; pid <= lastPid; pid++) ids.push(String(pid));
+  return ids;
+}
+
+// /proc/loadavg field 5 is the most recently allocated PID.
+function lastAllocatedPid(): number | undefined {
+  try {
+    const pid = Number(readFileSync('/proc/loadavg', 'utf8').trim().split(/\s+/)[4]);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function markerPattern(scratch: string): RegExp {
+  const escaped = scratch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)${RESERVATION_ENV}=${escaped}(?:\\s|$)`);
+}
+
+function trackedDarwinWriters(scratch: string, probes: PlatformProbeOptions): TrackedWriter[] {
+  const spawn = probes.spawnSync ?? nodeSpawnSync;
+  const writers: TrackedWriter[] = [];
+  try {
+    const ps = spawn('ps', ['-eww', '-axo', 'pid=,pgid=,stat=,command='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      timeout: probes.psTimeoutMs ?? DARWIN_CAPTURE_BUDGET_MS,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (ps.status !== 0 || !ps.stdout) return writers;
+    const marker = markerPattern(scratch);
+    for (const line of ps.stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (!match || match[3].startsWith('Z') || !marker.test(match[4])) continue;
+      writers.push({ pid: Number(match[1]), start: '', group: Number(match[2]) });
+    }
+  } catch { /* Never prevent cancellation. */ }
+  return writers;
+}
+
+// Reservation-marked shells and helpers can launch Git later; process names
+// such as bash or sleep must not hide them from termination.
+export function trackedWriters(scratch: string, since?: number, probes: PlatformProbeOptions = {}): TrackedWriter[] {
+  const platform = probes.platform ?? process.platform;
+  if (platform === 'darwin') return trackedDarwinWriters(scratch, probes);
+  if (platform !== 'linux') return [];
+  const writers: TrackedWriter[] = [];
+  try {
+    const ids = (since === undefined ? undefined : pidScanRange(since, lastAllocatedPid())) ??
+      readdirSync('/proc');
+    for (const id of ids) {
+      if (!/^\d+$/.test(id)) continue;
+      try {
+        if (!hasReservationMarker(id, scratch)) continue;
+        const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (fields[0] === 'Z') continue;
+        writers.push({ pid: Number(id), start: fields[19] });
+      } catch { /* Processes may exit or deny inspection. */ }
+    }
+  } catch { /* Never prevent cancellation. */ }
+  return writers;
+}
+
+export function signalTrackedWriters(
+  scratch: string, signal: NodeJS.Signals, group?: number, probes: PlatformProbeOptions = {},
+): void {
+  const platform = probes.platform ?? process.platform;
+  const kill = probes.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+  for (const writer of trackedWriters(scratch, undefined, probes)) {
+    try {
+      if (platform === 'darwin') {
+        // Group members already received the group signal. A second TERM can
+        // interrupt a trap handler that is exec'ing a replacement writer.
+        if (group !== undefined && writer.group === group) continue;
+        kill(writer.pid, signal);
+        continue;
+      }
+      if (platform !== 'linux') continue;
+      const stat = readFileSync(`/proc/${writer.pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (group && Number(fields[2]) === group) continue;
+      if (fields[0] !== 'Z' && fields[19] === writer.start) kill(writer.pid, signal);
+    } catch { /* The writer exited or its pid was recycled. */ }
+  }
 }
 
 function isOpenLockPath(path: string): boolean {

@@ -2,7 +2,10 @@ import { installDrainHooks, operationRefs } from './drain-hook-proxy.js';
 import { exited, registerWriter, reservationExited } from './drain-process.js';
 import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
 import { releaseNestedIndex } from './drain-nested-index.js';
-import { captureOpenLocks } from './drain-platform.js';
+import {
+  captureOpenLocks, pidScanRange, RESERVATION_ENV, signalTrackedWriters, trackedWriters,
+} from './drain-platform.js';
+export { pidScanRange };
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import {
   DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, countPins, hasBatchIntents,
@@ -42,76 +45,6 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | 
     }
   }
   renameSync(join(scratch, 'index'), join(dir, 'index'));
-}
-
-const RESERVATION_ENV = 'OMC_DRAIN_RESERVATION';
-
-function hasReservationMarker(pid: string, scratch: string): boolean {
-  try {
-    return readFileSync(`/proc/${pid}/environ`).includes(Buffer.from(`${RESERVATION_ENV}=${scratch}\0`));
-  } catch {
-    return false;
-  }
-}
-
-interface TrackedWriter { pid: number; start: string }
-
-// Linux allocates PIDs upwards, so a command's descendants have PIDs above the
-// command's own PID. Scanning only that window keeps finish() independent of the
-// number of host processes. Returns undefined when a full scan is required.
-const RECENT_PID_SCAN_LIMIT = 4096;
-export function pidScanRange(since: number, lastPid: number | undefined): string[] | undefined {
-  if (lastPid === undefined || !Number.isSafeInteger(since) || since <= 0) return undefined;
-  // A PID below the command's own PID means the counter wrapped since it started.
-  if (lastPid < since || lastPid - since > RECENT_PID_SCAN_LIMIT) return undefined;
-  const ids: string[] = [];
-  for (let pid = since; pid <= lastPid; pid++) ids.push(String(pid));
-  return ids;
-}
-
-// /proc/loadavg field 5 is the most recently allocated PID.
-function lastAllocatedPid(): number | undefined {
-  try {
-    const pid = Number(readFileSync('/proc/loadavg', 'utf8').trim().split(/\s+/)[4]);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function trackedWriters(scratch: string, since?: number): TrackedWriter[] {
-  if (process.platform !== 'linux') return [];
-  const writers: TrackedWriter[] = [];
-  try {
-    const ids = (since === undefined ? undefined : pidScanRange(since, lastAllocatedPid())) ??
-      readdirSync('/proc');
-    for (const id of ids) {
-      if (!/^\d+$/.test(id)) continue;
-      try {
-        // Reservation-marked shells and helpers can launch Git later; process
-        // names such as bash or sleep must not hide them from termination.
-        if (!hasReservationMarker(id, scratch)) continue;
-        const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
-        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-        if (fields[0] === 'Z') continue;
-        writers.push({ pid: Number(id), start: fields[19] });
-      } catch { /* Processes may exit or deny inspection. */ }
-    }
-  } catch { /* Never prevent cancellation. */ }
-  return writers;
-}
-
-function signalTrackedWriters(scratch: string, signal: NodeJS.Signals, group?: number): void {
-  for (const writer of trackedWriters(scratch)) {
-    try {
-      const stat = readFileSync(`/proc/${writer.pid}/stat`, 'utf8');
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      // Group members already received the group signal. A second TERM can
-      // interrupt a trap handler that is exec'ing a replacement writer.
-      if (group && Number(fields[2]) === group) continue;
-      if (fields[0] !== 'Z' && fields[19] === writer.start) process.kill(writer.pid, signal);
-    } catch { /* The writer exited or its pid was recycled. */ }
-  }
 }
 
 // The exclusive link to our owner record reserves Git's index.lock name.

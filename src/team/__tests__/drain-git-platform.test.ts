@@ -4,7 +4,9 @@ import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS } from '../drain-platform.js';
+import {
+  captureOpenLocks, DARWIN_CAPTURE_BUDGET_MS, signalTrackedWriters, trackedWriters,
+} from '../drain-platform.js';
 
 describe('Team drain Darwin platform probes', () => {
   let root: string | undefined;
@@ -67,5 +69,29 @@ describe('Team drain Darwin platform probes', () => {
     captureOpenLocks(scratch, 10, { platform: 'darwin', spawnSync: fakeSpawn, now: () => 1000 });
 
     expect(lstatSync(join(scratch, 'open/refs/heads/probe.lock'), { bigint: true }).ino).toBe(inode);
+  });
+
+  it('tracks reservation-marked Darwin writers in separate process groups', () => {
+    const { scratch } = scratchFixture();
+    const marker = `OMC_DRAIN_RESERVATION=${scratch}`;
+    const ps = [
+      `101 10 S    git -C repo commit --all ${marker} PATH=/usr/bin`,
+      `102 10 Z    sh -c sleep ${marker}`,
+      `103 11 S    git update-ref refs/heads/x HEAD ${marker}`,
+      `104 12 S    sleep 60 OMC_DRAIN_RESERVATION=${scratch}-suffix`,
+      `105 13 S    git update-ref refs/heads/y HEAD OMC_DRAIN_RESERVATION=/tmp/other`,
+    ].join('\n');
+    const fakeSpawn = (() => ({ status: 0, stdout: ps })) as unknown as typeof spawnSync;
+
+    const writers = trackedWriters(scratch, undefined, { platform: 'darwin', spawnSync: fakeSpawn });
+    expect(writers.map(writer => writer.pid)).toEqual([101, 103]);
+
+    const killed: Array<[number, NodeJS.Signals]> = [];
+    signalTrackedWriters(scratch, 'SIGTERM', 10, {
+      platform: 'darwin',
+      spawnSync: fakeSpawn,
+      kill: (pid, signal) => killed.push([pid, signal]),
+    });
+    expect(killed).toEqual([[103, 'SIGTERM']]);
   });
 });
