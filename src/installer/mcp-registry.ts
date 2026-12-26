@@ -1254,17 +1254,21 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     droppedFields.set(server, fields);
   };
   const unsupportedNames = new Set<string>();
+  const pendingEntries = new Map<string, UnifiedMcpRegistryEntry>();
+  const getOrCreateEntry = (name: string): UnifiedMcpRegistryEntry => {
+    let entry = pendingEntries.get(name);
+    if (!entry) {
+      entry = {};
+      pendingEntries.set(name, entry);
+    }
+    return entry;
+  };
   const lines = content.split(/\r?\n/);
   let currentName: string | null = null;
   let currentEntry: UnifiedMcpRegistryEntry = {};
   let currentSection: 'server' | 'headers' | 'env' | null = null;
 
-  const flushCurrent = () => {
-    if (!currentName) return;
-    const normalized = normalizeRegistryEntry(currentEntry);
-    if (normalized) {
-      entries[currentName] = normalized;
-    }
+  const clearCurrent = () => {
     currentName = null;
     currentEntry = {};
     currentSection = null;
@@ -1281,24 +1285,18 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     if (tableKeys) {
       const name = tableKeys[0] === 'mcp_servers' ? tableKeys[1] : undefined;
       if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 3 && (tableKeys[2] === 'headers' || tableKeys[2] === 'env')) {
-        // A subtable may come before its server table, so keep the entry while the name stays the same.
-        if (!currentName || currentName !== name) {
-          flushCurrent();
-          currentName = name;
-          currentEntry = {};
-        }
+        // Subtables may appear before, after, or separated from their server table by other tables.
+        currentName = name;
+        currentEntry = getOrCreateEntry(name);
         currentSection = tableKeys[2] === 'env' ? 'env' : 'headers';
       } else if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 2) {
-        if (currentName !== name) {
-          flushCurrent();
-          currentName = name;
-          currentEntry = {};
-        }
+        currentName = name;
+        currentEntry = getOrCreateEntry(name);
         currentSection = 'server';
       } else {
         // A subtable of a server other than env and headers holds keys this parser does not model: the server is never in sync.
         if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length > 2) unsupportedNames.add(name);
-        flushCurrent();
+        clearCurrent();
         // A table of a server that the registry does not carry (for example [mcp_servers.x.oauth]) is reported as a whole.
         if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length >= 3) dropField(name, `[${tableKeys.slice(2).join('.')}]`);
       }
@@ -1313,7 +1311,7 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
         unsupportedNames.add(arrayName);
         dropField(arrayName, stripTomlTrailingComment(line));
       }
-      flushCurrent();
+      clearCurrent();
       continue;
     }
 
@@ -1406,7 +1404,12 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     }
   }
 
-  flushCurrent();
+  for (const [name, entry] of pendingEntries) {
+    const normalized = normalizeRegistryEntry(entry);
+    if (normalized) {
+      entries[name] = normalized;
+    }
+  }
   return {
     entries: Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right))),
     typeFieldsPresent,
