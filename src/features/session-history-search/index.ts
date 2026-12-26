@@ -14,7 +14,7 @@ import {
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { isProjectStateRoot, isStateDirectorySeparateFromHome, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { isProjectStateRoot, isUnsharedStateDirectory, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { archiveRoot } from '../session-archive/store.js';
@@ -261,7 +261,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
       || isWorkspaceAnchor
       || !(isWorkspaceMember
-        ? isStateDirectorySeparateFromHome(stateRoot)
+        ? isUnsharedStateDirectory(stateRoot)
         : isProjectStateRoot(projectRoot, stateRoot));
   } catch {
     // Unreadable roots cannot establish ownership.

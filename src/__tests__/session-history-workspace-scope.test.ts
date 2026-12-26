@@ -470,6 +470,18 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it.each(['0', '1'])('does not claim state that the workspace root .omc links to (multi-repo disabled: %s)', async (disabled) => {
+    fs.writeFileSync(join(main, '.omc-workspace'), '{}');
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', disabled);
+    canaries.push(writeJson(join(active, '.omc', 'sessions', 'sibling.json'), { session_id: 'sibling', summary: query }));
+    writeJson(join(active, '.omc', 'state', 'agent-replay-sibling.jsonl'), { event: 'agent_start', reason: query });
+    fs.symlinkSync(join(active, '.omc'), join(main, '.omc'), 'junction');
+    clearReadEvidence();
+
+    expect((await search()).results).toEqual([]);
+    expectNoForeignReads();
+  });
+
   it('never opens the transcripts of an excluded session', async () => {
     transcript(active, 'own');
     const excluded = transcript(active, 'excluded');
