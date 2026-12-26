@@ -275,21 +275,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
-  it('the delivery check exits in run.cjs while its switch is unset, and only there', () => {
-    const hook = join(REPO_ROOT, 'scripts', 'delivery-check-hook.mjs');
-    expect(runner.deliveryCheckPreCheck(hook, {})).toBe(0);
-    expect(runner.deliveryCheckPreCheck(hook, { OMC_DELIVERY_CHECK_COMMAND: '/x/check.cjs' })).toBeNull();
-    expect(runner.deliveryCheckPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
-  });
-
-  it('registers only the memory recall script on PostCompact, which run.cjs stops while its switch is unset', () => {
-    const targets = (HOOKS.hooks.PostCompact ?? [])
-      .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
-
-    expect(targets).toEqual(['scripts/memory-recall.mjs']);
-  });
-
   it('starts no memory recall, capture or utility child unless its switch is on', () => {
     const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
     const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');
@@ -303,6 +288,21 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.memoryHookPreCheck(utility, {})).toBe(0);
     expect(runner.memoryHookPreCheck(utility, { OMC_MEMORY_UTILITY: '1' })).toBeNull();
     expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('the delivery check exits in run.cjs while its switch is unset, and only there', () => {
+    const hook = join(REPO_ROOT, 'scripts', 'delivery-check-hook.mjs');
+    expect(runner.deliveryCheckPreCheck(hook, {})).toBe(0);
+    expect(runner.deliveryCheckPreCheck(hook, { OMC_DELIVERY_CHECK_COMMAND: '/x/check.cjs' })).toBeNull();
+    expect(runner.deliveryCheckPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('registers only the memory recall script on PostCompact, which run.cjs stops while its switch is unset', () => {
+    const targets = (HOOKS.hooks.PostCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/memory-recall.mjs']);
   });
 
   it('run.cjs starts a memory hook child only when its switch is on', () => {

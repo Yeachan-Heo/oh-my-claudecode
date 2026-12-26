@@ -8,7 +8,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { getMemoryPath, loadProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { atomicWriteJson } from '../../lib/atomic-write.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
@@ -48,7 +48,7 @@ interface LoggerLike {
 }
 
 function rootOf(workingDirectory: string | undefined): string {
-  return resolveProjectMemoryRoot(workingDirectory ?? process.cwd());
+  return resolveAnchoredProjectMemoryRoot(workingDirectory ?? process.cwd());
 }
 
 /** Prints the pending candidates. */

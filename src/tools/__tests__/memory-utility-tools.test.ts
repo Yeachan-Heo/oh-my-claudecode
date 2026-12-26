@@ -155,14 +155,14 @@ describe('memory_feedback', () => {
       else process.env.OMC_MEMORY_RECALL = savedRecall;
     });
 
-    it('injects an approved note that was saved in the subdirectory', async () => {
-      await saveProjectMemory(sub, projectMemoryWithNote(sub));
+    it('injects an approved note saved at the repository root when recall runs from a subdirectory', async () => {
+      await saveProjectMemory(root, projectMemoryWithNote(root));
 
       expect(await recallForPrompt({ cwd: sub, sessionId: 's-sub-approved', prompt: PAST_PROMPT })).toContain(NOTE);
     });
 
     it('leaves the note out of recall once the owner marks it outdated from the subdirectory', async () => {
-      await saveProjectMemory(sub, projectMemoryWithNote(sub));
+      await saveProjectMemory(root, projectMemoryWithNote(root));
       expect(await recallForPrompt({ cwd: sub, sessionId: 's-sub-before', prompt: PAST_PROMPT })).toContain(NOTE);
 
       const verdict = await memoryFeedbackTool.handler({

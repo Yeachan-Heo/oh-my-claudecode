@@ -1351,7 +1351,7 @@ async function deliveredStopText(directory, sessionId, key, fixed, lead = "") {
   if (process.env.OMC_CONTEXT_DELTA !== "1" || !sessionId) return fixed;
   try {
     const { deliverContext } = await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href);
-    const text = deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
+    const text = await deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
     return lead && text !== fixed ? `${lead}\n${text}` : text;
   } catch {
     return fixed;
@@ -2210,7 +2210,7 @@ async function main() {
     // Opt-in delta delivery (OMC_CONTEXT_DELTA=1): this Stop follows the turn whose blocks it approves as their baseline.
     if (process.env.OMC_CONTEXT_DELTA === "1" && hasValidSessionId) {
       try {
-        (await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href)).approveContextBaselines({ stateRoot: omcRoot, session: sessionId });
+        await (await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href)).approveContextBaselines({ stateRoot: omcRoot, session: sessionId });
       } catch {
         // never breaks the Stop
       }

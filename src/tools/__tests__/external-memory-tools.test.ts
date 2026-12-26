@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
@@ -60,6 +62,31 @@ describe('pre-approval in an SDK session', () => {
     expect(allowed).toContain('mcp__t__external_memory_get');
     expect(allowed).not.toContain('mcp__t__external_memory_forget');
     expect(allowed).not.toContain('mcp__t__memory_feedback');
+  });
+
+  it('lists the per-call confirmation flag on the in-process server as well as the standalone registry', async () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { ...FULL });
+    for (const [key, value] of Object.entries({ ...env, OMC_MEMORY_UTILITY: '1' })) {
+      if (value !== undefined) vi.stubEnv(key, value);
+    }
+    vi.resetModules();
+    const { omcToolsServer } = await import('../../mcp/omc-tools-server.js');
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([omcToolsServer.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const tools = (await client.listTools()).tools;
+      expect(tools.find(tool => tool.name === 'external_memory_forget')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'memory_feedback')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'external_memory_get')?._meta).toBeUndefined();
+    } finally {
+      await client.close();
+      await omcToolsServer.instance.close();
+    }
   });
 });
 

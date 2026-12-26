@@ -294,6 +294,58 @@ describe('plugin shipping surface transaction', () => {
     expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain('dist/lib/presence.js');
   });
 
+  it('treats hook-loaded memory runtime modules as optional built payloads', async () => {
+    const cases = [
+      { script: 'memory-capture.mjs', event: 'Stop', target: 'dist/hooks/memory-capture/capture.js' },
+      { script: 'memory-recall.mjs', event: 'UserPromptSubmit', target: 'dist/hooks/memory-recall-bridge.cjs' },
+      { script: 'memory-utility-posttool.mjs', event: 'PostToolUse', target: 'dist/hooks/memory-utility-bridge.cjs' },
+    ];
+    const module = await shippingSurface;
+
+    for (const item of cases) {
+      const targetParts = item.target.split('/').map(part => `'${part}'`).join(', ');
+      const reference = `import { dirname, join } from 'node:path';\nimport { createRequire } from 'node:module';\nimport { fileURLToPath } from 'node:url';\nconst TARGET = join(dirname(fileURLToPath(import.meta.url)), '..', ${targetParts});\nconst require = createRequire(import.meta.url);\nexport function load() { return require(TARGET); }\n`;
+      const configure = (fixture: Fixture) => {
+        writeJson(join(fixture.root, 'package.json'), {
+          name: 'fixture-plugin',
+          version: '1.0.0',
+          type: 'module',
+          main: './dist/index.js',
+          bin: { fixture: './bridge/cli.cjs' },
+          files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'scripts'],
+        });
+        mkdirSync(join(fixture.root, 'scripts'), { recursive: true });
+        writeFileSync(join(fixture.root, 'scripts', item.script), reference);
+        mkdirSync(join(fixture.root, 'hooks'), { recursive: true });
+        writeJson(join(fixture.root, 'hooks', 'hooks.json'), {
+          hooks: {
+            [item.event]: [{
+              hooks: [{
+                type: 'command',
+                command: `\${CLAUDE_PLUGIN_ROOT}/scripts/${item.script}`,
+              }],
+            }],
+          },
+        });
+        git(fixture.root, ['add', 'package.json', `scripts/${item.script}`, 'hooks/hooks.json']);
+        git(fixture.root, ['commit', '--quiet', '-m', `add ${item.script} hook script`]);
+      };
+
+      const absent = createFixture();
+      configure(absent);
+      expect(run(absent.root, 'verify').status).toBe(0);
+      expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain(item.target);
+
+      const present = createFixture();
+      configure(present);
+      const targetPath = join(present.root, ...item.target.split('/'));
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, 'module.exports = {};\n');
+      expect(run(present.root, 'verify').status).toBe(0);
+      expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain(item.target);
+    }
+  }, 30_000);
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 

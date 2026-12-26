@@ -147,6 +147,8 @@ export interface MemoryWikiOptions {
   kinds?: MemoryKind[];
   /** Scopes to search; read from OMC_MEMORY_SCOPE when omitted. */
   scopes?: MemoryScope[];
+  /** Cancels index builds, vector filling and query embedding when the caller gives up. */
+  signal?: AbortSignal;
   limit: number;
   /**
    * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
@@ -402,6 +404,17 @@ function entryLines(text: string, key: string, entries: readonly unknown[]): Arr
   });
 }
 
+/**
+ * Public id of a note or directive entry: `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`.
+ */
+export function publicMemoryItemId(seenIds: Set<string>, kind: 'note' | 'directive', timestamp: number, index: number): string {
+  const plain = `${kind}:${timestamp}`;
+  const id = seenIds.has(plain) ? `${plain}:${index}` : plain;
+  seenIds.add(plain);
+  seenIds.add(id);
+  return id;
+}
+
 /** Notes and directives of the project memory file. */
 async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const memory = await loadProjectMemory(root);
@@ -414,14 +427,6 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const directiveLines = entryLines(text, 'userDirectives', memory.userDirectives);
   const docs: MemoryDoc[] = [];
   const seenIds = new Set<string>();
-  /** `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`, so every id reaches one document. */
-  const publicId = (kind: string, timestamp: number, index: number): string => {
-    const plain = `${kind}:${timestamp}`;
-    const id = seenIds.has(plain) ? `${plain}:${index}` : plain;
-    seenIds.add(plain);
-    seenIds.add(id);
-    return id;
-  };
   // An entry without a timestamp takes the modification time of the file; one without text is skipped.
   const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
   memory.customNotes.forEach((note, index) => {
@@ -433,7 +438,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({
       key: `note:${timestamp}:${index}`,
-      id: publicId('note', timestamp, index),
+      id: publicMemoryItemId(seenIds, 'note', timestamp, index),
       kind: 'note',
       scope: 'project',
       title: category,
@@ -460,7 +465,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     const timestamp = typeof directive.timestamp === 'number' ? directive.timestamp : mtime;
     docs.push({
       key: `directive:${timestamp}:${index}`,
-      id: publicId('directive', timestamp, index),
+      id: publicMemoryItemId(seenIds, 'directive', timestamp, index),
       kind: 'directive',
       scope: 'project',
       title: directive.directive,
@@ -729,9 +734,9 @@ function configuredEmbedding(): EmbedConfig | null {
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db']): Promise<void> {
+async function fillVectors(db: FtsDatabase['db'], signal?: AbortSignal): Promise<void> {
   const config = configuredEmbedding();
-  if (!config) return;
+  if (!config || signal?.aborted) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
   if (metaValue(db, DIM_PAUSED_KEY) !== null) return;
@@ -756,11 +761,13 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
   const insert = db.prepare('INSERT OR REPLACE INTO vectors (text_sha256, model, dim, vec) VALUES (?, ?, ?, ?)');
   const reject = db.prepare('INSERT OR REPLACE INTO rejected (text_sha256, model) VALUES (?, ?)');
   for (let start = 0; start < entries.length; start += EMBED_BATCH) {
+    if (signal?.aborted) return;
     const batch = entries.slice(start, start + EMBED_BATCH);
     let vectors: Array<number[] | null>;
     try {
-      vectors = await embedBatch(config, batch.map(([, text]) => text));
+      vectors = await embedBatch(config, batch.map(([, text]) => text), signal);
     } catch (error) {
+      if (signal?.aborted) return;
       warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
       return;
     }
@@ -798,16 +805,16 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
  * as a whole is retried one text at a time, so one bad text cannot stop the texts after it. A refusal never
  * pauses the endpoint: the caller records the null text as rejected, and it is not sent again for that model.
  */
-async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<number[] | null>> {
+async function embedBatch(config: EmbedConfig, texts: string[], signal?: AbortSignal): Promise<Array<number[] | null>> {
   try {
-    return await embedTexts(config, texts);
+    return await embedTexts(config, texts, signal);
   } catch (error) {
     if (!isRejectedInput(error)) throw error;
   }
   const vectors: Array<number[] | null> = [];
   for (const text of texts) {
     try {
-      vectors.push((await embedTexts(config, [text]))[0]);
+      vectors.push((await embedTexts(config, [text], signal))[0]);
     } catch (error) {
       if (!isRejectedInput(error)) throw error;
       vectors.push(null);
@@ -879,7 +886,7 @@ function removeStaleTempFiles(dbPath: string): void {
  * vectors. When the old file cannot be replaced (another process has it open, as on Windows), the old
  * index stays in use, with one warning.
  */
-async function buildIndex(root: string, fingerprint: string, force: boolean): Promise<void> {
+async function buildIndex(root: string, fingerprint: string, force: boolean, signal?: AbortSignal): Promise<void> {
   const dbPath = memoryIndexPath(root);
   const docs = await collectMemoryDocs(root);
   removeStaleTempFiles(dbPath);
@@ -905,7 +912,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      await fillVectors(db);
+      await fillVectors(db, signal);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
     } finally {
@@ -929,7 +936,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
  * `force` is set, and fill any vectors still missing. Throws FtsUnavailableError
  * when better-sqlite3 or FTS5 is missing.
  */
-export async function openMemoryIndex(root: string, options: { force?: boolean } = {}): Promise<FtsDatabase> {
+export async function openMemoryIndex(root: string, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<FtsDatabase> {
   const dbPath = memoryIndexPath(root);
   const fingerprint = fingerprintOf(root);
   if (!options.force) {
@@ -937,7 +944,7 @@ export async function openMemoryIndex(root: string, options: { force?: boolean }
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
       const store = openIndexDatabase(dbPath);
       try {
-        await fillVectors(store.db);
+        await fillVectors(store.db, options.signal);
       } catch (error) {
         store.close();
         throw error;
@@ -945,7 +952,7 @@ export async function openMemoryIndex(root: string, options: { force?: boolean }
       return store;
     }
   }
-  await buildIndex(root, fingerprint, options.force === true);
+  await buildIndex(root, fingerprint, options.force === true, options.signal);
   return openIndexDatabase(dbPath);
 }
 
@@ -1126,9 +1133,10 @@ interface QueryVector {
  * Embed the query for vector search. Paused when the stored model or dimension
  * differs from the configured one; a failed request gives no vector, with one warning.
  */
-async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<QueryVector> {
+async function embedQuery(db: FtsDatabase['db'], queryText: string, signal?: AbortSignal): Promise<QueryVector> {
   const config = configuredEmbedding();
   if (!config) return { vector: null, paused: false, model: null };
+  if (signal?.aborted) return { vector: null, paused: false, model: config.model };
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) {
     return { vector: null, paused: true, model: config.model };
@@ -1136,9 +1144,11 @@ async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<Que
   if (metaValue(db, DIM_PAUSED_KEY) !== null) return { vector: null, paused: true, model: config.model };
   let vector: number[];
   try {
-    [vector] = await embedTexts(config, [queryText]);
+    [vector] = await embedTexts(config, [queryText], signal);
   } catch (error) {
-    warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
+    if (!signal?.aborted) {
+      warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
+    }
     return { vector: null, paused: false, model: config.model };
   }
   const storedDim = metaValue(db, 'embed_dim');
@@ -1213,9 +1223,10 @@ export async function searchMemoryWiki(
   queryText: string,
   options: MemoryWikiOptions,
 ): Promise<MemoryWikiSearch | null> {
+  if (options.signal?.aborted) return null;
   let store: FtsDatabase;
   try {
-    store = await openMemoryIndex(root);
+    store = await openMemoryIndex(root, { signal: options.signal });
   } catch (error) {
     // Any failure to open or build the index falls back to keyword search; the reason is logged once.
     const missing = error instanceof FtsUnavailableError;
@@ -1223,10 +1234,12 @@ export async function searchMemoryWiki(
     return null;
   }
   try {
+    if (options.signal?.aborted) return null;
     const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-    const query = await embedQuery(store.db, queryText);
+    const query = await embedQuery(store.db, queryText, options.signal);
+    if (options.signal?.aborted) return null;
 
     const now = Date.now();
     const filter: SearchFilter = {

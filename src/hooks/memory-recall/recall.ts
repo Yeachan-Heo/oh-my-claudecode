@@ -12,7 +12,7 @@ import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
-import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, redactSecrets, sanitizeQuery, type RecallMode } from './gate.js';
+import { isNoRecallTurn, isPastQuestion, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -21,6 +21,7 @@ import {
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
 import { externalRecallText } from './external.js';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
@@ -41,6 +42,8 @@ export interface RecallInput {
    * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
    */
   deadline?: number;
+  /** Cancels requests that outlive the caller's budget, such as embedding calls. */
+  signal?: AbortSignal;
 }
 
 export interface RecallResult {
@@ -143,12 +146,12 @@ function noteJudge(state: RecallState, reason: JudgeFailure | null, now: number)
 }
 
 /** Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. */
-async function freeHits(root: string, query: string, now: number): Promise<FreeHit[]> {
+async function freeHits(root: string, query: string, now: number, signal?: AbortSignal): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
     // The search masks each preview before its window is cut, so a secret cut at the window start is still masked.
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], mask: redactSecrets });
+    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal, mask: redactSecrets });
   } catch {
     return [];
   }
@@ -215,7 +218,9 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const env = input.env ?? process.env;
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
-  if (!isUserPrompt(input.prompt) || isNoRecallTurn(input.prompt, env)) return { mode, context: null };
+  const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
+  const words = userPromptWords(prompt);
+  if (words === null || isNoRecallTurn(prompt, env)) return { mode, context: null };
   const deterministic = input.deterministic === true;
 
   const now = input.now ?? Date.now();
@@ -228,8 +233,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId);
-  const pastOK = recallGate(env) === 'always' || isPastQuestion(input.prompt);
-  const query = sanitizeQuery(input.prompt);
+  const pastOK = recallGate(env) === 'always' || isPastQuestion(words);
+  const query = sanitizeQuery(words);
   const queryWords = wordsOf(query);
   const scored = pastOK
     ? candidates
@@ -257,7 +262,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const freeFound = (await freeHits(input.root, query, now))
+    const freeFound = (await freeHits(input.root, query, now, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);

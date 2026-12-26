@@ -42,7 +42,7 @@ import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars,
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
-import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, maskStoredSecretsJson, maskStoredSecretsWith, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
@@ -1638,27 +1638,36 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
  * The pressure stage (OMC_PRESSURE_OUTPUT=1, after the cut): a Bash result longer than the budget that the free share of the context
  * window leaves is cut to it. The full text goes to the store of the compression and the cut keeps the head with a marker that
  * names that file. Every result the stage passes adds to the accepted count of the session. Only Bash results are cut, and only
- * their stdout: a stderr passes whole and is not counted. `maskedValue` is the masked result, the base when no earlier part changed
- * it, so the stored original holds only masked text.
+ * their stdout: a stderr passes whole and is not counted. `maskedValue` is the masked result, stored as the original when no earlier
+ * stage published a replacement, so the stored original holds only masked text. `deliveredValue` is the unchanged response that is
+ * delivered when no earlier stage replaced it, so the budget and the accepted count follow what is actually delivered. Image-valued
+ * results carry encoded image data and are left alone.
  */
-function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
+function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliveredValue) {
   const session = data.session_id || data.sessionId || 'unknown';
-  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : maskedValue;
+  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : deliveredValue;
   const shape = resultText('Bash', base);
   // The original is the masked result before compression: the stored file and the marker name it; the cut applies to `base`.
   const original = resultText('Bash', maskedValue);
   if (!shape || !original) return;
+  if ((isPlainObject(base) && base.isImage === true) || (isPlainObject(maskedValue) && maskedValue.isImage === true)) return;
   const { totalInputTokens, windowTokens } = pressure;
   // The count is read, used and written under the state lock; a result whose lock is not acquired passes as it was.
   withPressureLock(stateRoot, session, () => {
     const accepted = readAcceptedTokens(stateRoot, session, totalInputTokens);
     const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
-    let text = shape.text;
-    if (budget < pressureStaticChars() && text.length > budget) {
+    let delivered = shape.text;
+    if (budget < pressureStaticChars() && delivered.length > budget) {
       const { path } = storeOriginal(stateRoot, session, original.text);
       const before = Buffer.byteLength(shape.text, 'utf8');
-      text = fitToBudget(shape.text, budget, path);
-      composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
+      // When no earlier stage replaced the result, the host response is what is delivered without this cut; the replacement
+      // then comes from the masked result, so the stored original and the replacement agree and no raw text is published.
+      const replaced = composed.updatedToolOutput !== undefined;
+      const source = replaced ? shape : original;
+      const replacementBase = replaced ? base : maskedValue;
+      const text = fitToBudget(source.text, budget, path);
+      composed.updatedToolOutput = source.key === null ? text : { ...replacementBase, [source.key]: text };
+      delivered = text;
       composed.savings.push({
         ts: new Date().toISOString(),
         session,
@@ -1671,13 +1680,13 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
         shadow: false,
       });
     }
-    recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(text));
+    recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(delivered));
   });
 }
 
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or with OMC_COMPRESS_OUTPUT set for a tool
- * that the compression or the element tree cut takes, the tool result is masked first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
+ * that the compression or the element tree cut takes, or with OMC_PRESSURE_OUTPUT on a Bash result, the tool result is masked first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
  * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
  * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. With OMC_PRESSURE_OUTPUT a Bash result is then cut
  * to the free share of the context window (see pressureStage). (4) The text of the
@@ -1704,7 +1713,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const mode = compressMode();
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
-  const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && pressure !== null && Boolean(stateRoot) && toolName === 'Bash';
+  const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && pressure !== null && Boolean(stateRoot) && toolName === 'Bash'
+    && !data.agent_id && !data.agentId;
   const notices = [];
   let ruleNotice = null;
   // Set for a computer-use result while OMC_COMPUTER=1, whatever the tree cut did: the compression leaves such a result alone,
@@ -1794,7 +1804,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // Not for a text with withheld characters, nor while the secret store cannot be read: this cut stores the original too.
   if (pressureOn && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName) && !storeUnreadable) {
     try {
-      pressureStage(composed, data, pressure, stateRoot, masked.value);
+      pressureStage(composed, data, pressure, stateRoot, masked.value, rawResponse);
     } catch {
       // fail-open: the result stays as it was
     }
@@ -1802,8 +1812,9 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 
   let maskedMessage = '';
   try {
-    const literalMasked = maskSecretLiterals(text, literals);
-    maskedMessage = redactOn ? maskHighConfidenceSecrets(literalMasked) : literalMasked;
+    maskedMessage = redactOn
+      ? maskStoredSecretsWith(text, literals, maskHighConfidenceSecrets)
+      : maskSecretLiterals(text, literals);
   } catch {
     // The message is the notice alone: its text is not returned unmasked.
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
@@ -1858,10 +1869,13 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
     const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
     const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
     if (structured === undefined) return undefined;
-    // Masked before the cut, as the rest of the context is: the stored secrets first, then the credential patterns with
-    // OMC_REDACT_TOOL_OUTPUT=1. A token cut in half would not be masked.
-    const masked = maskStoredSecretsIn(structured, secretLiterals);
-    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
+    // Masked before the cut, as the rest of the context is: with OMC_REDACT_TOOL_OUTPUT=1 the stored secrets are found on
+    // each decoded string and key before serialization and the credential patterns on both those strings and the
+    // serialized result, and the union is masked; without it only the stored values are masked per string. A token cut in
+    // half would not be masked.
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1'
+      ? maskStoredSecretsJson(structured, secretLiterals)
+      : JSON.stringify(maskStoredSecretsIn(structured, secretLiterals));
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
     const value = truncated
@@ -1930,7 +1944,11 @@ async function main() {
     // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
     // is no longer a literal. The analysis and the messages read only this masked text.
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
-    const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
+    const toolOutput = process.env.OMC_REDACT_TOOL_OUTPUT === '1' && secretLiterals.length > 0
+      ? (typeof rawResponse === 'string'
+        ? maskStoredSecretsWith(rawOutput, secretLiterals, maskHighConfidenceSecrets)
+        : maskStoredSecretsJson(rawResponse, secretLiterals))
+      : maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
     // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
@@ -2225,7 +2243,8 @@ async function main() {
     const prWatchText = await prWatchInboxText(data);
 
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
-    const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1';
+    // Subagents have their own context: their output does not spend the parent session's pressure budget.
+    const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && !data.agent_id && !data.agentId;
     const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pressure = pressureOn ? await resolveAutoCompactAnchor(data, directory) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
