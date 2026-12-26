@@ -371,7 +371,38 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
       }
     });
 
-    it('still matches the reply screen when the question and the screen hold a union-masked value', async () => {
+    it('matches a question when the screen wraps a stored value across a line', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');
+    const entry = writeDeckEntry({
+      sessionId: SESSION,
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      question: 'Use violet harbor lantern for the push?',
+      env: { ...process.env, CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE },
+    });
+    expect(entry).not.toBeNull();
+    expect(entry!.question).toBe('Use [REDACTED] for the push?');
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet harbor\nlantern for the push?\n  1. yes';
+    const result = await deckReply(SESSION, { id: entry!.id, key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
+  it('refuses a different question when the stored value is wrapped on the screen', async () => {
+    secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_WRAP_DIFFERENT', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Use [REDACTED] for the push?' });
+    setAgents([{ sessionId: SESSION, kind: 'interactive', status: 'waiting', waitingFor: 'input needed' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Use violet harbor\nlantern for the pull?\n  1. yes';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(2);
+    expect(sendCalls()).toEqual([]);
+  });
+
+  it('still matches the reply screen when the question and the screen hold a union-masked value', async () => {
       secretStore.setSecret(join(root, 'omc', 'secrets'), { name: 'DECK_UNION_SCREEN', kind: 'env', value: 'violet harbor lantern', allowedHosts: [] });
       process.env.OMC_ENABLE_TOOLS = 'secrets';
       const { writeDeckEntry } = await import('../../../scripts/lib/deck-events.mjs');

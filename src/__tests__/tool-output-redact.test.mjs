@@ -217,6 +217,23 @@ describe('redactToolResponse', () => {
     expect(out.unscanned).toBe(text.length);
   });
 
+  it('withholds the text when the budget runs out during the literal scan', () => {
+    const text = 'a'.repeat(5000);
+    const literal = 'a'.repeat(1000);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      for (const patterns of [false, true]) {
+        let calls = 0;
+        now.mockImplementation(() => (calls++ === 0 ? 0 : calls < 6 ? 50 : 200));
+        const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 100, literals: [literal], patterns });
+        expect(out.value.stdout).toBe(WITHHELD_MARKER);
+        expect(out.unscanned).toBe(text.length);
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('masks a 1.5 MB result with the secret in its second half, well within the hook limit', () => {
     const text = largeOutputWithSecret();
     expect(text.length).toBeGreaterThan(1_400_000);

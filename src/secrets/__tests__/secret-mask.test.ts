@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
-import { maskSecretLiterals, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { SECRET_MASK, maskSecretLiterals, secretLiteralParts, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
 import { maskStoredSecretsJson } from '../../../scripts/lib/secret-literals.mjs';
 import { YIELD_RECORD_SCHEMA, yieldRecordFile } from '../../../scripts/lib/agent-yield.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
@@ -79,6 +79,23 @@ describe('the masking literals', () => {
   it('skips a value shorter than four characters, which would mask ordinary text', () => {
     const short = { name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' };
     expect(secretMaskLiterals([short])).toEqual([]);
+  });
+
+  it('coalesces overlapping and adjacent literal matches into one span per covered run', () => {
+    expect(secretLiteralParts('aaaaaa', ['aa'])).toEqual([[0, 6, SECRET_MASK]]);
+    expect(secretLiteralParts('x abcabc y', ['abc'])).toEqual([[2, 8, SECRET_MASK]]);
+    expect(secretLiteralParts('abcd', ['abc', 'bcd'])).toEqual([[0, 4, SECRET_MASK]]);
+  });
+
+  it('returns one span for a long self-overlapping literal instead of one part per position', () => {
+    const text = 'a'.repeat(50_000);
+    expect(secretLiteralParts(text, ['a'.repeat(1000)])).toEqual([[0, text.length, SECRET_MASK]]);
+  });
+
+  it('keeps the longest-literal-at-a-position one-pass replacement of a self-overlapping literal', () => {
+    expect(maskSecretLiterals('aaaa', ['aa'])).toBe('[REDACTED][REDACTED]');
+    expect(maskSecretLiterals('abcabc', ['abc'])).toBe('[REDACTED][REDACTED]');
+    expect(maskSecretLiterals('ababa', ['aba', 'ba'])).toBe('[REDACTED][REDACTED]');
   });
 });
 
