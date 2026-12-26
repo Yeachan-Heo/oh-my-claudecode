@@ -703,6 +703,8 @@ Analyze agent flow trace data for debugging and performance analysis.
 
 Displays hooks, keywords, skills, agents, and tools in chronological order.
 
+With `OMC_TRACE_EVENTS=1` the timeline also shows the session's tool calls (with their durations where the host reports them) and its hook runs. Hook runs are filtered: `filter: "all"` (the default) shows only the hook runs that failed (an exit code other than 0 or 2) or took at least 1000 ms; `filter: "hooks"` shows every hook run, the newest 200 unless `last` is set.
+
 ```
 trace_timeline()
 ```
@@ -710,6 +712,8 @@ trace_timeline()
 #### `trace_summary`
 
 Aggregates hook statistics, keyword frequency, skill activations, mode transitions, and tool bottlenecks.
+
+With `OMC_TRACE_EVENTS=1` the Hooks section has a table with one row per hook: runs, average and maximum time in ms, and failed runs.
 
 ```
 trace_summary()

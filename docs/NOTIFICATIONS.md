@@ -25,9 +25,11 @@ The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simp
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
 approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
-compact-start. Two events are sent at any verbosity once they are switched on: `ask-user-question` with
+compact-start. Three events are sent at any verbosity once they are switched on: `ask-user-question` with
 `events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
-`events.compact-start.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+
+`session-stop` is sent when the Stop hook keeps a ralph or autopilot run going, with a session id, once per run; the message names the mode and the iteration (`Iteration: n/max`). It is sent only when the event is enabled under `events` in the notification config (`{"events": {"session-stop": {"enabled": true}}}`); an enabled platform alone does not send it.
 
 ## Who can answer
 
