@@ -39,8 +39,17 @@ function segmentEnd(text, start) {
 // The credential patterns apply when ctx.patterns is set (the C1-04 switch).
 function maskText(text, ctx) {
   ctx.chars += text.length;
+  if (text.length === 0) return text;
+  if (Date.now() >= ctx.deadline) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
   if (!ctx.patterns) {
-    const body = maskSecretLiterals(text, ctx.literals);
+    const body = maskSecretLiterals(text, ctx.literals, { deadline: ctx.deadline });
+    if (body === null) {
+      ctx.unscanned += text.length;
+      return WITHHELD_MARKER;
+    }
     let out = '';
     for (let start = 0; start < body.length;) {
       if (Date.now() >= ctx.deadline) {
@@ -54,7 +63,15 @@ function maskText(text, ctx) {
     return out;
   }
   const body = maskPrivateKeys(text);
-  const literalParts = ctx.literals.length > 0 ? secretLiteralParts(body, ctx.literals) : [];
+  if (Date.now() >= ctx.deadline) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
+  const literalParts = ctx.literals.length > 0 ? secretLiteralParts(body, ctx.literals, { deadline: ctx.deadline }) : [];
+  if (literalParts === null) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
   let literalAt = 0;
   let out = '';
   for (let start = 0; start < body.length;) {

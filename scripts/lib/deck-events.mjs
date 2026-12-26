@@ -80,9 +80,7 @@ export function isDeckEntry(value) {
 
 // The spans of the stored secret literals that do not touch an [REDACTED] token the hook already wrote. A token stays whole,
 // so a stored value such as `CTED` cannot cut into it.
-function storedLiteralParts(text, literals) {
-  if (literals.length === 0) return [];
-  const parts = secretLiteralParts(text, literals);
+function withoutTokenOverlaps(text, parts) {
   if (parts.length === 0) return parts;
   const tokens = [];
   for (let at = text.indexOf(SECRET_MASK); at !== -1; at = text.indexOf(SECRET_MASK, at + SECRET_MASK.length)) {
@@ -100,6 +98,52 @@ function storedLiteralParts(text, literals) {
   return kept;
 }
 
+function storedLiteralParts(text, literals) {
+  if (literals.length === 0) return [];
+  return withoutTokenOverlaps(text, secretLiteralParts(text, literals));
+}
+
+// Collapse every whitespace run to one space and keep the original span of each collapsed character.
+const WHITESPACE = /\s/;
+function collapseWhitespaceWithMap(text) {
+  let collapsed = '';
+  const starts = [];
+  const ends = [];
+  for (let i = 0; i < text.length;) {
+    if (WHITESPACE.test(text[i])) {
+      let end = i + 1;
+      while (end < text.length && WHITESPACE.test(text[end])) end++;
+      collapsed += ' ';
+      starts.push(i);
+      ends.push(end);
+      i = end;
+    } else {
+      collapsed += text[i];
+      starts.push(i);
+      ends.push(i + 1);
+      i++;
+    }
+  }
+  return { text: collapsed, starts, ends };
+}
+
+// Stored literal spans for screen matching: the literal pass sees the same whitespace equivalence as deckMatchText
+// (every whitespace run is one space, line wraps included), and the spans map back to the original text for union masking.
+function whitespaceStoredLiteralParts(text, literals) {
+  if (literals.length === 0) return [];
+  const normalizedLiterals = literals
+    .filter((literal) => typeof literal === 'string' && literal.length > 0)
+    .map((literal) => literal.replace(/\s+/g, ' '));
+  const collapsed = collapseWhitespaceWithMap(text);
+  if (collapsed.text.length === 0) return [];
+  const parts = [];
+  for (const [from, to, replacement] of secretLiteralParts(collapsed.text, normalizedLiterals)) {
+    if (from >= to) continue;
+    parts.push([collapsed.starts[from], collapsed.ends[to - 1], replacement]);
+  }
+  return withoutTokenOverlaps(text, parts);
+}
+
 /**
  * Text with the credential patterns and the stored secret literals masked on the original text and their union replaced
  * once. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS in
@@ -107,14 +151,15 @@ function storedLiteralParts(text, literals) {
  * separator and leaving its tail behind. Existing [REDACTED] tokens stay intact: a stored literal that touches one is left
  * out, so a stored value such as `CTED` cannot cut into a token the hook already masked.
  */
-function maskDeckText(text, { literals: useStoredLiterals = true } = {}) {
-  const source = String(text);
-  if (!useStoredLiterals) return maskSecrets(source);
-  return maskDeckSource(source, loadSecretLiterals().literals);
-}
-
 function maskDeckSource(source, literals) {
   const parts = storedLiteralParts(source, literals);
+  return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
+}
+
+// The same union for screen matching, with whitespace equivalence applied to the stored-literal pass only. The stored
+// question on disk is masked by maskDeckSource above, strictly as before.
+function maskDeckMatchSource(source, literals) {
+  const parts = whitespaceStoredLiteralParts(source, literals);
   return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
 }
 
@@ -127,9 +172,11 @@ function maskDeckQuestion(text) {
   return maskDeckSource(source, literals);
 }
 
-/** Text as the operator compares it on a screen: secrets masked (stored literals included), whitespace collapsed, ends trimmed. */
+/** Text as the operator compares it on a screen: secrets masked (stored literals included, with whitespace equivalence across line wraps), whitespace collapsed, ends trimmed. */
 export function deckMatchText(text, options = {}) {
-  return maskDeckText(text, options).replace(/\s+/g, ' ').trim();
+  const source = String(text);
+  const masked = options.literals === false ? maskSecrets(source) : maskDeckMatchSource(source, loadSecretLiterals().literals);
+  return masked.replace(/\s+/g, ' ').trim();
 }
 
 /**
