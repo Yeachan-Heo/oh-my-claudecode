@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* global process */
-// Autonomous project memory. With OMC_AUTO_MEMORY=1 a rebuild reads the earlier sessions of the project that have been
+// Autonomous project memory. With the switch on (see autoMemoryEnabled) a rebuild reads the earlier sessions of the project that have been
 // idle for 12 hours to 30 days, asks a fresh `claude` for an extract of each one (phase 1: raw/<session>.md) and then asks once
 // for the summary of all extracts (phase 2: memory_summary.md and MEMORY.md). The session start reads the summary.
 // The model is called only through scripts/lib/background-model.mjs: with the claude backend (default) through
@@ -9,8 +9,9 @@
 // extracts of several sessions may share one request (the profile's batchSize). Every model answer and every condensed
 // transcript goes through mask before it is written or sent.
 //
-// Usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]
+// Usage: auto-memory.mjs --rebuild [--daily] [--limit N] [--project DIR] [--exclude-session ID]
 //        auto-memory.mjs gaps [--project DIR] [--exclude-session ID]
+// --daily (the session start) runs at most once per local day and project; a manual rebuild has no daily limit.
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -29,7 +30,9 @@ import {
   SESSION_ID_PATTERN,
   acquireLease,
   autoMemoryDir,
+  autoMemoryEnabled,
   cutAtLine,
+  markStartedToday,
   newLeaseOwner,
   projectMemoryRootOf,
   readJobs,
@@ -37,6 +40,7 @@ import {
   realPathOf,
   releaseLease,
   renewLease,
+  startedToday,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
 
@@ -355,10 +359,10 @@ function recordAnswers(batch, answers, { dir, jobs, now, report }) {
 }
 
 // One rebuild of the project store, under the lease of the store (one rebuild at a time, the lease lasts LEASE_TTL_MS).
-// Result: { status: 'off' } without OMC_AUTO_MEMORY=1, { status: 'refused', reason } when the background backend cannot run,
-// { status: 'busy' } while another rebuild holds the lease, otherwise a report.
-export async function runRebuild({ project, env = process.env, now = Date.now(), limit = MAX_SESSIONS_PER_RUN, excludeSession = '' }) {
-  if (env.OMC_AUTO_MEMORY !== '1') return { status: 'off' };
+// Result: { status: 'off' } while the switch is off, { status: 'refused', reason } when the background backend cannot run,
+// { status: 'busy' } while another rebuild holds the lease, { status: 'today' } for a daily run that already began today, otherwise a report.
+export async function runRebuild({ project, env = process.env, now = Date.now(), limit = MAX_SESSIONS_PER_RUN, excludeSession = '', daily = false }) {
+  if (!autoMemoryEnabled(env)) return { status: 'off' };
   const refusal = backgroundRefusal(env);
   if (refusal) return { status: 'refused', reason: refusal };
   const memoryRoot = projectMemoryRootOf(project);
@@ -367,6 +371,11 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   const owner = newLeaseOwner();
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
   try {
+    // The day is checked under the lease: session starts that come at once find the lease taken or the day already marked, so one run.
+    if (daily) {
+      if (startedToday(dir, now)) return { status: 'today' };
+      markStartedToday(dir, now);
+    }
     return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json') });
   } finally {
     releaseLease(dir, owner);
@@ -594,11 +603,13 @@ async function skills(words, project, force) {
 }
 
 function parseArgs(argv) {
-  const options = { rebuild: false, force: false, limit: MAX_SESSIONS_PER_RUN, project: process.cwd(), excludeSession: '', words: [] };
+  const options = { rebuild: false, daily: false, force: false, limit: MAX_SESSIONS_PER_RUN, project: process.cwd(), excludeSession: '', words: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--rebuild') {
       options.rebuild = true;
+    } else if (arg === '--daily') {
+      options.daily = true;
     } else if (arg === '--force') {
       options.force = true;
     } else if (arg === '--project' || arg === '--limit' || arg === '--exclude-session') {
@@ -629,7 +640,7 @@ async function main(argv, env) {
   try {
     options = parseArgs(argv);
   } catch (error) {
-    process.stderr.write(`${error.message}\nusage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]\n`);
+    process.stderr.write(`${error.message}\nusage: auto-memory.mjs --rebuild [--daily] [--limit N] [--project DIR] [--exclude-session ID]\n`);
     return 2;
   }
   if (options.words[0] === 'view') return view(options.project);
@@ -640,9 +651,9 @@ async function main(argv, env) {
     process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | gaps | view | clear | skills list | skills promote <name> [--force] [--project DIR]\n');
     return 2;
   }
-  const report = await runRebuild({ project: options.project, env, limit: options.limit, excludeSession: options.excludeSession });
+  const report = await runRebuild({ project: options.project, env, limit: options.limit, excludeSession: options.excludeSession, daily: options.daily });
   if (report.status === 'off') {
-    process.stderr.write('auto memory is off: set OMC_AUTO_MEMORY=1\n');
+    process.stderr.write('auto memory is off: turn it on in omc-setup or set OMC_AUTO_MEMORY=1\n');
     return 2;
   }
   if (report.status === 'refused') {

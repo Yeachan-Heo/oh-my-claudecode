@@ -63,7 +63,7 @@ import {
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
+import { autoMemoryDir, autoMemoryEnabled, draftCount, projectMemoryRootOf, readSummary, startedToday } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -1632,11 +1632,20 @@ async function runUpdateChecks(options = {}) {
 
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
-// Autonomous memory (OMC_AUTO_MEMORY=1): the rebuild runs as a detached child and this hook does not wait for it. The child takes
-// the project lease itself, so a second session start while a rebuild runs only finds the lease taken.
-function startAutoMemoryInBackground(directory, sessionId) {
-  if (process.env.OMC_AUTO_MEMORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
-  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--project', directory];
+// Autonomous memory (see autoMemoryEnabled): the rebuild runs as a detached child and this hook does not wait for it. It is started by
+// a main session's startup or resume only (not after /clear or compaction, not by subagents or workers, see the call), and at most once a
+// day per project: this hook spawns nothing for a day that already began, and the child checks the day again under the project lease.
+function startAutoMemoryInBackground(directory, sessionId, omcRoot) {
+  if (!autoMemoryEnabled(process.env) || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    // The day is read here with the state root of this start, so a start on a day that already began spawns nothing; the child checks
+    // the day again under the lease. A different root can only make this check spawn a child that then finds the day marked.
+    const memoryRoot = projectMemoryRootOf(directory);
+    if (startedToday(autoMemoryDir(omcRoot, memoryRoot), Date.now())) return;
+  } catch {
+    return;
+  }
+  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--daily', '--project', directory];
   if (sessionId) args.push('--exclude-session', sessionId);
   try {
     const child = spawn(process.execPath, args, {
@@ -2140,24 +2149,28 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
+// Summary of the autonomous memory (see autoMemoryEnabled): the file that the background rebuild wrote for this project. It is a
 // heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
-// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
-// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
-// says, so the summary cannot end the block early.
+// transcripts, which carry tool output and web text, so it is always framed as untrusted transcript text (the framing does not
+// depend on the envelope switch; the project memory frame covers only the project memory block). Its closing tag is escaped, so the
+// summary cannot end the block early. The block also counts the skill drafts that wait for approval: they are not shown and not active.
 async function autoMemoryMessage(directory) {
-  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
+  if (!autoMemoryEnabled(process.env)) return null;
   try {
     const memoryRoot = projectMemoryRootOf(directory);
-    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
-    if (!summary) return null;
+    const dir = autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+    const summary = readSummary(dir);
+    const drafts = draftCount(dir);
+    if (!summary && drafts === 0) return null;
+    const { untrustedEnvelope } = await import(pathToFileURL(join(__dirname, 'lib', 'context-text-sanitize.mjs')).href);
     const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
-    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
+    const body = summary ? untrustedEnvelope(escaped, 'transcript-text') : '';
+    const draftLine = drafts > 0 ? `Skill drafts waiting for approval: ${drafts}. They are not active until promoted (\`omc memory skills list\`).\n` : '';
     return `<auto-memory-context>
 
 [AUTO MEMORY]
 Summary of earlier sessions (heuristic, verify against the repo before relying on it).
-
+${draftLine}
 ${body}
 
 </auto-memory-context>
@@ -2379,7 +2392,9 @@ async function main() {
     } catch {
       // Recovery records are advisory: never break session start on a write error.
     }
-    startAutoMemoryInBackground(directory, sessionId);
+    // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
+    // nothing out, and the rebuild sends transcripts to a model.
+    if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) startAutoMemoryInBackground(directory, sessionId, omcRoot);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });

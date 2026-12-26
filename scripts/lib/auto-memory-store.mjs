@@ -6,7 +6,8 @@
 // projectMemoryRootOf follows resolveProjectMemoryRoot (src/hooks/project-memory/root.ts): a git or workspace directory keeps
 // its own path, any other directory uses the nearest project marker, or itself when there is none.
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 
@@ -51,6 +52,47 @@ export function projectMemoryRootOf(cwd) {
 export function autoMemoryDir(omcRoot, memoryRoot) {
   const hash = createHash('sha256').update(realPathOf(memoryRoot)).digest('hex').slice(0, 16);
   return join(omcRoot, 'auto-memory', `${basename(resolve(memoryRoot)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`);
+}
+
+// The switch of the autonomous memory: OMC_AUTO_MEMORY=1, or `autoMemory: true` in the user's .omc-config.json (omc-setup writes it
+// after the user says yes). Without either nothing starts and no transcript is read.
+export function autoMemoryEnabled(env = process.env) {
+  if (env.OMC_AUTO_MEMORY === '1') return true;
+  try {
+    const configDir = env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    return JSON.parse(readFileSync(join(configDir, '.omc-config.json'), 'utf8').replace(/^\uFEFF/, '')).autoMemory === true;
+  } catch {
+    return false;
+  }
+}
+
+// The local calendar day of `now` as YYYY-MM-DD. A session start runs the rebuild at most once per day and project.
+function localDay(now) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+const LAST_START = 'last-start.json';
+
+export function startedToday(dir, now = Date.now()) {
+  try {
+    return JSON.parse(readFileSync(join(dir, LAST_START), 'utf8')).day === localDay(now);
+  } catch {
+    return false;
+  }
+}
+
+export function markStartedToday(dir, now = Date.now()) {
+  atomicWriteFileSync(join(dir, LAST_START), `${JSON.stringify({ day: localDay(now) })}\n`);
+}
+
+// The number of skill drafts of the store that wait for approval (skills/*.md). They are inactive until promoted.
+export function draftCount(dir) {
+  try {
+    return readdirSync(join(dir, 'skills')).filter((name) => name.endsWith('.md')).length;
+  } catch {
+    return 0;
+  }
 }
 
 // The summary text of the store, or '' when there is none.

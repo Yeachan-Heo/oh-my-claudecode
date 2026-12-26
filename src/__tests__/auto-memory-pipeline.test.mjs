@@ -526,3 +526,33 @@ describe('condense masks a secret before it cuts the text', () => {
     expect(out).not.toContain('IOSFOD');
   });
 });
+
+describe('auto memory daily run and consent', () => {
+  it('--daily runs once a local day: a second daily run finds the day marked and reads nothing; a manual rebuild has no daily limit', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const first = rebuild(box, box.project, ['--daily']);
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).status).toBe('ok');
+    writeSession(box, box.project, 'later', { idleMs: 20 * HOUR });
+    const second = rebuild(box, box.project, ['--daily']);
+    expect(second.status).toBe(0);
+    expect(JSON.parse(second.stdout).status).toBe('today');
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'later.md'))).toBe(false);
+    const manual = rebuild(box, box.project);
+    expect(JSON.parse(manual.stdout).status).toBe('ok');
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'later.md'))).toBe(true);
+  }, 120000);
+
+  it('the config flag turns the rebuild on; without the flag and without the variable it exits with 2 and reads nothing', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const off = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
+    expect(off.status).toBe(2);
+    expect(calls(box)).toHaveLength(0);
+    writeFileSync(join(box.cfg, '.omc-config.json'), JSON.stringify({ autoMemory: true }));
+    const on = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
+    expect(on.status).toBe(0);
+    expect(calls(box).length).toBeGreaterThan(0);
+  }, 120000);
+});
