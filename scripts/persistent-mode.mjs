@@ -712,6 +712,19 @@ function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage)
   });
 }
 
+// Whether a configuration names session-stop as enabled: an events entry of the notifications section or of a named profile in
+// .omc-config.json, or the hook config file (merged only while its top-level enabled is true, as the notification module reads
+// it). A missing or broken file counts as off. This only decides whether a Stop writes the mark and starts the sender; notify()
+// makes the final decision.
+function sessionStopSwitchedOn() {
+  const configDir = getClaudeConfigDir();
+  const notifications = readJsonFile(join(configDir, ".omc-config.json"));
+  const sections = [notifications?.notifications, ...Object.values(notifications?.notificationProfiles ?? {})];
+  if (sections.some((section) => section?.events?.["session-stop"]?.enabled === true)) return true;
+  const hook = readJsonFile(process.env.OMC_HOOK_CONFIG || join(configDir, "omc_config.hook.json"));
+  return hook?.enabled === true && hook?.events?.["session-stop"]?.enabled === true;
+}
+
 function dispatchSessionStop(mode, iteration, maxIterations, sessionId, directory) {
   return dispatchNotificationInBackground("session-stop", {
     sessionId,
@@ -2579,7 +2592,7 @@ async function main() {
           }
           const cadence = cadenceHintEnabled() ? cadenceStep(ralph.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
           if (cadence) ralph.state.cadence = cadence;
-          const notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(ralph.state);
+          const notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(ralph.state) && sessionStopSwitchedOn();
           if (notifyStop) ralph.state.stop_notified_at = new Date().toISOString();
           writeJsonFile(ralph.path, ralph.state);
 
@@ -2999,7 +3012,7 @@ async function main() {
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
             if (!reinforcementLimitReached) {
-              notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(autopilot.state);
+              notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(autopilot.state) && sessionStopSwitchedOn();
               const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}), ...(notifyStop ? { stop_notified_at: new Date().toISOString() } : {}) };
               let committed = false;
               const locked = withStateFileLockSync(autopilot.path, () => {

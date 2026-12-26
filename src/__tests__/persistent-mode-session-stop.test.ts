@@ -16,6 +16,8 @@ let stateDir = '';
 let stateRoot = '';
 let transcriptPath = '';
 let rowsPath = '';
+let enabledConfigDir = '';
+let plainConfigDir = '';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -44,15 +46,27 @@ function writeModeState(sid: string, fileName: string, state: Record<string, unk
   return file;
 }
 
+function writeRalphState(sid: string): string {
+  const now = new Date().toISOString();
+  return writeModeState(sid, 'ralph-state.json', {
+    active: true,
+    prompt: 'session-stop test',
+    iteration: 1,
+    max_iterations: 10,
+    started_at: now,
+    updated_at: now,
+  });
+}
+
 function readModeState(file: string): Record<string, unknown> {
   return JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>;
 }
 
-// Runs the Stop hook of persistent-mode through run.cjs, as the idle notification test does.
-function runStop(sid: string, extraEnv: Record<string, string> = {}): string {
+// Runs the Stop hook of persistent-mode through run.cjs, as the idle notification test does. The configuration comes from
+// the config directory given, so a test decides whether session-stop is enabled.
+function runStop(sid: string, configDir: string, extraEnv: Record<string, string> = {}): string {
   const inherited: NodeJS.ProcessEnv = { ...process.env };
-  delete inherited.OMC_NOTIFY;
-  delete inherited.OMC_NOTIFY_LAST_REPLY;
+  for (const key of ['OMC_NOTIFY', 'OMC_NOTIFY_LAST_REPLY', 'OMC_HOOK_CONFIG', 'OMC_CLAUDE_CONFIG_DIR']) delete inherited[key];
   return execFileSync(
     process.execPath,
     [join(process.cwd(), 'scripts', 'run.cjs'), join(process.cwd(), 'scripts', 'persistent-mode.mjs')],
@@ -67,6 +81,7 @@ function runStop(sid: string, extraEnv: Record<string, string> = {}): string {
       encoding: 'utf-8',
       env: {
         ...inherited,
+        CLAUDE_CONFIG_DIR: configDir,
         CLAUDE_PLUGIN_ROOT: join(tempRoot, 'plugin'),
         HOME: join(tempRoot, 'home'),
         OMC_STATE_DIR: stateDir,
@@ -79,15 +94,36 @@ function runStop(sid: string, extraEnv: Record<string, string> = {}): string {
   );
 }
 
+// Control: a Stop of another ralph run that does send. Its row shows that the detached children of the earlier Stops have had
+// time to run, so a session with no row really has none.
+async function settleWithControl(): Promise<void> {
+  const control = `session-stop-control-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  writeRalphState(control);
+  runStop(control, enabledConfigDir);
+  expect(await waitForRows(control, 1)).toHaveLength(1);
+}
+
 beforeAll(async () => {
   tempRoot = mkdtempSync(join(tmpdir(), 'omc-session-stop-hook-'));
   projectRoot = join(tempRoot, 'project');
   stateDir = join(tempRoot, 'state');
   rowsPath = join(tempRoot, 'session-stop-rows.jsonl');
   transcriptPath = join(tempRoot, 'transcript.jsonl');
+  enabledConfigDir = join(tempRoot, 'config-enabled');
+  plainConfigDir = join(tempRoot, 'config-plain');
   mkdirSync(join(tempRoot, 'plugin', 'dist', 'notifications'), { recursive: true });
   mkdirSync(projectRoot, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
+  mkdirSync(enabledConfigDir, { recursive: true });
+  mkdirSync(plainConfigDir, { recursive: true });
+  writeFileSync(
+    join(enabledConfigDir, '.omc-config.json'),
+    JSON.stringify({ notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } }),
+  );
+  writeFileSync(
+    join(plainConfigDir, '.omc-config.json'),
+    JSON.stringify({ notifications: { enabled: true, events: { 'session-idle': { enabled: true } } } }),
+  );
   writeFileSync(
     join(tempRoot, 'plugin', 'dist', 'notifications', 'index.js'),
     `import { appendFileSync } from 'node:fs';\n` +
@@ -114,17 +150,9 @@ afterAll(() => {
 describe('persistent-mode Stop sends session-stop for ralph and autopilot', () => {
   it('sends one session-stop row for the first Stop of a ralph run and stores the mark', async () => {
     const sid = `session-stop-ralph-first-${Date.now()}`;
-    const now = new Date().toISOString();
-    const file = writeModeState(sid, 'ralph-state.json', {
-      active: true,
-      prompt: 'session-stop test',
-      iteration: 1,
-      max_iterations: 10,
-      started_at: now,
-      updated_at: now,
-    });
+    const file = writeRalphState(sid);
 
-    const stdout = runStop(sid);
+    const stdout = runStop(sid, enabledConfigDir);
     expect(JSON.parse(stdout.trim())).toMatchObject({ decision: 'block' });
 
     const rows = await waitForRows(sid, 1);
@@ -141,21 +169,13 @@ describe('persistent-mode Stop sends session-stop for ralph and autopilot', () =
 
   it('adds no row on a second Stop of the same ralph run and keeps the mark', async () => {
     const sid = `session-stop-ralph-second-${Date.now()}`;
-    const now = new Date().toISOString();
-    const file = writeModeState(sid, 'ralph-state.json', {
-      active: true,
-      prompt: 'session-stop test',
-      iteration: 1,
-      max_iterations: 10,
-      started_at: now,
-      updated_at: now,
-    });
-    runStop(sid);
+    const file = writeRalphState(sid);
+    runStop(sid, enabledConfigDir);
     expect(await waitForRows(sid, 1)).toHaveLength(1);
     const mark = readModeState(file).stop_notified_at;
 
-    expect(JSON.parse(runStop(sid).trim())).toMatchObject({ decision: 'block' });
-    await sleep(1000);
+    expect(JSON.parse(runStop(sid, enabledConfigDir).trim())).toMatchObject({ decision: 'block' });
+    await settleWithControl();
 
     expect(sessionStopRows(sid)).toHaveLength(1);
     const state = readModeState(file);
@@ -173,7 +193,7 @@ describe('persistent-mode Stop sends session-stop for ralph and autopilot', () =
       updated_at: now,
     });
 
-    expect(JSON.parse(runStop(sid).trim())).toMatchObject({ decision: 'block' });
+    expect(JSON.parse(runStop(sid, enabledConfigDir).trim())).toMatchObject({ decision: 'block' });
 
     const rows = await waitForRows(sid, 1);
     expect(rows).toEqual([
@@ -197,7 +217,7 @@ describe('persistent-mode Stop sends session-stop for ralph and autopilot', () =
       stop_notified_at: staleMark,
     });
 
-    runStop(sid);
+    runStop(sid, enabledConfigDir);
 
     const rows = await waitForRows(sid, 1);
     expect(rows).toEqual([
@@ -211,20 +231,26 @@ describe('persistent-mode Stop sends session-stop for ralph and autopilot', () =
 
   it('sends no session-stop row when OMC_NOTIFY=0, and the hook still blocks', async () => {
     const sid = `session-stop-notify-off-${Date.now()}`;
-    const now = new Date().toISOString();
-    writeModeState(sid, 'ralph-state.json', {
-      active: true,
-      prompt: 'session-stop test',
-      iteration: 1,
-      max_iterations: 10,
-      started_at: now,
-      updated_at: now,
-    });
+    writeRalphState(sid);
 
-    const stdout = runStop(sid, { OMC_NOTIFY: '0' });
+    const stdout = runStop(sid, enabledConfigDir, { OMC_NOTIFY: '0' });
     expect(JSON.parse(stdout.trim())).toMatchObject({ decision: 'block' });
-    await sleep(1000);
+    await settleWithControl();
 
     expect(sessionStopRows(sid)).toEqual([]);
+  }, 60_000);
+
+  it('sends nothing and writes no mark when session-stop is not enabled, and the hook still blocks', async () => {
+    const sid = `session-stop-not-enabled-${Date.now()}`;
+    const file = writeRalphState(sid);
+
+    const stdout = runStop(sid, plainConfigDir);
+    expect(JSON.parse(stdout.trim())).toMatchObject({ decision: 'block' });
+    await settleWithControl();
+
+    expect(sessionStopRows(sid)).toEqual([]);
+    const state = readModeState(file);
+    expect(state.iteration).toBe(2);
+    expect(state).not.toHaveProperty('stop_notified_at');
   }, 60_000);
 });
