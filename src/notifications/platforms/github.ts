@@ -182,10 +182,8 @@ function subjectTarget(thread: Thread): Target | null {
 
 /** Comments since the cursor. The bot's own comments are not requests; a comment that names no bot is still one. */
 function commentRequests(options: GithubChannelOptions, target: Target, since: string): Request[] {
-  const comments = ghJson<Comment[]>(
-    options,
-    `repos/${target.repo}/issues/${target.number}/comments?since=${encodeURIComponent(since)}&per_page=100`,
-  );
+  // Every page is read here: the thread is marked read after these requests are decided, so a page left out would be lost.
+  const comments = ghPages<Comment>(options, `repos/${target.repo}/issues/${target.number}/comments?since=${encodeURIComponent(since)}`, 100);
   const own = options.botLogin.toLowerCase();
   return comments
     .filter((comment) => comment.user.login.toLowerCase() !== own)

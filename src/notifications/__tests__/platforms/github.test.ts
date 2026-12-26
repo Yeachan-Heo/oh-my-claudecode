@@ -110,6 +110,20 @@ describe("GitHub channel: inbound", () => {
     expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
   });
 
+  it("reads every comment page of a mention before the thread is marked read", async () => {
+    const filler = Array.from({ length: 120 }, (_, index) => githubComment(200 + index, "mallory", "User", `note ${index}`));
+    filler[119] = githubComment(319, "alice", "User", "@omcbot the last one");
+    fx.setFixture("repos/acme/app/issues/12/comments", filler);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toHaveLength(120);
+    expect(decisions.filter((decision) => decision.outcome === "answered")).toHaveLength(1);
+    expect(fx.claudeCalls().at(-1)?.at(-1)).toContain("@omcbot the last one");
+    expect(fx.ghCalls().some((call) => call.includes("issues/12/comments") && call.includes("page=2"))).toBe(true);
+    expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/1");
+  });
+
   it("reads every notification page before advancing the poll cursor", async () => {
     const threads = Array.from({ length: 51 }, (_, index) => githubThread(`page-${index}`, "assign", 12));
     fx.setFixture("notifications", threads);
