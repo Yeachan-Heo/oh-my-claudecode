@@ -1855,7 +1855,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
-| `mem-search`              | Answers a question about a past session of this project in a forked context, through `session_search`; the three-step `mem` search is for detail on request | `/oh-my-claudecode:mem-search`              |
+| `mem-search`              | Answers a question about an earlier session of this project in a forked context, through `session_search` (masked excerpts, current session left out) | `/oh-my-claudecode:mem-search`              |
 | `merge-gate`              | Manual merge decision on the reviewed head; merges only with `OMC_PR_MERGE=1` and `--execute` | `/oh-my-claudecode:merge-gate`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |

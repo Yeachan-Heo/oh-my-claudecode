@@ -441,6 +441,27 @@ function findMatchIndex(text: string, query: string, caseSensitive: boolean): nu
   return -1;
 }
 
+/**
+ * The text a match is taken from and the index of the query in it. The query is looked for in the raw text first, so `mask`
+ * runs only on texts that match; the excerpt is then cut from the masked text, so a secret is never cut before it is masked.
+ */
+function maskedMatch(
+  text: string,
+  query: string,
+  caseSensitive: boolean,
+  mask?: (text: string) => string,
+): { text: string; index: number } | undefined {
+  if (findMatchIndex(text, query, caseSensitive) < 0) return undefined;
+  const visible = mask ? mask(text) : text;
+  const index = findMatchIndex(visible, query, caseSensitive);
+  return index < 0 ? undefined : { text: visible, index };
+}
+
+/** Whether a transcript file belongs to the session: its own file, or a file under its directory (its subagents). */
+function belongsToSession(filePath: string, sessionId: string): boolean {
+  return filePath.split(/[\\/]/).some((part) => part === sessionId || part === `${sessionId}.jsonl`);
+}
+
 function createExcerpt(text: string, matchIndex: number, contextChars: number): string {
   const compacted = compactWhitespace(text);
   if (compacted.length <= contextChars * 2) {
@@ -569,10 +590,13 @@ async function collectMatchesFromFile(
     rejectText?: (text: string) => boolean;
     /** True for a session that must be left out (switched off-record). */
     isLeftOut?: (sessionId: string) => boolean;
+    excludeSessionId?: string;
+    maskText?: (text: string) => string;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
   if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
+  if (options.excludeSessionId && belongsToSession(target.filePath, options.excludeSessionId)) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
       const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
@@ -581,15 +605,16 @@ async function collectMatchesFromFile(
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
       if (options.isLeftOut?.(entry.sessionId)) return;
+      if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
       const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) return;
 
       for (const text of entry.texts) {
-        const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
-        if (matchIndex < 0) continue;
-        if (options.rejectText?.(compactWhitespace(text))) continue;
+        const match = maskedMatch(text, options.query, options.caseSensitive, options.maskText);
+        if (!match) continue;
+        if (options.rejectText?.(compactWhitespace(match.text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           timestamp: entry.timestamp,
@@ -599,7 +624,7 @@ async function collectMatchesFromFile(
           line: 1,
           role: entry.role,
           entryType: entry.entryType,
-          excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          excerpt: createExcerpt(match.text, match.index, options.contextChars),
         });
         break;
       }
@@ -632,6 +657,7 @@ async function collectMatchesFromFile(
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
       if (options.isLeftOut?.(entry.sessionId)) continue;
+      if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
 
@@ -639,9 +665,9 @@ async function collectMatchesFromFile(
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) continue;
 
       for (const text of entry.texts) {
-        const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
-        if (matchIndex < 0) continue;
-        if (options.rejectText?.(compactWhitespace(text))) continue;
+        const match = maskedMatch(text, options.query, options.caseSensitive, options.maskText);
+        if (!match) continue;
+        if (options.rejectText?.(compactWhitespace(match.text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           agentId: entry.agentId,
@@ -652,7 +678,7 @@ async function collectMatchesFromFile(
           line,
           role: entry.role,
           entryType: entry.entryType,
-          excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          excerpt: createExcerpt(match.text, match.index, options.contextChars),
         });
         break;
       }
@@ -737,6 +763,8 @@ export async function searchSessionHistory(
         workspace,
         rejectText,
         isLeftOut: leftOut,
+        excludeSessionId: rawOptions.excludeSessionId,
+        maskText: rawOptions.maskText,
         onMatch: matchRetainer.add,
       });
     } catch (error) {

@@ -57,7 +57,10 @@ describe('local session artifacts', () => {
     expect(search).toMatchObject({ searchedFiles: 1, totalMatches: 1, results: [hit] });
     expect(search.results[0].timestamp).toBeUndefined();
     const tool = await sessionSearchTool.handler({ query: 'needle', sessionId: 's1' });
-    expect(JSON.parse(tool.content[0].text)).toMatchObject({ totalMatches: 1, results: [hit] });
+    // The reply is framed as untrusted data: the JSON sits between the frame header and its end line.
+    const framed = tool.content[0].text.split('\n');
+    expect(framed[1]).toBe('--- UNTRUSTED CLI RESPONSE (session_search:transcripts) ---');
+    expect(JSON.parse(framed.slice(2, -2).join('\n'))).toMatchObject({ totalMatches: 1, results: [hit] });
 
     const report = await sessionFrictionReportCommand({ session: 's1', json: true }, logger);
     expect(report.totals).toMatchObject({ sessions: 1, errorResults: 1 });
