@@ -111,11 +111,14 @@ function originalStorage({ stateRoot, session, dryRun = false }) {
   };
 }
 
-const originalDir = (stateRoot, session) => join(stateRoot, 'state', 'compress', safeSegment(session));
+/** The directory of one session's compression files: the stored originals and the pressure count. */
+export function compressSessionDir(stateRoot, session) {
+  return join(stateRoot, 'state', 'compress', safeSegment(session));
+}
 
 /** The path that storeOriginal gives a text, computed without writing it. */
 export function originalPath(stateRoot, session, text) {
-  return join(originalDir(stateRoot, session), `${sha256(text).slice(0, 12)}.txt`);
+  return join(compressSessionDir(stateRoot, session), `${sha256(text).slice(0, 12)}.txt`);
 }
 
 /**
@@ -124,7 +127,7 @@ export function originalPath(stateRoot, session, text) {
  */
 export function storeOriginal(stateRoot, session, text) {
   const sha12 = sha256(text).slice(0, 12);
-  const dir = originalDir(stateRoot, session);
+  const dir = compressSessionDir(stateRoot, session);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${sha12}.txt`);
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;

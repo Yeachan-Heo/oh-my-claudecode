@@ -5370,6 +5370,7 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: writeDeckEntry masks credential patterns and the stored secret literals in the question text.
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',

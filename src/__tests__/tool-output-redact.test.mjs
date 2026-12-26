@@ -19,9 +19,9 @@ vi.mock('../../scripts/lib/jev-mask.mjs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    maskHighConfidenceSecrets: (text) => {
+    maskHighConfidenceSecrets: (text, options) => {
       if (String(text).includes('MASK-FAILS')) throw new RangeError('Maximum call stack size exceeded');
-      return actual.maskHighConfidenceSecrets(text);
+      return actual.maskHighConfidenceSecrets(text, options);
     },
   };
 });
@@ -113,6 +113,15 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
     expect(out.message).toBe('note\nAWS_SECRET_ACCESS_KEY=***');
   });
 
+  it('masks the union of a stored literal and a credential pattern in the message when redaction is on', () => {
+    const out = withSwitch('1', () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: bashResult('ok') },
+      'note: run curl --password=private-alphabetic-value',
+      { literals: ['pass'] },
+    ));
+    expect(out.message).not.toContain('private-alphabetic-value');
+  });
+
   it('leaves the message as it is when the switch is off', () => {
     const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
     const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
@@ -194,12 +203,35 @@ describe('composeToolOutput: a masking failure of a Grep or an Agent result keep
 });
 
 describe('redactToolResponse', () => {
+  it('masks the union of a stored literal and a credential pattern on the original text', () => {
+    const out = redactToolResponse('Bash', bashResult('curl --password=private-alphabetic-value'), { literals: ['pass'] });
+    expect(out.value.stdout).toBe('curl --[REDACTED]word=***');
+    expect(out.value.stdout).not.toContain('private-alphabetic-value');
+  });
+
   it('withholds every string when the budget is already spent, and counts the characters', () => {
     const text = 'line one\nline two\n';
     const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 0 });
     expect(out.changed).toBe(true);
     expect(out.value.stdout).toBe(WITHHELD_MARKER);
     expect(out.unscanned).toBe(text.length);
+  });
+
+  it('withholds the text when the budget runs out during the literal scan', () => {
+    const text = 'a'.repeat(5000);
+    const literal = 'a'.repeat(1000);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      for (const patterns of [false, true]) {
+        let calls = 0;
+        now.mockImplementation(() => (calls++ === 0 ? 0 : calls < 6 ? 50 : 200));
+        const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 100, literals: [literal], patterns });
+        expect(out.value.stdout).toBe(WITHHELD_MARKER);
+        expect(out.unscanned).toBe(text.length);
+      }
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('masks a 1.5 MB result with the secret in its second half, well within the hook limit', () => {

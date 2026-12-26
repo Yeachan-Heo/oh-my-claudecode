@@ -149,21 +149,23 @@ function hostStateFor(agent: HostAgent | undefined, kind: DeckKind): HostState {
 }
 
 /**
- * The surface shows this session's action. An idle prompt is recognised by paneLooksReady. A question is the first line of
- * the question, compared after masking and whitespace normalisation. A permission is its tool name, searched in the last
- * lines of the screen only.
+ * The surface shows this session's action. An idle prompt is recognised by paneLooksReady. A question's stored first line is
+ * already masked, so only its whitespace is normalised before the masked screen is searched for it: masking it again would
+ * let a credential field rule replace an existing [REDACTED] token with ***. A permission is its tool name, searched in the
+ * last lines of the screen only; stored-literal masking is skipped there so the tool-name anchor stays intact.
  */
 function screenShowsAction(entry: DeckEntry, screen: string): boolean {
   if (entry.kind === 'idle') return paneLooksReady(screen, 'claude');
   if (entry.kind === 'question') {
     const first = entry.question?.split('\n').find((line) => line.trim() !== '');
     if (!first) return false;
-    return deckMatchText(screen).includes(deckMatchText(first));
+    return deckMatchText(screen).includes(first.replace(/\s+/g, ' ').trim());
   }
   const tool = entry.tool_name;
   if (!tool) return false;
   const tail = screen.split('\n').filter((line) => line.trim() !== '').slice(-SCREEN_TAIL_LINES);
-  return tail.some((line) => deckMatchText(line).includes(tool));
+  const normalizedTool = deckMatchText(tool, { literals: false });
+  return tail.some((line) => deckMatchText(line, { literals: false }).includes(normalizedTool));
 }
 
 function isMissingCmux(error: unknown): boolean {
