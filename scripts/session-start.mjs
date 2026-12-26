@@ -74,6 +74,7 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
+import { isTopLevelSession } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -109,21 +110,6 @@ try {
     process.stdin.on('error', () => { if (!settled) { settled = true; clearTimeout(timeout); resolve(''); } });
     if (process.stdin.readableEnded) { if (!settled) { settled = true; clearTimeout(timeout); resolve(Buffer.concat(chunks).toString('utf-8')); } }
   });
-}
-
-/**
- * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, Agent SDK runs report `sdk-ts` or `sdk-py`, and the OMC helper that
- * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
- * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the import pointer has no reader there.
- */
-const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary']);
-
-/**
- * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
- * queued import pointer) run only for it, so no other run takes or clears them.
- */
-function isTopLevelSession(data) {
-  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
 }
 
 // Read JSON file safely
@@ -1252,6 +1238,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
+    /<branch-note>/,
     /<model-overlay/,
     /<workspace-tree/,
   ];
@@ -3313,6 +3300,25 @@ ${framed}
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
+    // Branch note (opt-in OMC_HANDOFF=1, scripts/lib/branch-note.mjs): the last turn of this branch. It is offered only when neither the
+    // plan nor the handoff block is in the context, so one next step is never shown twice. Claimed once the final context carries it.
+    // The plan block mutes the note only in its full form; a short plan block leaves the note to the start. Only a top-level session gets it.
+    const planFullDelivered = planClaim !== null && planClaim.full !== null && planDelivered.includes(planClaim.full);
+    let noteClaim = null;
+    if (handoffDelivered.length === 0 && !planFullDelivered && isTopLevelSession(data) && (data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_HANDOFF === '1') {
+      try {
+        const { prepareBranchNote } = await import(pathToFileURL(join(__dirname, 'lib', 'branch-note.mjs')).href);
+        noteClaim = prepareBranchNote({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The branch note is advisory: never break session start on a note error.
+      }
+    }
+    const noteDelivered = noteClaim ? fitStartBlocks(messages, [noteClaim], resolveSessionStartContextBudget()) : [];
+    if (noteDelivered.length > 0) {
+      messages = [...messages, ...noteDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below). The session model record is written also for the task-list
     // start notice (OMC_TASK_LIST_EAGER=native), which has no block.
@@ -3347,10 +3353,10 @@ ${framed}
     const batchNotice = await batchLine;
     if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
-      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // The blocks fitted before the advisories (restore, handoff, plan, branch note) stay whole with them. When the advisories push one of
       // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
       // do not fit without it.
-      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered, ...noteDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
         const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
@@ -3445,6 +3451,10 @@ ${framed}
     }
     if (planDelivered.length > 0) {
       commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
+    }
+    // The note is marked shown only when its whole block is in the final context; otherwise the next start offers it.
+    if (noteDelivered.length > 0 && additionalContext.includes(noteClaim.full)) {
+      noteClaim.commit();
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);

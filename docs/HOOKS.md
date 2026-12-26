@@ -266,6 +266,12 @@ On by default; `OMC_HANDOFF=0` turns it off. The `handoff` skill writes `HANDOFF
 - **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
 - **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
 
+### Branch note (`scripts/lib/branch-note.mjs`)
+
+Opt-in with `OMC_HANDOFF=1`, the switch of the on-request handoff. The Stop hook `scripts/workflow-drift-guard.mjs` (it runs on every Stop) saves the last assistant message of each turn, masked, as `<state root>/state/branch-notes/<sha256 of the branch name>.json`: one file per git branch, the newest turn wins. Nothing is written on a detached HEAD or outside a repository, and no model or network is used. No process is added for it: the note modules load only with `OMC_HANDOFF=1`, and a failed write is ignored, so the hook's decision never depends on it.
+
+A SessionStart with source `startup` or `clear` on the same branch offers the note once per session, as a `<branch-note>` block framed as data, not instructions. The note must be at most 24 hours old and written by another session. It is offered only when no handoff block is in the same start context and the plan block is not in its full form (a short plan block does not mute it), so one next step is not shown twice. Only a top-level session writes and is offered the note: a team worker, a `claude -p` run, the session-summary helper and a subagent get neither. The block is whole or not offered: when the start budget does not fit it, nothing is marked shown and the next start offers it. In a start where auto memory is also offered, the note keeps its place and the auto memory advisory is dropped first.
+
 ### Plan reminder (`scripts/lib/plan-reminder.mjs`)
 
 On by default; `OMC_PLAN_REMINDER=0` turns it off. A plan that `ExitPlanMode` names, or a Write or Edit of a file in a plan directory (`<state root>/plans`, the `plansDirectory` setting, `~/.claude/plans`), is recorded as one line in `<state root>/state/plan-pointer.jsonl`, so a plan in the shared Claude plans directory belongs to the project that wrote it. The file is cut to its last 200 lines once it passes 64 KiB.
