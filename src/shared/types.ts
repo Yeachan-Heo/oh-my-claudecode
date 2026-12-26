@@ -538,11 +538,12 @@ export interface TeamRoleAssignmentSpec {
 /** Orchestrator is pinned to claude; only `model` is user-configurable. */
 export type OrchestratorSpec = Pick<TeamRoleAssignmentSpec, 'model'>;
 
-/** Cost mode reserved for future downgrade behavior (no implementation yet). */
+/** `normal` keeps the team skill's model tiers; `downgrade` applies the skill's downgrade rule (see skills/team/SKILL.md). */
 export type TeamCostMode = 'normal' | 'downgrade';
 
 /** Ops-level knobs for `/team`. */
 export interface TeamOpsConfig {
+  /** Worker ceiling for `omc team`: an integer from 1 to 20. Any other value keeps 20 and warns. */
   maxAgents?: number;
   defaultAgentType?: TeamRoleProvider;
   monitorIntervalMs?: number;
