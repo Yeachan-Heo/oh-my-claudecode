@@ -39,6 +39,11 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'Remembered verify results are kept in a cache file in the state folder.',
       },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'A verify command is not run again when the commit and working tree match its last remembered result.',
+      },
     ],
     surface: 'cli',
     needs: [],
@@ -151,6 +156,11 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'Each report_stuck call adds a row to stuck-reports.jsonl in the session folder.',
       },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Each report_stuck call notifies the owner when the agent-stuck event is enabled in notifications.',
+      },
     ],
     surface: 'session',
     needs: [],
@@ -211,6 +221,11 @@ const features: FeatureEntry[] = [
         text: 'File-writing tools are refused on review-records.jsonl for every agent.',
       },
       {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each refused write adds a row to review-records-guard.jsonl in the state folder.',
+      },
+      {
         kind: 'removes-protection',
         when: 'off',
         text: 'Agents may write review-records.jsonl directly again.',
@@ -236,10 +251,15 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-strict-gate',
     group: 'long-running',
     title: 'Strict ultragoal review gate',
-    summary: 'Refuse agent writes to the ultragoal review records; only the SubagentStop hook writes them.',
+    summary: 'Require review records before the final ultragoal checkpoint; only SubagentStop writes them.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_STRICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'The final ultragoal checkpoint is refused without review records bound to the committed tree.',
+      },
       {
         kind: 'blocks',
         when: 'on',

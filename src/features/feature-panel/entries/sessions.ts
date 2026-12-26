@@ -41,14 +41,19 @@ const features: FeatureEntry[] = [
     id: 'recover',
     group: 'sessions',
     title: 'Interrupted session recovery',
-    summary: 'Record each turn so omc recover can find and resume sessions that a crash interrupted.',
+    summary: 'Record each session so omc recover can find and resume the ones a restart or crash interrupted.',
     switch: { kind: 'env', env: 'OMC_RECOVER', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Each turn start is recorded under the OMC state folder.',
+        text: 'Each turn start and the host of each session are recorded under the OMC state folder.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'omc recover resume and omc recover auto start claude sessions in tmux for the interrupted ones.',
       },
     ],
     surface: 'both',
