@@ -373,10 +373,28 @@ const skillMcpListTool: ToolDef = {
     if (!parsed.success) return invalidArgs(parsed.error);
     const { skill, server } = parsed.data;
     try {
-      const listed = await withServer(skill, server, (client) =>
-        client.listTools(undefined, { timeout: LIST_LIMIT_MS }),
-      );
-      const tools = listed.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      const tools = await withServer(skill, server, async (client) => {
+        // The listing budget starts once the connection is ready, so startup retries do not consume it.
+        const deadline = Date.now() + LIST_LIMIT_MS;
+        const remaining = (): number => {
+          const ms = deadline - Date.now();
+          if (ms <= 0) throw new Error(`no answer within ${LIST_LIMIT_MS / 1000} s`);
+          return ms;
+        };
+        const listed: Array<{ name: string; description?: string; inputSchema: unknown }> = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const page = await client.listTools(cursor === undefined ? undefined : { cursor }, { timeout: remaining() });
+          listed.push(...page.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
+          cursor = page.nextCursor;
+          if (cursor) {
+            if (seenCursors.has(cursor)) throw new Error('listTools returned a repeated cursor');
+            seenCursors.add(cursor);
+          }
+        } while (cursor);
+        return listed;
+      });
       const text = JSON.stringify({ tools }, null, 2);
       return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
     } catch (error) {
