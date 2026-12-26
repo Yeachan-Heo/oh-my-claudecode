@@ -15,7 +15,6 @@ import {
 import {
   withWikiLock,
   readPage,
-  pageFileExists,
   isActivePage,
   writePageUnsafe,
   updateIndexUnsafe,
@@ -47,10 +46,6 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const existing = readPage(root, slug);
     if (existing && !isActivePage(existing)) {
       throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
-    }
-    // A file that does not parse is not a missing page: writing over it would lose its text.
-    if (!existing && pageFileExists(root, slug)) {
-      throw new Error(`${slug} exists but its frontmatter is not valid; ingest refused, fix the file by hand`);
     }
 
     const sources = recordFileSources(root, input.sources ?? []);

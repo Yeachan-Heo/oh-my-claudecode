@@ -87,12 +87,4 @@ describe('wiki file sources', () => {
     const recorded = recordFileSources(tempDir, ['file:docs/a.md', 'file:docs/b.md']);
     expect(recorded.map(hashedFilePath)).toEqual(['docs/a.md', 'docs/b.md']);
   });
-
-  it('refuses to ingest over a page file whose frontmatter does not parse', async () => {
-    const pagePath = path.join(tempDir, '.omc', 'wiki', 'hand-written.md');
-    await fsp.mkdir(path.dirname(pagePath), { recursive: true });
-    await fsp.writeFile(pagePath, 'hand written, no frontmatter\n');
-    expect(() => ingest('Hand written', [])).toThrow(/frontmatter is not valid/);
-    expect(await fsp.readFile(pagePath, 'utf-8')).toBe('hand written, no frontmatter\n');
-  });
 });

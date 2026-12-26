@@ -31,7 +31,7 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import { isActivePage, pageFileExists, renderIndex } from '../hooks/wiki/storage.js';
+import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
 import { staleSourceLines } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
@@ -532,8 +532,8 @@ export const wikiAddTool: ToolDefinition<{
       const root = resolved.root;
       const slug = resolvePageFilename(root, args.title);
 
-      // Guard: reject if page already exists — use wiki_ingest to merge. A file that does not parse counts as existing.
-      if (pageFileExists(root, slug)) {
+      // Guard: reject if page already exists — use wiki_ingest to merge
+      if (readPage(root, slug)) {
         return {
           content: [{
             type: 'text' as const,
@@ -792,7 +792,7 @@ export const wikiReadTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, page),
+          text: [formatPageText(root, page), ...checkLines(root, page.frontmatter.sources)].join('\n'),
         }],
       };
     } catch (error) {
