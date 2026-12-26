@@ -7,6 +7,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'path';
 import { cleanTextBlock, untrustedEnvelopeAround } from '../context-text-sanitize.mjs';
 import { maskHighConfidenceSecrets, maskPrivateKeys, maskSecrets } from '../jev-mask.mjs';
+import { registerOwned, unregisterOwned } from '../owned-processes.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
 import { STYLES, debatePrompt, elaboratePrompt, roundTag, seatLabel } from './debate.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
@@ -122,6 +123,7 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
       finish({ ok: false, stdout, stderr: String(error.message) });
       return;
     }
+    const registration = registerOwned({ pid: child.pid, kind: 'council', group: !windows });
     timer = setTimeout(() => {
       timedOut = true;
       stderr += `\n[council] killed after ${timeoutMs} ms`;
@@ -134,8 +136,14 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.stdin.on('error', () => {});
-    child.on('error', (error) => finish({ ok: false, stdout, stderr: stderr + error.message }));
-    child.on('close', (code) => finish({ ok: !timedOut && code === 0, stdout, stderr }));
+    child.on('error', (error) => {
+      unregisterOwned(registration);
+      finish({ ok: false, stdout, stderr: stderr + error.message });
+    });
+    child.on('close', (code) => {
+      unregisterOwned(registration);
+      finish({ ok: !timedOut && code === 0, stdout, stderr });
+    });
     child.stdin.end(pipe ? prompt : '');
   });
 }

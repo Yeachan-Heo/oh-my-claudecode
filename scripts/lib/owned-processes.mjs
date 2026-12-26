@@ -1,0 +1,144 @@
+// Registry of the child processes OMC starts. With OMC_PROCESS_REGISTRY=1, registerOwned writes one 0600 record per process under
+// the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the pid
+// and start identity of the process that registered it, the kind, the group flag and the time. It keeps no command line, prompt or
+// environment. Nothing here signals a process: listOwned only reads and classifies.
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getGlobalOmcStatePath } from './global-state-root.mjs';
+import { processStartIdentity } from './state-lock.mjs';
+
+const REGISTRY_DIR = 'processes';
+const RECORD_VERSION = 1;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The start identity of this process does not change, so a readable one is kept.
+let ownStartCache = null;
+
+function ownProcessStart() {
+  if (ownStartCache === null) {
+    const start = processStartIdentity(process.pid);
+    if (typeof start === 'string' && start !== 'absent') ownStartCache = start;
+    return start;
+  }
+  return ownStartCache;
+}
+
+function isPid(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function isStartOrNull(value) {
+  return value === null || (typeof value === 'string' && value !== '');
+}
+
+function readRecord(path) {
+  let value;
+  try {
+    value = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    value?.version !== RECORD_VERSION || !isPid(value.pid) || !isPid(value.parentPid) ||
+    !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) ||
+    typeof value.kind !== 'string' || typeof value.group !== 'boolean' ||
+    typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
+  ) return null;
+  return value;
+}
+
+// running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone.
+// gone: the pid no longer holds that process (it ended, or another process has the pid). unknown: an identity cannot be read now
+// or was not recorded, so neither is confirmed.
+function classify(record) {
+  const current = processStartIdentity(record.pid);
+  if (current === 'absent') return 'gone';
+  if (current === null || record.processStart === null) return 'unknown';
+  if (current !== record.processStart) return 'gone';
+  const parent = processStartIdentity(record.parentPid);
+  if (parent === 'absent') return 'orphan';
+  if (parent === null || record.parentStart === null) return 'unknown';
+  return parent === record.parentStart ? 'running' : 'orphan';
+}
+
+function registryDir() {
+  return getGlobalOmcStatePath(REGISTRY_DIR);
+}
+
+/**
+ * Records a child that was just spawned. Returns the registration to pass to unregisterOwned, or null when the switch is off, the
+ * pid is not known, the process has already ended, or the record cannot be written. Never throws: a registry failure must not fail the caller.
+ */
+export function registerOwned({ pid, kind, group }) {
+  if (process.env.OMC_PROCESS_REGISTRY !== '1' || !isPid(pid)) return null;
+  try {
+    const processStart = processStartIdentity(pid);
+    if (processStart === 'absent') return null;
+    const record = {
+      version: RECORD_VERSION,
+      pid,
+      processStart,
+      parentPid: process.pid,
+      parentStart: ownProcessStart(),
+      kind: String(kind),
+      group: group === true,
+      createdAt: new Date().toISOString(),
+    };
+    const id = randomUUID();
+    const dir = registryDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, `${id}.json`), `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 });
+    return { id, pid };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes the record that registerOwned wrote for this registration, and no other. Best effort: a record that cannot be removed stays
+ * and then reads as gone.
+ */
+export function unregisterOwned(registration) {
+  if (!registration || !UUID.test(registration.id)) return;
+  try {
+    unlinkSync(join(registryDir(), `${registration.id}.json`));
+  } catch {
+    // Already removed, or not removable: nothing else to do.
+  }
+}
+
+/**
+ * Every record under the registry, whatever the switch says, each with its state (see classify). A record that cannot be read or
+ * does not match the record format is skipped and named in notes.
+ */
+export function listOwned() {
+  const processes = [];
+  const notes = [];
+  const dir = registryDir();
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') notes.push(`process registry unreadable: ${error?.code ?? 'error'}`);
+    return { processes, notes };
+  }
+  for (const name of names.sort()) {
+    const id = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
+    const record = UUID.test(id) ? readRecord(join(dir, name)) : null;
+    if (!record) {
+      notes.push(`skipped unreadable process record ${name}`);
+      continue;
+    }
+    processes.push({
+      id,
+      pid: record.pid,
+      parentPid: record.parentPid,
+      kind: record.kind,
+      group: record.group,
+      createdAt: record.createdAt,
+      state: classify(record),
+    });
+  }
+  return { processes, notes };
+}
