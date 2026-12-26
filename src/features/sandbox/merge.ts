@@ -114,14 +114,34 @@ function isNeverMerged(path: string): boolean {
   return NEVER_MERGED.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }
 
-/** The main working tree: the first entry `git worktree list` gives, whatever worktree `cwd` is. */
+/**
+ * The working tree the merge writes into. Its git directory is its common git directory in the main worktree of a
+ * repository, which includes a submodule and a `--separate-git-dir` checkout: there it is the top of the working tree
+ * `cwd` is in. From a linked worktree it is the first entry of `git worktree list`, but only when git answers
+ * `rev-parse --show-toplevel` in that entry with the entry's own path; a submodule's first entry is its git directory,
+ * which is refused here.
+ */
 function mainWorktree(cwd: string): string {
-  repoToplevel(cwd);
+  const top = repoToplevel(cwd);
+  const gitDir = canonicalPath(resolve(cwd, gitText(cwd, ['rev-parse', '--git-dir']).trim()));
+  if (gitDir === commonGitDir(cwd)) return top;
   const line = gitText(cwd, ['worktree', 'list', '--porcelain'])
     .split('\n')
     .find((entry) => entry.startsWith('worktree '));
-  if (!line) throw new SandboxError('merge_source_unknown', `git lists no main worktree for ${cwd}`);
-  return line.slice('worktree '.length).replace(/\r$/, '');
+  const first = line ? line.slice('worktree '.length).replace(/\r$/, '') : '';
+  let answer = '';
+  try {
+    answer = first ? gitText(first, ['rev-parse', '--show-toplevel']).trim() : '';
+  } catch {
+    // A git directory or a bare repository has no working tree to answer for; the refusal below names it.
+  }
+  if (!answer || canonicalPath(answer) !== canonicalPath(first)) {
+    throw new SandboxError(
+      'merge_target_unknown',
+      `the main worktree of ${cwd} is not a working tree (${first || 'none listed'}); run the merge from a checkout of the repository`,
+    );
+  }
+  return first;
 }
 
 /**
@@ -213,17 +233,16 @@ function diffFromBase(checkout: string, base: string): Diff {
     const env = { ...process.env, GIT_INDEX_FILE: join(dir, 'index') };
     gitBytes(checkout, ['read-tree', base], { env });
     gitBytes(checkout, ['add', '-A', '--', '.'], { env });
-    const listed = gitText(checkout, ['ls-files', '-z', '--', ...NEVER_MERGED], { env });
-    const links = gitText(checkout, ['ls-files', '-s', '-z', '--', ...TOOL_LINKS], { env })
-      .split('\0')
-      .filter((entry) => entry.startsWith('120000 '))
-      .map((entry) => entry.slice(entry.indexOf('\t') + 1))
-      .filter((path) => TOOL_LINKS.includes(path))
-      .map((path) => `${path}\0`)
-      .join('');
-    const drop = listed + links;
-    if (drop.length > 0) {
-      gitBytes(checkout, ['update-index', '--force-remove', '-z', '--stdin'], { env, input: drop });
+    // The paths the merge never takes go back to their state in the base, so the change holds none of them. A path the
+    // base lacks is dropped from the temporary index; one the base holds (a tracked tool link or state file) is restored.
+    const indexed = gitText(checkout, ['ls-files', '-z'], { env }).split('\0');
+    const restore = [...new Set([...inBase, ...indexed])].filter(
+      (path) => path !== '' && (isNeverMerged(path) || TOOL_LINKS.includes(path)),
+    );
+    for (let i = 0; i < restore.length; i += RESET_BATCH) {
+      gitBytes(checkout, ['--literal-pathspecs', 'reset', '-q', base, '--', ...restore.slice(i, i + RESET_BATCH)], {
+        env,
+      });
     }
     const raw = gitText(checkout, ['diff', '--cached', '--raw', '-z', '--no-renames', base], { env });
     const files: string[] = [];
@@ -279,8 +298,25 @@ function isBinaryBlob(cwd: string, oid: string): boolean {
 }
 
 /**
+ * The paths among `paths` that git never merges as text: merge attribute `unset` (`-merge`, and the `binary` macro, which
+ * expands to it) or `binary`. Git writes conflict markers only into the text ones, so the others would lose one side.
+ */
+function nonTextMerge(main: string, paths: readonly string[]): Set<string> {
+  const fields = gitText(main, ['check-attr', '-z', '--stdin', 'merge'], {
+    input: paths.map((path) => `${path}\0`).join(''),
+  }).split('\0');
+  const result = new Set<string>();
+  // Each record is a path, the attribute name and its value, each ended by NUL.
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    if (fields[i + 2] === 'unset' || fields[i + 2] === 'binary') result.add(fields[i]);
+  }
+  return result;
+}
+
+/**
  * Applies the patch to a temporary index built from the main HEAD, so the conflicts are known before the main tree is
- * written. Refuses with `merge_conflict_binary` when one of them is a binary file; a text conflict is left to the real apply.
+ * written. Refuses with `merge_conflict_binary` when one of them is a binary file or a file git does not merge as text; a
+ * text conflict is left to the real apply.
  */
 function refuseBinaryConflicts(main: string, patch: Buffer): void {
   const dir = mkdtempSync(join(tmpdir(), 'omc-merge-'));
@@ -292,11 +328,14 @@ function refuseBinaryConflicts(main: string, patch: Buffer): void {
     } catch (error) {
       const entries = unmergedEntries(main, env);
       if (entries.length === 0) throw error;
-      const binary = new Set(entries.filter((entry) => isBinaryBlob(main, entry.oid)).map((entry) => entry.path));
+      const notText = nonTextMerge(main, [...new Set(entries.map((entry) => entry.path))]);
+      const binary = new Set(
+        entries.filter((entry) => notText.has(entry.path) || isBinaryBlob(main, entry.oid)).map((entry) => entry.path),
+      );
       if (binary.size > 0) {
         throw new SandboxError(
           'merge_conflict_binary',
-          `binary files changed on both sides: ${[...binary].join(', ')}. Nothing was written; resolve them by hand.`,
+          `files git does not merge as text changed on both sides: ${[...binary].join(', ')}. Nothing was written; resolve them by hand.`,
         );
       }
     }

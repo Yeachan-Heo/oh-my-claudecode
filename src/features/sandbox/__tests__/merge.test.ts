@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, relative, resolve } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../
 import { LOCAL_WORKTREE_HANDLE, commonGitDir, createLocalWorktreeProvider } from '../local-worktree.js';
 import { mergeIntoMainTree } from '../merge.js';
 import { SandboxError } from '../spi.js';
-import { codeOf, git, initRepo } from './local-worktree-fixtures.js';
+import { codeOf, git, initRepo, withLocalSubmodule } from './local-worktree-fixtures.js';
 
 const created: string[] = [];
 
@@ -463,4 +463,66 @@ describe('omc sandbox merge', () => {
     expect(mergeIntoMainTree(repo, sandbox.branch_isolation_id).outcome).toBe('merged');
     expect(readFileSync(join(repo, 'ws.txt'), 'utf8')).toBe('trail   \n');
   });
+
+  it('merges a submodule sandbox into the submodule tree, never into its git directory (BLOCKER)', () => {
+    const repo = newRepo();
+    withLocalSubmodule(repo, () => {
+      const module = join(repo, 'modsub');
+      const moduleGit = join(repo, '.git', 'modules', 'modsub');
+      git(module, ['config', 'user.email', 'owner@example.invalid']);
+      git(module, ['config', 'user.name', 'owner']);
+      put(module, 'gone.txt', 'G\n');
+      git(module, ['add', 'gone.txt']);
+      git(module, ['commit', '-q', '-m', 'gone']);
+      const sandbox = sandboxWith(module, (loc) => {
+        put(loc, 's.txt', 'AGENT\n');
+        put(loc, 'new.txt', 'N\n');
+        put(loc, 'hooks/pre-commit', '#!/bin/sh\n');
+        rmSync(join(loc, 'gone.txt'));
+      });
+      const result = mergeIntoMainTree(module, sandbox.location);
+      expect(result.outcome).toBe('merged');
+      expect(readFileSync(join(module, 's.txt'), 'utf8')).toBe('AGENT\n');
+      expect(readFileSync(join(module, 'new.txt'), 'utf8')).toBe('N\n');
+      expect(existsSync(join(module, 'gone.txt'))).toBe(false);
+      expect(existsSync(join(moduleGit, 's.txt'))).toBe(false);
+      expect(existsSync(join(moduleGit, 'new.txt'))).toBe(false);
+      expect(existsSync(join(moduleGit, 'hooks', 'pre-commit'))).toBe(false);
+    });
+  });
+
+  it('keeps a tracked .claude link and a tracked .omc/state file, which a merge never deletes (HIGH)', () => {
+    if (process.platform === 'win32') return;
+    const repo = repoWithIgnore('', { 'shared/k.txt': 'K\n', 'src/s.txt': 'S\n' });
+    symlinkSync('shared', join(repo, '.claude'));
+    put(repo, '.omc/state/keep.json', '{"k":1}\n');
+    git(repo, ['add', '-f', '--', '.claude', '.omc/state/keep.json']);
+    git(repo, ['commit', '-q', '-m', 'link and state']);
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'src/s.txt', 'AGENT\n'));
+    const result = mergeIntoMainTree(repo, sandbox.branch_isolation_id);
+    expect(result.outcome).toBe('merged');
+    expect(result.files).toEqual(['src/s.txt']);
+    expect(lstatSync(join(repo, '.claude')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(repo, '.claude'))).toBe('shared');
+    expect(readFileSync(join(repo, '.omc', 'state', 'keep.json'), 'utf8')).toBe('{"k":1}\n');
+    expect(git(repo, ['status', '--porcelain'])).toBe('M src/s.txt');
+  });
+
+  it.each(['*.lock -merge', '*.lock binary'])(
+    'refuses a conflict on a file with the attribute %s before any write (HIGH)',
+    (rule) => {
+      const repo = repoWithIgnore('', { '.gitattributes': `${rule}\n`, 'y.lock': 'base\n' });
+      const sandbox = sandboxWith(repo, (loc) => {
+        put(loc, 'y.lock', 'AGENT\n');
+        put(loc, 'other.txt', 'O\n');
+      });
+      put(repo, 'y.lock', 'OWNER\n');
+      git(repo, ['commit', '-q', '-am', 'owner lock']);
+      const before = treeState(repo);
+      expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_conflict_binary');
+      expect(readFileSync(join(repo, 'y.lock'), 'utf8')).toBe('OWNER\n');
+      expect(existsSync(join(repo, 'other.txt'))).toBe(false);
+      expect(treeState(repo)).toBe(before);
+    },
+  );
 });

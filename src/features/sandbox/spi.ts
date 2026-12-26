@@ -59,6 +59,7 @@ export type SandboxErrorCode =
   | 'submodule_dirty'
   | 'embedded_repository'
   | 'merge_source_unknown'
+  | 'merge_target_unknown'
   | 'merge_dirty_overlap'
   | 'merge_unsupported_change'
   | 'merge_in_progress'
