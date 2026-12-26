@@ -53,7 +53,7 @@ function sameFile(a: string, b: string): boolean {
 
 // Reject unacknowledged transactions early enough for Git to roll back.
 // A partial capture must never acknowledge the batch or be replayed at timeout.
-function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number; exhausted: boolean }): void {
+function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number; exhausted: boolean }, allowCancelled = false): void {
   const checkBudget = () => {
     if (Date.now() >= deadline - 100) {
       budget.exhausted = true;
@@ -70,6 +70,10 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
   for (const file of files) {
     if (!/^transaction-\d+\.pending$/.test(file)) continue;
     const pending = join(scratch, file);
+    const cancelPath = pending.replace(/pending$/, 'cancel');
+    const cancelled = existsSync(cancelPath);
+    if (cancelled && !allowCancelled) continue;
+    const cancelStat = cancelled ? lstatSync(cancelPath, { bigint: true, throwIfNoEntry: false }) : undefined;
     try {
       checkBudget();
       const common = commonDir(dir);
@@ -81,15 +85,26 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
       const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dir;
       const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
       const pin = (source: string, target: string) => {
+        if (cancelled) {
+          const sourceStat = lstatSync(source, { bigint: true, throwIfNoEntry: false });
+          if (!sourceStat?.isFile()) return;
+          // A lock created after cancellation belongs to another writer.
+          if (cancelStat?.isFile() && sourceStat.mtimeNs > cancelStat.mtimeNs) return;
+        }
         if (sameFile(source, target)) return;
         const evidence = join(scratch, 'open', relative(common, source));
         mkdirSync(dirname(target), { recursive: true });
         if (existsSync(evidence)) {
-          if (!sameFile(source, evidence)) throw new Error('Batch lock changed before acknowledgement');
+          if (!sameFile(source, evidence) && !cancelled) throw new Error('Batch lock changed before acknowledgement');
           renameSync(evidence, target);
         } else {
           if (existsSync(target)) unlinkSync(target);
-          linkSync(source, target);
+          try {
+            linkSync(source, target);
+          } catch (error) {
+            if (cancelled && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+            throw error;
+          }
         }
         budget.pins++;
       };
@@ -106,6 +121,7 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
         const root = privateRef ? writer : common;
         const lock = checkoutFile(root, name + '.lock');
         if (!lock || !name.startsWith('refs/')) throw new Error('Invalid batch ref');
+        if (cancelled && !lstatSync(lock, { throwIfNoEntry: false })) continue;
         pin(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
         if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
             (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
@@ -113,11 +129,20 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
         }
       }
       checkBudget();
-      renameSync(pending, pending.replace(/pending$/, 'pinned'));
-    } catch {
-      // Reject the transaction so Git rolls back rather than running an
-      // unprotected hook. Never remove a lock by name alone.
-      try { unlinkSync(pending); } catch { /* The timer still terminates Git. */ }
+      if (cancelled) {
+        try { unlinkSync(pending); } catch { /* Scratch cleanup will remove it. */ }
+        try { unlinkSync(cancelPath); } catch { /* Scratch cleanup will remove it. */ }
+      } else {
+        renameSync(pending, pending.replace(/pending$/, 'pinned'));
+      }
+    } catch (error) {
+      // Cancel the handoff so the hook rejects and Git rolls back. Keep the
+      // metadata when cancellation interrupts capture so timeout cleanup can
+      // account for every remaining lock before releasing the reservation.
+      try { writeFileSync(cancelPath, ''); } catch { /* The timer still terminates Git. */ }
+      if (!(error instanceof DrainTimeout)) {
+        try { unlinkSync(pending); } catch { /* Never remove a lock by name alone. */ }
+      }
     }
   }
 }
@@ -213,11 +238,12 @@ function trackedWriters(scratch: string, since?: number): TrackedWriter[] {
     for (const id of ids) {
       if (!/^\d+$/.test(id)) continue;
       try {
-        const comm = readFileSync(`/proc/${id}/comm`, 'utf8').trim();
-        if (comm !== 'git' && comm !== 'sh') continue;
+        // Reservation-marked shells and helpers can launch Git later; process
+        // names such as bash or sleep must not hide them from termination.
+        if (!hasReservationMarker(id, scratch)) continue;
         const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
         const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-        if (fields[0] === 'Z' || !hasReservationMarker(id, scratch)) continue;
+        if (fields[0] === 'Z') continue;
         writers.push({ pid: Number(id), start: fields[19] });
       } catch { /* Processes may exit or deny inspection. */ }
     }
@@ -523,7 +549,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       const force = () => {
         // TERM handlers can start new writers during the grace period.
         if (scratch) {
-          captureBatches(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup);
+          captureBatches(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, true);
           captureOpenLocks(scratch, pid);
         }
         try {
@@ -721,7 +747,7 @@ exec git "$@"`;
     const invoke = async () => {
       const batches = setInterval(() => {
         // TERM handlers and closing hooks can publish late batches during the grace period.
-        captureBatches(indexDir, leaderRef, expired ? Math.max(deadline, Date.now() + 250) : deadline, cleanup);
+        captureBatches(indexDir, leaderRef, expired ? Math.max(deadline, Date.now() + 250) : deadline, cleanup, expired);
       }, 10);
       try {
         return await run(cwd, args, undefined, proxy);
@@ -768,6 +794,13 @@ exec git "$@"`;
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      // Settle any handoff whose capture was interrupted before the reservation
+      // is released. Cancelled transactions may already have lost locks to a
+      // concurrent Git rollback, so pin every lock that still exists.
+      const settledBatches = readdirSync(scratch).some(name => /^transaction-\d+\.pending$/.test(name));
+      if (settledBatches) {
+        captureBatches(scratch, leaderRef, Infinity, cleanup, true);
+      }
       // Large batches can take longer to unlink than the entire reap window.
       // Leave ownership intact for restart rather than walking the pin tree
       // after the shutdown deadline. Small batches still release immediately.
@@ -778,7 +811,7 @@ exec git "$@"`;
       // Bound the whole journal walk, not just the Git index probe.
       recoverDrainIndex(scratch, dir, mergerPath, Date.now() + 200);
       // Closing a Windows Job also kills redirected writers after Git exits normally.
-      releaseReservation(scratch, expired || windows ? leaderLock : undefined);
+      releaseReservation(scratch, expired || windows || cleanup.exhausted || settledBatches ? leaderLock : undefined);
     } catch (error) {
       try {
         const owner = join(scratch, 'owner');

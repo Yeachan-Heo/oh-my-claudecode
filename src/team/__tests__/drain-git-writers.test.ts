@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
@@ -470,6 +470,71 @@ describe('Team drain Git helper writers', () => {
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(repoRoot, 'update-ref', ref, 'HEAD');
     expect(git(repoRoot, 'rev-parse', ref)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('tracks a detached setsid bash helper until it cannot launch Git', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'detached-bash-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const ref = 'refs/heads/bookkeeping';
+    const flag = join(repoRoot, 'detached-bash-ran');
+    vi.stubEnv('DETACHED_FLAG', flag);
+    const hook = installGitHook('post-index-change', [
+      `setsid bash -c 'sleep 2.5; touch "$DETACHED_FLAG"; git update-ref ${ref} HEAD' </dev/null >/dev/null 2>&1 &`,
+      'echo $! > "$0.pid"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    let helper = 0;
+    const running = runner.git(merger, 'read-tree', 'HEAD').then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(hook + '.pid')).toBe(true), { timeout: 1000, interval: 10 });
+      helper = Number(readFileSync(hook + '.pid', 'utf8'));
+      expect(hasExited(helper)).toBe(false);
+      expect(await running).toBeInstanceOf(DrainTimeout);
+      await new Promise(resolve => setTimeout(resolve, 1700));
+      expect(existsSync(flag)).toBe(false);
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+    } finally {
+      await runner.dispose();
+      if (helper && !hasExited(helper)) {
+        try { process.kill(helper, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+    expect(hasExited(helper)).toBe(true);
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('publishes the batch handoff before opening per-ref pins', async () => {
+    const { repoRoot } = config;
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const scratch = join(common, 'omc-drain-probe');
+    mkdirSync(scratch);
+    const sha = git(repoRoot, 'rev-parse', 'HEAD');
+    const names = Array.from({ length: 10000 }, (_, index) => `refs/heads/handoff/${index}`);
+    mkdirSync(join(common, 'refs/heads/handoff'), { recursive: true });
+    for (const name of names) writeFileSync(join(common, name + '.lock'), '');
+    installDrainHooks(common, join(common, 'hooks'), scratch, 'HEAD', join(common, 'HEAD.lock'));
+    const proxy = readdirSync(scratch).find(name => name.startsWith('hooks-'))!;
+    const child = spawn(join(scratch, proxy, 'reference-transaction'), ['prepared'], {
+      cwd: repoRoot,
+      env: { ...process.env, GIT_DIR: common, GIT_TRACE2_PARENT_NAME: 'update-ref', OMC_DRAIN_WRITER: 'update-ref' },
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    try {
+      child.stdin.end(names.map(name => `${'0'.repeat(40)} ${sha} ${name}\n`).join(''));
+      const openDir = join(scratch, 'open/refs/heads/handoff');
+      await vi.waitFor(() => {
+        expect(existsSync(openDir) && readdirSync(openDir).length > 0).toBe(true);
+      }, { timeout: 5000, interval: 1 });
+      expect(readdirSync(scratch).some(name => /^transaction-\d+\.pending$/.test(name))).toBe(true);
+    } finally {
+      if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
+      await exited;
+    }
   }, 10000);
 
   it.skipIf(process.platform !== 'linux')('retains late pending multi-ref batch locks through timeout escalation', async () => {

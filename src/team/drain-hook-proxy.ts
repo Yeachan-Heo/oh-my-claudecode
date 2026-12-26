@@ -284,8 +284,10 @@ exec git "$@"
   # deletions here, but leave pack-refs transactions on their own path.
   if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
      awk 'NF != 3 || ($3 !~ /^refs\\// && $3 !~ /^(${operationRefs.join('|')})$/) { bad=1 } END { exit bad || NR < 2 }' "$input"; then
-    # Persist inode evidence before publishing .pending. Restart can use the
-    # existing open-lock pins even if the owner dies before acknowledgement.
+    # Publish the handoff before persisting inode evidence so cancellation
+    # can account for the whole transaction while the per-ref loop runs.
+    printf %s "$private_prefix" > "$input.writer" || exit 1
+    ln "$input" "$input.pending" || exit 1
     (
       set --
       target=
@@ -314,17 +316,25 @@ exec git "$@"
         case "$name" in */*) ;; *) destination="$scratch/open" ;; esac
         if [ "$destination" != "$target" ] || [ "$#" -ge 128 ]; then
           if [ "$#" -gt 0 ]; then ln -f "$@" "$target" || exit 1; fi
+          if [ -e "$input.cancel" ]; then exit 1; fi
+          if [ ! -e "$input.pending" ]; then
+            [ -e "$input.pinned" ] || exit 1
+            exit 0
+          fi
           set --
           target=$destination
           mkdir -p "$target" || exit 1
         fi
         set -- "$@" "$path"
       done < "$input"
-      if [ "$#" -gt 0 ]; then ln -f "$@" "$target" || exit 1; fi
-    ) || exit 1
-    printf %s "$private_prefix" > "$input.writer" || exit 1
-    ln "$input" "$input.pending" || exit 1
-    while [ -e "$input.pending" ]; do
+      if [ -e "$input.cancel" ]; then exit 1; fi
+      if [ ! -e "$input.pending" ]; then
+        [ -e "$input.pinned" ] || exit 1
+      elif [ "$#" -gt 0 ]; then
+        ln -f "$@" "$target" || exit 1
+      fi
+    ) || { [ -e "$input.cancel" ] || rm -f "$input.pending"; exit 1; }
+    while [ -e "$input.pending" ] && [ ! -e "$input.cancel" ]; do
       ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
       ${process.platform === 'linux' ? `if grep -q '^State:[[:space:]]*Z' /proc/${process.pid}/status; then exit 1; fi` : ''}
       sleep 0.01

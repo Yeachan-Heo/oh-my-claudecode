@@ -458,6 +458,50 @@ describe('Team drain Git hook configuration', () => {
     expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/batch').split('\n')).toHaveLength(5000);
   }, 60000);
 
+  it.skipIf(process.platform !== 'linux')('settles a pending batch handoff after timeout before releasing recovery', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'handoff-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const count = 4200;
+    const locks = join(common, 'refs/heads/handoff');
+    mkdirSync(locks, { recursive: true });
+    const names = Array.from({ length: count }, (_, index) => `refs/heads/handoff/${index}`);
+    for (const name of names) writeFileSync(join(common, name + '.lock'), '');
+    const template = join(repoRoot, 'handoff-batch');
+    writeFileSync(template, names.map(name => `${'0'.repeat(40)} ${sha} ${name}\n`).join(''));
+    vi.stubEnv('HANDOFF_BATCH', template);
+    installGitHook('post-index-change', [
+      'trap "" TERM',
+      'scratch="$OMC_DRAIN_RESERVATION"',
+      '[ -n "$scratch" ] || exit 1',
+      ': > "$scratch/transaction-$$.writer"',
+      'cp "$HANDOFF_BATCH" "$scratch/transaction-$$.pending" || exit 1',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(count);
+
+    recoverDrainReservation(dir, leaderRef);
+
+    expect(existsSync(indexLock)).toBe(false);
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(0);
+    git(repoRoot, 'update-ref', 'refs/heads/handoff/0', sha);
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/handoff/0')).toBe(sha);
+  }, 30000);
+
   it.skipIf(process.platform === 'win32')('keeps foreign validators active in smudge filters', async () => {
     const { repoRoot, leaderBranch } = config;
     const other = join(repoRoot, '..', 'other');
