@@ -334,7 +334,8 @@ describe('budget-gate hook: run cost limit in USD', () => {
   it('counts a graph run as an unattended mode', async () => {
     const fx = makeFixture([1200]);
     writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
-    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: process.pid, started_at: '2026-12-01T00:00:00.000Z' }));
+    mkdirSync(join(fx.dir, '.omc', 'state', 'graph-runs'), { recursive: true });
+    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-runs', 'r-1.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: process.pid, started_at: '2026-12-01T00:00:00.000Z' }));
     const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
     expect(decisionOf(result.stdout).permissionDecisionReason).toContain('in graph');
   });
@@ -404,7 +405,8 @@ describe('budget-gate hook: run limit scope, run limit file and Stop reminder', 
   it('does not count a graph run whose process is gone', async () => {
     const fx = makeFixture([1200]);
     writeFileSync(join(fx.dir, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
-    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-state.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: 999999999, started_at: RUN_START }));
+    mkdirSync(join(fx.dir, '.omc', 'state', 'graph-runs'), { recursive: true });
+    writeFileSync(join(fx.dir, '.omc', 'state', 'graph-runs', 'r-1.json'), JSON.stringify({ active: true, run_id: 'r-1', pid: 999999999, started_at: RUN_START }));
     const result = await runHook(base(fx, bash), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000' });
     expect(result.stdout.trim()).toBe('');
   });

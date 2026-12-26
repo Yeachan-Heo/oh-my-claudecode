@@ -340,7 +340,12 @@ function ownPrice(prices, model) {
 export function priceOf(model, prices) {
   if (typeof model !== 'string' || prices == null) return null;
   // Same model under another spelling: drop a context tag ("[1m]") and a Vertex "@YYYYMMDD" suffix first.
-  const id = model.replace(/\[[^\]]*\]$/, '').replace(/@\d{8}$/, '');
+  // Bedrock ids carry a region or vendor prefix and a "-v1:0" version; Vertex carries "@YYYYMMDD".
+  const id = model
+    .replace(/\[[^\]]*\]$/, '')
+    .replace(/^(?:(?:us|eu|apac|global)\.)?anthropic\./, '')
+    .replace(/-v\d+:\d+$/, '')
+    .replace(/@\d{8}$/, '');
   return ownPrice(prices, id) ?? ownPrice(prices, id.replace(/-\d{8}$/, ''));
 }
 

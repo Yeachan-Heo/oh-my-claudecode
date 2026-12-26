@@ -4,7 +4,7 @@ import type { Command } from 'commander';
 import { decideBudgetPlanOf, readBudgetPlanOf, writeBudgetPlanOf } from '../../features/usage-ledger/index.js';
 import { budgetOmcRoot } from '../../lib/worktree-paths.js';
 
-const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal', 'graph'];
+const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 const USD_PATTERN = /^\d+(\.\d+)?$/;
 
 function parseGoalShare(value: string, previous: Record<string, number>): Record<string, number> {
@@ -30,7 +30,35 @@ interface ActiveRun {
 }
 
 /** The guarded mode whose state is active now, with its session id (null for legacy, unscoped state). */
+/** The active graph run: a state file under state/graph-runs with active set and a live pid (see setGraphRunState in graph.ts). */
+function activeGraphRunOf(stateRoot: string): ActiveRun | null {
+  const dir = join(stateRoot, 'state', 'graph-runs');
+  if (!existsSync(dir)) return null;
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.json')) continue;
+    try {
+      const state = JSON.parse(readFileSync(join(dir, file), 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
+      if (state.active !== true || !Number.isInteger(state.pid) || !pidAlive(state.pid as number)) continue;
+      return { mode: 'graph', session_id: null };
+    } catch {
+      // an unreadable state file is not an active run
+    }
+  }
+  return null;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 function activeRunOf(stateRoot: string): ActiveRun | null {
+  const graph = activeGraphRunOf(stateRoot);
+  if (graph !== null) return graph;
   const candidates: Array<{ mode: string; session: string | null; path: string }> = [];
   for (const mode of GUARDED_MODES) candidates.push({ mode, session: null, path: join(stateRoot, 'state', `${mode}-state.json`) });
   const sessionsDir = join(stateRoot, 'state', 'sessions');
@@ -57,7 +85,7 @@ function activeRunOf(stateRoot: string): ActiveRun | null {
  * which the budget hooks read; the settings file is never written, so the amount lasts for this run only.
  * 0 removes the limit.
  */
-function setRunCostLimit(amount: string, stateRoot: string): Record<string, unknown> {
+export function setRunCostLimit(amount: string, stateRoot: string): Record<string, unknown> {
   const text = amount.trim();
   if (!USD_PATTERN.test(text)) throw new Error(`the run cost limit is a decimal amount in USD (5 or 0.50), got "${amount}"`);
   const usd = Number(text);
@@ -67,12 +95,22 @@ function setRunCostLimit(amount: string, stateRoot: string): Record<string, unkn
     return { ok: true, path, usd: null };
   }
   const run = activeRunOf(stateRoot);
+  if (run === null) throw new Error('no active unattended run here: start ralph, autopilot, team, ultragoal or graph first');
   const record = { usd, mode: run?.mode ?? null, session_id: run?.session_id ?? null, started_at: new Date().toISOString() };
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
-  return { ok: true, path, ...record };
+  const notes: string[] = [];
+  const envUsd = process.env.OMC_RUN_BUDGET_USD;
+  if (envUsd !== undefined && envUsd !== '' && Number(envUsd) !== usd) {
+    notes.push(`OMC_RUN_BUDGET_USD=${envUsd} is set in the environment; the lower of it and ${usd} applies`);
+  }
+  const enforce = process.env.OMC_BUDGET_ENFORCE;
+  if (enforce !== undefined && enforce !== 'hard') {
+    notes.push(`OMC_BUDGET_ENFORCE=${enforce} is set; the limit is enforced only when it is hard`);
+  }
+  return { ok: true, path, ...record, notes };
 }
 
 /**

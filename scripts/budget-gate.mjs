@@ -151,7 +151,7 @@ async function main() {
     process.exit(0);
   };
 
-  const limits = runLimitsOf(env, stateRoot, sessionId);
+  const limits = await runLimitsOf(env, stateRoot, sessionId);
   const verdict = await assessRun({ stateRoot, sessionId, transcriptPath: payload.transcript_path, limits });
   if (verdict === null) passCall();
 

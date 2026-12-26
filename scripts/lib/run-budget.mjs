@@ -67,10 +67,25 @@ export function readRunLimit(stateRoot) {
   }
 }
 
+// A run limit file set this long before the run's start still belongs to that run (the skill may set it first).
+const RUN_LIMIT_SLACK_MS = 10 * 60 * 1000;
+
+/**
+ * The run limit file applies only to the active run it was set for: the same mode, the same session when it has one,
+ * and set no earlier than the run's start (less a slack). A finished run, another mode or another session never gets it.
+ */
+export function runLimitFileApplies(file, run, sessionId) {
+  if (file === null || run === null || file.mode !== run.mode) return false;
+  if (file.session_id != null && file.session_id !== sessionId) return false;
+  if (run.startedAt === null) return true;
+  const setAt = Date.parse(file.started_at);
+  return Number.isFinite(setAt) && setAt >= Date.parse(run.startedAt) - RUN_LIMIT_SLACK_MS;
+}
+
 /** The limits in force for one call of this session. */
-export function runLimitsOf(env, stateRoot, sessionId) {
+export async function runLimitsOf(env, stateRoot, sessionId) {
   const file = readRunLimit(stateRoot);
-  const applies = file !== null && (file.session_id == null || file.session_id === sessionId);
+  const applies = runLimitFileApplies(file, await activeUnattendedRun(stateRoot, sessionId), sessionId);
   const fileUsd = applies ? positiveNumber(file.usd) : null;
   const usd = [positiveNumber(env.OMC_RUN_BUDGET_USD), fileUsd].filter((value) => value !== null);
   return {
@@ -84,7 +99,7 @@ export function runLimitsOf(env, stateRoot, sessionId) {
 }
 
 /** The moment (ms) from which the spend of the run counts; null when neither time is known. */
-function countFrom(runStartedAt, limitSetAt) {
+export function countFrom(runStartedAt, limitSetAt) {
   const times = [runStartedAt, limitSetAt].map((value) => (typeof value === 'string' ? Date.parse(value) : NaN)).filter(Number.isFinite);
   return times.length > 0 ? Math.max(...times) : null;
 }
@@ -100,7 +115,7 @@ function inRun(ts, sinceMs) {
  * a lower bound when `unpriced` lists models without a price. costUsd is null and `pricing` says why when the price
  * table is unreadable.
  */
-function runSpend(stateRoot, key, transcriptPath, sinceMs, usdBudget, pricingFile) {
+export function runSpend(stateRoot, key, transcriptPath, sinceMs, usdBudget, pricingFile) {
   if (scanSessionUsage({ stateRoot, key, transcriptPath }) === null) return null;
   const rows = readUsageRows(stateRoot, { key }).filter((row) => inRun(row.ts, sinceMs));
   const tokens = sumRows(rows).total;
@@ -143,6 +158,14 @@ function writeGateState(path, state) {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), 'utf8');
   renameSync(tmp, path);
+}
+
+/**
+ * The Stop reminder of a run at its limit: true only at the first Stop of that run. persistent-mode and budget-guard
+ * both call it, so the run gets one block in total.
+ */
+export function claimStopReminder(stateRoot, sessionId, transcriptPath, sinceMs) {
+  return claimOnce(budgetGateStatePath(stateRoot, sessionKey(sessionId, transcriptPath)), `stopReminded:${sinceMs ?? 0}`);
 }
 
 /** Sets a once-per-run flag in the gate state; true only the first time it is set. */
@@ -201,12 +224,11 @@ export async function assessRun({ stateRoot, sessionId, transcriptPath, limits }
  * that run, which gets one reminder to write the report; every later Stop of the same run is released.
  */
 export async function stopVerdict({ stateRoot, sessionId, transcriptPath }) {
-  const limits = runLimitsOf(budgetEnv(), stateRoot, sessionId);
+  const limits = await runLimitsOf(budgetEnv(), stateRoot, sessionId);
   if (limits.enforce !== 'hard') return null;
   const verdict = await assessRun({ stateRoot, sessionId, transcriptPath, limits });
   if (verdict === null || !verdict.exhausted) return null;
-  const key = sessionKey(sessionId, transcriptPath);
-  const remind = claimOnce(budgetGateStatePath(stateRoot, key), `stopReminded:${verdict.sinceMs ?? 0}`);
+  const remind = claimStopReminder(stateRoot, sessionId, transcriptPath, verdict.sinceMs);
   return {
     mode: verdict.mode,
     remind,
