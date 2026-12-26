@@ -102,6 +102,30 @@ describe('omc factcheck', () => {
       expect(output()).toContain('Forbidden path fragment: .omc/state/x.json');
     });
 
+    it('does not count the location of a project under .omc/', () => {
+      const worktree = join(root, '.omc', 'team', 't', 'worktrees', 'w1');
+      mkdirSync(join(worktree, 'src'), { recursive: true });
+      writeFileSync(join(worktree, 'src', 'a.ts'), 'export {};\n');
+      process.chdir(worktree);
+      const path = join(worktree, 'claims.json');
+      writeFileSync(path, JSON.stringify(claims(worktree, { files_modified: ['src/a.ts'] })));
+
+      expect(factcheckClaimsCommand(path)).toBe(0);
+      expect(output()).toContain('PASS (mode quick)');
+    });
+
+    it('still exits 1 for a forbidden path inside a project under .omc/', () => {
+      const worktree = join(root, '.omc', 'team', 't', 'worktrees', 'w1');
+      mkdirSync(join(worktree, '.omc', 'state'), { recursive: true });
+      writeFileSync(join(worktree, '.omc', 'state', 'x.json'), '{}');
+      process.chdir(worktree);
+      const path = join(worktree, 'claims.json');
+      writeFileSync(path, JSON.stringify(claims(worktree, { files_modified: ['.omc/state/x.json'] })));
+
+      expect(factcheckClaimsCommand(path)).toBe(1);
+      expect(output()).toContain('Forbidden path fragment: .omc/state/x.json');
+    });
+
     it('exits 0 for a claim that passes', () => {
       sourceFile('src/a.ts');
       const path = writeClaims(claims(project, { files_modified: ['src/a.ts'] }));
@@ -169,6 +193,7 @@ describe('omc factcheck', () => {
       expect(factcheckReadinessCommand()).toBe(1);
       expect(output()).toContain('sentinel not ready');
       expect(output()).toContain('the log holds no runs yet');
+      expect(output()).toContain('omc factcheck --claims <file>');
     });
 
     it('exits 0 once the log holds passing runs', () => {

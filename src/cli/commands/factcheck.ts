@@ -101,7 +101,7 @@ export function factcheckReadinessCommand(): number {
   console.log(`sentinel not ready: ${logPath}`);
   for (const blocker of gate.blockers) console.log(`  ${blocker}`);
   if (analyzeLog(logPath).total_runs === 0) {
-    console.log('  the log holds no runs yet; the gate stays closed until a run is recorded');
+    console.log('  the log holds no runs yet: record one with `omc factcheck --claims <file>` from the project root');
   }
   return 1;
 }

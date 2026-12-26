@@ -121,7 +121,7 @@ export function runChecks(
   mismatches.push(...checkPaths(claims, policy, runtimeCwd));
 
   // H. Command checks
-  mismatches.push(...checkCommands(claims, policy));
+  mismatches.push(...checkCommands(claims, policy, runtimeCwd));
 
   // CWD parity
   const claimsCwd = String(claims.cwd ?? '').trim();
