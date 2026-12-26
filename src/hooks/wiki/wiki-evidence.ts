@@ -201,19 +201,23 @@ export function listEvidence(root: string): EvidenceDescriptor[] {
     });
 }
 
+/** Compare a project file with a stored sha256 computed by `hash`. A file that is gone, is no longer a regular file inside the project, or cannot be read counts as missing. */
+function compareFile(root: string, path: string, sha256: string, hash: (abs: string) => string): 'ok' | 'drift' | 'missing' {
+  let current: string;
+  try {
+    current = hash(projectFile(root, path));
+  } catch {
+    return 'missing';
+  }
+  return current === sha256 ? 'ok' : 'drift';
+}
+
 /** Compare a descriptor with the file it names as it is now. */
 export function evidenceState(root: string, descriptor: EvidenceDescriptor): EvidenceState {
   if (descriptor.kind !== 'file' || descriptor.path === undefined || descriptor.sha256 === undefined) {
     return { state: 'not-hashed' };
   }
-  // A file that is gone, is no longer a regular file inside the project, or cannot be read counts as missing.
-  let hash: string;
-  try {
-    hash = hashFileSync(projectFile(root, descriptor.path));
-  } catch {
-    return { state: 'missing' };
-  }
-  return { state: hash === descriptor.sha256 ? 'ok' : 'drift' };
+  return { state: compareFile(root, descriptor.path, descriptor.sha256, hashFileSync) };
 }
 
 /**
@@ -253,4 +257,99 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
     }
     return entries;
   });
+}
+
+// File sources of a wiki page. A page keeps them in its sources as `file:<path>#sha256:<hex>`; the hash is taken
+// from the file with CRLF read as LF, so a line-ending change alone is not a change. No copy of the file is made.
+
+const FILE_SOURCE = 'file:';
+const SOURCE_HASH = '#sha256:';
+const CR = 0x0d;
+const LF = 0x0a;
+
+interface FileSource {
+  path: string;
+  /** The hash stored with the source; absent for a `file:<path>` source that was never hashed */
+  sha256?: string;
+}
+
+function parseFileSource(source: string): FileSource | null {
+  if (!source.startsWith(FILE_SOURCE)) return null;
+  const mark = source.lastIndexOf(SOURCE_HASH);
+  const hash = mark === -1 ? '' : source.slice(mark + SOURCE_HASH.length);
+  return /^[0-9a-f]{64}$/.test(hash)
+    ? { path: source.slice(FILE_SOURCE.length, mark), sha256: hash }
+    : { path: source.slice(FILE_SOURCE.length) };
+}
+
+/** sha256 of a file with CRLF read as LF, streamed in chunks. A CR at the end of a chunk waits for the next byte. */
+function hashFileTextSync(abs: string): string {
+  const hash = createHash('sha256');
+  const fd = openSync(abs, 'r');
+  try {
+    const input = Buffer.alloc(64 * 1024);
+    const output = Buffer.alloc(input.length + 1);
+    let heldCr = false;
+    for (let n = readSync(fd, input, 0, input.length, null); n > 0; n = readSync(fd, input, 0, input.length, null)) {
+      let len = 0;
+      if (heldCr) {
+        heldCr = false;
+        if (input[0] !== LF) output[len++] = CR;
+      }
+      for (let i = 0; i < n; i++) {
+        const byte = input[i];
+        if (byte === CR) {
+          if (i + 1 === n) {
+            heldCr = true;
+            continue;
+          }
+          if (input[i + 1] === LF) continue;
+        }
+        output[len++] = byte;
+      }
+      hash.update(output.subarray(0, len));
+    }
+    if (heldCr) hash.update(Buffer.from([CR]));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * The sources as a page stores them: each file source gets the current hash of its file. A file that cannot be read
+ * (missing, outside the project) is stored without a hash, so nothing is checked for it later.
+ */
+export function recordFileSources(root: string, sources: readonly string[]): string[] {
+  return sources.map(source => {
+    const file = parseFileSource(source);
+    if (!file) return source;
+    try {
+      return `${FILE_SOURCE}${file.path}${SOURCE_HASH}${hashFileTextSync(projectFile(root, file.path))}`;
+    } catch {
+      return `${FILE_SOURCE}${file.path}`;
+    }
+  });
+}
+
+/** The path of a file source that has a stored hash, or undefined for any other source. */
+export function hashedFilePath(source: string): string | undefined {
+  const file = parseFileSource(source);
+  return file?.sha256 === undefined ? undefined : file.path;
+}
+
+/**
+ * One line per file source of a page whose file changed or is gone. A source without a stored hash gives no line,
+ * so older pages read as they did before.
+ */
+export function staleSourceLines(root: string, sources: readonly string[]): string[] {
+  const lines: string[] = [];
+  for (const source of sources) {
+    const file = parseFileSource(source);
+    if (file?.sha256 === undefined) continue;
+    const state = compareFile(root, file.path, file.sha256, hashFileTextSync);
+    if (state === 'drift') lines.push(`${file.path} changed since this note was written; check the note against it`);
+    if (state === 'missing') lines.push(`${file.path} is missing (moved, deleted or outside the project); check the note against it`);
+  }
+  return lines;
 }

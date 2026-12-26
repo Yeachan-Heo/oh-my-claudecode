@@ -31,7 +31,8 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import { isActivePage, pageFileExists, renderIndex } from '../hooks/wiki/storage.js';
+import { staleSourceLines } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
   type WikiLifecycleInput,
@@ -68,6 +69,11 @@ interface QueryRow {
   score: number;
   /** Detail lines under the file line: the snippet, or the preview and citation of the memory index. */
   lines: string[];
+}
+
+/** `**Check:**` lines for the file sources of a page whose file changed or is gone, read as the page is read. */
+function checkLines(root: string, sources: readonly string[]): string[] {
+  return staleSourceLines(root, sources).map(line => `**Check:** ${line}`);
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -350,6 +356,7 @@ export const wikiQueryTool: ToolDefinition<{
             `**Preview:** ${m.preview.text}`,
             `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
             `**Citation:** ${JSON.stringify(m.citation)}`,
+            ...checkLines(root, readPage(root, basename(m.doc.path))?.frontmatter.sources ?? []),
           ],
         }))
         : queryWiki(root, args.query, {
@@ -366,7 +373,7 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.page.frontmatter.confidence,
           tags: m.page.frontmatter.tags,
           score: m.score,
-          lines: [`**Snippet:** ${m.snippet}`],
+          lines: [`**Snippet:** ${m.snippet}`, ...checkLines(root, m.page.frontmatter.sources)],
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
@@ -525,8 +532,8 @@ export const wikiAddTool: ToolDefinition<{
       const root = resolved.root;
       const slug = resolvePageFilename(root, args.title);
 
-      // Guard: reject if page already exists — use wiki_ingest to merge
-      if (readPage(root, slug)) {
+      // Guard: reject if page already exists — use wiki_ingest to merge. A file that does not parse counts as existing.
+      if (pageFileExists(root, slug)) {
         return {
           content: [{
             type: 'text' as const,
@@ -933,7 +940,7 @@ export const wikiLookupTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, found[0]),
+          text: [formatPageText(root, found[0]), ...checkLines(root, found[0].frontmatter.sources)].join('\n'),
         }],
       };
     } catch (error) {

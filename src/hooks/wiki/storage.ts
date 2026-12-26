@@ -406,6 +406,15 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/**
+ * Whether a page file exists, even when its frontmatter does not parse. A write that checks only readPage would
+ * take such a file for a missing page and overwrite it.
+ */
+export function pageFileExists(root: string, filename: string): boolean {
+  const filePath = safeWikiPath(getWikiDir(root), filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
