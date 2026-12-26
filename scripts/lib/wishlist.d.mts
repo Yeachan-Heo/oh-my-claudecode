@@ -57,3 +57,51 @@ export declare function setWishStatus(
 export declare function listWishes(omcRoot: string, status?: WishStatus): WishRecord[];
 export declare function openWishes(omcRoot: string): WishRecord[];
 export declare function wishSummary(omcRoot: string): string;
+
+export declare const ASK_OPEN_LIMIT: number;
+export declare const ASK_TEXT_MAX: number;
+export declare const ASK_ANSWER_MAX: number;
+export declare const ASK_ID_PATTERN: RegExp;
+
+/** An open ask. session_id and agent_id are null until the PostToolUse of the ask_later call stamps the owner. */
+export interface AskRecord {
+  ask_id: string;
+  question: string;
+  assumption: string;
+  created_at: string;
+  session_id: string | null;
+  agent_id: string | null;
+}
+
+export type AskCaptureStatus = 'accepted' | 'ask_list_full';
+export type AskAnswerStatus = 'answered' | 'unknown_ask' | 'not_open' | 'empty_answer' | 'answer_too_long';
+
+export interface AskDelivery {
+  ask_id: string;
+  question: string;
+  assumption: string;
+  answer: string;
+  agent_id: string | null;
+  route: 'main' | 'agent' | 'parent-after-end';
+}
+
+export declare function captureAsk(
+  omcRoot: string,
+  input: unknown,
+  now?: Date,
+): { status: AskCaptureStatus; ask_id?: string };
+export declare function stampAskOwner(
+  omcRoot: string,
+  askId: string,
+  owner: { session_id: string; agent_id?: string | null },
+): boolean;
+export declare function markAskAgentEnded(omcRoot: string, agentId: string): boolean;
+export declare function openAsks(omcRoot: string): AskRecord[];
+export declare function answerAsk(omcRoot: string, askId: string, answerText: unknown, now?: Date): { status: AskAnswerStatus };
+export declare function takeAskAnswers(
+  omcRoot: string,
+  recipient: { sessionId: string; agentId: string | null },
+): AskDelivery[];
+export declare function claimOpenAskStopList(omcRoot: string, sessionId: string): AskRecord[];
+export declare function askAnswerText(due: AskDelivery): string;
+export declare function askStopText(named: AskRecord[]): string;

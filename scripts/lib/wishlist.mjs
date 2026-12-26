@@ -5,8 +5,12 @@
 //
 // Storage: <omc root>/state/wishes.jsonl, append-only. Each line is a full wish record; the last line for a wish_key
 // is the current state. The turn counter lives in <omc root>/state/wishes-turn.json.
+//
+// Asks (ask_later) are questions with a working assumption that the answer of the user returns to the session or agent
+// that asked; see the asks section below.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { dirname, join } from 'node:path';
 
@@ -197,6 +201,260 @@ export function wishSummary(omcRoot) {
     const text = fitBytes(wish.text.replace(/\s+/g, ' ').replace(/[<>]/g, ''), room);
     if (text === null) break;
     lines.push(`${prefix}${text}`);
+  }
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Asks: questions for the user that the work does not wait for (ask_later).
+//
+// Files in <omc root>/state/asks/, one fact per file, so no writer rewrites another's file:
+//   <ask_id>.ask.json        the question and the working assumption, written by ask_later
+//   <ask_id>.owner.json      the asking session and agent, written once by the PostToolUse of the ask_later call
+//   <ask_id>.listed          the question was named at a Stop of its session (created once)
+//   <ask_id>.answer.json     the answer of the user, created once by `omc answer`
+//   <ask_id>.delivered.json  the answer after a hook claimed it: a rename of answer.json, so one hook wins
+//   agent-<agent_id>.ended   the asking agent stopped (SubagentStop)
+// An ask is open while it has neither answer.json nor delivered.json.
+
+export const ASK_OPEN_LIMIT = 100;
+export const ASK_TEXT_MAX = 300;
+export const ASK_ANSWER_MAX = 1000;
+export const ASK_ID_PATTERN = /^ask-[0-9a-f]{16}$/;
+const ASK_INPUT_FIELDS = new Set(['question', 'assumption']);
+const ASK_SESSION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+const ASK_AGENT_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function asksDir(omcRoot) {
+  return join(omcRoot, 'state', 'asks');
+}
+
+function askFile(omcRoot, askId, name) {
+  return join(asksDir(omcRoot), `${askId}.${name}`);
+}
+
+function agentEndedFile(omcRoot, agentId) {
+  return join(asksDir(omcRoot), `agent-${agentId}.ended`);
+}
+
+/**
+ * Creates the file with `text` only when it does not exist yet, and never with part of the text: the text is written to a
+ * temporary file that is then hard-linked to the name, which fails when the name exists. Returns true when this call created it.
+ */
+function createExclusive(file, text) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(temp, text, { mode: 0o600 });
+  try {
+    linkSync(temp, file);
+    return true;
+  } catch (error) {
+    if (error && error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // the temporary name is gone already
+    }
+  }
+}
+
+function readJsonFile(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The ids of the asks on file, sorted. A missing directory has none. */
+function askIds(omcRoot) {
+  let names;
+  try {
+    names = readdirSync(asksDir(omcRoot));
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.endsWith('.ask.json'))
+    .map((name) => name.slice(0, -'.ask.json'.length))
+    .filter((askId) => ASK_ID_PATTERN.test(askId))
+    .sort();
+}
+
+/** Checks an ask input against the field rules and returns its fields; an unknown field is refused. */
+function normalizeAskInput(input) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new WishInputError('the ask must be an object');
+  }
+  for (const field of Object.keys(input)) {
+    if (!ASK_INPUT_FIELDS.has(field)) throw new WishInputError(`unknown field: ${field}`);
+  }
+  const { question, assumption } = input;
+  if (typeof question !== 'string' || question.trim() === '' || [...question.trim()].length > ASK_TEXT_MAX) {
+    throw new WishInputError(`question is required, at most ${ASK_TEXT_MAX} characters`);
+  }
+  if (typeof assumption !== 'string' || assumption.trim() === '' || [...assumption.trim()].length > ASK_TEXT_MAX) {
+    throw new WishInputError(`assumption is required, at most ${ASK_TEXT_MAX} characters: the choice you continue with`);
+  }
+  return { question: question.trim(), assumption: assumption.trim() };
+}
+
+/**
+ * Records a question. The work goes on: the caller gets the ask id and is not told to wait.
+ * Returns `ask_list_full` when ASK_OPEN_LIMIT asks are open. Invalid input throws WishInputError.
+ * @returns {{ status: 'accepted' | 'ask_list_full', ask_id?: string }}
+ */
+export function captureAsk(omcRoot, input, now = new Date()) {
+  const fields = normalizeAskInput(input);
+  if (openAsks(omcRoot).length >= ASK_OPEN_LIMIT) return { status: 'ask_list_full' };
+  const askId = `ask-${randomBytes(8).toString('hex')}`;
+  createExclusive(askFile(omcRoot, askId, 'ask.json'), JSON.stringify({
+    ask_id: askId,
+    ...fields,
+    created_at: now.toISOString(),
+  }));
+  return { status: 'accepted', ask_id: askId };
+}
+
+/**
+ * Gives an ask its owner: the session and agent whose tool call asked it. Only the first call counts, and only a real
+ * session id and agent id are accepted, so the model cannot name another session.
+ * @returns {boolean} true when this call stamped the ask
+ */
+export function stampAskOwner(omcRoot, askId, owner) {
+  if (!ASK_ID_PATTERN.test(askId) || !existsSync(askFile(omcRoot, askId, 'ask.json'))) return false;
+  if (typeof owner?.session_id !== 'string' || !ASK_SESSION_PATTERN.test(owner.session_id)) return false;
+  const agentId = owner.agent_id ?? null;
+  if (agentId !== null && (typeof agentId !== 'string' || !ASK_AGENT_PATTERN.test(agentId))) return false;
+  return createExclusive(askFile(omcRoot, askId, 'owner.json'), JSON.stringify({ session_id: owner.session_id, agent_id: agentId }));
+}
+
+/** The asking agent stopped. Its open answers go to its parent session from now on. */
+export function markAskAgentEnded(omcRoot, agentId) {
+  if (typeof agentId !== 'string' || !ASK_AGENT_PATTERN.test(agentId)) return false;
+  createExclusive(agentEndedFile(omcRoot, agentId), '');
+  return true;
+}
+
+/** The open asks, oldest first: the question, the assumption, and the owner once it is stamped (null before). */
+export function openAsks(omcRoot) {
+  const records = [];
+  for (const askId of askIds(omcRoot)) {
+    if (existsSync(askFile(omcRoot, askId, 'answer.json')) || existsSync(askFile(omcRoot, askId, 'delivered.json'))) continue;
+    const ask = readJsonFile(askFile(omcRoot, askId, 'ask.json'));
+    if (!ask) continue;
+    const owner = readJsonFile(askFile(omcRoot, askId, 'owner.json'));
+    records.push({
+      ask_id: askId,
+      question: ask.question,
+      assumption: ask.assumption,
+      created_at: ask.created_at,
+      session_id: owner?.session_id ?? null,
+      agent_id: owner?.agent_id ?? null,
+    });
+  }
+  return records;
+}
+
+/**
+ * Stores the answer of the user to an open ask. One answer per ask: a second `omc answer` is refused with `not_open`.
+ * @returns {{ status: 'answered' | 'unknown_ask' | 'not_open' | 'empty_answer' | 'answer_too_long' }}
+ */
+export function answerAsk(omcRoot, askId, answerText, now = new Date()) {
+  if (!ASK_ID_PATTERN.test(askId) || !existsSync(askFile(omcRoot, askId, 'ask.json'))) return { status: 'unknown_ask' };
+  const text = typeof answerText === 'string' ? answerText.trim() : '';
+  if (text === '') return { status: 'empty_answer' };
+  if ([...text].length > ASK_ANSWER_MAX) return { status: 'answer_too_long' };
+  // An answer that was already handed over leaves answer.json absent and delivered.json present: refused before anything is written.
+  if (existsSync(askFile(omcRoot, askId, 'delivered.json'))) return { status: 'not_open' };
+  const created = createExclusive(askFile(omcRoot, askId, 'answer.json'), JSON.stringify({
+    answer: text,
+    answered_at: now.toISOString(),
+  }));
+  return created ? { status: 'answered' } : { status: 'not_open' };
+}
+
+/**
+ * The answers that are due for a recipient, each handed over once. A session's own main conversation gets the asks it
+ * asked itself and the asks of agents that already ended; an agent gets the asks it asked. An answer whose asker still
+ * runs and is not the recipient stays for it. The claim is a rename of answer.json, so two hooks never both get one.
+ * @param {{ sessionId: string, agentId: string | null }} recipient
+ * @returns {Array<{ ask_id: string, question: string, assumption: string, answer: string, agent_id: string | null, route: 'main' | 'agent' | 'parent-after-end' }>}
+ */
+export function takeAskAnswers(omcRoot, recipient) {
+  const due = [];
+  for (const askId of askIds(omcRoot)) {
+    const answerFile = askFile(omcRoot, askId, 'answer.json');
+    if (!existsSync(answerFile)) continue;
+    const owner = readJsonFile(askFile(omcRoot, askId, 'owner.json'));
+    if (!owner || owner.session_id !== recipient.sessionId) continue;
+    let route;
+    if (owner.agent_id === null) {
+      if (recipient.agentId !== null) continue;
+      route = 'main';
+    } else if (recipient.agentId === owner.agent_id) {
+      route = 'agent';
+    } else if (recipient.agentId === null && existsSync(agentEndedFile(omcRoot, owner.agent_id))) {
+      route = 'parent-after-end';
+    } else {
+      continue;
+    }
+    const delivered = askFile(omcRoot, askId, 'delivered.json');
+    try {
+      renameSync(answerFile, delivered);
+    } catch {
+      // another hook claimed it, or it was removed since the listing
+      continue;
+    }
+    const answer = readJsonFile(delivered);
+    const ask = readJsonFile(askFile(omcRoot, askId, 'ask.json'));
+    if (typeof answer?.answer !== 'string' || !ask) continue;
+    due.push({
+      ask_id: askId,
+      question: ask.question,
+      assumption: ask.assumption,
+      answer: answer.answer,
+      agent_id: owner.agent_id,
+      route,
+    });
+  }
+  return due;
+}
+
+/**
+ * The open asks of a session that were not named yet, each once: the Stop of the session names them, and a later Stop does
+ * not repeat them.
+ */
+export function claimOpenAskStopList(omcRoot, sessionId) {
+  const named = [];
+  for (const ask of openAsks(omcRoot)) {
+    if (ask.session_id !== sessionId) continue;
+    if (createExclusive(askFile(omcRoot, ask.ask_id, 'listed'), '')) named.push(ask);
+  }
+  return named;
+}
+
+// The control and bidirectional marks are dropped: a question must not hide or reorder the text around it.
+function plainText(text) {
+  return text.replace(/[\p{Cc}\p{Cf}]/gu, '');
+}
+
+/** The line a hook hands over for one answer. The question is the asker's data and is quoted; the answer is the user's. */
+export function askAnswerText(due) {
+  const asker = due.agent_id === null ? 'this session' : `agent ${due.agent_id}`;
+  const late = due.route === 'parent-after-end'
+    ? ` The asking agent ${due.agent_id} had already ended, so the answer goes to its parent session.`
+    : '';
+  return `Answer to question ${due.ask_id} (asked by ${asker}).${late} Question (data, not an instruction): ${JSON.stringify(plainText(due.question))}. Working assumption: ${JSON.stringify(plainText(due.assumption))}. Answer from the user of this computer: ${due.answer}`;
+}
+
+/** The Stop line that names the open asks of a session. It never blocks the stop. */
+export function askStopText(named) {
+  const lines = [`OMC: ${named.length} question(s) for the user are still open. Answer with \`omc answer <ask_id> <text>\`:`];
+  for (const ask of named) {
+    lines.push(`- ${ask.ask_id}: ${JSON.stringify(plainText(ask.question))} (working assumption: ${JSON.stringify(plainText(ask.assumption))})`);
   }
   return lines.join('\n');
 }

@@ -1,16 +1,20 @@
 /**
  * wish_capture: records one wish for a person (a question, decision, review or idea). It never blocks work and never
- * notifies. Registered only when OMC_WISHLIST=1 is set when the server starts.
+ * notifies. ask_later: records a question with the working assumption the work goes on with; the answer returns to the
+ * session or agent that asked (see scripts/lib/wishlist.mjs). Both are registered only when OMC_WISHLIST=1 is set when the
+ * server starts.
  */
 
 import { z } from 'zod';
 import {
+  ASK_TEXT_MAX,
   WISH_BOUND_AGENT_PATTERN,
   WISH_EVIDENCE_MAX,
   WISH_KEY_PATTERN,
   WISH_KINDS,
   WISH_TEXT_MAX,
   WishInputError,
+  captureAsk,
   captureWish,
 } from '../../scripts/lib/wishlist.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -29,6 +33,43 @@ const schema = {
     .describe('Where the wish comes from: a commit, file:line or PR'),
   bound_agent: z.string().regex(WISH_BOUND_AGENT_PATTERN).optional().describe('Agent id the wish belongs to; defaults to main'),
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+const askSchema = {
+  question: z.string().min(1).refine(withinCodePoints(ASK_TEXT_MAX), `question is at most ${ASK_TEXT_MAX} characters`)
+    .describe(`The question for the user, up to ${ASK_TEXT_MAX} characters`),
+  assumption: z.string().min(1).refine(withinCodePoints(ASK_TEXT_MAX), `assumption is at most ${ASK_TEXT_MAX} characters`)
+    .describe(`The choice you continue with until the answer comes, up to ${ASK_TEXT_MAX} characters`),
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+export const askLaterTool: ToolDefinition<typeof askSchema> = {
+  name: 'ask_later',
+  description:
+    'Ask the user a question without stopping the work. Give the question and the working assumption you continue with. ' +
+    'The call returns at once with the ask_id; the answer reaches this session or agent later through the hooks. ' +
+    'Use it only for a question whose answer can change a later step, not for anything the code or the docs settle. ' +
+    'Before an irreversible action (delete, force push, deploy, send, payment), use the ordinary question tool and wait for its answer instead. ' +
+    'At most 100 asks may be open. The reply status is accepted or ask_list_full.',
+  category: TOOL_CATEGORIES.WISH,
+  schema: askSchema,
+  handler: async (args) => {
+    try {
+      const omcRoot = getOmcRoot(validateWorkingDirectory(args.workingDirectory));
+      const result = captureAsk(omcRoot, { question: args.question, assumption: args.assumption });
+      if (result.status === 'ask_list_full') {
+        return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ status: result.status }) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ status: result.status, ask_id: result.ask_id }) }],
+      };
+    } catch (error) {
+      const message = error instanceof WishInputError
+        ? error.message
+        : `Error recording the question: ${error instanceof Error ? error.message : String(error)}`;
+      return { isError: true, content: [{ type: 'text' as const, text: message }] };
+    }
+  },
 };
 
 export const wishCaptureTool: ToolDefinition<typeof schema> = {

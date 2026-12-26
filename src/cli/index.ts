@@ -3358,6 +3358,16 @@ const attention = program
     process.exitCode = result.code;
   });
 
+program
+  .command('answer [askId] [text...]')
+  .description('List the open questions the agents asked, or answer one (opt-in: OMC_WISHLIST=1)')
+  .action(async (askId: string | undefined, words: string[]) => {
+    const { answerCommand } = await import('./commands/answer.js');
+    const result = answerCommand({ askId, text: words.join(' ') });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 const wish = program
   .command('wish')
   .description('List and close the wishes kept for a person (opt-in: OMC_WISHLIST=1)');
