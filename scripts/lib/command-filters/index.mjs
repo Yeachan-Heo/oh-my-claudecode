@@ -10,7 +10,6 @@
 import { Buffer } from 'node:buffer';
 
 import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, isErrorOrSummary } from '../tool-output-compress.mjs';
-import { CARGO_FILTERS } from './cargo.mjs';
 import { DOCKER_FILTERS } from './docker.mjs';
 import { GIT_FILTERS } from './git.mjs';
 import { GROUPED_FILTERS } from './grouped.mjs';
@@ -99,7 +98,6 @@ export function runCommandFilter(command, text, { defaultOnly = false } = {}) {
 
 for (const filter of [
   ...GIT_FILTERS,
-  ...CARGO_FILTERS,
   ...JS_FILTERS,
   ...PYTHON_FILTERS,
   ...DOCKER_FILTERS,

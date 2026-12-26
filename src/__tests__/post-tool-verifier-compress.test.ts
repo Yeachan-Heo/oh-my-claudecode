@@ -229,16 +229,15 @@ describe('composeToolOutput: the command filter of a Bash result', () => {
     expect(out.savings).toEqual([]);
   });
 
-  it('cuts a cargo test run only with OMC_COMPRESS_OUTPUT=1, since cargo is not in the default set', () => {
+  it('keeps the output of cargo test whole, with the switch unset and with OMC_COMPRESS_OUTPUT=1', () => {
     const cargoRun = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
-    const data = { tool_name: 'Bash', session_id: 'sess-cargo-default', tool_input: { command: 'cargo test' }, tool_response: bashResult(cargoRun) };
-    const unset = compressed(data, {});
-    expect(unset.updatedToolOutput).toBeUndefined();
-    expect(unset.savings).toEqual([]);
+    const data = { tool_name: 'Bash', session_id: 'sess-cargo-test', tool_input: { command: 'cargo test' }, tool_response: bashResult(cargoRun) };
 
-    const on = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
-    expect(on.updatedToolOutput.stdout).toContain('[omc-compressed: ');
-    expect(on.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'cargo', shadow: false })]);
+    for (const env of [{}, { OMC_COMPRESS_OUTPUT: '1' }]) {
+      const out = compressed(data, env);
+      expect(out.updatedToolOutput).toBeUndefined();
+      expect(out.savings).toEqual([]);
+    }
   });
 
   it('counts the filter saving in shadow mode without a replacement', () => {
