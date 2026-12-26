@@ -439,8 +439,12 @@ async function runAction(
   setGraphRunState(stateRoot, sealed.run_id, true, spend.spent, startedAt);
   const onSignal = (name: NodeJS.Signals): void => {
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
-    // The runner's own signal cleanup (OMC_GRAPH_SIGNAL_CLEANUP=1) is another listener and handles the signal; without one, the process ends here as the default action would.
-    if (process.listenerCount(name) === 0) process.exit(128 + (osConstants.signals[name] ?? 0));
+    // With the runner's signal cleanup on (OMC_GRAPH_SIGNAL_CLEANUP=1) it ends the process once its children have closed.
+    // A listener count cannot tell this: a once-listener is removed before it runs, so a sibling that already fired is not counted.
+    if (signal !== undefined) return;
+    // Without the cleanup the default action ends the process: the signal is re-raised, so the exit is by that signal.
+    process.kill(process.pid, name);
+    process.exit(128 + (osConstants.signals[name] ?? 0));
   };
   const signalHandlers = GRAPH_CLEAR_SIGNALS.map((name) => {
     const handler = (): void => onSignal(name);
