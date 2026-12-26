@@ -609,7 +609,8 @@ function instructionImports(text, fileDir, home, platform = process.platform, no
 //    break included) anywhere cover everything;
 // 2. so does a last component (what follows the last slash, after the trailing slashes and any
 //    trailing /** or /* are cut) that is ., .. or begins with ~, or whose literal prefix is empty (it
-//    begins with * or ?);
+//    begins with * or ?), except `*.ext` (a star and a literal suffix with a dot): that covers a path
+//    only when one of its segments ends with `.ext`;
 // 3. otherwise the literal prefix of the last component (up to the first * or ?, or all of it) is
 //    compared with every segment of the path of the file and of its real path, the name of the file
 //    and the directories above it included, after each character is folded to upper case and then
@@ -638,6 +639,12 @@ function readRuleCovers(rules, paths) {
     for (let cut = true; cut;) { const t = spec.replace(/\/+$/, '').replace(/\/(\*\*|\*)$/, ''); cut = t !== spec; spec = t; }
     const last = spec.slice(spec.lastIndexOf('/') + 1);
     if (last === '.' || last === '..' || last.startsWith('~')) return rule;
+    const suffix = /^\*(\.[^*?]+)$/.exec(last);
+    if (suffix) {
+      const ext = fold(suffix[1]);
+      if (segments.some((seg) => seg.endsWith(ext) || seg.trimEnd().endsWith(ext))) return rule;
+      continue;
+    }
     const at = last.search(/[*?]/);
     const prefix = fold(at < 0 ? last : last.slice(0, at)); // an empty prefix begins every segment
     if (segments.some((seg) => seg.startsWith(prefix) || seg.trimStart().startsWith(prefix))) return rule;

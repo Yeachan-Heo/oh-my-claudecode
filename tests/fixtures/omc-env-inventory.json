@@ -478,6 +478,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ENABLE_LEGACY_OFFICE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_REVIEW_SUBMIT",
       "class": "public"
     },

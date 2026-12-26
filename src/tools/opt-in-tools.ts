@@ -1,6 +1,6 @@
 /**
  * Tools of the opt-in groups (OMC_ENABLE_TOOLS). A group is off by default: its tools are registered only when the
- * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS. Each group adds one row to buildOptInTools.
+ * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS; the default-on groups (DEFAULT_ON_GROUPS) need no name and are listed by buildDefaultOnTools. Each group adds one row to buildOptInTools.
  */
 
 import type { ToolDef } from '../mcp/tool-registry.js';
@@ -163,9 +163,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)
       : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
-      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CODE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(codeIndexTools as unknown as ToolDef[], TOOL_CATEGORIES.CODE)
       : []),
@@ -196,6 +193,19 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
+  ];
+}
+
+/**
+ * Tools of the default-on groups (DEFAULT_ON_GROUPS): registered unless OMC_DISABLE_TOOLS names the group, with no
+ * OMC_ENABLE_TOOLS name needed. Kept apart from buildOptInTools, so buildOptInTools lists only the groups that are enabled by name.
+ * Full registries (buildAllTools, the SDK aggregate in tools/index.ts) add this list next to buildOptInTools.
+ */
+export function buildDefaultOnTools(env: OptInEnv = process.env): ToolDef[] {
+  return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
   ];
 }
 

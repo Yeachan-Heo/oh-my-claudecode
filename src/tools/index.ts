@@ -18,7 +18,7 @@ import { wishCaptureTool } from './wish-tools.js';
 import { outputTools } from './output-tools.js';
 import { recallTools } from './recall-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
-import { buildOptInTools, outputToolsEnabled } from './opt-in-tools.js';
+import { buildDefaultOnTools, buildOptInTools, outputToolsEnabled } from './opt-in-tools.js';
 import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
 
 export { lspTools } from './lsp-tools.js';
@@ -42,6 +42,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...lspTools as unknown as GenericToolDefinition[],
   ...astTools as unknown as GenericToolDefinition[],
   pythonReplTool as unknown as GenericToolDefinition,
+  // Default-on document tools go before the task-list entry, which must stay last (src/__tests__/task-list-tool.test.ts).
+  ...(buildDefaultOnTools(process.env) as unknown as GenericToolDefinition[]),
   // Opt-in, as in the MCP registries (src/mcp/tool-registry.ts, src/mcp/omc-tools-server.ts): the task-list tool is part of this
   // aggregate only when OMC_TASK_LIST=1 is set when the module loads. Without it the array is what it was.
   ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool as unknown as GenericToolDefinition] : []),

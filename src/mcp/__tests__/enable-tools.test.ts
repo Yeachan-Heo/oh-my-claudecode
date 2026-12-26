@@ -113,7 +113,6 @@ const BUDGET_BYTES: Record<string, number> = {
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
-  document: 550,
   code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
@@ -172,9 +171,11 @@ afterAll(() => {
 });
 
 describe('default registry', () => {
-  it('keeps the same tool names in the same order when no group is enabled', () => {
+  it('keeps the same tool names in the same order when no group is enabled, plus the default-on document_read', () => {
     const names = buildAllTools({}).map((tool) => tool.name);
-    expect(names).toEqual(BASELINE_REGISTRY_NAMES);
+    const baseline = new Set<string>(BASELINE_REGISTRY_NAMES);
+    expect(names.filter((name) => baseline.has(name))).toEqual(BASELINE_REGISTRY_NAMES);
+    expect(names.filter((name) => !baseline.has(name))).toEqual(['document_read']);
   });
 
   it('adds task_list from the injected environment, not from process.env', () => {
@@ -268,7 +269,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 
@@ -355,7 +356,7 @@ describe('hindsight group', () => {
   it('registers its three tools only when the group is enabled', () => {
     expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
-    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
+    expect(names.filter((name) => name.startsWith('hindsight_'))).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

@@ -20,6 +20,7 @@ import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
+import { documentReadNote } from './lib/document-read-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
@@ -647,6 +648,10 @@ async function main() {
 
     const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
     if (computerNote) guidance = `${guidance} ${computerNote}`;
+
+    // A failed Read of an Office file: the model is pointed at document_read (while the document group is on).
+    const documentNote = documentReadNote(toolName, maskedData.tool_input);
+    if (documentNote) guidance = `${guidance} ${documentNote}`;
 
     console.log(JSON.stringify({
       continue: true,
