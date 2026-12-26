@@ -307,6 +307,8 @@ export interface ReplyConfig {
   includePrefix: boolean;
   /** Authorized Discord user IDs (REQUIRED for Discord, empty = Discord disabled) */
   authorizedDiscordUserIds: string[];
+  /** Authorized Telegram user IDs; a sender outside this list is rejected (fail-closed when empty) */
+  authorizedTelegramUserIds?: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
   /** Largest inbound file in megabytes, read only when OMC_CHANNEL_MEDIA=1 (default 20) */

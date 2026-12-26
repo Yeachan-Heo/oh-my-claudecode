@@ -974,6 +974,33 @@ function parseSlackUserIds(
 }
 
 /**
+ * Parse Telegram user IDs from environment variable or config array.
+ * Returns empty array if neither is valid.
+ */
+function parseTelegramUserIds(
+  envValue: string | undefined,
+  configValue: unknown,
+): string[] {
+  if (envValue) {
+    const ids = envValue
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => /^\d{5,15}$/.test(id));
+    if (ids.length > 0) return ids;
+  }
+
+  if (Array.isArray(configValue)) {
+    // Telegram reports user ids as JSON numbers, so a configured integer id counts the same as its string form.
+    const ids = configValue
+      .map((id) => (typeof id === "number" && Number.isSafeInteger(id) ? String(id) : id))
+      .filter((id) => typeof id === "string" && /^\d{5,15}$/.test(id));
+    if (ids.length > 0) return ids;
+  }
+
+  return [];
+}
+
+/**
  * Parse Discord user IDs from environment variable or config array.
  * Returns empty array if neither is valid.
  */
@@ -1038,6 +1065,7 @@ function parsePositiveInt(value: unknown): number | undefined {
  * - OMC_REPLY_POLL_INTERVAL_MS: polling interval in ms (default: 3000)
  * - OMC_REPLY_RATE_LIMIT: max messages per minute (default: 10)
  * - OMC_REPLY_DISCORD_USER_IDS: comma-separated authorized Discord user IDs
+ * - OMC_REPLY_TELEGRAM_USER_IDS: comma-separated authorized Telegram user IDs (required for group chats)
  * - OMC_REPLY_INCLUDE_PREFIX: include visual prefix (default: true)
  *
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
@@ -1101,6 +1129,20 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     );
   }
 
+  const authorizedTelegramUserIds = parseTelegramUserIds(
+    process.env.OMC_REPLY_TELEGRAM_USER_IDS,
+    replyRaw?.authorizedTelegramUserIds,
+  );
+
+  // A group chat takes replies only from listed senders, so an empty list there rejects every reply: say so at start.
+  const telegramChatId = getEnabledReplyPlatformConfig<TelegramNotificationConfig>(notifConfig, "telegram")?.chatId;
+  if (hasTelegram && authorizedTelegramUserIds.length === 0 && Number(telegramChatId) < 0) {
+    console.warn(
+      "[notifications] Telegram group replies are rejected: authorizedTelegramUserIds is empty. " +
+      "Set OMC_REPLY_TELEGRAM_USER_IDS or add to .omc-config.json notifications.reply.authorizedTelegramUserIds"
+    );
+  }
+
   const authorizedSlackUserIds = parseSlackUserIds(
     process.env.OMC_REPLY_SLACK_USER_IDS,
     replyRaw?.authorizedSlackUserIds,
@@ -1153,6 +1195,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           ? false
           : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
+    authorizedTelegramUserIds,
     authorizedSlackUserIds,
     mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
     routes,
