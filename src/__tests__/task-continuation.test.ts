@@ -33,6 +33,7 @@ describe('Task System Support', () => {
 
   beforeEach(() => {
     vi.mocked(os.homedir).mockReturnValue(mockHomedir);
+    vi.mocked(fs.realpathSync).mockImplementation((p: any) => String(p));
     vi.clearAllMocks();
   });
 
