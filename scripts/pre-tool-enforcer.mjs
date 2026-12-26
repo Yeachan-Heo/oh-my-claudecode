@@ -3317,6 +3317,30 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
   } catch { /* fail-open: the stop then sees no owned job */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). A background Bash, Task or
+// Agent call takes a slot; with the slots full the call is refused with the count and the key that sets the limit. Fail-open: a failure passes the call.
+async function evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId) {
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (toolInput.run_in_background !== true || !sessionId) return undefined;
+  try {
+    const { backgroundTaskLimit, takeBackgroundSlot } = await import('./lib/background-limit.mjs');
+    const setting = backgroundTaskLimit(directory, process.env);
+    if (setting === null) return undefined;
+    const outcome = takeBackgroundSlot({ omcRoot, sessionId, setting, toolName, toolInput, toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : undefined });
+    if (outcome?.taken !== false) return undefined;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `Background task limit reached (${outcome.count}/${outcome.limit}, set by ${outcome.key}). Each running background Bash, Task or Agent call holds a slot: a finished agent frees its slot at its SubagentStop, a finished Bash command at the next Stop, and every slot after 30 minutes. Wait for a running task, or raise the limit.`,
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 // Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
 // scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
@@ -5100,6 +5124,12 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
+    // Opt-in background limit (permissions.maxBackgroundTasks or OMC_MAX_BACKGROUND_TASKS): a background call takes a slot, or is refused when the slots are full.
+    const backgroundDeny = await evaluateBackgroundLimit(toolName, data, directory, omcRoot, sessionId);
+    if (backgroundDeny) {
+      emitPreToolUseOutput(backgroundDeny, data);
+      return;
+    }
     // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
     if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
       await recordPermissionMode(directory, sessionId, data.permission_mode);
