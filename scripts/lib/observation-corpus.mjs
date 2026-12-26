@@ -11,7 +11,13 @@ import { modelText } from './observer.mjs';
 import { closeEvents, observationRows, observationStoreUnavailableReason, openEvents } from './observation-store.mjs';
 import { providerLib } from './provider-lib.mjs';
 
-const { CHILD_TIMEOUT_MS, childBinary, childEnv, startChild } = providerLib('claude-child.cjs');
+let claudeChild = null;
+
+// Loaded on first use: a bundle running alone has no scripts/provider/lib beside it.
+function claudeChildLib() {
+  claudeChild ??= providerLib('claude-child.cjs');
+  return claudeChild;
+}
 
 export const CORPUS_MODEL = 'sonnet';
 export const CORPUS_DEFAULT_LIMIT = 50;
@@ -135,7 +141,11 @@ function succeeded(result) {
  * The default model call: a claude child in `cwd`, with the prompt on stdin. The child is killed after `timeoutMs` (the same limit as
  * runClaudeChild). Resolves with { code, stdout, stderr, error, timedOut }.
  */
-export function defaultCorpusRun({ args, cwd, prompt, timeoutMs = CHILD_TIMEOUT_MS, binary = childBinary(process.env) }) {
+export function defaultCorpusRun(options) {
+  const { args, cwd, prompt } = options;
+  const { CHILD_TIMEOUT_MS, childBinary, childEnv, startChild } = claudeChildLib();
+  const timeoutMs = options.timeoutMs ?? CHILD_TIMEOUT_MS;
+  const binary = options.binary ?? childBinary(process.env);
   return new Promise((resolve) => {
     const env = childEnv(process.env);
     let stdout = '';
