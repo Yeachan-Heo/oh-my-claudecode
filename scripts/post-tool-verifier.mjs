@@ -1700,8 +1700,10 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliver
  * the window anchor of OMC_PRESSURE_OUTPUT (see pressureStage); without it the result is not cut by pressure.
  * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
  * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
+ * `secretStoreUnreadable` says that loadSecretLiterals reported an unreadable secret store: the pressure stage is skipped, because
+ * its stored original would hold stored values that could not be masked.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, pressure = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, pressure = null, literals = [], secretStoreUnreadable = false } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
@@ -1793,8 +1795,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  // A masked text that ran out of time is not cut: the stored original would hold only the scanned prefix.
-  if (pressureOn && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName)) {
+  // A masked text that ran out of time is not cut: the stored original would hold only the scanned prefix. While the secret store
+  // cannot be read the literal list is empty and the stored original could hold an unmasked stored value, so the pressure stage
+  // stores and cuts nothing, as ctx_compress refuses when secrets.notice is nonempty.
+  if (pressureOn && !secretStoreUnreadable && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName)) {
     try {
       pressureStage(composed, data, pressure, stateRoot, masked.value, rawResponse);
     } catch {
@@ -2261,7 +2265,7 @@ async function main() {
           : '',
         advisorNotes,
       ),
-      { contentRules, stateRoot: stateRootForCompose, pressure, literals: secretLiterals },
+      { contentRules, stateRoot: stateRootForCompose, pressure, literals: secretLiterals, secretStoreUnreadable: secretNotice !== '' },
     );
 
     const response = { continue: true };

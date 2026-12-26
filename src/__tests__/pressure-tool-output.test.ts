@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -292,6 +292,22 @@ describe('pressure stage in composeToolOutput', () => {
     expect(readAcceptedTokens(stateRoot, session, 176000)).toBe(0);
   });
 
+  it('skips the pressure cut and stores nothing when the secret store cannot be read', () => {
+    const session = 'pressure-secret-unreadable';
+    const text = distinctText(40000, 'su');
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', tool_response: bashResult(text), session_id: session },
+        '',
+        { stateRoot, pressure: anchor(176000), secretStoreUnreadable: true },
+      ),
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
+    expect(readAcceptedTokens(stateRoot, session, 176000)).toBe(0);
+    expect(existsSync(join(stateRoot, 'state', 'compress', session))).toBe(false);
+  });
+
   it('shares the budget across the results of one session through the stored accepted count', () => {
     const session = 'pressure-shared';
     const outputs: string[] = [];
@@ -346,8 +362,12 @@ describe('pressure stage through the PostToolUse hook', () => {
   const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
 
   // Runs scripts/post-tool-verifier.mjs for real on a Bash result with the token at its head; the window comes from the HUD cache.
-  const runBashHook = (extraEnv: Record<string, string>) => {
-    const cacheDir = join(stateRoot, 'state', 'sessions', session);
+  const runBashHook = (
+    extraEnv: Record<string, string>,
+    stdoutText = `${token}\n${distinctText(40000, 'h')}`,
+    hookSession = session,
+  ) => {
+    const cacheDir = join(stateRoot, 'state', 'sessions', hookSession);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, 'hud-stdin-cache.json'), JSON.stringify({
       cwd: home,
@@ -358,12 +378,12 @@ describe('pressure stage through the PostToolUse hook', () => {
       },
     }));
     const payload = {
-      session_id: session,
+      session_id: hookSession,
       cwd: home,
       hook_event_name: 'PostToolUse',
       tool_name: 'Bash',
       tool_input: { command: 'cat big.log' },
-      tool_response: { stdout: `${token}\n${distinctText(40000, 'h')}`, stderr: 'warn: slow', interrupted: false, isImage: false },
+      tool_response: { stdout: stdoutText, stderr: 'warn: slow', interrupted: false, isImage: false },
     };
     const repoRoot = resolve(process.cwd());
     const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
@@ -400,5 +420,20 @@ describe('pressure stage through the PostToolUse hook', () => {
     const out = runBashHook({ OMC_COMPRESS_OUTPUT: '1' });
     expect(JSON.stringify(out)).not.toContain(token);
     expect(out.stderr).toBe('warn: slow');
+  });
+
+  it('skips the pressure cut and stores nothing when the secret store cannot be read', () => {
+    const hookSession = 'pressure-hook-secrets-unreadable';
+    const secretHome = join(home, 'omc');
+    mkdirSync(join(secretHome, 'secrets'), { recursive: true });
+    writeFileSync(join(secretHome, 'secrets', 'store.json'), '{ not json');
+    const value = 'SEKRET-PRESSURE-5d1c0b7e';
+    const out = runBashHook(
+      { OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: secretHome },
+      `${value}\n${distinctText(40000, 's')}`,
+      hookSession,
+    );
+    expect(out).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'state', 'compress', hookSession))).toBe(false);
   });
 });
