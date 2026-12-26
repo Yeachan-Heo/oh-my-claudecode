@@ -10,8 +10,9 @@ describe('standalone hook lib closure', () => {
     const installer = readFileSync(join(root, 'src', 'installer', 'index.ts'), 'utf8');
     const list = new Set([...(installer.match(/export const STANDALONE_HOOK_LIB_FILES = \[([\s\S]*?)\] as const;/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]));
     expect(list.size).toBeGreaterThan(0);
-    // state-lock.mjs and escalation-start.mjs are written by the installer itself, not copied from scripts/lib.
-    const generated = new Set(['state-lock.mjs', 'escalation-start.mjs']);
+    // state-lock.mjs, escalation-start.mjs and openclaw-wake.mjs are written by the installer itself (openclaw-wake as a bridge to the
+    // package copy), not copied from scripts/lib.
+    const generated = new Set(['state-lock.mjs', 'escalation-start.mjs', 'openclaw-wake.mjs']);
     const sourceOf = (installed: string): string | undefined => {
       if (installed.startsWith('hooks/lib/')) {
         const rel = installed.slice('hooks/lib/'.length);

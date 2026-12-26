@@ -81,6 +81,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'off-record-gate.mjs',
   'onepassword.mjs',
   'patch-targets.mjs',
   'precompact-publisher.mjs',
@@ -1533,6 +1534,7 @@ describe('install() standalone hook integrity baseline', () => {
     'lib/config-dir.sh',
     'lib/state-lock.mjs',
     'lib/escalation-start.mjs',
+    'lib/openclaw-wake.mjs',
   ].sort();
   let stateDir: string;
 
