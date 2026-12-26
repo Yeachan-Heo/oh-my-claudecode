@@ -53,7 +53,7 @@ const features: FeatureEntry[] = [
     id: 'finalize',
     group: 'long-running',
     title: 'Completion checks before stop',
-    summary: 'Block a completion claim until the finalize commands pass for the current commit.',
+    summary: 'Block completion claims until finalize commands pass; requirePr and requireReview are set in the project file.',
     switch: { kind: 'env', env: 'OMC_FINALIZE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -403,7 +403,7 @@ const features: FeatureEntry[] = [
         { value: 'stop', label: 'Refuse the call and end the turn' },
       ],
     },
-    whenUnset: { state: 'off' },
+    whenUnset: { state: 'depends', note: 'Also on when OMC_LOOP_GUARD_AGENTS is set.' },
     effects: [
       {
         kind: 'blocks',
@@ -460,7 +460,7 @@ const features: FeatureEntry[] = [
     id: 'graph-waits',
     group: 'long-running',
     title: 'Waiting graph gates and questions',
-    summary: 'Let graph nodes wait for a timer, a GitHub run or a pull request to finish.',
+    summary: 'Let graph nodes wait for a timer, a GitHub run, a pull request or a human answer.',
     switch: { kind: 'env', env: 'OMC_GRAPH_WAITS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -524,16 +524,10 @@ const features: FeatureEntry[] = [
     id: 'graph-output-route',
     group: 'long-running',
     title: 'Route from the first output line',
-    summary: 'Take a graph route from the ROUTE or SCORE line that a command node prints first.',
+    summary: 'Route a succeeded command node by its first ROUTE: or SCORE: stdout line, if the named edge exists.',
     switch: { kind: 'env', env: 'OMC_GRAPH_OUTPUT_ROUTE', on: 'on', off: 'off' },
     whenUnset: { state: 'off' },
-    effects: [
-      {
-        kind: 'removes-protection',
-        when: 'on',
-        text: 'A command node with no route is no longer refused; the ROUTE or SCORE line of its stdout picks the route.',
-      },
-    ],
+    effects: [],
     surface: 'cli',
     needs: [],
     docs: 'docs/HOOKS.md',
@@ -559,6 +553,11 @@ const features: FeatureEntry[] = [
     whenUnset: { state: 'off' },
     effects: [
       {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Requests covered by a valid omc consent grant are allowed without a prompt.',
+      },
+      {
         kind: 'blocks',
         when: 'on',
         text: 'Writes to the consent log and consent grant commands are refused for the agent.',
@@ -570,7 +569,7 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'session',
-    needs: [],
+    needs: [{ kind: 'command', run: 'omc consent grant' }],
     docs: 'docs/HOOKS.md',
   },
   {
@@ -623,7 +622,7 @@ const features: FeatureEntry[] = [
     id: 'event-watch',
     group: 'long-running',
     title: 'Watch git, GitHub and tmux events',
-    summary: 'Send a notification for each change in git repositories, GitHub and tmux panes.',
+    summary: 'Send a notification for each git or tmux change, and for GitHub changes with --gh.',
     switch: { kind: 'env', env: 'OMC_EVENT_WATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -647,6 +646,7 @@ const features: FeatureEntry[] = [
     needs: [
       { kind: 'program', anyOf: ['git'] },
       { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
+      { kind: 'env', anyOf: ['OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK'] },
     ],
     docs: 'docs/EVENT-WATCH.md',
   },
@@ -710,14 +710,14 @@ const features: FeatureEntry[] = [
     id: 'restricted-surface',
     group: 'safety',
     title: 'Restricted surface for side runs',
-    summary: 'Switch off MCP servers, web search and native subagents in omc ask and team runs.',
+    summary: 'Switch off MCP servers, web search and subagents in read-only team workers and omc ask --read-only runs.',
     switch: { kind: 'env', env: 'OMC_RESTRICTED_SURFACE', on: '1', off: '0' },
-    whenUnset: { state: 'depends', note: 'Off for omc ask, on for team workers.' },
+    whenUnset: { state: 'depends', note: 'Off for omc ask --read-only, on for read-only team workers.' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Web search, native subagents and the MCP servers of the Codex home are switched off for the run.',
+        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; Claude runs lose their MCP servers.',
       },
       {
         kind: 'removes-protection',
