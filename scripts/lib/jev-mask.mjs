@@ -619,7 +619,8 @@ const HIGH_CONFIDENCE_RULES = [
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
-  [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
+  // Leading spaces and an `export` word stand before the name and are kept with it.
+  [/^([ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))[A-Z0-9_]*=)[^\r\n]*/gm],
 ];
 
 /**

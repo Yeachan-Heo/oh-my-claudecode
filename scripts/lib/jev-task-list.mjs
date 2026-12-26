@@ -798,6 +798,8 @@ export function sweep(env, now) {
     const root = listsDir(env);
     const marker = join(root, '.sweep');
     if (existsSync(marker) && now - statSync(marker).mtimeMs < SWEEP_EVERY_MS) return;
+    // A lists directory that is a link points at another place (another repository's lists): the sweep does not remove there.
+    if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) return;
     mkdirSync(root, { recursive: true });
     writeJson(marker, { ts: new Date(now).toISOString() });
     for (const name of readdirSync(root)) {
@@ -806,7 +808,7 @@ export function sweep(env, now) {
           const aside = join(root, name);
           if (now - lastActivityMs(aside) > LISTS_MAX_AGE_MS) rmSync(aside, { recursive: true, force: true }); // removed once idle
           else if (HIDDEN_NAME.test(name)) putBack(aside, join(root, name.replace(HIDDEN_NAME, '$1')), env); // in use: back to its own name
-        } else if (!name.startsWith('.') && now - statSync(join(root, name)).mtimeMs > LISTS_MAX_AGE_MS) {
+        } else if (SESSION_ID.test(name) && now - statSync(join(root, name)).mtimeMs > LISTS_MAX_AGE_MS) {
           removeIfIdle(root, name, now, env);
         }
       } catch { /* next */ }
