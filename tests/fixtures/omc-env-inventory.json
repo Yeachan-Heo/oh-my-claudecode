@@ -2062,6 +2062,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REVIEW_SUGGEST_UNITS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROOM_EVENTS",
       "class": "internal"
     },

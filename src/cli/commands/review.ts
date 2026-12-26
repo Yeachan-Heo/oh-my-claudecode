@@ -129,6 +129,9 @@ function planText(plan: ReviewPlan): string {
   for (const unit of plan.units) lines.push(`  ${unit.name} (${unit.changedLines} lines): ${unit.files.join(', ')}`);
   for (const excluded of plan.excluded) lines.push(`Excluded ${excluded.reason}: ${excluded.path}`);
   lines.push(`Wrapper signal: ${plan.wrapperSignal ? 'yes' : 'no'}`);
+  if (plan.suggestUnits !== undefined) {
+    lines.push(plan.suggestUnits ? `Suggest units: yes, ${plan.extraPasses} extra passes` : 'Suggest units: no');
+  }
   return lines.map(printable).join('\n');
 }
 
@@ -238,7 +241,9 @@ function planCommand(args: string[], cwd: string): void {
     throw new ReviewCommandError(`plan: unknown option ${arg}`);
   }
   validateBase(base);
-  const plan = readReviewPlan({ cwd, base, maxUnits });
+  // The suggestion is on only with OMC_REVIEW_SUGGEST_UNITS=1; off, the plan has no suggestion keys.
+  const suggestUnits = process.env.OMC_REVIEW_SUGGEST_UNITS === '1';
+  const plan = readReviewPlan({ cwd, base, maxUnits, suggestUnits });
   if (out !== undefined) {
     const file = resolve(cwd, out);
     atomicWriteJsonSync(file, plan);
