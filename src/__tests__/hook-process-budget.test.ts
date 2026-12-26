@@ -53,12 +53,13 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
 // pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
 // budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
-// set, but the process still starts for every tool call.
+// set, but the process still starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the
+// Bash and PowerShell matchers, so each registration is 1 process.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 10,
-  PreToolUse: 9,
+  PreToolUse: 10,
   PermissionRequest: 3,
   Notification: 2,
   PostToolUse: 11, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
@@ -77,7 +78,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 15,
-  PreToolUse: 10,
+  PreToolUse: 11,
   PermissionRequest: 4,
   Notification: 3,
   PostToolUse: 14, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
