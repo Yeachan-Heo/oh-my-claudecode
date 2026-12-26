@@ -1311,10 +1311,13 @@ function hookIntegrityOutcome(entryPath) {
   if (verdict?.state !== 'Tampered') return null;
   const name = basename(entryPath);
   if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
+  // A plugin updated in place without a version change differs as a tampered one does, and under enforce the session cannot run the store
+  // itself. So the message names the way out, with the root: the omc on PATH may belong to another install.
+  const wayOut = `run omc hook-integrity verify --root "${pluginRoot}"; after a deliberate change, run omc hook-integrity store --root "${pluginRoot}" in a terminal outside this session`;
   if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); ${wayOut}` } })}\n` };
   }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline); ${wayOut}` })}\n` };
 }
 
 if (require.main === module) {

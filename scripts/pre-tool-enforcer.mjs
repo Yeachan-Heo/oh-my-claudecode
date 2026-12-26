@@ -27,10 +27,11 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
-import { evaluateReadBudget, skeletonMayShow } from './lib/read-budget-preflight.mjs';
+import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
+import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -3873,23 +3874,24 @@ function runsBaselineStore(src, depth = 0, heredocBody = false) {
 }
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
-// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
-// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
+// and by omc hook-integrity only. A write tool call, or a Bash or Monitor command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a command with a target the scanner cannot place
 // (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
-  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
+  const shell = isShellCommandCall(toolName, data?.tool_input ?? data?.toolInput);
+  if (!hookIntegrityMode(process.env) || (!shell && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(integrityStateDir(), 'hook-integrity');
-    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const command = shell ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
     const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
-    const paths = toolName === 'Bash'
+    const paths = shell
       ? scanned.filter((target) => !target.unread).map((target) => target.path)
       : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
-    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    // `omc hook-integrity store` replaces the baseline from the current files, so a command that runs it is refused too.
     const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
     if (!inside && !unreadNamed && !storesBaseline) return null;
     return {
@@ -3935,7 +3937,8 @@ function editWriteTargets(toolName, data) {
 // `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
 async function evaluateTddHardening(toolName, data, directory, stateRoot) {
   if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
-  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  const toolInput = data.tool_input ?? data.toolInput;
+  if (!isShellCommandCall(toolName, toolInput) && !isTddWriteCall(toolName, toolInput)) return null;
   try {
     const rulesRoot = await resolveTddRulesRoot(directory);
     const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
@@ -3975,15 +3978,16 @@ async function evaluateTddGuard(toolName, data, directory, stateRoot) {
     // offload_task with a target writes one file, so it is judged like a Write of that file. Only this gate reads it: the PostToolUse
     // hooks do not count it as a test edit.
     const [offloadTarget] = OFFLOAD_WRITE_TOOL.test(toolName) ? offloadTargetsOf(toolInput) : [];
-    if (toolName !== 'Bash' && offloadTarget === undefined && !isTddWriteCall(toolName, toolInput)) return null;
+    const shell = isShellCommandCall(toolName, toolInput);
+    if (!shell && offloadTarget === undefined && !isTddWriteCall(toolName, toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const [writeTool, writeData] = offloadTarget === undefined
       ? [toolName, data]
       : ['Write', { tool_input: { file_path: resolve(offloadWriteRoot(cwd), offloadTarget) } }];
     const { rules, error: rulesError } = readTddRules(rulesRoot);
     if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
-    // A Bash command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
-    const sources = toolName === 'Bash'
+    // A Bash or Monitor command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
+    const sources = shell
       ? bashWriteRels((data.toolInput || data.tool_input || {}).command, cwd).filter((rel) => isGuardedSource(rel, rules))
       : tddWriteTargets(writeTool, writeData, cwd).filter((rel) => isGuardedWrite(writeTool, rel, tddProjectRoot(cwd), rules));
     if (sources.length === 0) return null;
@@ -5468,6 +5472,9 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
+    // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
+    // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
+    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
     // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
     let readBudget = evaluateReadBudget({
       toolName,
@@ -5476,6 +5483,7 @@ async function main() {
       allowSkeleton: data.permission_mode !== 'auto',
       loadOmcConfig,
       cwd: directory,
+      historyLookup,
     });
     // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. A file outside the
     // workspace, one a Read deny or ask rule can cover, or any file while an organization policy source exists, gets no skeleton
@@ -5490,12 +5498,13 @@ async function main() {
         // An unreadable file or an unwritable state root leaves the read to the gate below.
       }
       if (skeletonPath) {
+        const timeline = timelineText(readBudget.history, HISTORY_CONTEXT_BYTES);
         emitPreToolUseOutput({
           continue: true,
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             updatedInput: { ...toolInput, file_path: skeletonPath },
-            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.${timeline ? `\n${timeline}` : ''}`,
           },
         }, data);
         return;
@@ -5507,6 +5516,7 @@ async function main() {
         allowSkeleton: false,
         loadOmcConfig,
         cwd: directory,
+        historyLookup,
       });
     }
     if (readBudget?.decision === 'block') {
@@ -5567,6 +5577,30 @@ async function main() {
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;
+    }
+
+    // OMC_READ_GATE_HISTORY=1: a smaller file gets its observation timeline once per session as context (main agent only).
+    if (!readBudget) {
+      const historyContext = evaluateReadHistoryContext({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        agentId: data.agent_id || data.agentId || '',
+        sessionId: data.session_id || data.sessionId || '',
+        stateDir,
+        cwd: directory,
+        historyLookup,
+      });
+      if (historyContext) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            additionalContext: historyContext,
+            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
+          },
+        }, data);
+        return;
+      }
     }
 
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);

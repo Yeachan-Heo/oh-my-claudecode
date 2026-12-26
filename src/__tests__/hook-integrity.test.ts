@@ -245,6 +245,8 @@ describe('hook integrity baseline and verification', () => {
     expect(out.hookSpecificOutput.hookEventName).toBe('PreToolUse');
     expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('differs from its baseline');
+    // The way out is in the message: the store for this root, run outside the session.
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain(`omc hook-integrity store --root "${plugin}" in a terminal outside this session`);
   });
 
   it('enforce: a tampered PostToolUse hook is skipped with a systemMessage and no permission decision', async () => {
@@ -256,6 +258,7 @@ describe('hook integrity baseline and verification', () => {
     const out = JSON.parse(run.stdout.trim());
     expect(out.continue).toBe(true);
     expect(out.systemMessage).toContain('skipped');
+    expect(out.systemMessage).toContain(`omc hook-integrity store --root "${plugin}" in a terminal outside this session`);
     expect(out.hookSpecificOutput).toBeUndefined();
     expect(run.stdout).not.toContain('permissionDecision');
   });
@@ -589,6 +592,17 @@ describe('hook integrity baseline and verification', () => {
     const sr = integrityStateDir();
     const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
     const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
+  it('pre-tool-enforcer refuses a Monitor write into the baseline directory', async () => {
+    const sr = integrityStateDir();
+    const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
+    const input = JSON.stringify({ tool_name: 'Monitor', tool_input: { command, description: 'watch' }, cwd: plugin, session_id: 'sess-1' });
     const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
       cwd: plugin, encoding: 'utf8', input, timeout: 20000,
       env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' },
