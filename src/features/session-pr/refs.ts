@@ -32,6 +32,19 @@ export function parsePrReference(input: string): PrReference {
   return { number: Number(match[1]), target: text };
 }
 
+/**
+ * The repository of a pull request URL as `host/owner/repo`, lower-cased. With the number it identifies a pull request:
+ * the same number in two repositories is two pull requests.
+ */
+export function repositoryOf(url: string): string {
+  const parsed = new URL(url);
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/\d+\/?$/.exec(parsed.pathname);
+  if (parsed.protocol !== 'https:' || !match) {
+    throw new Error(`Not a pull request URL: ${url}`);
+  }
+  return `${parsed.host}/${match[1]}/${match[2]}`.toLowerCase();
+}
+
 /** Parses the bare pull request number accepted by `--pr`. */
 export function parsePrNumber(input: string): number {
   if (!PR_NUMBER_TEXT.test(input)) {
