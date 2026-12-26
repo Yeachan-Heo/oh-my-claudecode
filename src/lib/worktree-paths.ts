@@ -2510,3 +2510,13 @@ export function validateWorkingDirectoryOrLinkedWorktree(workingDirectory?: stri
   }
   return resolution.root;
 }
+
+/**
+ * The omc root that `omc budget` and `omc graph run` use for `cwd`: the same root the budget hook resolves
+ * (resolveOmcStateRoot in scripts/lib/state-root.mjs). A subdirectory resolves to the project root, with the
+ * git toplevel as the anchor.
+ */
+export function budgetOmcRoot(cwd: string): string {
+  const worktreeRoot = (process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+  return getOmcRoot(worktreeRoot);
+}
