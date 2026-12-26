@@ -721,6 +721,7 @@ describe('model-contract', () => {
         OMC_PROXY_TRANSPARENT: '1',
       };
       expect(getWorkerEnv('my-team', 'worker-1', 'claude', session).OMC_PROXY_TRANSPARENT).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', session).OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe('18787');
       expect(getWorkerEnv('my-team', 'worker-1', 'codex', session).OMC_PROXY_TRANSPARENT).toBeUndefined();
     });
 

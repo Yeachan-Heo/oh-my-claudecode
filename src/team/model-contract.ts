@@ -1031,6 +1031,13 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'OMC_PROXY_TRANSPARENT',
 ] as const;
 
+// The loopback proxy of `omc --headroom` is not an account session: a Claude worker keeps its marker and port
+// so its model gate accepts that proxy address, whether or not the account pool marker is set.
+const TRANSPARENT_PROXY_ENV_ALLOWLIST = [
+  'OMC_PROXY_TRANSPARENT',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+] as const;
+
 // The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
@@ -1094,6 +1101,14 @@ export function getWorkerEnv(
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    if (env.OMC_PROXY_TRANSPARENT === '1') {
+      for (const key of TRANSPARENT_PROXY_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
     // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
