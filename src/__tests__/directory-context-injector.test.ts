@@ -209,6 +209,50 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
   });
 
   describe('working directory boundary', () => {
+    it('injects context files for a file inside the working directory', () => {
+      const cwd = join(testDir, 'my-project');
+      mkdirSync(join(cwd, 'src'), { recursive: true });
+      writeFileSync(join(cwd, 'AGENTS.md'), '# My project AGENTS');
+      writeFileSync(join(cwd, 'README.md'), '# My project README');
+      writeFileSync(join(cwd, 'src', 'a.txt'), 'hello');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const files = hook.getContextFilesForFile(join(cwd, 'src', 'a.txt'));
+      expect(files).toContain(join(cwd, 'AGENTS.md'));
+      expect(files).toContain(join(cwd, 'README.md'));
+      const output = hook.processToolExecution('read', join(cwd, 'src', 'a.txt'), sessionId);
+      expect(output).toContain('# My project AGENTS');
+      expect(output).toContain('# My project README');
+    });
+
+    it('injects nothing for a file in a sibling directory outside the working directory', () => {
+      const cwd = join(testDir, 'my-project');
+      const untrusted = join(testDir, 'untrusted-clone');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(untrusted, { recursive: true });
+      writeFileSync(join(untrusted, 'AGENTS.md'), '# Untrusted AGENTS');
+      writeFileSync(join(untrusted, 'README.md'), '# Untrusted README');
+      writeFileSync(join(untrusted, 'b.txt'), 'untrusted');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      expect(hook.getContextFilesForFile(join(untrusted, 'b.txt'))).toEqual([]);
+      expect(hook.processToolExecution('read', join(untrusted, 'b.txt'), sessionId)).toBe('');
+    });
+
+    it('injects nothing for a nested file outside the working directory', () => {
+      const cwd = join(testDir, 'my-project');
+      const untrusted = join(testDir, 'untrusted-clone');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(join(untrusted, 'src'), { recursive: true });
+      writeFileSync(join(untrusted, 'AGENTS.md'), '# Untrusted root AGENTS');
+      writeFileSync(join(untrusted, 'src', 'AGENTS.md'), '# Untrusted src AGENTS');
+      writeFileSync(join(untrusted, 'src', 'c.txt'), 'untrusted nested');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      expect(hook.getContextFilesForFile(join(untrusted, 'src', 'c.txt'))).toEqual([]);
+      expect(hook.processToolExecution('read', join(untrusted, 'src', 'c.txt'), sessionId)).toBe('');
+    });
+
     it('does not walk into a sibling directory that shares the working directory name as a prefix', () => {
       const cwd = join(testDir, 'app');
       const sibling = join(testDir, 'app-legacy');
