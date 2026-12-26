@@ -47,6 +47,7 @@ import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 import { historyPathOf } from './lib/transcript-reader.mjs';
 import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
 
@@ -2143,6 +2144,11 @@ async function main() {
       }
     } catch { /* never breaks the hook */ }
 
+    // PR watch: remember the session's own comment links, then add the events pending for this session. A subagent shares
+    // the session id with its parent: prWatchInboxText leaves it the events (ownsWatchEvents).
+    await prWatchRecordOwnComments(data);
+    const prWatchText = await prWatchInboxText(data);
+
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
     const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
@@ -2156,6 +2162,7 @@ async function main() {
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
+      prWatchText,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);

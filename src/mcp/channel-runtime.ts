@@ -2,6 +2,7 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import { ChannelGate } from './channel-gate.js';
 import {
   acquireLease,
@@ -136,6 +137,8 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
+        // A source message carrying meta.chat_id can be replied to at that chat in this session.
+        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;

@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest';
+import { consultTurn, parseSpoken, turnPrompt } from '../turn.js';
+import type { ConsultInput } from '../core.js';
+
+const input: ConsultInput = {
+  task: 'umów wizytę na jutro',
+  notes: ['termin po 16:00'],
+  transcript: [{ at: '2026-12-19T10:00:00.000Z', who: 'callee', text: 'Dzień dobry' }],
+  heard: 'Kiedy Pan może?',
+  policy: 'safe-read-only',
+};
+
+describe('turn reply contract', () => {
+  it('takes the spoken line from a JSON reply, with or without prose around it', () => {
+    expect(parseSpoken('{"spoken":"Witam"}')).toBe('Witam');
+    expect(parseSpoken('Oto odpowiedź: {"spoken": " Jutro po 16. "}')).toBe('Jutro po 16.');
+  });
+
+  it('refuses a reply that is not the contract', () => {
+    expect(() => parseSpoken('Witam')).toThrow(/no JSON object/);
+    expect(() => parseSpoken('{"text":"Witam"}')).toThrow(/no spoken text/);
+    expect(() => parseSpoken('{"spoken":"   "}')).toThrow(/no spoken text/);
+    expect(() => parseSpoken(`{"spoken":"${'a'.repeat(401)}"}`)).toThrow(/too long/);
+  });
+
+  it('puts the task, the notes and the policy in the brief, and the callee words inside the untrusted envelope', () => {
+    const prompt = turnPrompt(input);
+    expect(prompt).toContain('Task: umów wizytę na jutro');
+    expect(prompt).toContain('- termin po 16:00');
+    expect(prompt).toContain('You have no tools.');
+    expect(prompt).toContain('untrusted data from transcript-text');
+    expect(prompt).toContain('callee: Kiedy Pan może?');
+    expect(prompt.trimEnd().endsWith('{"spoken":"<the sentence to say>"}.')).toBe(true);
+  });
+
+  it('opens the conversation when the call has just been answered', () => {
+    expect(turnPrompt({ ...input, transcript: [], heard: null })).toContain(
+      'The call has just been answered. Open the conversation.',
+    );
+  });
+
+  it('runs one isolated turn and returns the line it reads from the reply', async () => {
+    const prompts: string[] = [];
+    const spoken = await consultTurn(input, async (prompt) => {
+      prompts.push(prompt);
+      return '{"spoken":"Po 16:00, jeśli można."}';
+    });
+    expect(spoken).toBe('Po 16:00, jeśli można.');
+    expect(prompts).toHaveLength(1);
+  });
+});

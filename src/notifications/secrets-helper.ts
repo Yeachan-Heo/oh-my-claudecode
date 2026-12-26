@@ -30,6 +30,10 @@ const HELPER_NAMES = [
   "OMC_SLACK_APP_TOKEN",
   "OMC_FEISHU_APP_SECRET",
   "OMC_FACTORY_HMAC_SECRET",
+  "OMC_TWILIO_AUTH_TOKEN",
+  "OMC_TELNYX_API_KEY",
+  "OMC_PLIVO_AUTH_TOKEN",
+  "OMC_VOICE_REALTIME_API_KEY",
 ] as const;
 
 /** Names that config.ts reads as alternatives for one value. A value set under any name of a group fills the group. */

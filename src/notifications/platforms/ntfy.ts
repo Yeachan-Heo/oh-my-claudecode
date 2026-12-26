@@ -4,8 +4,9 @@
  * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
  * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN:
  * without a token the subscription is not opened, because on a public topic the name is the only secret. Allow-listing
- * a topic trusts every publisher on it. Each publication carries the tag "omc"; inbound messages with that tag are
- * this adapter's own output and are not delivered.
+ * a topic trusts every publisher on it. OMC_NTFY_TOKEN authenticates this client to the server, not the sender: the
+ * topic must be reserved, or its write access restricted, on the server. Each publication carries the tag "omc-own";
+ * inbound messages with that tag are this adapter's own output and are not delivered.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -14,7 +15,7 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 /** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
 export const NTFY_MAX_MESSAGE_BYTES = 4096;
 /** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
-const OWN_TAG = "omc";
+const OWN_TAG = "omc-own";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];

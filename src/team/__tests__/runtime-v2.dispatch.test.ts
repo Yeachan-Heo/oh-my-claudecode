@@ -5224,9 +5224,9 @@ describe('runtime v2 startup inbox dispatch', () => {
       instanceId: fixture.instanceId,
     });
     void recovery.finally(() => { settledAt = Date.now(); });
-    // waitFor moves the fake clock 10ms per check, so it reaches at most 20s: the 30s launched wait must end
+    // waitFor moves the fake clock 10ms per check, so it reaches at most 25s: the 30s launched wait must end
     // at the gate's terminal record.
-    await vi.waitFor(() => expect(settledAt).toBeDefined(), { timeout: 20_000, interval: 10 });
+    await vi.waitFor(() => expect(settledAt).toBeDefined(), { timeout: 25_000, interval: 10 });
 
     expect(settledAt! - startedAt).toBeLessThan(30_000);
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error, message });
@@ -5244,7 +5244,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       // An unknown exit stays a transient owner failure, as before.
       expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     }
-  });
+  }, 60_000);
 
   it.each([
     ['identity-unknown', 'worker_activation_failed'],

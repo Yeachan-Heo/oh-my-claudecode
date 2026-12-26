@@ -206,6 +206,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_GITHUB",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CHANNEL_MEDIA",
       "class": "public"
     },
@@ -232,6 +236,26 @@
     {
       "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
+    },
+    {
+      "name": "OMC_CLICKCLACK_BOT_USER_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CLICKCLACK_WORKSPACE",
+      "class": "internal"
     },
     {
       "name": "OMC_CLI_SKIP_PARSE",
@@ -466,6 +490,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_EMAIL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EMAIL_ADDRESS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EMAIL_AUTHSERV_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EMAIL_POLL_SECONDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EMAIL_SKIP_ATTACHMENTS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EMAIL_TRUST_FROM",
+      "class": "internal"
+    },
+    {
       "name": "OMC_EMBED_KEY_ENV",
       "class": "public"
     },
@@ -674,6 +722,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_HA_COOLDOWN_SECONDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HA_IGNORE_ENTITIES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HA_WATCH_ALL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HA_WATCH_DOMAINS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HA_WATCH_ENTITIES",
+      "class": "internal"
+    },
+    {
       "name": "OMC_HERDR_BRIDGE",
       "class": "public"
     },
@@ -695,6 +763,10 @@
     },
     {
       "name": "OMC_HOME",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOMEASSISTANT",
       "class": "internal"
     },
     {
@@ -962,6 +1034,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MAIL_TRIGGER",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MATRIX_E2EE_MODE",
       "class": "internal"
     },
@@ -1126,7 +1202,71 @@
       "class": "public"
     },
     {
+      "name": "OMC_MSGRAPH_ACCEPTED_RESOURCES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_ALLOWED_CIDRS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_BIND",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_CLIENT_STATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_STT_CMD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MSGRAPH_TRANSCRIPT_RETRY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NETWORK_ACCESS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_ROOM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOSTR_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOSTR_PRIVATE_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOSTR_RELAYS",
       "class": "internal"
     },
     {
@@ -1147,11 +1287,11 @@
     },
     {
       "name": "OMC_NOTIFY_SEND",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_NOTIFY_TMUX_TAIL_LINES",
@@ -1282,6 +1422,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PLIVO_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PLUGIN_ROOT",
       "class": "public"
     },
@@ -1374,6 +1518,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_PR_WATCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_BUDGET_RESERVE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_CYCLE_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_LIMIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_WAKE_MAX_MS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PUBLISH",
       "class": "public"
     },
@@ -1383,6 +1547,26 @@
     },
     {
       "name": "OMC_PYTHON_LSP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_API_BASE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_CLIENT_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QQBOT_TOKEN_URL",
       "class": "internal"
     },
     {
@@ -1822,6 +2006,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_SYNOLOGY_CHAT_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TASK_ADO",
       "class": "public"
     },
@@ -1842,7 +2042,43 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAMS_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_APP_PASSWORD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAMS_AUTO_MERGE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_DELIVERY_MODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_TENANT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAMS_WEBHOOK_URL",
       "class": "internal"
     },
     {
@@ -2034,6 +2270,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TELNYX_API_KEY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
@@ -2146,6 +2386,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TLON_CODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_SHIP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_TARGET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TLON_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TODO_STOP_REASON_FIELDS",
       "class": "public"
     },
@@ -2206,6 +2462,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_TWILIO_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_NICK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWITCH_TOKEN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
       "class": "internal"
     },
@@ -2254,8 +2534,16 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_CALL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE_LANG",
       "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REALTIME_API_KEY",
+      "class": "internal"
     },
     {
       "name": "OMC_VOICE_REWRITE",
@@ -2366,6 +2654,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WHATSAPP_AUTH_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
@@ -2432,6 +2728,38 @@
     {
       "name": "OMC_X_MODEL",
       "class": "public"
+    },
+    {
+      "name": "OMC_ZALO_BOT_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_AUTH_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_HOME_TYPE",
+      "class": "internal"
     }
   ]
 }

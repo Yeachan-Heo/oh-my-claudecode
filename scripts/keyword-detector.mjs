@@ -42,6 +42,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
@@ -3212,7 +3213,9 @@ async function main() {
         }
       }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
-      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+      // This branch ends the prompt before the claim below, so the PR watch events are claimed here too.
+      const watchText = await prWatchInboxText(data);
+      const notes = [watchText, idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
@@ -3273,9 +3276,11 @@ async function main() {
       }
     }
 
-    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    // PR watch events pending for this session go first. A prompt with no keyword returned above, with its own claim.
+    const prWatchText = await prWatchInboxText(data);
+    // The quota horizon follows; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

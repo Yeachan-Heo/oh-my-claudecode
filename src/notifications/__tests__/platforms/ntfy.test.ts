@@ -70,7 +70,7 @@ describe("ntfy publish", () => {
     const headers = init.headers as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer tk_x");
     expect(headers.Title).toBe("session-idle");
-    expect(headers.Tags).toBe("omc");
+    expect(headers.Tags).toBe("omc-own");
     expect(headers["X-Markdown"]).toBeUndefined();
     expect(init.signal).toBeDefined();
   });
@@ -136,12 +136,12 @@ describe("ntfy inbound", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
   });
 
-  it("drops a message the adapter published itself, tagged omc", async () => {
+  it("drops a message the adapter published itself, tagged omc-own", async () => {
     const controller = new AbortController();
     const received: string[] = [];
     const fetchImpl = vi.fn(async () =>
       streamResponse([
-        `{"id":"m1","time":1,"event":"message","topic":"omc-topic","message":"own notice","tags":["omc"]}\n`,
+        `{"id":"m1","time":1,"event":"message","topic":"omc-topic","message":"own notice","tags":["omc-own"]}\n`,
         `{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"continue"}\n`,
       ]),
     );
@@ -290,7 +290,7 @@ describe("ntfy inbound delivery", () => {
     const received: string[] = [];
     const fetchImpl = vi.fn(async () =>
       streamResponse([
-        `{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"own","tags":["omc"]}\n`,
+        `{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"own","tags":["omc-own"]}\n`,
         `{"id":"m4","time":4,"event":"message","topic":"omc-topic","message":"from the owner"}\n`,
       ]),
     );
