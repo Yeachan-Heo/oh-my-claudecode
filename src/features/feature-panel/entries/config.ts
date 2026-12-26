@@ -307,19 +307,19 @@ const file: GroupFile = {
       id: 'security-restrict-tool-paths',
       group: 'safety',
       title: 'Limit AST tools to the project',
-      summary: 'Refuse AST search and replace on paths outside the project root.',
+      summary: 'Refuse AST search and replace, and file-path tools, on paths outside the project root.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.restrictToolPaths', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'ast_grep_search and ast_grep_replace refuse paths outside the project root.',
+          text: 'ast_grep_search and ast_grep_replace refuse paths outside the project root. Tools that take a file path (media, vision, SQLite, archive, artifact folders) refuse files outside it too.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'AST search and replace can reach paths outside the project root.',
+          text: 'AST search and replace, and file-path tools, can reach paths outside the project root.',
         },
       ],
       surface: 'session',
@@ -352,20 +352,20 @@ const file: GroupFile = {
     {
       id: 'security-disable-remote-mcp',
       group: 'safety',
-      title: 'Block omc mcp remote calls',
-      summary: 'Refuse omc mcp add, and omc mcp calls to servers with a remote URL.',
+      title: 'Block remote MCP servers',
+      summary: 'Refuse remote MCP servers: omc mcp add and remote calls, Exa and Context7, and the http or sse servers of skills.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableRemoteMcp', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'omc mcp add is refused, and omc mcp does not connect to a remote URL.',
+          text: 'omc mcp add is refused, omc mcp does not connect to a remote URL, Exa and Context7 are left out of omc serve and ACP sessions, and skill servers over http or sse are not connected.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'omc mcp can add servers and call remote URLs.',
+          text: 'omc mcp can add servers and call remote URLs; Exa, Context7 and remote servers of skills are available.',
         },
         {
           kind: 'sends-data',
@@ -381,14 +381,14 @@ const file: GroupFile = {
       id: 'security-disable-external-llm',
       group: 'safety',
       title: 'Block external LLM providers',
-      summary: 'Refuse non-Claude workers, omc ask and media generation through external providers.',
+      summary: 'Refuse external LLM providers: non-Claude workers, omc ask, media, vision and external memory, and remote Jev, embedding and background-model endpoints.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableExternalLLM', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Refuses non-Claude workers, media, vision and external memory calls; web search, Jev and embeddings still run.',
+          text: 'Refuses non-Claude workers, omc ask and aside, council seats other than claude, media, vision, TTS, X read, voice calls, ACP aliases other than claude and external memory. Remote Jev, embedding and background-model addresses are refused; loopback addresses still run. Web search still runs.',
         },
         {
           kind: 'removes-protection',
@@ -685,7 +685,7 @@ const file: GroupFile = {
     { name: 'OMC_CLAUDE_CONFIG_DIR', reason: 'The account launcher sets it per account; the user does not choose it by hand.' },
     {
       name: 'OMC_AUTOPILOT_NEEDS_FIX_FAILS',
-      reason: 'Read only in countsAgainstRound, which shouldRetryValidation and recordValidationVerdict call; no installed hook calls those.',
+      reason: 'Read in countsAgainstRound (src/hooks/autopilot/validation.ts), which only recordValidationVerdict and shouldRetryValidation call; no installed hook calls them. The autopilot skill (skills/autopilot/SKILL.md, Config keys) is an instruction for the model with the same rule for Phase 4.',
     },
     {
       name: 'OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER',
@@ -717,55 +717,55 @@ const file: GroupFile = {
     },
     {
       name: 'omc-jsonc:autopilot.execution',
-      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/pipeline.ts), which only src/hooks/bridge.ts reaches; no installed hook runs bridge for it.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: team runs Phase 2 through the team runtime. Also read by src/hooks/autopilot/adapters/execution-adapter.ts on the pipeline path, which only src/hooks/bridge.ts reaches; no installed hook runs bridge for it.',
     },
     {
       name: 'omc-jsonc:autopilot.maxIterations',
-      reason: 'Read only by initAutopilot, which only the autopilot pipeline path calls.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model. initAutopilot (src/hooks/autopilot/state.ts) stores it as max_iterations, and src/hooks/autopilot/enforcement.ts stops the run there; both are on the pipeline path, which only src/hooks/bridge.ts reaches. scripts/persistent-mode.mjs applies max_iterations to ralph only.',
     },
     {
       name: 'omc-jsonc:autopilot.maxQaCycles',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the cap on Phase 3 cycles. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:autopilot.maxValidationRounds',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the cap on Phase 4 re-validation rounds. No TypeScript reads it; shouldRetryValidation takes its own maxRounds argument.',
     },
     {
       name: 'omc-jsonc:autopilot.pauseAfterExpansion',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the run stops after Expansion and asks the user to confirm. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:autopilot.pauseAfterPlanning',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the run stops after Planning and asks the user to confirm. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:autopilot.planning',
-      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/ralplan-adapter.ts), which only src/hooks/bridge.ts reaches.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: ralplan replaces Phases 0 and 1. Also read by src/hooks/autopilot/adapters/ralplan-adapter.ts on the pipeline path, which only src/hooks/bridge.ts reaches.',
     },
     {
       name: 'omc-jsonc:autopilot.qa',
-      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/pipeline.ts), which only src/hooks/bridge.ts reaches.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: qa false skips Phase 3. Also read by src/hooks/autopilot/adapters/qa-adapter.ts on the pipeline path, which only src/hooks/bridge.ts reaches.',
     },
     {
       name: 'omc-jsonc:autopilot.skipQa',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: true skips Phase 3. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:autopilot.skipValidation',
-      reason: 'No code reads the key; it is only a default in the autopilot types.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: true skips Phase 4. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:autopilot.team.agentTypes',
-      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/execution-adapter.ts), which only src/hooks/bridge.ts reaches.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the preferred CLI worker types when execution is team. Also read by src/hooks/autopilot/adapters/execution-adapter.ts on the pipeline path, which only src/hooks/bridge.ts reaches.',
     },
     {
       name: 'omc-jsonc:autopilot.verification.engine',
-      reason: 'No code reads the key; the verification stage is always ralph.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the skill names ralph as the only engine. No TypeScript reads it; the verification stage is always ralph.',
     },
     {
       name: 'omc-jsonc:autopilot.verification.maxIterations',
-      reason: 'Read only on the autopilot pipeline path (src/hooks/autopilot/adapters/ralph-adapter.ts), which only src/hooks/bridge.ts reaches.',
+      reason: 'Read by skills/autopilot/SKILL.md (Config keys), an instruction for the model: the cap on the Ralph verification loop. Also read by src/hooks/autopilot/adapters/ralph-adapter.ts on the pipeline path, which only src/hooks/bridge.ts reaches.',
     },
     {
       name: 'omc-jsonc:delegationRouting.defaultProvider',
@@ -781,43 +781,43 @@ const file: GroupFile = {
     },
     {
       name: 'omc-jsonc:guards.factcheck.enabled',
-      reason: 'No code reads the key; the fact check runs only through the sentinel gate, which does not read it.',
+      reason: 'Read by skills/ralph/SKILL.md (Step 7.7), an instruction for the model: when true, the model writes the claims file and runs omc factcheck --claims before closeout. No TypeScript reads it.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.enforce_cwd_parity_in_quick',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by checkCwdParity (src/hooks/factcheck/checks.ts) through runChecks, which omc factcheck --claims runs. In quick mode the claimed cwd is checked only when this is true and warn_on_cwd_mismatch is also true.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.forbidden_path_prefixes',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by checkPaths (src/hooks/factcheck/checks.ts) through runChecks, which omc factcheck --claims runs. A claimed path under one of these prefixes is a mismatch.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.forbidden_path_substrings',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by checkPaths (src/hooks/factcheck/checks.ts) through runChecks, which omc factcheck --claims runs. A claimed path that contains one of these substrings is a mismatch.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.mode',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by runFactcheck (src/hooks/factcheck/index.ts) when the caller passes no mode. omc factcheck --claims and the sentinel gate (src/team/sentinel-gate.ts) pass none, so this sets the check mode: strict, declared, manual or quick.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.readonly_command_prefixes',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by checkCommands (src/hooks/factcheck/checks.ts) through runChecks, which omc factcheck --claims runs. A claimed command that is not a readonly pipeline of these prefixes is a mismatch.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.strict_project_patterns',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read only by shouldUseStrictMode (src/hooks/factcheck/config.ts), which no production code calls; the key changes nothing.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.warn_on_cwd_mismatch',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by checkCwdParity (src/hooks/factcheck/checks.ts) through runChecks, which omc factcheck --claims runs. A claimed cwd that differs from the runtime cwd is reported.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by runChecks (src/hooks/factcheck/index.ts) in declared and manual modes: a claimed gate that is false is a WARN when this is true and the claims list source files. Strict mode fails on any false gate regardless.',
     },
     {
       name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates_when_no_source_files',
-      reason: 'The fact check runs only with claims, and the one production caller of the sentinel gate passes none.',
+      reason: 'Read by runChecks (src/hooks/factcheck/index.ts) with warn_on_unverified_gates: the WARN for a false gate also applies when the claims list no source files and this is true.',
     },
     {
       name: 'omc-jsonc:promptPrerequisites.blockingTools',
@@ -873,19 +873,19 @@ const file: GroupFile = {
     },
     {
       name: 'omc-jsonc:routing.modelAliases.fable',
-      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+      reason: 'Read by resolveConfiguredModelAlias (scripts/lib/agent-model-config.mjs) through resolveGroupAliasModel in scripts/pre-tool-enforcer.mjs (PreToolUse). Without routing.forceInherit, an agent call with no model whose definition is fable gets this alias. Sources in order: OMC_MODEL_ALIAS_FABLE, the project file, the user file; values are haiku, sonnet, opus, fable or inherit.',
     },
     {
       name: 'omc-jsonc:routing.modelAliases.haiku',
-      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+      reason: 'Read by resolveConfiguredModelAlias (scripts/lib/agent-model-config.mjs) through resolveGroupAliasModel in scripts/pre-tool-enforcer.mjs (PreToolUse). Without routing.forceInherit, an agent call with no model whose definition is haiku gets this alias. Sources in order: OMC_MODEL_ALIAS_HAIKU, the project file, the user file; values are haiku, sonnet, opus, fable or inherit.',
     },
     {
       name: 'omc-jsonc:routing.modelAliases.opus',
-      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+      reason: 'Read by resolveConfiguredModelAlias (scripts/lib/agent-model-config.mjs) through resolveGroupAliasModel in scripts/pre-tool-enforcer.mjs (PreToolUse). Without routing.forceInherit, an agent call with no model whose definition is opus gets this alias. Sources in order: OMC_MODEL_ALIAS_OPUS, the project file, the user file; values are haiku, sonnet, opus, fable or inherit.',
     },
     {
       name: 'omc-jsonc:routing.modelAliases.sonnet',
-      reason: 'Read only by enforceModel, which only processPreToolUse calls; no production file imports processPreToolUse (only normalizeToCcAlias is used).',
+      reason: 'Read by resolveConfiguredModelAlias (scripts/lib/agent-model-config.mjs) through resolveGroupAliasModel in scripts/pre-tool-enforcer.mjs (PreToolUse). Without routing.forceInherit, an agent call with no model whose definition is sonnet gets this alias. Sources in order: OMC_MODEL_ALIAS_SONNET, the project file, the user file; values are haiku, sonnet, opus, fable or inherit.',
     },
     {
       name: 'omc-jsonc:routing.simplificationKeywords',
@@ -893,11 +893,11 @@ const file: GroupFile = {
     },
     {
       name: 'omc-jsonc:security.disableAutoUpdate',
-      reason: 'Read only by isSilentAutoUpdateEnabled, which only initSilentAutoUpdate in the session start of src/hooks/bridge.ts calls.',
+      reason: 'Read by isAutoUpdateDisabled (src/lib/security-config.ts), which only isSilentAutoUpdateEnabled calls. That runs only from initSilentAutoUpdate in the session start of src/hooks/bridge.ts, which no installed hook runs, so it has no effect in plugin mode.',
     },
     {
       name: 'omc-jsonc:security.disableProjectSkills',
-      reason: 'No code calls isProjectSkillsDisabled, so the key is parsed and stored but nothing reads it.',
+      reason: 'Read by getSecurityConfig (src/lib/security-config.ts) through trustProjectSkills and projectSkillsDisabledBySecurity (src/hooks/learner/constants.ts). Set, the skill injector loads user skills only (matchSkillsForInjection in src/hooks/learner/bridge.ts), project skill MCP servers are refused (src/mcp/skill-mcp.ts), and the skill list tools skip project skills (src/tools/skills-tools.ts).',
     },
     {
       name: 'omc-jsonc:startupCodebaseMap.enabled',

@@ -119,14 +119,14 @@ const group: GroupFile = {
       id: 'security',
       group: 'safety',
       title: 'Strict security mode',
-      summary: 'Strict mode sets the security limits. disableProjectSkills and disableAutoUpdate do nothing in plugin mode.',
+      summary: 'Strict mode sets the security limits. disableAutoUpdate does nothing in plugin mode.',
       switch: { kind: 'env', env: 'OMC_SECURITY', on: 'strict', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses media, music, vision, X read, realtime voice, remote memory and ACP aliases other than claude. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses remote MCP servers in omc mcp add and in calls to remote servers. disableAutoUpdate gates silent auto-update only, which plugin mode never starts. pythonSandbox makes research_exec refuse to run; python_repl is not affected. disableProjectSkills has no caller, so it does nothing.',
+          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses non-Claude workers, omc ask and aside, council seats other than claude, media, vision, TTS, X read, voice calls, external memory and ACP aliases other than claude; remote Jev, embedding and background-model addresses are refused too. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses omc mcp add and remote calls, leaves Exa and Context7 out of omc serve and ACP sessions, and refuses http or sse skill servers. disableAutoUpdate gates silent auto-update only, which plugin mode never starts. pythonSandbox makes research_exec refuse to run; python_repl is not affected. disableProjectSkills stops project skills from being loaded: the skill injector loads user skills only, and project skill MCP servers are refused.',
         },
         {
           kind: 'removes-protection',
