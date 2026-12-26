@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
-import { nestedIndexCapture } from './drain-nested-index.js';
+import { commitIndexModeAwk, nestedIndexCapture } from './drain-nested-index.js';
 import { shellQuote } from './tmux-session.js';
 
 export const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_HEAD', 'BISECT_HEAD'];
+const commitIndexAwk = commitIndexModeAwk(String.raw`\0`);
 
 // `git --version` output, e.g. "git version 2.39.5 (Apple Git-154)" or "git version 2.47.1.windows.1".
 export function readGitVersion(): string | undefined {
@@ -258,6 +259,25 @@ track_writer() {
           return
         fi
         select_hooks "$@" || return
+        commit_mode=
+        if [ "$command_name" = commit ]; then
+          commit_mode=$(
+            {
+              printf '%s\\0' git
+              commit_index=0
+              for commit_arg in "$@"; do
+                [ "$commit_index" -lt "$remaining" ] || break
+                printf '%s\\0' "$commit_arg"
+                commit_index=$((commit_index+1))
+              done
+            } | awk '${commitIndexAwk}'
+          ) || commit_mode=
+        fi
+        if [ -n "$commit_mode" ]; then
+          export OMC_DRAIN_COMMIT_INDEX="$commit_mode"
+        else
+          unset OMC_DRAIN_COMMIT_INDEX
+        fi
         set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
           set -- "$@" "$1"; shift; remaining=$((remaining-1))
@@ -277,6 +297,7 @@ ${captureIntent}        exec git "$@" ;;
 shell_alias=0
 alias_options=
 expanded=0
+unset OMC_DRAIN_COMMIT_INDEX
 track_writer "$@"
 if [ "$shell_alias" != 0 ]; then
   # Git prepends its exec directory to PATH before invoking the shell.
@@ -584,7 +605,7 @@ if [ "$OMC_DRAIN_NESTED" = 1 ] || [ "$OMC_DRAIN_IN_HOOK" = 1 ] ||
   original="$selected/${name}"
 fi
 [ -f "$original" ] && [ -x "$original" ] || exit 0
-unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER
+unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_COMMIT_INDEX
 export OMC_DRAIN_IN_HOOK=1
 export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
