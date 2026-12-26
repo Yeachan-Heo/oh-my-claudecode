@@ -3172,6 +3172,8 @@ Features:
 - **Concurrent-safe**: Lock file prevents simultaneous update attempts
 - **Cross-platform**: Works on both macOS and Linux
 
+`silentAutoUpdate: true` in `.omc-config.json` applies only to a standalone install (npm). In a standalone install, each SessionStart runs `omc update --background` as a detached child; it returns at once, and it does nothing when `OMC_SECURITY=strict`, when `security.disableAutoUpdate` is true in the user config or in the project file of the directory, or when `silentAutoUpdate` is not `true`. The plugin is updated by Claude Code through its marketplace: with `silentAutoUpdate` set in plugin mode, the SessionStart hook prints a notice and starts nothing.
+
 To manually update, re-run the plugin install command or use Claude Code's built-in update mechanism.
 
 ### Uninstall
