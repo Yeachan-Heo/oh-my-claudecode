@@ -117,21 +117,25 @@ export function sandboxCommand(): Command {
     )
     .action((source: string) => {
       run(() => {
-        const result = mergeIntoMainTree(process.cwd(), source);
+        const result = mergeIntoMainTree(process.cwd(), source, (plan) => {
+          console.log(`Merging ${plan.files.length} path(s) from ${terminalText(plan.source)} into the main tree:`);
+          for (const file of plan.files) console.log(`  ${terminalText(file)}`);
+          console.log(`Snapshot of the main tree before the merge: ${plan.snapshot_id}`);
+          console.log('To undo, run these commands:');
+          for (const command of plan.undo) console.log(`  ${terminalText(command)}`);
+        });
         if (result.outcome === 'nothing') {
           console.log(`Nothing to merge: ${terminalText(result.source)} has no change from its base.`);
           return;
         }
         if (result.outcome === 'merged') {
-          console.log(`Merged ${result.files.length} path(s) from ${terminalText(result.source)} into the main tree, unstaged.`);
-          console.log(`Snapshot of the main tree before the merge: ${result.snapshot_id} (omc sandbox fork ${result.snapshot_id} restores it).`);
+          console.log(`Merged ${result.files.length} path(s) into the main tree, unstaged.`);
           return;
         }
         console.error(chalk.red(`Conflict in ${result.conflicts.length} path(s); the main tree keeps the conflict markers:`));
         for (const file of result.conflicts) console.error(`  ${terminalText(file)}`);
-        console.error(`The source worktree ${terminalText(result.source)} is kept, with its own copy of each file.`);
-        console.error('To return to the state before the merge: git reset -q -- <paths above>, then git checkout -- <paths that exist in HEAD>; delete the paths new to the merge.');
-        console.error(`Snapshot of the main tree before the merge: ${result.snapshot_id} (omc sandbox fork ${result.snapshot_id}).`);
+        console.error(`The source worktree ${terminalText(result.source)} is kept.`);
+        console.error('To return the main tree to its state before the merge, run the undo commands printed above.');
         process.exitCode = 1;
       });
     });

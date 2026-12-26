@@ -756,7 +756,14 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
   // at the symlink, which git accepts and a path below it would not.
   const ownPaths = [
     ...new Set(
-      [sandboxesRoot, dirname(registryPath), join(root, CLAUDE_WORKTREES)]
+      [
+        sandboxesRoot,
+        dirname(registryPath),
+        // A symlinked .claude is kept in snapshots and forks as on dev: excluding .claude/worktrees would exclude the link.
+        ...(lstatSync(join(root, '.claude'), { throwIfNoEntry: false })?.isSymbolicLink()
+          ? []
+          : [join(root, CLAUDE_WORKTREES)]),
+      ]
         .filter((path) => isInside(root, path))
         .map((path) => exclusionPath(root, relative(root, path).split(sep).join('/'))),
     ),

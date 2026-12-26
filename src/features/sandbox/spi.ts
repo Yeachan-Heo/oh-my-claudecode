@@ -60,7 +60,11 @@ export type SandboxErrorCode =
   | 'embedded_repository'
   | 'merge_source_unknown'
   | 'merge_dirty_overlap'
-  | 'merge_unsupported_change';
+  | 'merge_unsupported_change'
+  | 'merge_in_progress'
+  | 'merge_conflict_binary'
+  | 'merge_ignored_change'
+  | 'merge_apply_failed';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
