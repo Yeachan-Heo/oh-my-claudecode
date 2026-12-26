@@ -58,6 +58,8 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { ToolDefinition } from './types.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
+import { guardTeamPhase, type PhaseGuardTask } from '../hooks/team-pipeline/phase-guard.js';
+import { readTaskFiles } from '../hooks/todo-continuation/index.js';
 
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
 
@@ -181,12 +183,25 @@ function omitUndefinedFields(record: Record<string, unknown>): Record<string, un
   return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
 }
 
-type TeamStateMutationResult = 'written' | 'corrupt' | 'foreign' | 'failed';
+type TeamStateMutationResult = 'written' | 'refused' | 'corrupt' | 'foreign' | 'failed';
 type TeamStateMutationOutcome = {
   result: TeamStateMutationResult;
   state?: Record<string, unknown>;
   error?: unknown;
+  /** Why the phase guard refused the write. */
+  reason?: string;
+  /** Phase guard message for a written state. */
+  notice?: string;
 };
+
+/**
+ * With agent teams on, Claude Code keeps the task list under the first 8 characters of the session id;
+ * the full id is the fallback. The records keep every field the task file has at runtime.
+ */
+function readSessionTasks(sessionId: string): PhaseGuardTask[] {
+  const tasks: PhaseGuardTask[] = readTaskFiles(`session-${sessionId.slice(0, 8)}`);
+  return tasks.length > 0 ? tasks : readTaskFiles(sessionId);
+}
 
 function teamStateLockPath(statePath: string): string {
   return `${statePath}.team-state.lock`;
@@ -202,6 +217,7 @@ async function writeTeamState(
   statePath: string,
   sessionId: string | undefined,
   patch: Record<string, unknown>,
+  phaseGuard?: { tasks: PhaseGuardTask[] },
 ): Promise<TeamStateMutationOutcome> {
   return withProcessIdentityFileLock(teamStateLockPath(statePath), () => {
     if (!recoverEmergencyStateFile(statePath)) {
@@ -214,35 +230,45 @@ async function writeTeamState(
     }
 
     const transaction = withStateFileMutationLock(statePath, () => {
-      if (!existsSync(statePath)) {
-        try {
-          atomicWriteJsonSync(statePath, patch);
-          observeStateFileActivation(statePath, null, patch);
-          return { result: 'written' as const, state: patch };
-        } catch (error) {
-          return { result: 'failed' as const, error };
-        }
-      }
-
-      const current = readJsonRecordStrict(statePath);
+      const exists = existsSync(statePath);
+      const current: Record<string, unknown> | null = exists ? readJsonRecordStrict(statePath) : {};
       if (current === null) return { result: 'corrupt' as const };
       if (sessionId) {
         const ownerSessionId = getStateSessionOwner(current);
         if (ownerSessionId && ownerSessionId !== sessionId) return { result: 'foreign' as const };
       }
 
+      let next = patch;
+      let notice: string | undefined;
+      if (phaseGuard) {
+        const verdict = guardTeamPhase(current, patch, phaseGuard.tasks);
+        if (verdict.action === 'refuse') return { result: 'refused' as const, reason: verdict.reason };
+        next = verdict.patch;
+        notice = verdict.notice;
+      }
+
+      if (!exists) {
+        try {
+          atomicWriteJsonSync(statePath, next);
+          observeStateFileActivation(statePath, null, next);
+          return { result: 'written' as const, state: next, notice };
+        } catch (error) {
+          return { result: 'failed' as const, error };
+        }
+      }
+
       const merged = {
         ...current,
-        ...patch,
+        ...next,
         _meta: {
           ...(isJsonRecord(current._meta) ? current._meta : {}),
-          ...(isJsonRecord(patch._meta) ? patch._meta : {}),
+          ...(isJsonRecord(next._meta) ? next._meta : {}),
         },
       };
       try {
         atomicWriteJsonSync(statePath, merged);
         observeStateFileActivation(statePath, current, merged);
-        return { result: 'written' as const, state: merged };
+        return { result: 'written' as const, state: merged, notice };
       } catch (error) {
         return { result: 'failed' as const, error };
       }
@@ -1485,10 +1511,17 @@ export const stateWriteTool: ToolDefinition<{
       };
       let writtenState: Record<string, unknown> = stateWithMeta;
       let namedPauseCommitted = false;
+      let teamPhaseNotice: string | undefined;
       if (mode === 'team') {
-        const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta));
+        // The phase guard is opt-in; the task list is read only for a move into team-verify, the one rule that needs it.
+        const phaseGuard = process.env.OMC_TEAM_PHASE_GUARD === '1'
+          ? { tasks: builtState.current_phase === 'team-verify' && sessionId ? readSessionTasks(sessionId) : [] }
+          : undefined;
+        const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta), phaseGuard);
         if (teamMutation.result !== 'written') {
-          const message = teamMutation.result === 'corrupt'
+          const message = teamMutation.result === 'refused'
+            ? teamMutation.reason ?? 'team phase guard refused the write'
+            : teamMutation.result === 'corrupt'
             ? 'team state is corrupt; existing bytes preserved'
             : teamMutation.result === 'foreign'
               ? `state is owned by another session and cannot be modified by session '${sessionId ?? 'legacy'}'`
@@ -1498,6 +1531,7 @@ export const stateWriteTool: ToolDefinition<{
           throw new Error(message);
         }
         writtenState = teamMutation.state ?? stateWithMeta;
+        teamPhaseNotice = teamMutation.notice;
       } else if (mode === 'autopilot' && builtState.active === false) {
         let currentState: Record<string, unknown> | null = null;
         try { currentState = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>; } catch { /* missing or malformed state is handled below */ }
@@ -1591,12 +1625,13 @@ export const stateWriteTool: ToolDefinition<{
       const warningMessage = sessionId ? '' : '\n\nWARNING: No session_id provided. State written to legacy shared path which may leak across parallel sessions. Pass session_id for session-scoped isolation.';
       const nativeBindingWarning = getStateMutationLockDiagnostic();
       const nativeBindingWarningMessage = nativeBindingWarning ? `\n\nWARNING: ${nativeBindingWarning}` : '';
+      const teamPhaseNoticeMessage = teamPhaseNotice ? `\n\nNOTICE: ${teamPhaseNotice}` : '';
       return {
         content: [{
           type: 'text' as const,
           text: namedPauseCommitted
             ? `Paused named autopilot workflow${sessionInfo}. Resume state is preserved.${nativeBindingWarningMessage}`
-            : `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(writtenState, null, 2)}\n\`\`\`${warningMessage}${nativeBindingWarningMessage}`
+            : `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(writtenState, null, 2)}\n\`\`\`${warningMessage}${teamPhaseNoticeMessage}${nativeBindingWarningMessage}`
         }]
       };
     } catch (error) {
