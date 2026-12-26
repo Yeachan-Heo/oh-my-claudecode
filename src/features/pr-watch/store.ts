@@ -185,21 +185,44 @@ export function mutateRecord(
   });
 }
 
+/** A byte budget for one claim: the summaries of the taken events, joined by newlines, stay within maxBytes. */
+export interface ClaimLimit {
+  readonly maxBytes: number;
+}
+
 /**
  * Moves the pending events of every PR bound to this directory (and to this session, when bound to one) into delivered,
- * and returns them. A second call, or a call from a second process, returns only what was not yet taken.
+ * and returns them, oldest first. A second call, or a call from a second process, returns only what was not yet taken.
+ * With a limit, events are taken while their summaries fit in maxBytes. The first event is always taken, so an event longer
+ * than the limit is not held back forever (the caller shortens it). An event that does not fit stays pending, and so does
+ * every event after it, for the next claim.
  */
-export function claimPending(cwd: string, sessionId: string, root: string = prWatchRoot()): PrWatchEvent[] {
+export function claimPending(cwd: string, sessionId: string, root: string = prWatchRoot(), limit?: ClaimLimit): PrWatchEvent[] {
   const dir = resolve(cwd);
   const taken: PrWatchEvent[] = [];
+  let bytes = 0;
+  let full = false;
   for (const record of listRecords(root)) {
+    if (full) break;
     if (record.binding.cwd !== dir) continue;
     if (record.binding.sessionId !== undefined && record.binding.sessionId !== sessionId) continue;
     if (record.pending.length === 0) continue;
     mutateRecord(record.owner, record.repo, record.number, (locked) => {
-      taken.push(...locked.pending);
-      locked.delivered = [...locked.delivered, ...locked.pending].slice(-DELIVERED_KEEP);
-      locked.pending = [];
+      const batch: PrWatchEvent[] = [];
+      for (const event of locked.pending) {
+        const count = taken.length + batch.length;
+        const cost = Buffer.byteLength(event.summary, 'utf8') + (count > 0 ? 1 : 0);
+        if (limit !== undefined && count > 0 && bytes + cost > limit.maxBytes) {
+          full = true;
+          break;
+        }
+        bytes += cost;
+        batch.push(event);
+      }
+      if (batch.length === 0) return;
+      taken.push(...batch);
+      locked.delivered = [...locked.delivered, ...batch].slice(-DELIVERED_KEEP);
+      locked.pending = locked.pending.slice(batch.length);
     }, root);
   }
   return taken;

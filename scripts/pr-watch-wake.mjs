@@ -15,6 +15,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const POLL_MS = 5_000;
 // At most one wake per session per minute; events that arrive sooner wait for the next claim.
 const WAKE_GAP_MS = 60_000;
+// Bytes of event summaries in one wake. Events that do not fit stay pending for the next wake; one event longer than this
+// is cut to it and counts as delivered, so it does not block the queue.
 const SUMMARY_BYTES = 600;
 
 function readWaiter(file) {
@@ -71,7 +73,7 @@ async function run() {
     if (!current || current.pid !== me.pid || current.startMs !== me.startMs) return 0;
     if (Date.now() >= deadline) return 0;
     if (Date.now() - me.lastWakeMs >= WAKE_GAP_MS) {
-      const events = store.claimPending(cwd, sessionId, root);
+      const events = store.claimPending(cwd, sessionId, root, { maxBytes: SUMMARY_BYTES });
       if (events.length > 0) {
         const summary = clipBytes(events.map((event) => event.summary).join('\n'), SUMMARY_BYTES);
         process.stderr.write(`${await frame(`[omc pr-watch]\n${summary}`)}\n`);

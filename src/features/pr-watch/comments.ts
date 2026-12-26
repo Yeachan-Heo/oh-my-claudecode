@@ -15,6 +15,7 @@ export interface PrComment {
   readonly updatedAt: string;
 }
 
+const PAGE_SIZE = 100;
 const EVENT_LIMIT = 10;
 const DIGEST_CHARS = 6000;
 const LINE_CHARS = 200;
@@ -54,9 +55,19 @@ async function listComments(runner: GhRunner, cwd: string, path: string, fallbac
   });
 }
 
+/** Every page of one comment list, read until a short page. The cursor may only move past comments that were all read. */
+async function listAllComments(runner: GhRunner, cwd: string, path: string, fallbackKind: 'issuecomment' | 'discussion_r'): Promise<PrComment[]> {
+  const comments: PrComment[] = [];
+  for (let page = 1; ; page += 1) {
+    const batch = await listComments(runner, cwd, `${path}&page=${page}`, fallbackKind);
+    comments.push(...batch);
+    if (batch.length < PAGE_SIZE) return comments;
+  }
+}
+
 /**
- * Comments of a PR updated after the cursor (ISO time), oldest first. Both the conversation and the review comments are read;
- * a comment listed twice is kept once.
+ * Comments of a PR updated after the cursor (ISO time), oldest first. Both the conversation and the review comments are read,
+ * every page of each; a comment listed twice is kept once.
  */
 export async function fetchPrComments(
   owner: string,
@@ -67,8 +78,8 @@ export async function fetchPrComments(
   cwd: string,
 ): Promise<PrComment[]> {
   const since = cursor === undefined ? '' : `&since=${encodeURIComponent(cursor)}`;
-  const issues = await listComments(runner, cwd, `repos/${owner}/${repo}/issues/${number}/comments?per_page=100${since}`, 'issuecomment');
-  const reviews = await listComments(runner, cwd, `repos/${owner}/${repo}/pulls/${number}/comments?per_page=100${since}`, 'discussion_r');
+  const issues = await listAllComments(runner, cwd, `repos/${owner}/${repo}/issues/${number}/comments?per_page=${PAGE_SIZE}${since}`, 'issuecomment');
+  const reviews = await listAllComments(runner, cwd, `repos/${owner}/${repo}/pulls/${number}/comments?per_page=${PAGE_SIZE}${since}`, 'discussion_r');
   const byKey = new Map<string, PrComment>();
   for (const comment of [...issues, ...reviews]) byKey.set(comment.key, comment);
   return [...byKey.values()]

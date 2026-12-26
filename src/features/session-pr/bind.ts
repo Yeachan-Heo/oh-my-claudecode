@@ -4,7 +4,7 @@ import {
   readPullRequestBindings,
   writePullRequestBindings,
 } from './store.js';
-import type { PrReference } from './refs.js';
+import { type PrReference, repositoryOf } from './refs.js';
 
 /** Runs `gh` with the given arguments and returns stdout. Throws on a non-zero exit. */
 export type GhRunner = (args: readonly string[]) => string;
@@ -53,16 +53,13 @@ function parseResolvedPullRequest(raw: string, expectedNumber: number): Resolved
 }
 
 /**
- * Binds a pull request to a session. Re-binding an already bound number does not
- * call `gh` and does not change the file. A failed `gh` call writes nothing.
+ * Binds a pull request to a session. gh resolves the reference on every call: a bare number names a pull request only
+ * inside a repository, so the repository has to come from gh before the binding can be matched. A pull request that is
+ * already bound is returned as such and the file does not change. A failed `gh` call writes nothing.
  */
 export function bindPullRequest(options: BindPullRequestOptions): BindPullRequestResult {
   const { directory, sessionId, reference } = options;
   const gh = options.gh ?? runGh;
-  const bindings = readPullRequestBindings(directory, sessionId);
-
-  const existing = bindings.find((binding) => binding.number === reference.number);
-  if (existing) return { status: 'already-bound', binding: existing };
 
   let raw: string;
   try {
@@ -72,7 +69,14 @@ export function bindPullRequest(options: BindPullRequestOptions): BindPullReques
     throw new Error(`Cannot resolve pull request #${reference.number} with gh: ${reason}`);
   }
   const resolved = parseResolvedPullRequest(raw, reference.number);
+  const repository = repositoryOf(resolved.url);
+  const bindings = readPullRequestBindings(directory, sessionId);
+
+  const existing = bindings.find((binding) => binding.repository === repository && binding.number === resolved.number);
+  if (existing) return { status: 'already-bound', binding: existing };
+
   const binding: PullRequestBinding = {
+    repository,
     number: resolved.number,
     url: resolved.url,
     state: resolved.state,
@@ -86,13 +90,22 @@ export interface UnbindPullRequestOptions {
   directory: string;
   sessionId: string;
   number: number;
+  /** `host/owner/repo` of the binding. Needed when the number is bound in more than one repository. */
+  repository?: string;
 }
 
-/** Removes a binding. Returns false when the session had no such binding. */
+/**
+ * Removes a binding. Returns false when the session had no such binding. A bare number that is bound in more than one
+ * repository matches all of them, so it is refused and nothing is removed.
+ */
 export function unbindPullRequest(options: UnbindPullRequestOptions): boolean {
   const bindings = readPullRequestBindings(options.directory, options.sessionId);
-  const remaining = bindings.filter((binding) => binding.number !== options.number);
-  if (remaining.length === bindings.length) return false;
-  writePullRequestBindings(options.directory, options.sessionId, remaining);
+  const matching = bindings.filter((binding) => binding.number === options.number
+    && (options.repository === undefined || binding.repository === options.repository));
+  if (matching.length > 1) {
+    throw new Error(`Pull request #${options.number} is bound in ${matching.length} repositories; name it by its URL`);
+  }
+  if (matching.length === 0) return false;
+  writePullRequestBindings(options.directory, options.sessionId, bindings.filter((binding) => binding !== matching[0]));
   return true;
 }

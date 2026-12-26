@@ -7,6 +7,8 @@ import { getOmcRoot, resolveSessionStatePaths, validateSessionId } from '../../l
 export const SESSION_PR_SWITCH = 'OMC_SESSION_PR';
 
 export interface PullRequestBinding {
+  /** `host/owner/repo`, lower-cased. A number is unique only within its repository, so the pair identifies the pull request. */
+  repository: string;
   number: number;
   url: string;
   state: string;
@@ -49,7 +51,8 @@ function prFilePath(directory: string, sessionId: string): string {
 function isBinding(value: unknown): value is PullRequestBinding {
   if (typeof value !== 'object' || value === null) return false;
   const entry = value as Record<string, unknown>;
-  return Number.isSafeInteger(entry.number)
+  return typeof entry.repository === 'string'
+    && Number.isSafeInteger(entry.number)
     && typeof entry.url === 'string'
     && typeof entry.state === 'string'
     && typeof entry.boundAt === 'string';

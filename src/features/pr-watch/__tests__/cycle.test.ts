@@ -102,4 +102,30 @@ describe('runPrWatchCycle', () => {
     expect(polled.size).toBe(3);
     expect(readRecord('acme', 'app', 14, root)?.lastState).toBe('OPEN');
   });
+
+  it('keeps the comment cursor between cycles so a comment is reported once', async () => {
+    const at1 = '2026-12-19T10:00:01Z';
+    const at2 = '2026-12-19T10:00:02Z';
+    const comment = (id: number, body: string, updatedAt: string) => ({
+      id,
+      html_url: `https://github.com/acme/app/pull/12#issuecomment-${id}`,
+      user: { login: 'alice' },
+      body,
+      updated_at: updatedAt,
+    });
+    const script = { checks: '[]', comments: [comment(1, 'first', at1)], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    const summaries: string[] = [];
+    const cursors: Array<string | undefined> = [];
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      if (cycle === 3) script.comments = [comment(1, 'first', at1), comment(2, 'second', at2)];
+      await runPrWatchCycle(context(gh.run), state);
+      summaries.push(...claimPending('/w/app', 's1', root).map((event) => event.summary));
+      cursors.push(readRecord('acme', 'app', 12, root)?.commentCursor);
+    }
+    expect(summaries.filter((summary) => summary.includes('first'))).toHaveLength(1);
+    expect(summaries.filter((summary) => summary.includes('second'))).toHaveLength(1);
+    expect(cursors).toEqual([at1, at1, at2, at2]);
+  });
 });
