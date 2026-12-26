@@ -563,6 +563,46 @@ logged() { if grep -qF -- "$1" "$TMUX_LOG"; then echo yes; else echo no; fi; }
 registry_access() { jq -r '.sessions["o-r:pr-7"].metadata.review_access // empty' "${HOME}/.psm/sessions.json" 2>/dev/null; }
 registry_sha() { jq -r '.sessions["o-r:pr-7"].metadata.head_sha // empty' "${HOME}/.psm/sessions.json" 2>/dev/null; }
 
+# pty-run.py <answer> <command...>: runs the command on a pseudo-terminal, so its stdin is a terminal. When the output asks [y/N],
+# it sends <answer> and a newline, then exits with the command's status and prints its output.
+PTY_RUN="${TMPDIR_TEST}/pty-run.py"
+cat > "$PTY_RUN" << 'PY'
+import os, pty, select, sys
+answer = sys.argv[1].encode() + b"\n"
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+out, sent = b"", False
+while True:
+    ready, _, _ = select.select([fd], [], [], 20)
+    if not ready:
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+    if not sent and b"[y/N]" in out:
+        os.write(fd, answer)
+        sent = True
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+PY
+
+# run_psm_pty <answer> [VAR=value ...] <psm arguments>: psm.sh on a pseudo-terminal that answers its [y/N] with <answer>; sets RC and OUT.
+run_psm_pty() {
+    local answer="$1"
+    shift
+    local -a envs=()
+    while [[ $# -gt 0 && "$1" == *=* ]]; do envs+=("$1"); shift; done
+    OUT="${CASE_DIR}/out.txt"
+    env ${envs[@]+"${envs[@]}"} python3 "$PTY_RUN" "$answer" bash "$PSM" "$@" > "$OUT" 2>&1
+    RC=$?
+}
+
 # --- a fork PR without consent: read-only, and no file of the PR runs ---
 
 new_fork_case fork-no-consent
@@ -575,7 +615,7 @@ check_eq "a fork PR without consent: the prompt says the session has no shell" y
 check_eq "a fork PR without consent: no marker file is created by the PR" "" "$(marker_files)"
 check_eq "a fork PR without consent: claude starts with the read-only arguments" yes "$(logged '--strict-mcp-config')"
 check_eq "a fork PR without consent: the registry records readonly" readonly "$(registry_access)"
-check_eq "a fork PR without consent: the note names the user, not the model, and the command with quoted reference and SHA" yes "$(grep -qF 'Only you can give it, not the model' "$OUT" && grep -qF "approve \"o/r#7\" --sha \"$(seed_head)\"" "$OUT" && echo yes || echo no)"
+check_eq "a fork PR without consent: the note names the user, not the model, and the command with quoted reference and SHA" yes "$(grep -qF 'Consent is yours to give' "$OUT" && grep -qF "approve \"o/r#7\" --sha \"$(seed_head)\"" "$OUT" && echo yes || echo no)"
 
 # --- review, approve, review: the second review recreates the session with the normal arguments ---
 
@@ -721,46 +761,6 @@ check_eq "switch unset: claude gets no read-only arguments" no "$(logged '--stri
 check_eq "switch unset: the registry carries no review access" "" "$(registry_access)"
 
 # --- approve on a terminal: the three forms of a pull request, and the references that cannot get consent ---
-
-# pty-run.py <answer> <command...>: runs the command on a pseudo-terminal, so its stdin is a terminal. When the output asks [y/N],
-# it sends <answer> and a newline, then exits with the command's status and prints its output.
-PTY_RUN="${TMPDIR_TEST}/pty-run.py"
-cat > "$PTY_RUN" << 'PY'
-import os, pty, select, sys
-answer = sys.argv[1].encode() + b"\n"
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp(sys.argv[2], sys.argv[2:])
-out, sent = b"", False
-while True:
-    ready, _, _ = select.select([fd], [], [], 20)
-    if not ready:
-        break
-    try:
-        data = os.read(fd, 4096)
-    except OSError:
-        break
-    if not data:
-        break
-    out += data
-    if not sent and b"[y/N]" in out:
-        os.write(fd, answer)
-        sent = True
-_, status = os.waitpid(pid, 0)
-sys.stdout.buffer.write(out)
-sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
-PY
-
-# run_psm_pty <answer> [VAR=value ...] <psm arguments>: psm.sh on a pseudo-terminal that answers its [y/N] with <answer>; sets RC and OUT.
-run_psm_pty() {
-    local answer="$1"
-    shift
-    local -a envs=()
-    while [[ $# -gt 0 && "$1" == *=* ]]; do envs+=("$1"); shift; done
-    OUT="${CASE_DIR}/out.txt"
-    env ${envs[@]+"${envs[@]}"} python3 "$PTY_RUN" "$answer" bash "$PSM" "$@" > "$OUT" 2>&1
-    RC=$?
-}
 
 # Number of consent lines in the temp HOME of the case; 0 when there is no file.
 consent_count() {

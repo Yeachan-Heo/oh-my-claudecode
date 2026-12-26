@@ -463,7 +463,7 @@ cmd_review() {
             return 4
         fi
         review_backend=readonly
-        review_note="read-only review: no consent for commit ${precheck_sha}. Only you can give it, not the model. After you check the PR, type the command below in your own terminal."
+        review_note="read-only review: no consent for commit ${precheck_sha}. Consent is yours to give. After you check the PR, type the command below in your own terminal; the model should not run it."
         if [[ "$precheck_sha" =~ ^[0-9a-f]{40}$ ]] && _psm_pr_target_valid "$repo" "$pr_number"; then
             review_approve_cmd=$(psm_approve_command "$repo" "$pr_number" "$precheck_sha")
         else
@@ -738,7 +738,8 @@ cmd_approve() {
         return 1
     fi
 
-    # Only the user gives consent: the answer is read from the terminal on stdin, so a pipe or a closed input records nothing.
+    # The answer is read from the terminal on stdin, so a pipe or a closed input records nothing. This checks only that stdin is a
+    # terminal; it does not stop a model that can open one.
     # The command the user types is printed on its own line, indented, so it can be copied as it is.
     if [[ ! -t 0 ]]; then
         log_error "psm approve needs an interactive terminal; nothing was recorded. Type this command yourself in your own terminal:"
