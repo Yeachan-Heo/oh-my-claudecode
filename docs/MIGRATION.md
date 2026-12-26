@@ -15,6 +15,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
 - [Unreleased: babysit Skill Deprecated](#unreleased-babysit-skill-deprecated)
 - [Unreleased: Deprecated Names](#unreleased-deprecated-names)
+- [Unreleased: Deprecated MCP Tools](#unreleased-deprecated-mcp-tools)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
@@ -123,6 +124,20 @@ These names are deprecated and keep working until the next major release. Export
 | Skill `in-your-own-words` | ask Claude to restate the goal, the problem and the success check before it starts | #6221 |
 
 ---
+
+---
+
+## Unreleased: Deprecated MCP Tools
+
+These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool description, and each is removed in the next major. The replacement column names the path to use now.
+
+| Deprecated MCP tool | Replacement | PR |
+| --- | --- | --- |
+| `notepad_write_manual` | Claude Code auto memory, or a manual edit of the notepad file (existing MANUAL entries stay readable) | #6214 |
+| `lsp_replace_symbol` | `Read`, then `Edit` (the diagnostics the tool returns after the write are not repeated) | #6214 |
+| `load_omc_skills_local` | `list_omc_skills` | #6214 |
+| `load_omc_skills_global` | `list_omc_skills` | #6214 |
+| `github_view` | `gh issue view`, `gh pr view --comments` and `gh pr diff` | #6214 |
 
 ## v5.9.0: Deprecated APIs
 
