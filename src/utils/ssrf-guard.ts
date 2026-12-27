@@ -142,7 +142,7 @@ const DANGEROUS_PATHS = [
   '/metadata',
   '/meta-data',
   '/latest/meta-data',
-  '/computeMetadata',
+  '/computemetadata',
 ];
 
 /**

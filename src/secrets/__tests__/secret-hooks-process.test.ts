@@ -112,6 +112,19 @@ describe('the hooks as processes with a stored secret', () => {
     expect(filesHoldingValue()).toEqual([]);
   });
 
+  it('OMC_SHELL_CHECKS: masks a stored literal inside a credential field name without leaking the value', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PASS_KEY', kind: 'env', value: 'pass', allowedHosts: [] });
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo ok' },
+      tool_response: { stdout: 'foo.py:1: SyntaxWarning: invalid escape sequence curl --password=private-alphabetic-value\n', stderr: '', interrupted: false, isImage: false },
+    }, { OMC_SHELL_CHECKS: '1' });
+    const errors = textOfFiles((file) => file.endsWith('errors.jsonl'));
+    expect(errors).not.toContain('private-alphabetic-value');
+    expect(errors).toContain('[REDACTED]word=***');
+  });
+
   it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the error of a shell call carries it', () => {
     runHook(FAILURE, {
       hook_event_name: 'PostToolUseFailure',

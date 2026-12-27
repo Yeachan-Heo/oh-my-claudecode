@@ -506,11 +506,29 @@ describe("reply-listener", () => {
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
-      // Eight matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
+      // Seven matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
       // sends no confirmation), one for Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one
-      // for a Telegram voice message (handleTelegramVoice), one for Slack inline, one for processSlackSocketMessage, and
-      // one for a routed chat message, which gets no confirmation message (see deliverRoutedMessages).
-      expect(successBlocks!.length).toBe(8);
+      // for a Telegram voice message (handleTelegramVoice), one for Slack inline, and one for processSlackSocketMessage.
+      // A routed chat message is not among them: deliverRoutedMessages branches on `outcome === "delivered"`, not on
+      // `success` (checked in the next test).
+      expect(successBlocks!.length).toBe(7);
+    });
+
+    it("counts a routed message only in the delivered branch of deliverRoutedMessages", () => {
+      const fs = require("fs");
+      const path = require("path");
+      const source = fs.readFileSync(
+        path.join(__dirname, "..", "reply-listener.ts"),
+        "utf-8",
+      );
+
+      const start = source.indexOf("export async function deliverRoutedMessages(");
+      const end = source.indexOf("async function settleRouted(", start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const routed = source.slice(start, end);
+      expect(routed.match(/messagesInjected/g)).toHaveLength(1);
+      expect(routed.match(/if \(outcome === "delivered"\) \{\s*state\.messagesInjected\+\+;/g)).toHaveLength(1);
     });
   });
 

@@ -3448,6 +3448,16 @@ function emitPreToolUseOutput(output, input, space = 0) {
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
   output = withSecretCommand(output, input);
   flushJevRouting(output);
+  // OpenClaw wake for pre-tool-use: allowed tools only, AskUserQuestion has its own event (non-blocking; OMC_OPENCLAW=1 only).
+  {
+    if (process.env.OMC_OPENCLAW === '1') {
+      // input is null on the DISABLE_OMC and OMC_SKIP_HOOKS exits, so it is read here only, and with optional chaining.
+      const wakeToolName = input?.tool_name || input?.toolName || '';
+      if ((input?.session_id || input?.sessionId) && wakeToolName !== 'AskUserQuestion' && output?.hookSpecificOutput?.permissionDecision !== 'deny') {
+        import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('pre-tool-use', { sessionId: input.session_id || input.sessionId, projectPath: input.cwd || process.cwd(), toolName: wakeToolName, toolInput: input.tool_input || input.toolInput }), () => {});
+      }
+    }
+  }
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -4333,7 +4343,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -5338,6 +5348,11 @@ async function main() {
       }
     }
 
+    // OpenClaw wake for ask-user-question (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (toolName === 'AskUserQuestion' && process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId)) {
+      const askQuestions = (data.toolInput || data.tool_input || {}).questions || [];
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('ask-user-question', { sessionId: data.session_id || data.sessionId, projectPath: directory, question: askQuestions.map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }), () => {});
+    }
     // Send notification when AskUserQuestion is about to execute (user input needed)
     // Fires in PreToolUse so users get notified BEFORE the tool blocks for input (#597)
     if (toolName === 'AskUserQuestion') {
@@ -5370,6 +5385,7 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: writeDeckEntry masks credential patterns and the stored secret literals in the question text.
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',

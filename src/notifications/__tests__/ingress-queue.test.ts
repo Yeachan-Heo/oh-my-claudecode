@@ -79,6 +79,42 @@ describe("ingress queue", () => {
     queue.close();
   });
 
+  it("keeps a held row out of the due rows until releaseHeld makes it due again", async () => {
+    const queue = openIngressQueue(":memory:");
+    const id = queue.enqueue("slack", { paneId: "%1", text: "held" }, 0);
+
+    const result = await drainIngress(queue, async () => "held" as const, () => 0);
+
+    expect(result).toEqual({ delivered: 0, failed: 0 });
+    expect(queue.due(0)).toEqual([]);
+    expect(queue.countByState().pending).toBe(1);
+    expect(queue.releaseHeld()).toBe(1);
+    expect(queue.due(0).map((row) => row.id)).toEqual([id]);
+  });
+
+  it("settles a held row once its injection is done, so it is never due again", () => {
+    const queue = openIngressQueue(":memory:");
+    const id = queue.enqueue("slack", { paneId: "%1", text: "typed" }, 0);
+    queue.hold(id);
+
+    queue.markDone(id);
+
+    expect(queue.countByState()).toEqual({ pending: 0, done: 1, dead: 0 });
+    expect(queue.releaseHeld()).toBe(0);
+  });
+
+  it("retries a held row whose injection failed by the usual backoff", () => {
+    const queue = openIngressQueue(":memory:");
+    const id = queue.enqueue("slack", { paneId: "%1", text: "refused" }, 0);
+    queue.hold(id);
+
+    const row = queue.markFailed(id, "pane injection failed", 10_000);
+
+    expect(row.attempts).toBe(1);
+    expect(queue.due(10_999)).toEqual([]);
+    expect(queue.due(11_000).map((due) => due.id)).toEqual([id]);
+  });
+
   it("drain keeps a failed row pending and marks a successful one done", async () => {
     const queue = openIngressQueue(":memory:");
     queue.enqueue("telegram", { text: "a" }, 0);

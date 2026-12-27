@@ -26,6 +26,7 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import {
@@ -43,6 +44,7 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -74,6 +76,7 @@ import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
+import { isTopLevelSession } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -111,22 +114,6 @@ try {
     process.stdin.on('error', () => { if (!settled) { settled = true; clearTimeout(timeout); resolve(''); } });
     if (process.stdin.readableEnded) { if (!settled) { settled = true; clearTimeout(timeout); resolve(Buffer.concat(chunks).toString('utf-8')); } }
   });
-}
-
-/**
- * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, Agent SDK runs report `sdk-ts` or `sdk-py`, and the OMC helper that
- * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
- * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the star request and
- * the import pointer have no reader there.
- */
-const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary']);
-
-/**
- * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
- * star request and the queued import pointer) run only for it, so no other run takes or clears them.
- */
-function isTopLevelSession(data) {
-  return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
 }
 
 // Read JSON file safely
@@ -1219,6 +1206,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
+    /<branch-note>/,
     /<model-overlay/,
     /<workspace-tree/,
   ];
@@ -2286,6 +2274,17 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
+    // Opt-in delta delivery of the Stop context (OMC_CONTEXT_DELTA=1): a compact or clear starts a new epoch, so the next block is in full.
+    // The state root is the one the Stop hook resolves from the same cwd, and the bump runs before the no-workspace return below.
+    const deltaSessionId = data.session_id || data.sessionId || '';
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId && process.env.OMC_CONTEXT_DELTA === '1') {
+      try {
+        const { bumpContextEpoch } = await import(pathToFileURL(join(__dirname, 'lib', 'context-delivery.mjs')).href);
+        await bumpContextEpoch({ stateRoot: await resolveOmcStateRoot(rawDirectory), session: deltaSessionId, source: data.source });
+      } catch {
+        // never breaks the hook
+      }
+    }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
@@ -2354,6 +2353,8 @@ async function main() {
       }
       // An off-record session sends nothing: the marker is read once, for this path's session id, before any registry request.
       const noWorkspaceOffRecord = offRecordMarkedSync(noWorkspaceSessionId);
+      // OpenClaw wake for session-start outside a workspace (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). This path returns before the wake below.
+      if (noWorkspaceSessionId && !noWorkspaceOffRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: noWorkspaceSessionId, projectPath: rawDirectory }), () => {});
       if (!noWorkspaceOffRecord) refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
@@ -2405,6 +2406,8 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     // Read once for this SessionStart: an off-record session starts none of the sends below (index build, update checks, star check, crash relay, notification, reply listener).
     const offRecord = offRecordMarkedSync(sessionId);
+    // OpenClaw wake for session-start (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (sessionId && !offRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId, projectPath: directory }), () => {});
     const omcRoot = await resolveOmcStateRoot(directory);
     // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
     if (existsSync(join(omcRoot, 'state', 'fts'))) {
@@ -2445,6 +2448,9 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -3116,6 +3122,25 @@ ${framed}
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
+    // Branch note (opt-in OMC_HANDOFF=1, scripts/lib/branch-note.mjs): the last turn of this branch. It is offered only when neither the
+    // plan nor the handoff block is in the context, so one next step is never shown twice. Claimed once the final context carries it.
+    // The plan block mutes the note only in its full form; a short plan block leaves the note to the start. Only a top-level session gets it.
+    const planFullDelivered = planClaim !== null && planClaim.full !== null && planDelivered.includes(planClaim.full);
+    let noteClaim = null;
+    if (handoffDelivered.length === 0 && !planFullDelivered && isTopLevelSession(data) && (data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_HANDOFF === '1') {
+      try {
+        const { prepareBranchNote } = await import(pathToFileURL(join(__dirname, 'lib', 'branch-note.mjs')).href);
+        noteClaim = prepareBranchNote({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The branch note is advisory: never break session start on a note error.
+      }
+    }
+    const noteDelivered = noteClaim ? fitStartBlocks(messages, [noteClaim], resolveSessionStartContextBudget()) : [];
+    if (noteDelivered.length > 0) {
+      messages = [...messages, ...noteDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below). The session model record is written also for the task-list
     // start notice (OMC_TASK_LIST_EAGER=native), which has no block.
@@ -3150,10 +3175,10 @@ ${framed}
     const batchNotice = await batchLine;
     if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
-      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // The blocks fitted before the advisories (restore, handoff, plan, branch note) stay whole with them. When the advisories push one of
       // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
       // do not fit without it.
-      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered, ...noteDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
         const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
@@ -3210,6 +3235,15 @@ ${framed}
       messages = [...messages, ...treeDelivered];
     }
 
+    // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
+    const prWatchText = await prWatchInboxText(data);
+    if (prWatchText) {
+      // An untrusted-data envelope is never cut (see buildSessionStartAdditionalContext).
+      if (envelopeText) indivisibleMessages.add(prWatchText);
+      messages = [...messages, prWatchText];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
     // above it. It has no short form, so the whole checklist is shown or none of it. A failure to write its files leaves session start unchanged.
     if (data.source === 'startup' && isTopLevelSession(data)) {
@@ -3238,6 +3272,10 @@ ${framed}
     }
     if (planDelivered.length > 0) {
       commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
+    }
+    // The note is marked shown only when its whole block is in the final context; otherwise the next start offers it.
+    if (noteDelivered.length > 0 && additionalContext.includes(noteClaim.full)) {
+      noteClaim.commit();
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);

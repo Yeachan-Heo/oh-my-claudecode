@@ -96,6 +96,8 @@ import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { parsePrNumberOption, prBindCommand, prListCommand, prUnbindCommand } from './commands/pr.js';
+import { registerVoiceCommand } from './commands/voice.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { registerInferCommand } from './commands/infer.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -109,8 +111,9 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
-import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -123,6 +126,8 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
@@ -132,6 +137,8 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { memoryRecallLogCommand } from './commands/memory-recall.js';
+import { memoryUtilityCommand } from './commands/memory-utility.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { runTuneCommand } from './commands/tune.js';
@@ -240,6 +247,9 @@ import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
+import { msgraphCommand } from './commands/msgraph.js';
+import { channelsCommand } from './commands/channels.js';
+import { prWatchCommand } from './commands/pr-watch.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -393,6 +403,8 @@ Requirements:
 
 registerMeetCommand(program);
 registerInferCommand(program);
+
+registerVoiceCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -1607,6 +1619,7 @@ sessionCmd
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
   .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
   .option('--include-archived', 'Also search transcripts in the session archive (omc session archive)')
+  .option('--pr <number>', 'Only sessions bound to this pull request (needs OMC_SESSION_PR=1)', parsePrNumberOption)
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1614,6 +1627,7 @@ sessionCmd
     await sessionSearchCommand(query, {
       limit: options.limit,
       session: options.session,
+      pr: options.pr,
       since: options.since,
       project: options.project,
       json: options.json,
@@ -1978,11 +1992,56 @@ memoryCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+memoryCmd
+  .command('recall-log')
+  .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
+  .option('--tail [count]', 'Rows to show, the last 20 by default')
+  .action((options: { tail?: string | boolean }) => {
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options));
+  });
+
+memoryCmd
+  .command('utility')
+  .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
+  .option('--json', 'Print the projection as JSON')
+  .action((options: { json?: boolean }) => {
+    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
+  });
+
 memoryDirectivesCmd
   .command('remove <id>')
   .description('Remove a directive by the id shown in `omc memory directives list`')
   .action(async (id: string) => {
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+const memoryInboxCmd = memoryCmd
+  .command('inbox')
+  .description('Review the memory candidates captured from your messages (needs OMC_MEMORY_CAPTURE=1)');
+
+memoryInboxCmd
+  .command('list')
+  .description('List the pending candidates with their ids')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryInboxListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryInboxCmd
+  .command('accept <id>')
+  .description('Move a candidate into project memory as a note or directive, or into the wiki')
+  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
+  .action(async (id: string, options: { as: InboxKind }) => {
+    const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryInboxCmd
+  .command('reject <id>')
+  .description('Remove a candidate from the inbox without writing it anywhere')
+  .action(async (id: string) => {
+    const exitCode = await memoryInboxRejectCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2027,6 +2086,9 @@ memorySkillsCmd
   .action(() => {
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
+
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
@@ -3341,6 +3403,38 @@ program
     }
   });
 
+const prCmd = program
+  .command('pr')
+  .description('Bind pull requests to sessions by hand (needs OMC_SESSION_PR=1)');
+
+prCmd
+  .command('bind <reference>')
+  .description('Bind a pull request (number, #number or URL) to a session')
+  .option('-s, --session <id>', 'Session id (default: the current Claude Code session)')
+  .action((reference: string, options) => {
+    const exitCode = prBindCommand(reference, { session: options.session });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+prCmd
+  .command('list')
+  .description('List pull request bindings, optionally for one session or pull request')
+  .option('-s, --session <id>', 'Only bindings of this session id')
+  .option('--pr <number>', 'Only bindings of this pull request number')
+  .action((options) => {
+    const exitCode = prListCommand({ session: options.session, pr: options.pr });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+prCmd
+  .command('unbind <number>')
+  .description('Remove a pull request binding from a session')
+  .option('-s, --session <id>', 'Session id (default: the current Claude Code session)')
+  .action((reference: string, options) => {
+    const exitCode = prUnbindCommand(reference, { session: options.session });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 const attention = program
   .command('attention')
   .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
@@ -3927,8 +4021,12 @@ program.addCommand(toolsCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
+program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
+program.addCommand(channelsCommand());
+program.addCommand(msgraphCommand());
+program.addCommand(prWatchCommand());
 program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
@@ -3946,7 +4044,6 @@ program.addCommand(buildPolicyCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
-program.addCommand(notifyCommand());
 program.addCommand(advisorCommand());
 program.addCommand(verifyTreeCommand());
 program.addCommand(serveCommand());

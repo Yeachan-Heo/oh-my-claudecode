@@ -28,6 +28,11 @@ export interface InboundMessage {
   mentionsBot?: boolean;
   /** When the platform says the message was sent, in epoch milliseconds */
   sentAt?: number;
+  /**
+   * Id of the durable queue row the message was read from. Set by the reply listener, never by a platform: the row is
+   * settled once the message is injected or dropped for good, and failed back to the queue when its injection fails.
+   */
+  row?: number;
 }
 
 /** A message matched to the route that covers it. */
@@ -233,7 +238,12 @@ export class InboundBatcher {
 
   /** Records the message id. Returns false when the id was seen within the dedup window; the message is then a repeat. */
   accept(message: InboundMessage): boolean {
-    return this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, this.options.now());
+    return this.remember(dedupKey(message), this.options.now());
+  }
+
+  /** Forgets the message id, so a copy of the message is accepted again: a message whose injection failed is retried. */
+  forget(message: InboundMessage): void {
+    this.seen.delete(dedupKey(message));
   }
 
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
@@ -286,6 +296,10 @@ export class InboundBatcher {
   }
 }
 
+function dedupKey(message: InboundMessage): string {
+  return `${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`;
+}
+
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
 
 function isMention(message: InboundMessage, route: ReplyRoute): boolean {
@@ -332,6 +346,18 @@ function withContext(
   }
 }
 
+/** A text typed into a pane, with the messages it carries: their queue rows settle once the text is typed in. */
+export interface Injection {
+  text: string;
+  messages: InboundMessage[];
+}
+
+/** What the activation decided for one batch: the texts to type, and the messages that end without an injection. */
+export interface Consideration {
+  injections: Injection[];
+  released: InboundMessage[];
+}
+
 /**
  * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch. A
  * "mention" conversation injects only the messages that mention the bot (or reply to its message) and keeps the rest
@@ -343,42 +369,49 @@ export class ChatActivation {
   private readonly modes = new Map<string, ReplyRoute["activation"]>();
 
   /**
-   * The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. `encode`
-   * gives the form a text takes when it is typed into the pane, so the length budget counts what the pane receives.
+   * What to inject for one delivered batch. `encode` gives the form a text takes when it is typed into the pane, so the
+   * length budget counts what the pane receives. Every message of the batch ends up in exactly one place: in an injection
+   * (its row settles once the text is typed in), in `released` (it ends here without an injection), or in the context
+   * kept for a later mention (its row waits for that injection).
    */
   consider(
     match: RouteMatch,
     messages: readonly InboundMessage[],
     encode: (text: string) => string = (text) => text,
-  ): string[] {
+  ): Consideration {
     const { route, key } = match;
     const [first] = messages;
     const command = messages.length === 1 ? COMMAND_ACTIVATION.exec(first.text) : null;
     if (command) {
       if (first.senderId === route.allowFrom[0]) this.modes.set(key, command[1] as ReplyRoute["activation"]);
-      return [];
+      return { injections: [], released: [first] };
     }
 
     const mode = this.modes.get(key) ?? route.activation;
     if (mode === "always") {
       const text = fitToBudget(messages.map((message) => message.text).join(" / "), route.maxInjectChars, encode);
-      return text === "" ? [] : [text];
+      if (text === "") return { injections: [], released: [...messages] };
+      return { injections: [{ text, messages: [...messages] }], released: [] };
     }
 
     const history = this.history.get(key) ?? [];
-    const injections: string[] = [];
+    const injections: Injection[] = [];
+    const released: InboundMessage[] = [];
     for (const message of messages) {
       if (isMention(message, route)) {
         const text = withContext(history, message, route.maxInjectChars, encode);
-        if (text !== "") injections.push(text);
+        // Context the budget dropped inside the text is carried too: the injection consumed it.
+        const carried = [...history, message];
         history.length = 0;
+        if (text === "") released.push(...carried);
+        else injections.push({ text, messages: carried });
       } else {
         history.push(message);
-        if (history.length > route.historyLimit) history.shift();
+        if (history.length > route.historyLimit) released.push(...history.splice(0, history.length - route.historyLimit));
       }
     }
     this.history.set(key, history);
-    return injections;
+    return { injections, released };
   }
 
   /**

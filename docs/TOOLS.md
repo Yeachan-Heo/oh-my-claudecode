@@ -688,7 +688,7 @@ Searches session history and returns matching excerpts.
 session_search(query="authentication refactor")
 ```
 
-Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON.
+Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON, wrapped as untrusted data. Excerpts are masked for known credential shapes before they are cut; sessions switched off-record are left out, and `excludeSessionId` leaves out one session and its subagents; without it, the reply carries a `note` saying the current session was not excluded.
 
 ### Related CLI: `omc session friction report`
 
@@ -778,7 +778,7 @@ Persistent project knowledge pages, stored in the project's `.omc/wiki/` directo
 
 #### `wiki_ingest`
 
-Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references. A `file:<path>` source (path from the project root, e.g. `file:src/a.ts`) is hashed; each later read of the page adds a `**Check:**` line when that file changed or is gone. The result lists the file sources it could not hash, the sources taken off by `removeSources` (the only way a source leaves a page), and the kept file sources whose file is not found.
 
 ```
 wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")
@@ -890,6 +890,12 @@ With the guard on, `memory_conflicts {action: list}` lists the open conflicts, a
 With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
 
 The native memory check runs inside the PreToolUse hook `scripts/pre-tool-enforcer.mjs` on Write, Edit and MultiEdit (its logic is in `scripts/memory-write-guard.mjs`) and judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The check runs for every Write, Edit and MultiEdit and returns at once while the switch is off; with the switch on it starts git once per write to find the project root.
+
+### Memory utility (`OMC_MEMORY_UTILITY=1`)
+
+Set `OMC_MEMORY_UTILITY=1` when the MCP server starts and the hooks run with it too. Each recorded observation is one row in `.omc/memory/utility/observations.jsonl` (ids, label and evidence tier only). `omc memory utility` and the ranking reduce those rows on every read; `.omc/memory/utility/projection.json` is a copy of that reduction, rewritten after every row for reading by hand, and nothing reads it back. `memory_feedback {id, verdict: helpful|harmful|outdated, note?}` records the owner's verdict on one item (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `claim:<id>`); `outdated` counts as harmful, the latest owner verdict on an item decides, and `note` is not stored. The tool carries `anthropic/requiresUserInteraction`, so the host asks the owner to confirm every call. An owner correction written from the prompt needs `OMC_MEMORY_RECALL=on` (`shadow` records no correction; see `docs/HOOKS.md`).
+
+With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each page's score by `clamp(1 + 0.5 x utility x confidence, 0.5, 1.5)`. Only the item's own evidence counts; set observations never change an item. An item whose utility is -0.5 or lower with confidence 0.6 or more is attenuated: automatic recall leaves it out, `wiki_lint` reports it as `low-utility`, and nothing is deleted. `omc memory utility [--json]` lists the conclusions.
 
 ### History (`OMC_WIKI_HISTORY=1`)
 
@@ -2233,7 +2239,7 @@ Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret prox
 
 ### Masking
 
-While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
+While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. The same values are masked in the prompt that memory recall sends (judge, reranker, external memory search) and in the candidates that memory capture writes, where a candidate that holds a stored value is not kept. While the store cannot be read, memory recall sends nothing for the turn and memory capture writes nothing. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
 
 ### Owner probe
 
@@ -2291,6 +2297,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
@@ -2397,6 +2405,38 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Home Assistant
+
+Opt-in group `homeassistant`. It needs `HASS_TOKEN` (and `HASS_URL` when Home Assistant is not at the default address). `OMC_HOMEASSISTANT=1` switches the group on as well.
+
+#### `ha_list_entities`
+
+Lists Home Assistant entities with their states. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
+
+#### `ha_get_state`
+
+Returns one entity state with all its attributes. `entity_id` is required and must look like `light.kitchen`.
+
+#### `ha_list_services`
+
+Lists Home Assistant services by domain, so a model can see which actions a device accepts.
+
+#### `ha_call_service`
+
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio` and `rest_command` are refused, and the result never carries the token.
+
+## Voice calls
+
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `defaultPolicy`; `staleCallReaperSeconds`). Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600.
+
+Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
+
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`, and `continue_call` and `speak_to_user` are refused. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+
+The result of every action is untrusted data.
+
 ## Rooms
 
 Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
@@ -2453,6 +2493,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `effect` | `effect_commit` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `voice` | `voice_call` |
 | `meetings` | `meetings` |
 | `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |

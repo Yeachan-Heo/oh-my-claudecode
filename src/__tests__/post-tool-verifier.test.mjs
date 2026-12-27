@@ -1580,6 +1580,44 @@ describe('headings inside <remember> notes in the template hook', () => {
   });
 });
 
+describe('dollar signs inside <remember priority> notes in the template hook', () => {
+  // `$'`, `$&`, `$$` and "$`" have a meaning in the second argument of String.replace.
+  const notes = [
+    "match '^foo$' only",
+    'keep $& as it is',
+    'escape it as $$5',
+    'run `echo $` first',
+    "awk '{print $1}'",
+    'plain text',
+  ];
+
+  it.each(notes.flatMap((note) => [[note, 'LF'], [note, 'CRLF']]))('writes %s unchanged into a notepad with %s line endings', (note, ending) => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: 'Task',
+        tool_input: {},
+        tool_response: text,
+        cwd: tempDir,
+      });
+      const notepadPath = join(tempDir, '.omc', 'notepad.md');
+      const afterPriority = (notepad) => notepad.slice(notepad.indexOf('## Working Memory'));
+
+      remember('<remember priority>old note</remember>');
+      remember('<remember>working note</remember>');
+      const before = `${readFileSync(notepadPath, 'utf-8')}my own line\n`.replace(/\n/g, ending === 'CRLF' ? '\r\n' : '\n');
+      writeFileSync(notepadPath, before);
+
+      remember(`<remember priority>${note}</remember>`);
+
+      const after = readFileSync(notepadPath, 'utf-8');
+      expect(after).toContain(`\n${note}\n`);
+      expect(after).not.toContain('old note');
+      expect(after.match(/^## .*$/gm)).toHaveLength(3);
+      expect(afterPriority(after)).toBe(afterPriority(before));
+    });
+  });
+});
+
 describe('Agent is handled like Task', () => {
   it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
     const out = runPostToolVerifier({

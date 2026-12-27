@@ -13,6 +13,7 @@ import {
   releaseLease,
 } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import {
   createChannelServer,
   pollChannelInbox,
@@ -136,6 +137,8 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
+        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
+        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
@@ -144,7 +147,7 @@ export function startChannelSources(
         // name, so two sources that use the same id do not share an entry.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
         // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
-        if (!store.append({ eventId, content: event.content, meta })) return true;
+        if (!store.append({ eventId, content: event.content, meta, reply: event.reply })) return true;
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
@@ -156,6 +159,12 @@ export function startChannelSources(
           // Unacknowledged events from earlier runs go out before this run's events.
           for (const row of store?.takeForRedelivery() ?? []) {
             try {
+              // The gate admitted this event before it was stored, so its chat can be replied to again.
+              if (row.meta.chat_id !== undefined) {
+                const chatId = String(row.meta.chat_id);
+                rememberEmittedChat(source.name, chatId);
+                if (row.reply !== undefined) source.restoreReply?.(chatId, row.reply);
+              }
               await sendChannelEvent(server, {
                 source: source.name,
                 content: row.content,
@@ -222,7 +231,7 @@ export function runChannelSources(options: {
   transport: RunChannelServerOptions['transport'];
   allowedSenders: ReadonlySet<string>;
   processRef?: RunChannelServerOptions['processRef'];
-  /** Runs once on the new server, before it connects: the place to register extra tools. */
+  /** Registers extra tools on the server before it connects. */
   configure?: (server: Server) => void;
 }): Promise<string> {
   const server = createChannelServer(sourceInstructions(options.plan));

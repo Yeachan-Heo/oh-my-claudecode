@@ -278,6 +278,17 @@ describe('ctx_compress and the stored secrets', () => {
       expect(fetched).not.toContain(secret);
     });
   });
+
+  it('masks a stored literal inside a credential field name without leaking the value', async () => {
+    await withEnv({ OMC_HOME: join(base, 'omc-home'), OMC_ENABLE_TOOLS: 'compress,secrets' }, async () => {
+      setSecret(secretsDir(), { name: 'PASS_KEY', kind: 'env', value: 'pass' });
+      const original = logWithErrors().replace('ERROR disk full at step 4000', 'ERROR login curl --password=private-alphabetic-value failed');
+      const text = replyText(await compress({ content: original }));
+      expect(text).not.toContain('private-alphabetic-value');
+      const fetched = fetchedText(await fetchOutput({ sha: hashOf(text), pattern: 'login' }));
+      expect(fetched).not.toContain('private-alphabetic-value');
+    });
+  });
 });
 
 describe('ctx_compress writes a savings row', () => {

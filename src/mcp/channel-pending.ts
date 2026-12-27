@@ -10,6 +10,8 @@ export interface PendingChannelEvent {
   content: string;
   meta: Record<string, string | number>;
   redeliveries: number;
+  /** The reply data of the source. It is not sent to the session. */
+  reply?: unknown;
 }
 
 /**
@@ -26,7 +28,7 @@ export class PendingChannelStore {
   }
 
   /** Stores the event as pending. Returns false, and stores nothing, when an event with this id is already pending. */
-  append(event: { eventId: string; content: string; meta: Record<string, string | number> }): boolean {
+  append(event: Omit<PendingChannelEvent, 'redeliveries'>): boolean {
     if (this.read().some((row) => row.eventId === event.eventId)) return false;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const row: PendingChannelEvent = { ...event, redeliveries: 0 };
@@ -119,5 +121,5 @@ function parsePendingRow(line: string): PendingChannelEvent | null {
     return null;
   }
   if (typeof row.redeliveries !== 'number') return null;
-  return { eventId: row.eventId, content: row.content, meta: row.meta, redeliveries: row.redeliveries };
+  return { eventId: row.eventId, content: row.content, meta: row.meta, redeliveries: row.redeliveries, reply: row.reply };
 }

@@ -387,7 +387,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       ]);
 
       await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
-      await reply.drainIngressQueue(daemonConfig(), daemonState());
+      await reply.drainIngressQueue(daemonConfig(), daemonState(), new reply.RateLimiter(60));
       const reactions = () => telegram.requests.filter((request) => request.path.includes("/setMessageReaction"));
       await waitUntil(() => reactions().length >= 2);
 
