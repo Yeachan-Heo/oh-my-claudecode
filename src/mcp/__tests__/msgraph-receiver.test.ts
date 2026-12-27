@@ -55,8 +55,9 @@ afterEach(async () => {
 
 async function start(overrides: Partial<MsgraphReceiverConfig> = {}) {
   const onNotification = vi.fn();
-  receiver = await startReceiver({ config: receiverConfig(overrides), onNotification });
-  return { port: receiver.port, onNotification };
+  const onLifecycle = vi.fn();
+  receiver = await startReceiver({ config: receiverConfig(overrides), onNotification, onLifecycle });
+  return { port: receiver.port, onNotification, onLifecycle };
 }
 
 describe('msgraph receiver response codes', () => {
@@ -109,9 +110,47 @@ describe('msgraph receiver response codes', () => {
 
   it('accepts a resource that a trailing * prefix in the accepted list covers', async () => {
     const { port, onNotification } = await start({ acceptedResources: ['communications/onlineMeetings*'] });
-    const resource = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+    const resource = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
     expect(await call(port, 'POST', '/msgraph', batch('p-1', resource))).toMatchObject({ status: 202 });
     expect(onNotification.mock.calls[0][0]).toMatchObject({ resource });
+  });
+
+  it.each([
+    ['communications/onlineMeetings/getAllTranscripts', 202],
+    ['communications/onlineMeetings/MEET-1/transcripts', 202],
+    ['users/USER-1/onlineMeetings/getAllTranscripts', 202],
+    ['users/USER-2/onlineMeetings/getAllTranscripts', 400],
+  ])('checks a transcript against the accepted subscription %s', async (accepted, status) => {
+    const { port } = await start({ acceptedResources: [accepted] });
+    const resource = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
+    expect(await call(port, 'POST', '/msgraph', batch('s-1', resource))).toMatchObject({ status });
+  });
+
+  it('takes a notification without an id, once per event', async () => {
+    const { port, onNotification } = await start({ acceptedResources: ['chats*'] });
+    const post = (item: Record<string, unknown>) =>
+      call(port, 'POST', '/msgraph', JSON.stringify({ value: [{ subscriptionId: 'sub-1', clientState: CLIENT_STATE, resource: 'chats/1', ...item }] }));
+    const updated = (etag: string) => ({ changeType: 'updated', resourceData: { '@odata.etag': etag } });
+    for (const item of [{ changeType: 'created' }, { changeType: 'created' }, updated('v1'), updated('v1'), updated('v2')]) {
+      expect(await post(item)).toMatchObject({ status: 202 });
+    }
+    expect(onNotification).toHaveBeenCalledTimes(3);
+    // Without an etag, two updates cannot be told from a repeat, so neither is dropped.
+    await post({ changeType: 'updated' });
+    await post({ changeType: 'updated' });
+    expect(onNotification).toHaveBeenCalledTimes(5);
+    expect(new Set(onNotification.mock.calls.map(([item]) => item.id)).size).toBe(5);
+  });
+
+  it('passes every lifecycle notification on, and checks its clientState', async () => {
+    const { port, onNotification, onLifecycle } = await start();
+    const body = (clientState: string) =>
+      JSON.stringify({ value: [{ subscriptionId: 'sub-1', clientState, lifecycleEvent: 'reauthorizationRequired' }] });
+    expect(await call(port, 'POST', '/msgraph', body('wrong'))).toMatchObject({ status: 403 });
+    expect(await call(port, 'POST', '/msgraph', body(CLIENT_STATE))).toMatchObject({ status: 202 });
+    expect(await call(port, 'POST', '/msgraph', body(CLIENT_STATE))).toMatchObject({ status: 202 });
+    expect(onLifecycle.mock.calls).toEqual(Array(2).fill([{ subscriptionId: 'sub-1', lifecycleEvent: 'reauthorizationRequired' }]));
+    expect(onNotification).not.toHaveBeenCalled();
   });
 
   it('answers 404 on another path and 413 for a body over the limit', async () => {

@@ -10,8 +10,8 @@ import {
   type TranscriptEvent,
 } from '../transcript.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
-const OTHER_RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-2')";
+const RESOURCE = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const OTHER_RESOURCE = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-2')";
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
 
 let omcRoot: string;

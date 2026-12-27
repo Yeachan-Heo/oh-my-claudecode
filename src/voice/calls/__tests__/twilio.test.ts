@@ -86,6 +86,18 @@ describe('Twilio classic voice', () => {
     expect(early.calls.get('mock-call-3')?.hungUp).toBe(true);
   });
 
+  it.each([
+    ['completed', { state: 'completed', hungUp: true }],
+    ['no-answer', { state: 'failed', failure: 'no-answer', hungUp: true }],
+  ])('ends the record without a turn when Twilio reports the call as %s', async (CallStatus, expected) => {
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    if (CallStatus === 'completed') await webhook({ CallSid: 'CA1', CallStatus: 'in-progress' });
+    const turns = manager.get('call-1').transcript.length;
+    expect(await webhook({ CallSid: 'CA1', CallStatus, SpeechResult: 'Halo' })).toEqual({ status: 200 });
+    expect(manager.get('call-1')).toMatchObject(expected);
+    expect(manager.get('call-1').transcript).toHaveLength(turns);
+  });
+
   it('computes the signature over the URL and the sorted parameters, and compares it in constant time', () => {
     const params = { To: '+48500000000', CallSid: 'CA1', Digits: '1' };
     const url = `${PUBLIC}/voice/twilio?callId=call-1`;

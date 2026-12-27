@@ -12,7 +12,7 @@ import { createChannelServer } from '../channel-server.js';
 import { planChannelSources, startChannelSources, type ChannelRuntime } from '../channel-runtime.js';
 import '../sources/msgraph.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const RESOURCE = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
 const CLIENT_STATE = 'state-e2e';
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
 const owner = { pid: 4242, now: () => 0, isAlive: () => true };
@@ -33,8 +33,9 @@ async function freePort(): Promise<number> {
   });
 }
 
-function postNotification(port: number, id: string): Promise<number> {
-  const body = JSON.stringify({ value: [{ id, subscriptionId: 'sub-e2e', changeType: 'created', resource: RESOURCE, clientState: CLIENT_STATE }] });
+/** Posts one item. By default it is a transcript notification as Graph documents it, which has no id. */
+function postNotification(port: number, item: Record<string, unknown> = { changeType: 'created', resource: RESOURCE }): Promise<number> {
+  const body = JSON.stringify({ value: [{ subscriptionId: 'sub-e2e', clientState: CLIENT_STATE, ...item }] });
   return new Promise((resolve, reject) => {
     const req = httpRequest(
       { host: '127.0.0.1', port, method: 'POST', path: '/msgraph', headers: { 'Content-Type': 'application/json' } },
@@ -109,6 +110,7 @@ describe('msgraph source, end to end on fakes', () => {
       if (url.endsWith('/subscriptions')) {
         return new Response(JSON.stringify({ id: 'sub-e2e', expirationDateTime: '2026-12-21T08:00:00Z' }), { status: 201 });
       }
+      if (init?.method === 'PATCH') return new Response(JSON.stringify({ id: 'sub-e2e' }), { status: 200 });
       if (url.includes('/transcripts/TR-1/content')) return new Response(VTT, { status: 200 });
       return new Response('', { status: 404 });
     });
@@ -142,25 +144,36 @@ describe('msgraph source, end to end on fakes', () => {
 
     const port = Number(process.env.OMC_MSGRAPH_PORT);
     await waitForListener(port);
-    expect(await postNotification(port, 'note-1')).toBe(202);
+    expect(await postNotification(port)).toBe(202);
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { content: string; meta: Record<string, string> };
-    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'msgraph:note-1' });
+    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1' });
+    const eventId = params.meta.event_id;
+    expect(eventId).toMatch(/^msgraph:[0-9a-f]{64}$/);
     expect(params.meta.transcript_path).toBe(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'));
     expect(params.content).toContain('hello team');
     expect(readFileSync(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'), 'utf8')).toBe(VTT);
     expect(readFileSync(join(dir, 'msgraph', 'jobs.json'), 'utf8')).toContain('"delivered"');
-    expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8')).toContain('note-1');
+    expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8')).toContain(eventId.slice('msgraph:'.length));
 
-    // The duplicate: same notification id, no second event, no second fetch.
-    expect(await postNotification(port, 'note-1')).toBe(202);
+    // The duplicate: the same notification again, no second event, no second fetch.
+    expect(await postNotification(port)).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(received).toHaveLength(1);
-    expect(graphCalls.filter((call) => call.includes('/transcripts/TR-1/content'))).toHaveLength(1);
+    expect(graphCalls.filter((call) => call.includes('/users/USER-1/onlineMeetings/MEET-1/transcripts/TR-1/content'))).toHaveLength(1);
+
+    // Graph asks for reauthorization: the subscription is renewed and the session gets no event. A missed notice is an event.
+    expect(await postNotification(port, { lifecycleEvent: 'reauthorizationRequired' })).toBe(202);
+    await waitFor(() => graphCalls.includes('PATCH https://graph.microsoft.com/v1.0/subscriptions/sub-e2e'));
+    expect(received).toHaveLength(1);
+    expect(await postNotification(port, { lifecycleEvent: 'missed' })).toBe(202);
+    await waitFor(() => received.length === 2);
+    expect((received[1].params as { content: string }).content).toContain('missed for subscription sub-e2e');
+    await client.callTool({ name: 'channel_ack', arguments: { event_id: (received[1].params as { meta: Record<string, string> }).meta.event_id } });
 
     // The model acknowledges the event; the pending file no longer holds it.
-    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:note-1' } });
+    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: eventId } });
     expect(JSON.stringify(ack)).toContain('acknowledged');
     expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8').trim()).toBe('');
     expect(existsSync(join(dir, 'msgraph', 'MEET-1'))).toBe(true);

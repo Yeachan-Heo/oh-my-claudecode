@@ -10,6 +10,8 @@ import type { IngressRequest, IngressResult } from '../../ingress/http.js';
 import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** The CallStatus values of a call that has ended. */
+const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -99,7 +101,15 @@ export class TwilioProvider implements CallProvider {
 
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
     const answer = this.settings.publicBaseUrl + twilioAnswerPath(request.callId);
-    const body = await this.post('/Calls.json', { To: request.to, From: request.from ?? this.settings.from, Url: answer, Method: 'POST' });
+    const body = await this.post('/Calls.json', {
+      To: request.to,
+      From: request.from ?? this.settings.from,
+      Url: answer,
+      Method: 'POST',
+      // By default Twilio reports only the end of the call here, whatever ended it.
+      StatusCallback: answer,
+      StatusCallbackMethod: 'POST',
+    });
     const sid = body.sid;
     if (typeof sid !== 'string') throw new Error('twilio returned no call sid');
     return { providerCallId: sid };
@@ -138,9 +148,9 @@ export interface TwilioWebhookDeps {
 }
 
 /**
- * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
+ * The answer, gather and status webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
- * keeps listening without a new turn. A turn that fails ends the call with failed:turn.
+ * keeps listening without a new turn. The status of an ended call ends the record without a turn. A turn that fails ends the call with failed:turn.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -160,6 +170,12 @@ export async function handleTwilioWebhook(
     return { status: 404 };
   }
   if (record.provider !== 'twilio') return { status: 404 };
+  if (ENDED_STATUSES.includes(params.CallStatus)) {
+    const ended = { providerCallId: params.CallSid, hungUp: true };
+    if (params.CallStatus === 'completed') deps.manager.setState(callId, 'completed', ended);
+    else deps.manager.setState(callId, 'failed', { ...ended, failure: params.CallStatus });
+    return { status: 200 };
+  }
   if (record.state === 'completed' || record.state === 'failed') return xml(hangupTwiml());
   if (record.mode === 'realtime') {
     deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });

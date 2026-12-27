@@ -12,7 +12,7 @@ import {
   type TranscriptEvent,
 } from '../transcript.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const RESOURCE = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
 
 function fakeGraph(overrides: Partial<GraphClient> = {}): GraphClient {
@@ -50,8 +50,9 @@ function jobs(): Record<string, { state: string; reason?: string }> {
 
 describe('parseTranscriptResource', () => {
   it('reads the meeting and transcript ids from quoted or path form and ignores other resources', () => {
-    expect(parseTranscriptResource(RESOURCE)).toEqual({ meetingId: 'MEET-1', transcriptId: 'TR-1' });
-    expect(parseTranscriptResource('communications/onlineMeetings/MEET-1/transcripts/TR-1')).toEqual({
+    expect(parseTranscriptResource(RESOURCE)).toEqual({ userId: 'USER-1', meetingId: 'MEET-1', transcriptId: 'TR-1' });
+    expect(parseTranscriptResource('users/USER-1/onlineMeetings/MEET-1/transcripts/TR-1')).toEqual({
+      userId: 'USER-1',
       meetingId: 'MEET-1',
       transcriptId: 'TR-1',
     });
@@ -64,7 +65,7 @@ describe('transcript job', () => {
     const { emit, graph, deps } = harness();
     expect(await handleTranscriptNotification({ id: 'n-1', resource: RESOURCE }, deps)).toBe('delivered');
 
-    expect(graph.transcriptContent).toHaveBeenCalledWith('MEET-1', 'TR-1');
+    expect(graph.transcriptContent).toHaveBeenCalledWith(expect.objectContaining({ userId: 'USER-1', meetingId: 'MEET-1' }), 'TR-1');
     const path = join(omcRoot, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt');
     expect(readFileSync(path, 'utf8')).toBe(VTT);
     expect(emit).toHaveBeenCalledTimes(1);
@@ -213,14 +214,14 @@ describe('transcript job', () => {
 
     expect(await resumeTranscriptJobs(deps)).toEqual(['delivered']);
 
-    expect(graph.transcriptContent).toHaveBeenCalledWith('MEET-1', 'TR-1');
+    expect(graph.transcriptContent).toHaveBeenCalledWith(expect.objectContaining({ userId: 'USER-1', meetingId: 'MEET-1' }), 'TR-1');
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0][0]).toBe('r-1');
     expect(jobs()['r-1']?.state).toBe('delivered');
   });
 
   it('keeps the transcript inside the msgraph folder when the meeting id has path characters', async () => {
-    const resource = "communications/onlineMeetings('../evil/x=')/transcripts('TR-9')";
+    const resource = "users/USER-1/onlineMeetings('../evil/x=')/transcripts('TR-9')";
     const { emit, deps } = harness();
     await handleTranscriptNotification({ id: 'n-7', resource }, deps);
     const path = emit.mock.calls[0][1].meta.transcript_path;
