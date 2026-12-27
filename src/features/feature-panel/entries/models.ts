@@ -96,7 +96,7 @@ const features: FeatureEntry[] = [
     id: 'copilot-gateway',
     group: 'models',
     title: 'GitHub Copilot gateway',
-    summary: 'Serves GitHub Copilot models to provider sessions. In a plain shell, set OMC_COPILOT_GATEWAY=1 on start.',
+    summary: 'Serves GitHub Copilot models to provider sessions. In a plain shell, set OMC_COPILOT_GATEWAY=1 per command.',
     switch: flag('OMC_COPILOT_GATEWAY'),
     whenUnset: OFF,
     effects: [
