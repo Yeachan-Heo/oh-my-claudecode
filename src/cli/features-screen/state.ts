@@ -334,6 +334,8 @@ export interface OpenCondition {
   text: string;
   /** The title of the feature in the same save that meets the condition. */
   metBy?: string;
+  /** True when the change makes a feature stop working. It is a warning, not a condition that is still missing. */
+  breaks?: true;
 }
 
 /**
@@ -362,7 +364,7 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   if (view.source === 'shell') open.push({ text: 'The shell sets this too, and it wins over what is saved here.' });
   if (view.source === 'project') open.push({ text: 'A project settings file sets this too, and it wins over what is saved here.' });
   if (!control.isOption && endStates(change).includes('off')) {
-    for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working` });
+    for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working`, breaks: true });
   }
   if (!endStates(change).includes('on')) return open;
   if (control.isOption && stateAfterSave(state, feature) === 'off') {
