@@ -4,6 +4,7 @@
  */
 
 import type { FeatureEntry, GroupFile, SettingEntry } from '../types.js';
+import { retiredReason } from '../retired-reason.js';
 
 const ROLE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   analyst: ['account', 'agent', 'model', 'provider', 'reasoningEffort'],
@@ -35,6 +36,42 @@ const providerBilling: SettingEntry[] = PROVIDERS.map((p) => configValue(`team.p
 const providerMinVersions: SettingEntry[] = PROVIDERS.map((p) => configValue(`team.providerMinVersions.${p}`, 'team-routing'));
 
 const features: FeatureEntry[] = [
+  {
+    id: 'worker-lean-start',
+    group: 'teams',
+    title: 'Lean start for team workers',
+    summary: 'A team worker skips the SessionStart advisories and notices.',
+    switch: { kind: 'env', env: 'OMC_WORKER_LEAN_START', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'on',
+        text: 'A session with OMC_TEAM_WORKER set gets no SessionStart advisories or notices when this switch is on.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'board',
+    group: 'teams',
+    title: 'Task board for named workers',
+    summary: 'Adds omc board: a task list that named workers claim, finish and hand back.',
+    switch: { kind: 'env', env: 'OMC_BOARD', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Keeps the board tasks and their claim locks under the project state folder, in state/board.',
+      },
+    ],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
   {
     id: 'a2a',
     group: 'teams',
@@ -691,9 +728,81 @@ const features: FeatureEntry[] = [
     needs: [{ kind: 'program', anyOf: ['claude'] }],
     docs: 'docs/REFERENCE.md',
   },
+  {
+    id: 'team-ops',
+    group: 'teams',
+    title: 'Team runtime limits',
+    summary: 'Worker cap, task-list interval, shutdown wait and cost mode of the team skill and of omc team.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Defaults: maxAgents 20, costMode normal, monitorIntervalMs 30000 ms, shutdownTimeoutMs 15000 ms. Only the keys you change are needed.',
+    },
+    whenUnset: { state: 'depends', note: 'The defaults apply: 20 workers, normal cost mode, 30 s between task-list reviews, 15 s shutdown wait.' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'omc team refuses a worker count above maxAgents, and the team skill caps N at it.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'host-load-gate',
+    group: 'teams',
+    title: 'Host load gate for team starts',
+    summary: 'Warn about or refuse a team start while the host is saturated. Thresholds below set the limits.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_HOST_LOAD_GATE',
+      on: 'warn',
+      off: '0',
+      modes: [
+        { value: 'warn', label: 'warn: one line on stderr, the start goes on' },
+        { value: 'enforce', label: 'enforce: refuse the start with the reason' },
+      ],
+    },
+    whenUnset: { state: 'depends', note: 'Off unless the gate switch, a threshold or OMC_MAX_SIBLING_SESSIONS is set. A set threshold warns.' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: 'enforce',
+        text: 'A team start is refused with the reason when CPU load, free memory or sibling sessions pass their limits. Limits: OMC_HOST_LOAD_THRESHOLD (default: CPU count times 0.8), OMC_FREE_MEMORY_THRESHOLD (MB, default 256), OMC_MAX_SIBLING_SESSIONS (checked only when set; ended sessions count too).',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
 ];
 
 const settings: SettingEntry[] = [
+  { kind: 'value', name: 'OMC_HOST_LOAD_THRESHOLD', feature: 'host-load-gate' },
+  { kind: 'value', name: 'OMC_FREE_MEMORY_THRESHOLD', feature: 'host-load-gate' },
+  { kind: 'value', name: 'OMC_MAX_SIBLING_SESSIONS', feature: 'host-load-gate' },
+  {
+    kind: 'option',
+    name: 'OMC_HOST_LOAD_GATE_DISABLED',
+    feature: 'host-load-gate',
+    title: 'Turn the host load gate off',
+    summary: 'Any value turns the gate off, whatever the gate switch and the thresholds say.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_HOST_LOAD_GATE_DISABLED',
+      howTo: 'Set OMC_HOST_LOAD_GATE_DISABLED to 1 in the environment or in settings.json. Unset, the gate switch and the thresholds decide.',
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Team starts are no longer measured or refused, even with the gate in enforce mode.',
+      },
+    ],
+  },
   // a2a
   {
     kind: 'option',
@@ -1268,6 +1377,9 @@ const settings: SettingEntry[] = [
   ...['defaultAgentType', 'multiplexer', 'worktreeMode'].map(
     (key): SettingEntry => configValue(`team.ops.${key}`, 'team-runtime'),
   ),
+  ...['maxAgents', 'costMode', 'monitorIntervalMs', 'shutdownTimeoutMs'].map(
+    (key): SettingEntry => configValue(`team.ops.${key}`, 'team-ops'),
+  ),
   ...providerBilling,
   ...providerMinVersions,
   ...roleRouting,
@@ -1317,27 +1429,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_PARALLEL_EXECUTION',
-    reason: 'Copied into config.features.parallelExecution; only the status line of omc reads that flag, so setting the variable changes no run.',
-  },
-  {
-    name: 'omc-jsonc:team.ops.costMode',
-    reason: 'Read by skills/team/SKILL.md, an instruction for the model: downgrade picks cheaper model tiers for the Claude agents of the team skill. No TypeScript reads it; omc team CLI workers keep their models.',
-  },
-  {
-    name: 'omc-jsonc:team.ops.maxAgents',
-    reason: 'Read by resolveTeamWorkerLimit (src/cli/commands/team.ts): caps the worker count of omc team at an integer from 1 to 20; any other value keeps 20 and prints a warning. skills/team/SKILL.md also reads it as an instruction for the model: the N range.',
-  },
-  {
-    name: 'omc-jsonc:team.ops.monitorIntervalMs',
-    reason: 'Read by skills/team/SKILL.md, an instruction for the model: how often the lead reviews the task list (default 30000 ms). No TypeScript reads it.',
-  },
-  {
-    name: 'omc-jsonc:team.ops.shutdownTimeoutMs',
-    reason: 'Read by skills/team/SKILL.md, an instruction for the model: how long the lead waits for each shutdown response (default 15000 ms). No TypeScript reads it.',
-  },
-  {
-    name: 'OMC_MAX_SIBLING_SESSIONS',
-    reason: 'Read by hostLoadGateMode and admitHostLoadForStart in src/lib/host-load-gate.ts. Set to a number, it selects warn mode for the host load gate and gates the sibling-session count, which also counts the directories of ended sessions. Unset, the count is not gated.',
+    reason: retiredReason('OMC_PARALLEL_EXECUTION'),
   },
 ];
 

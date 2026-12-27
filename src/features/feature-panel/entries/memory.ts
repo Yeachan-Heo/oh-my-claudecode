@@ -537,17 +537,11 @@ const memory: GroupFile = {
     {
       id: 'alias-resolver',
       group: 'code',
-      title: 'Skill alias resolver',
-      summary: 'Resolve skill aliases to their current names when a prompt uses an old one.',
+      title: 'Warn about old workflow aliases',
+      summary: 'Notice for a prompt that starts with an old workflow alias; no alias in the registry gives one today.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'off',
-          text: 'With the resolver off, old skill names are not rewritten to their current names, and no notice about them is added.',
-        },
-      ],
+      whenUnset: { state: 'off' },
+      effects: [],
       surface: 'session',
       needs: [],
       docs: 'docs/design/ISSUE-3703-WORKFLOW-REGISTRY.md',

@@ -3,8 +3,96 @@
  */
 
 import type { FeatureEntry, GroupFile, SettingEntry } from '../types.js';
+import { retiredReason } from '../retired-reason.js';
 
 const features: FeatureEntry[] = [
+  {
+    id: 'continuation-enforcement',
+    group: 'long-running',
+    title: 'Keep working until the task is done',
+    summary: 'Adds continuation rules to the system prompt in createOmcSession() SDK sessions only; Claude Code ignores it.',
+    switch: {
+      kind: 'config',
+      file: 'omc-jsonc',
+      path: 'features.continuationEnforcement',
+      on: true,
+      off: false,
+    },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'less-context',
+        when: 'off',
+        text: 'In a createOmcSession() session, the system prompt loses the continuation rules, so the agent gets less guidance to finish open tasks.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'process-registry',
+    group: 'long-running',
+    title: 'Record the child processes OMC starts',
+    summary: 'Writes a record for each child process OMC starts, so omc doctor can find the ones left over.',
+    switch: { kind: 'env', env: 'OMC_PROCESS_REGISTRY', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Writes one 0600 record per child process (pid, start identity, kind and time; no command line or environment) under the global state folder, and removes it when the process is unregistered.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'autoresearch-loop',
+    group: 'long-running',
+    title: 'Keep an autoresearch mission going',
+    summary: 'A Stop during a live autoresearch mission returns the mission again, up to three times per iteration.',
+    switch: { kind: 'env', env: 'OMC_AUTORESEARCH_LOOP', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A Stop of a live autoresearch mission is held up to three times per mission iteration; an active Ralph, autopilot or ultragoal run, a cancel or an unknown deadline lets the Stop through.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  },
+  {
+    id: 'stall-warning',
+    group: 'long-running',
+    title: 'Warn when tool results repeat',
+    summary: 'Notes a streak of different tool calls that keep returning results already seen.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_STALL_WARNING',
+      on: 'warn',
+      off: 'off',
+      modes: [
+        { value: 'log', label: 'log only: record each streak' },
+        { value: 'warn', label: 'warn: note for the model and a system message' },
+      ],
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Records each streak in stall-warnings.jsonl in the session folder; it keeps hashes of the results, never their text.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  },
   {
     id: 'ralph-loop',
     group: 'long-running',
@@ -165,6 +253,24 @@ const features: FeatureEntry[] = [
     surface: 'session',
     needs: [],
     docs: 'docs/HOOKS.md',
+  },
+  {
+    id: 'bg-task-limit',
+    group: 'long-running',
+    title: 'Limit background tasks',
+    summary: 'Refuse a background call once the session already runs as many background tasks as the limit allows.',
+    switch: { kind: 'manual', env: 'OMC_MAX_BACKGROUND_TASKS', howTo: 'Set permissions.maxBackgroundTasks to an integer from 1 to 50 in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"permissions": {"maxBackgroundTasks": 4}}, or set OMC_MAX_BACKGROUND_TASKS to the same integer. The variable wins over the files. Unset, nothing is limited.' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A background Bash command or subagent over the limit is refused with the count and the key that set the limit.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
   },
   {
     id: 'report-metric',
@@ -757,6 +863,27 @@ const features: FeatureEntry[] = [
 const settings: SettingEntry[] = [
   {
     kind: 'option',
+    name: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
+    feature: 'ralph-loop',
+    title: 'Limit each ralph loop session',
+    summary: 'Caps the seconds one worker or reviewer session may run; a session over the cap is killed.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
+      howTo: 'Set it to a whole number of seconds in the environment: 0 means no limit, the largest value is 2147483. Unset, the cap is 7200 seconds.',
+    },
+    whenUnset: { state: 'depends', note: 'A 7200-second cap applies unless set.' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A worker or reviewer session that runs past the cap is killed and its iteration fails.',
+      },
+    ],
+  },
+  { kind: 'value', name: 'omc-jsonc:permissions.maxBackgroundTasks', feature: 'bg-task-limit' },
+  {
+    kind: 'option',
     name: 'OMC_LOOP_ACTION',
     feature: 'loop-guard',
     title: 'Answer for a repeated call',
@@ -848,7 +975,7 @@ const settings: SettingEntry[] = [
 const internal: GroupFile['internal'] = [
   {
     name: 'OMC_ESCALATION_ENABLED',
-    reason: 'The loader copies it into routing.escalationEnabled, and no code reads that key, so the value changes nothing.',
+    reason: retiredReason('OMC_ESCALATION_ENABLED'),
   },
   {
     name: 'OMC_RECOVERY_OWNER_PREDECESSOR_NONCE',
