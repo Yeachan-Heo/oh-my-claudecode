@@ -76,6 +76,21 @@ describe('resolveAdapterInvocation', () => {
     });
   });
 
+  it('resolves a relative adapter path against the session cwd before probing PATHEXT', () => {
+    const seen: string[] = [];
+    const exists = (file: string) => {
+      seen.push(file);
+      return file === 'C:\\session\\adapter.cmd';
+    };
+    const env = { COMSPEC, PATHEXT: '.com;.exe;.bat;.cmd' };
+    expect(resolveAdapterInvocation('.\\adapter', ['--stdio'], 'win32', env, exists, 'C:\\session')).toEqual({
+      command: COMSPEC,
+      args: [...CMD_PREFIX, '"C:\\session\\adapter.cmd --stdio"'],
+      windowsVerbatimArguments: true,
+    });
+    expect(seen).toContain('C:\\session\\adapter.cmd');
+  });
+
   it('starts a resolved .exe directly rather than through cmd.exe', () => {
     const env = { PATH: 'C:\\bin', PATHEXT: '.exe;.cmd', COMSPEC };
     const exists = (file: string) => file === 'C:\\bin\\tool.exe' || file === 'C:\\bin\\tool.cmd';

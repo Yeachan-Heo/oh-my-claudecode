@@ -125,12 +125,18 @@ export function resolveAdapterInvocation(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
   exists: (file: string) => boolean = existsSync,
+  cwd?: string,
 ): AdapterInvocation {
   if (platform !== 'win32') return { command, args: [...args] };
   const configured = unquoteForCmd(command);
   const values = args.map(unquoteForCmd);
-  const resolved = windowsCommandFile(configured, env, exists);
-  const file = resolved ?? configured;
+  // A relative path is relative to the directory the adapter is spawned in, not the CLI's process directory.
+  const target =
+    cwd !== undefined && /[\\/:]/.test(configured) && !win32.isAbsolute(configured)
+      ? win32.resolve(cwd, configured)
+      : configured;
+  const resolved = windowsCommandFile(target, env, exists);
+  const file = resolved ?? target;
   // A bare extensionless command that PATH did not find may still be a PATHEXT shim such as npx, so keep cmd.exe for it.
   const unresolvedBare = resolved === undefined && !/[\\/:]/.test(file) && win32.extname(file) === '';
   if (!BATCH_FILE.test(file) && !unresolvedBare) return { command: file, args: values };
@@ -247,7 +253,7 @@ export class AcpConnection {
     const limit = maxMessageBytes(env);
     let invocation: AdapterInvocation;
     try {
-      invocation = resolveAdapterInvocation(options.spec.command, options.spec.args, process.platform, env);
+      invocation = resolveAdapterInvocation(options.spec.command, options.spec.args, process.platform, env, existsSync, options.cwd);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${reason}`);
