@@ -50,7 +50,7 @@ const file: GroupFile = {
       id: 'mobile',
       group: 'browser',
       title: 'Mobile device testing',
-      summary: 'Lets Claude test Android or iOS apps on a connected device through a mobile server.',
+      summary: 'Lets Claude test Android or iOS apps; what it sees on the device screen goes into the model context.',
       // src/cli/index.ts registers `omc mobile` only when OMC_MOBILE=1; src/cli/commands/mobile.ts enables the server.
       switch: { kind: 'command', adapter: 'mobile', env: { env: 'OMC_MOBILE', on: '1', off: '0' } },
       whenUnset: { state: 'off' },
@@ -58,12 +58,17 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the mobile entry: to the OMC registry and Claude config for user scope, or to .mcp.json for project scope. disable removes it; the npx package stays in the npm cache.',
+          text: 'Writes the mobile entry to the OMC registry and the Claude and Codex configs (user scope, as the panel switch does); omc mobile enable --scope project writes .mcp.json instead. disable removes it; the npx package stays in the npm cache.',
         },
         {
           kind: 'runs-program',
           when: 'on',
           text: 'Claude Code starts the mobile server through npx, pinned to @qwen-code/mobile-mcp 0.1.5.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Screenshots of the device screen and its element list go into the model context.',
         },
       ],
       surface: 'both',
@@ -77,7 +82,7 @@ const file: GroupFile = {
       id: 'computer',
       group: 'browser',
       title: 'Computer use: screen and keyboard',
-      summary: 'Lets Claude see the screen and click or type; disabling does not remove the driver entry.',
+      summary: 'Claude sees and controls the screen. Turning it off keeps the driver; in the plugin it also drops the guard.',
       // scripts/lib/computer-use.mjs reads OMC_COMPUTER === '1'; the gui command installs the driver entry.
       switch: { kind: 'command', adapter: 'gui', env: { env: 'OMC_COMPUTER', on: '1', off: '0' } },
       whenUnset: { state: 'off' },
@@ -95,12 +100,22 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The computer-guard hook denies launching a terminal or password manager, and typing text that holds a credential.',
+          text: 'Plugin only: the computer-guard hook denies launch_app of listed terminals and password managers, and typing text that holds a credential; key presses are not checked.',
         },
         {
           kind: 'removes-protection',
           when: 'on',
           text: 'The driver starts in standard mode, with no permission prompts before it acts.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'off',
+          text: 'Plugin only: turning it off switches the computer-guard hook off; the driver entry stays in standard mode, with no permission prompts.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Screenshots and window elements go into the model context.',
         },
         {
           kind: 'less-context',
@@ -171,7 +186,7 @@ const file: GroupFile = {
       id: 'page-recovery',
       group: 'browser',
       title: 'Recover blocked pages',
-      summary: 'When a web page is blocked, points Claude to a recovery script that tries other copies.',
+      summary: 'Plugin only: on a blocked page, points Claude to a script that sends the page address to archive sites.',
       // scripts/post-tool-use-failure.mjs and scripts/recover-page.mjs read OMC_PAGE_RECOVERY === '1'.
       switch: { kind: 'env', env: 'OMC_PAGE_RECOVERY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -179,7 +194,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With --pivot, recover-page sends up to six requests to the API of the blocked site itself.',
+          text: 'The hint tells Claude to ask you first. The page address goes to archive.org and archive.today, and to Jina with JINA_API_KEY. With --pivot, recover-page also sends up to six same-host requests to the blocked site.',
         },
       ],
       surface: 'session',
@@ -243,7 +258,7 @@ const file: GroupFile = {
       id: 'mcp-health',
       group: 'browser',
       title: 'Check MCP servers at session start',
-      summary: 'Checks configured MCP servers in the background and warns when one has failed.',
+      summary: 'Plugin only: warns about disconnected MCP servers listed in mcp.required; others only with tool search off.',
       // scripts/session-start.mjs reads OMC_MCP_HEALTH === '1'.
       switch: { kind: 'env', env: 'OMC_MCP_HEALTH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -251,12 +266,12 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the MCP health record under the project .omc folder.',
+          text: 'Writes the MCP health record under the global OMC state directory, not in the project.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs claude mcp list in a detached background process when the health record is missing or older than an hour.',
+          text: 'Runs claude mcp list in a detached background process when the health record is missing, older than an hour, or shows a notice.',
         },
       ],
       surface: 'session',
@@ -360,7 +375,7 @@ const file: GroupFile = {
       id: 'voice-telegram',
       group: 'browser',
       title: 'Voice notes in Telegram',
-      summary: 'Turns Telegram voice notes into text for Claude to read.',
+      summary: 'Turns Telegram voice notes into text for Claude; needs reply listening and a configured speech recognizer.',
       // src/notifications/reply-listener.ts reads OMC_VOICE_TELEGRAM === '1'.
       switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -368,14 +383,16 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Voice notes go to OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL when set; without them, or on failure, a local recognizer reads them.',
+          text: 'Voice notes go to OMC_VOICE_STT_CMD, or else to OMC_VOICE_STT_URL; a remote URL gets no audio when the session is off-record or disableExternalLLM is set. With neither set, or on failure, the note is dropped: no local recognizer runs, and only the log says so.',
         },
       ],
       surface: 'session',
       // ffmpeg converts the voice reply to Opus; a recognizer is needed for transcription (see the sends-data effect).
       needs: [
         { kind: 'feature', anyOf: ['telegram'] },
+        { kind: 'feature', anyOf: ['reply-enabled'] },
         { kind: 'program', anyOf: ['ffmpeg'] },
+        { kind: 'env', anyOf: ['OMC_VOICE_STT_CMD', 'OMC_VOICE_STT_URL'] },
       ],
       docs: 'docs/FEATURES.md#variables',
     },
@@ -441,7 +458,7 @@ const file: GroupFile = {
       id: 'meetings',
       group: 'browser',
       title: 'Meeting transcripts and notes',
-      summary: "Records a meeting's spoken lines and writes notes on it at a set interval.",
+      summary: "Writes notes from transcript lines you add or Discord voice supplies; joining a call records nothing.",
       // src/cli/commands/meet.ts requireEnabled reads OMC_MEETINGS === '1'.
       switch: { kind: 'env', env: 'OMC_MEETINGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -464,7 +481,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'meet transcript start runs a loop until stop; join and slack-huddle start a Playwright browser profile.',
+          text: 'meet transcript start runs a loop until stop. join and slack-huddle open a Playwright browser profile and click through the join controls in the call; nothing is recorded. The playwright package is not in the default install, so both fail until it is installed.',
         },
       ],
       surface: 'both',
@@ -668,14 +685,19 @@ const file: GroupFile = {
       name: 'OMC_MEDIA_VIDEO_SPEECH',
       feature: 'media-understanding',
       title: 'Transcribe the audio of videos',
-      summary: 'Adds the transcript of a video audio track below its frame contact sheet.',
+      summary: "Adds a video's transcript below its contact sheet; its audio may go to OMC_VOICE_STT_URL.",
       switch: { kind: 'env', env: 'OMC_MEDIA_VIDEO_SPEECH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs the speech recognizer on the audio of each video; media_read also needs OMC_MEDIA_UNDERSTANDING=1.',
+          text: 'Runs the speech recognizer on the audio of each video, in the media hook and in media_read. Both need OMC_MEDIA_UNDERSTANDING=1; the media_read tool exists only when OMC_MEDIA_VIDEO_SPEECH=1 is set too.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'With OMC_MEDIA_UNDERSTANDING=1, video audio goes to OMC_VOICE_STT_CMD, or to OMC_VOICE_STT_URL when no command is set. A remote URL gets no audio when OMC_MEDIA_ASK_REMOTE=1 is set and OMC_MEDIA_REMOTE is not 1.',
         },
       ],
     },
@@ -701,11 +723,22 @@ const file: GroupFile = {
       name: 'OMC_HA_WATCH_ALL',
       feature: 'homeassistant',
       title: 'Watch every Home Assistant entity',
-      summary: 'Passes every Home Assistant entity state change to the session, not only the listed ones.',
+      summary: 'Sends state changes of all non-ignored entities to the model; needs the homeassistant channel source.',
       // src/mcp/sources/homeassistant.ts reads OMC_HA_WATCH_ALL === '1'.
       switch: { kind: 'env', env: 'OMC_HA_WATCH_ALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'With OMC_CHANNEL=1 and homeassistant in OMC_CHANNEL_SOURCES, entity state changes go into the model context: at most one per entity per OMC_HA_COOLDOWN_SECONDS window; attribute-only changes and OMC_HA_IGNORE_ENTITIES are skipped.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each change passed is a message to the session and uses model tokens.',
+        },
+      ],
     },
     {
       kind: 'option',
