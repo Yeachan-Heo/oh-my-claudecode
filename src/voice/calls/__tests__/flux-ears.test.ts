@@ -68,13 +68,17 @@ async function waitUntil(check: () => boolean, timeoutMs = 2000): Promise<void> 
   }
 }
 
-/** Lets a frame already on its way reach the client before a negative check. */
-function settle(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 100));
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function openEars(rec: Recorder): Promise<Ears> {
-  const ears = await fluxEars(KEY, { baseUrl: `ws://127.0.0.1:${port}` })('pl-PL', rec.events);
+/** Lets a frame already on its way reach the client before a negative check. */
+function settle(): Promise<void> {
+  return sleep(100);
+}
+
+async function openEars(rec: Recorder, idleTimeoutMs = 5000): Promise<Ears> {
+  const ears = await fluxEars(KEY, { baseUrl: `ws://127.0.0.1:${port}`, idleTimeoutMs })('pl-PL', rec.events);
   opened.push(ears);
   return ears;
 }
@@ -205,6 +209,38 @@ describe('fluxEars', () => {
     } finally {
       await new Promise<void>((resolve) => refusing.close(() => resolve()));
     }
+  });
+
+  it('fails once when Flux stays silent while audio is sent', async () => {
+    const rec = recorder();
+    const ears = await openEars(rec, 200);
+    // Audio keeps flowing for about a second; the first failure comes at about 200 ms and later audio is ignored.
+    for (let i = 0; i < 40; i += 1) {
+      ears.hear(new Uint8Array(160).fill(1));
+      await sleep(25);
+    }
+    await waitUntil(() => serverClosed);
+    await settle();
+    expect(rec.calls).toEqual(['failed:Deepgram sent nothing for 200 ms while audio was sent']);
+  });
+
+  it('does not fail while Flux keeps sending updates', async () => {
+    const rec = recorder();
+    const ears = await openEars(rec, 300);
+    for (let i = 0; i < 40; i += 1) {
+      ears.hear(new Uint8Array(160).fill(1));
+      if (i % 4 === 0) peer().send(turn('Update', 'dzień'));
+      await sleep(25);
+    }
+    await settle();
+    expect(rec.calls).toEqual([]);
+  });
+
+  it('does not fail while no audio is sent', async () => {
+    const rec = recorder();
+    await openEars(rec, 100);
+    await sleep(300);
+    expect(rec.calls).toEqual([]);
   });
 
   it('skips malformed messages without throwing', async () => {

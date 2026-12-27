@@ -117,7 +117,7 @@ describe('stream line to Twilio', () => {
     expect(line.clear()).toEqual({ heardMs: 1000, sentMs: 1000 });
   });
 
-  it('keeps two utterances apart: each mark runs its own callback and clear reports the second', () => {
+  it('runs each mark only for its own utterance', () => {
     const line = open();
     const firstPlayed = vi.fn();
     const secondPlayed = vi.fn();
@@ -136,9 +136,100 @@ describe('stream line to Twilio', () => {
     line.markReceived(secondName);
     expect(secondPlayed).toHaveBeenCalledTimes(1);
     expect(firstPlayed).toHaveBeenCalledTimes(1);
+  });
 
+  it('keeps two utterances apart: a cut while the second waits reports nothing of it', () => {
+    const line = open();
+    line.play(tone(SECOND / 2));
+    line.endUtterance(() => undefined);
+    line.play(tone(SECOND));
+    line.endUtterance(() => undefined);
+
+    // The first utterance plays from 0 to 500 ms and the second from 500 ms to 1500 ms. At 250 ms the callee has heard
+    // none of the second one.
     vi.advanceTimersByTime(250);
-    expect(line.clear()).toEqual({ heardMs: 250, sentMs: 1000 });
+    expect(line.clear()).toEqual({ heardMs: 0, sentMs: 1000 });
+  });
+
+  it('reports nothing heard of an utterance cut before it starts, while the previous one plays', () => {
+    const line = open();
+    line.play(tone(5 * SECOND));
+    line.endUtterance(() => undefined);
+    line.play(tone(3 * SECOND));
+    vi.advanceTimersByTime(4000);
+    expect(line.clear()).toEqual({ heardMs: 0, sentMs: 3000 });
+  });
+
+  it('counts only the played pieces of an utterance that has a gap in its audio', () => {
+    const line = open();
+    line.play(tone(SECOND / 2));
+    vi.advanceTimersByTime(2000);
+    line.play(tone(3 * SECOND));
+    // 500 ms played at 0, then silence until 2 s, then 200 ms of the second piece by 2.2 s.
+    vi.advanceTimersByTime(200);
+    expect(line.clear()).toEqual({ heardMs: 700, sentMs: 3500 });
+  });
+
+  it('does not report an utterance whose mark came back when the next one has no audio yet', () => {
+    const line = open();
+    line.play(tone(SECOND));
+    line.endUtterance(() => undefined);
+    line.markReceived(twilio.nameOfLastMark());
+    expect(line.clear()).toEqual({ heardMs: 0, sentMs: 0 });
+  });
+
+  it('reports the last ended utterance while its mark is pending and the next one has no audio yet', () => {
+    const line = open();
+    line.play(tone(SECOND));
+    line.endUtterance(() => undefined);
+    vi.advanceTimersByTime(400);
+    expect(line.clear()).toEqual({ heardMs: 400, sentMs: 1000 });
+  });
+
+  it('times the mark of an utterance that waits behind another from the end of the audio before it', () => {
+    const line = open({ markGraceMs: 50 });
+    const onPlayed = vi.fn();
+    line.play(tone(10 * SECOND));
+    line.endUtterance(() => undefined);
+    line.play(tone(SECOND));
+    line.endUtterance(onPlayed);
+
+    // The second utterance plays from 10 s to 11 s, so its mark is due at 11 s plus the grace time.
+    vi.advanceTimersByTime(11 * 1000 + 49);
+    expect(onPlayed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onPlayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('times the mark of an utterance with a gap from the end of its last piece', () => {
+    const line = open({ markGraceMs: 50 });
+    const onPlayed = vi.fn();
+    line.play(tone(SECOND));
+    vi.advanceTimersByTime(2000);
+    line.play(tone(SECOND));
+    line.endUtterance(onPlayed);
+
+    // The last piece plays from 2 s to 3 s, so the mark is due at 3 s plus the grace time, not at 1 s.
+    vi.advanceTimersByTime(1000 + 49);
+    expect(onPlayed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onPlayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts audio sent after a clear at once, not behind the audio the clear dropped', () => {
+    const line = open({ markGraceMs: 50 });
+    line.play(tone(10 * SECOND));
+    vi.advanceTimersByTime(1000);
+    line.clear();
+
+    const onPlayed = vi.fn();
+    line.play(tone(SECOND));
+    line.endUtterance(onPlayed);
+    // The new second plays from 1 s to 2 s, so its mark is due at 2 s plus the grace time.
+    vi.advanceTimersByTime(1000 + 49);
+    expect(onPlayed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onPlayed).toHaveBeenCalledTimes(1);
   });
 
   it('counts an utterance as played when its mark does not come back in time', () => {

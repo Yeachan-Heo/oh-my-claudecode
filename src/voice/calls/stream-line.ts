@@ -1,7 +1,8 @@
 /**
  * The Twilio media stream of one call as a PhoneLine: 16-bit PCM in, mu-law media messages out. Each utterance ends with a
  * mark; Twilio sends the mark back once the audio before it has played. A mark that does not come back in time counts as
- * played. A clear drops the pending marks, so the marks Twilio returns afterwards do nothing.
+ * played. A clear drops the pending marks, so the marks Twilio returns afterwards do nothing. Twilio plays the audio in
+ * order, so each piece starts when the audio sent before it ends; the mark timers and the heard time follow that timeline.
  */
 import type { PhoneLine } from './stream-ports.js';
 import { pcm16ToUlaw } from './ulaw.js';
@@ -21,13 +22,21 @@ export interface StreamLine extends PhoneLine {
   markReceived(name: string): void;
 }
 
-/** The audio of one utterance: when its first audio was sent, and how many samples were sent since. */
+/** A stretch of time in which audio plays, in epoch milliseconds. */
+interface Span {
+  start: number;
+  end: number;
+}
+
+/** The audio of one utterance: the spans it plays in, and how many samples were sent. A gap in the audio starts a new span. */
 interface Utterance {
-  firstSentAt: number | undefined;
+  spans: Span[];
   sentSamples: number;
 }
 
 interface PendingMark {
+  /** Position of the mark among the marks sent. Twilio plays in order, so a returned mark settles every earlier one too. */
+  seq: number;
   onPlayed: () => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -36,13 +45,26 @@ function msOf(samples: number): number {
   return (samples * 1000) / SAMPLE_RATE;
 }
 
+function emptyUtterance(): Utterance {
+  return { spans: [], sentSamples: 0 };
+}
+
+/** Milliseconds of the utterance that had played by `now`. Gaps between its spans are not counted. */
+function heardMsOf(utterance: Utterance, now: number): number {
+  let heard = 0;
+  for (const span of utterance.spans) heard += Math.min(Math.max(now - span.start, 0), span.end - span.start);
+  return heard;
+}
+
 /** Opens the line for one stream. The socket stays owned by the caller, which reads it and passes the marks in. */
 export function openStreamLine(twilio: WsConnection, streamSid: string, options: StreamLineOptions = {}): StreamLine {
   const graceMs = options.markGraceMs ?? DEFAULT_MARK_GRACE_MS;
   const pending = new Map<string, PendingMark>();
-  let current: Utterance = { firstSentAt: undefined, sentSamples: 0 };
-  // The most recent utterance that has had audio sent, open or ended. clear() reports on it.
-  let latest: Utterance | undefined;
+  // Epoch ms at which the audio sent so far ends. The next piece starts no earlier than this.
+  let playedUntil = 0;
+  let current = emptyUtterance();
+  // The last ended utterance with audio whose mark has not come back. clear() reports it while no audio is open.
+  let lastEnded: { utterance: Utterance; seq: number } | undefined;
   let markCount = 0;
   let closed = false;
 
@@ -51,6 +73,7 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
     if (mark === undefined) return;
     pending.delete(name);
     clearTimeout(mark.timer);
+    if (lastEnded !== undefined && mark.seq >= lastEnded.seq) lastEnded = undefined;
     mark.onPlayed();
   };
 
@@ -62,9 +85,14 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
   return {
     play(pcm: Int16Array): void {
       if (closed || pcm.length === 0) return;
-      if (current.firstSentAt === undefined) {
-        current.firstSentAt = Date.now();
-        latest = current;
+      const start = Math.max(Date.now(), playedUntil);
+      const end = start + msOf(pcm.length);
+      playedUntil = end;
+      const last = current.spans[current.spans.length - 1];
+      if (last !== undefined && last.end === start) {
+        last.end = end;
+      } else {
+        current.spans.push({ start, end });
       }
       current.sentSamples += pcm.length;
       const payload = Buffer.from(pcm16ToUlaw(pcm)).toString('base64');
@@ -74,26 +102,28 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
     endUtterance(onPlayed: () => void): void {
       if (closed) return;
       const ended = current;
-      current = { firstSentAt: undefined, sentSamples: 0 };
-      const remainingMs =
-        ended.firstSentAt === undefined ? 0 : Math.max(0, ended.firstSentAt + msOf(ended.sentSamples) - Date.now());
+      current = emptyUtterance();
       markCount += 1;
       const name = `utterance-${markCount}`;
+      if (ended.sentSamples > 0) lastEnded = { utterance: ended, seq: markCount };
+      // The mark comes back once all audio sent so far has played, so its deadline is the end of that audio.
+      const remainingMs = Math.max(0, playedUntil - Date.now());
       const timer = setTimeout(() => settle(name), remainingMs + graceMs);
-      pending.set(name, { onPlayed, timer });
+      pending.set(name, { seq: markCount, onPlayed, timer });
       twilio.send(JSON.stringify({ event: 'mark', streamSid, mark: { name } }));
     },
 
     clear(): { heardMs: number; sentMs: number } {
-      let report = { heardMs: 0, sentMs: 0 };
-      if (latest !== undefined && latest.firstSentAt !== undefined) {
-        const sentMs = msOf(latest.sentSamples);
-        report = { heardMs: Math.min(Date.now() - latest.firstSentAt, sentMs), sentMs };
-      }
+      const reported = current.sentSamples > 0 ? current : lastEnded?.utterance;
+      const report =
+        reported === undefined
+          ? { heardMs: 0, sentMs: 0 }
+          : { heardMs: heardMsOf(reported, Date.now()), sentMs: msOf(reported.sentSamples) };
       forgetPending();
       if (!closed) twilio.send(JSON.stringify({ event: 'clear', streamSid }));
-      current = { firstSentAt: undefined, sentSamples: 0 };
-      latest = undefined;
+      playedUntil = 0;
+      current = emptyUtterance();
+      lastEnded = undefined;
       return report;
     },
 

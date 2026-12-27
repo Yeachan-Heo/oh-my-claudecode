@@ -9,15 +9,20 @@ import { connectWebSocket, type WsConnection } from './ws.js';
 const DEFAULT_BASE_URL = 'wss://api.deepgram.com';
 /** 80 ms of 8 kHz mu-law, one byte per sample. */
 const FRAME_BYTES = 640;
+/** Time without any message from Flux, while audio is sent, after which the ears fail. */
+const DEFAULT_IDLE_TIMEOUT_MS = 5000;
 
 export interface FluxOptions {
   /** Address without the path. Tests point this at a local server. */
   baseUrl?: string;
+  /** Time without any message from Flux, while audio is sent, after which the ears fail. Tests pass a shorter value. */
+  idleTimeoutMs?: number;
 }
 
 /** Flux speech input for `apiKey`. The language is `pl-PL`; only its primary part goes to Flux as `language_hint`. */
 export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
   const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   // The key never goes into a reason or an error message.
   const redact = (text: string): string => (apiKey === '' ? text : text.split(apiKey).join('[key]'));
 
@@ -34,6 +39,8 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
 
     let over = false;
     let tail = Buffer.alloc(0);
+    // When the audio sent since the last message from Flux began. Undefined while Flux has not been asked for an answer.
+    let silentSince: number | undefined;
 
     /** Ends the ears once: reports the reason and closes the socket. */
     const fail = (reason: string): void => {
@@ -45,6 +52,7 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
 
     socket.on('message', (text: string) => {
       if (over) return;
+      silentSince = undefined;
       const message = parseMessage(text);
       if (message === undefined) return;
       if (message.type === 'Error') {
@@ -74,6 +82,12 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
     return {
       hear(mulaw: Uint8Array): void {
         if (over) return;
+        const now = Date.now();
+        if (silentSince === undefined) silentSince = now;
+        if (now - silentSince >= idleTimeoutMs) {
+          fail(`Deepgram sent nothing for ${idleTimeoutMs} ms while audio was sent`);
+          return;
+        }
         tail = Buffer.concat([tail, mulaw]);
         while (tail.length >= FRAME_BYTES) {
           socket.sendBinary(tail.subarray(0, FRAME_BYTES));
