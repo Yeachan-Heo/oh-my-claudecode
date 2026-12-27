@@ -330,7 +330,9 @@ The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
 `scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
 no supported replacement and are removed in the next major. They run only with
-`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. The former
+`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. With `OMC_TEAM_SKIP_READY_WAIT=1`,
+`scaleUp` does not wait for a CMUX pane to become ready (it never waits for a tmux pane); the switch
+goes away with `scaleUp`. `OMC_TEAM_READY_TIMEOUT_MS` sets the length of that wait. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,
 and watchdog timer `stop()` contract are retired, not recreated inside v2.
 
