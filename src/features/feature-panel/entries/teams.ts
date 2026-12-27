@@ -732,17 +732,22 @@ const features: FeatureEntry[] = [
     id: 'team-ops',
     group: 'teams',
     title: 'Team runtime limits',
-    summary: 'Worker cap for omc team and the team skill; cost mode and review timings are model instructions.',
+    summary: 'Worker cap, default agent, worktrees and multiplexer for omc team; cost mode and timings are model hints.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Defaults: maxAgents 20, costMode normal, monitorIntervalMs 30000 ms, shutdownTimeoutMs 15000 ms. Only the keys you change are needed. Of these four keys omc team reads only maxAgents; costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md.',
+      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it for a worker count given without an agent type. The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
     },
-    whenUnset: { state: 'depends', note: 'The defaults apply: 20 workers, normal cost mode, 30 s between task-list reviews, 15 s shutdown wait.' },
+    whenUnset: { state: 'depends', note: 'The defaults apply: 20 workers, agent type claude, worktrees off, tmux, normal cost mode, 30 s between task-list reviews, 15 s shutdown wait.' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
         text: 'omc team refuses a worker count above maxAgents, and the team skill caps N at it.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'With a worktree mode set, each worker gets a git worktree under .omc/team/<team>/worktrees/<worker>.',
       },
     ],
     surface: 'both',
@@ -1374,10 +1379,7 @@ const settings: SettingEntry[] = [
     name: 'omc-jsonc:team.workerAllow',
     feature: 'team-read-guard',
   },
-  ...['defaultAgentType', 'multiplexer', 'worktreeMode'].map(
-    (key): SettingEntry => configValue(`team.ops.${key}`, 'team-runtime'),
-  ),
-  ...['maxAgents', 'costMode', 'monitorIntervalMs', 'shutdownTimeoutMs'].map(
+  ...['maxAgents', 'defaultAgentType', 'worktreeMode', 'multiplexer', 'costMode', 'monitorIntervalMs', 'shutdownTimeoutMs'].map(
     (key): SettingEntry => configValue(`team.ops.${key}`, 'team-ops'),
   ),
   ...providerBilling,

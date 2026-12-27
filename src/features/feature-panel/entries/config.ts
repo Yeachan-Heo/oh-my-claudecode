@@ -545,7 +545,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout.',
+          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims and the team sentinel gate check a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode; strict makes a false gate or a working-directory mismatch a FAIL. There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
         },
         {
           kind: 'writes-files',
@@ -931,6 +931,7 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:taskSizeDetection.smallWordLimit', feature: 'task-size' },
     { kind: 'value', name: 'omc-jsonc:taskSizeDetection.largeWordLimit', feature: 'task-size' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.mode', feature: 'guards-factcheck' },
+    { kind: 'value', name: 'omc-jsonc:guards.factcheck.strict_project_patterns', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.forbidden_path_prefixes', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.forbidden_path_substrings', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.readonly_command_prefixes', feature: 'guards-factcheck' },
@@ -944,10 +945,6 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.fable', feature: 'routing-force-inherit' },
   ],
   internal: [
-    {
-      name: 'omc-jsonc:guards.factcheck.strict_project_patterns',
-      reason: 'Read only by shouldUseStrictMode (src/hooks/factcheck/config.ts), which no production code calls; the key changes nothing.',
-    },
     {
       name: 'omc-jsonc:features.parallelExecution',
       reason: retiredReason('features.parallelExecution'),
