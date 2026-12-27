@@ -355,6 +355,8 @@ Each one is off unless its switch is `1`. The table lists the variables the sour
 | `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `OMC_CLICKCLACK_HOME_CHANNEL`, `OMC_CLICKCLACK_TOKEN`, `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_WORKSPACE` |
 | `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `OMC_TWITCH_HOST`, `OMC_TWITCH_NICK`, `OMC_TWITCH_PORT`, `OMC_TWITCH_TOKEN` |
 | `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `OMC_QQBOT_APP_ID`, `OMC_QQBOT_CLIENT_SECRET`, `OMC_QQBOT_HOME_CHANNEL`, `OMC_QQBOT_TOKEN_URL` |
+| `relay` | `OMC_RELAY` | Settings in the `adapters.relay` config block (`src/notifications/platforms/relay.ts`). `OMC_NOTIFY_OUTBOX=1` (not an adapter variable) queues a failed send. |
+| `nostr` | `OMC_NOSTR` | `OMC_NOSTR_PRIVATE_KEY`, `OMC_NOSTR_RELAYS`, `OMC_NOSTR_HOME_CHANNEL` |
 | `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `OMC_TLON_SHIP`, `OMC_TLON_TARGET`, `OMC_TLON_URL` |
 
 ## Limits

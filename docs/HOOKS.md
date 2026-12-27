@@ -1926,11 +1926,11 @@ stopomc
 
 ### Alias warning (`OMC_ALIAS_RESOLVER_ENABLED`, `OMC_WORKFLOW_REGISTRY`)
 
-Plugin hook only (`attachAliasWarning` in `scripts/keyword-detector.mjs`). The alias modules load only when one of the two variables is `1`, `true`, `on` or `enabled`. Only a slash command's first word is resolved, and a name the user defined as their own command or skill is skipped. No alias in the current table shows a warning: `release` and `psm` are listed in `UNWARNED_ALIASES` (`src/workflow/alias-resolver.ts`). With the variables on, the only effect today is the alias-use counter in the state.
+Plugin hook only (`attachAliasWarning` in `scripts/keyword-detector.mjs`). The alias modules load only when one of the two variables is `1`, `true`, `on` or `enabled`. Only a slash command's first word is resolved, and a name the user defined as their own command or skill is skipped unless the prompt uses the `omc:` or `oh-my-claudecode:` prefix. No alias in the current table shows a warning: `release` and `psm` are listed in `UNWARNED_ALIASES` (`src/workflow/alias-resolver.ts`). Each module checks its own variable (`0` turns that one off). With the variables on, the only effect today is the telemetry and usage-receipt records of slash uses (`recordAliasTelemetry` in `src/workflow/alias-resolver.ts`).
 
 ### Task-size filter (`taskSizeDetection`)
 
-Plugin hook only (`scripts/keyword-detector.mjs`). It applies only when a raw config file sets `taskSizeDetection.enabled: true` (the project file is read first); without that key nothing changes. The keys are `smallWordLimit` (default 50), `largeWordLimit` (default 200), and `suppressHeavyModesForSmallTasks: false`, which turns the filter off. A small prompt mutes `ralph`, `autopilot`, `team` and `ralplan` unless that mode's own state for the session is already active. A prompt starting with `force:` or `!` passes. A prompt starting with `/` passes, unless `OMC_SLASH_SEED_AFTER_FILTERS=1` and the slash is `/ralph` or `/autopilot` (the `omc:` and `oh-my-claudecode:` prefixes count). When a muted slash still runs as a skill, the user sees a system message and the model gets a note. The escape prefixes `quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:` and `only:` classify as small (`src/hooks/task-size-detector/index.ts`). The classifier is read from `dist`; without a build every prompt passes. A prompt that the Ralph gate redirects is not filtered.
+Plugin hook only (`scripts/keyword-detector.mjs`). It applies only when a raw config file sets `taskSizeDetection.enabled: true` (the project file is read first); without that key nothing changes. The keys are `smallWordLimit` (default 50), `largeWordLimit` (default 200), and `suppressHeavyModesForSmallTasks: false`, which turns the filter off. A small prompt mutes `ralph`, `autopilot`, `team` and `ralplan` unless that mode's own state for the session is active and not stale: a state counts as live when its `last_checked_at`, `updated_at` or `started_at` is within the last 2 hours, or when it has a `workflow` field (`TASK_SIZE_STATE_STALE_MS` in `scripts/keyword-detector.mjs`). A stale state does not protect a run from being muted. A prompt starting with `force:` or `!` passes. A prompt starting with `/` passes, unless `OMC_SLASH_SEED_AFTER_FILTERS=1` and the slash is `/ralph` or `/autopilot` (the `omc:` and `oh-my-claudecode:` prefixes count). When a muted slash still runs as a skill, the user sees a system message and the model gets a note. The escape prefixes `quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:` and `only:` classify as small (`src/hooks/task-size-detector/index.ts`). The counted text has fenced blocks and inline code removed, and the rest of the prompt, quoted or tagged specifications included, is counted. A limit that is not a finite number of zero or more keeps its default. The classifier is read from `dist`; without a build every prompt passes. A prompt that the Ralph gate redirects is not filtered.
 
 ## Provider Worker-Panel Quota Wait
 
@@ -2112,12 +2112,12 @@ Both features are off unless their variable is set; the command is not registere
 
 ## Background Task Limit (opt-in)
 
-Plugin hooks only. `permissions.maxBackgroundTasks` (an integer from 1 to 50, in a config file) or `OMC_MAX_BACKGROUND_TASKS` (digits only; it wins over the files) sets how many background calls a session may hold. Unset, nothing is read or written. The project file (`.claude/omc.jsonc` under `CLAUDE_PROJECT_DIR`, the hook's `cwd` or the process directory) is read before the user config. A value outside 1 to 50 sets nothing.
+Plugin hooks only. `permissions.maxBackgroundTasks` (an integer from 1 to 50, in a config file) or `OMC_MAX_BACKGROUND_TASKS` (a positive integer; it wins over the files) sets how many background calls a session may hold. Unset, nothing is written; the hooks still read the config files for each call that looks like a background call. The project file is looked up in `CLAUDE_PROJECT_DIR`, the hook's `cwd` and the process directory; the first one that sets a valid limit wins, and the user config is read last. A value outside 1 to 50 sets nothing.
 
 Counted (`scripts/lib/background-call.mjs`):
 
 - `Bash` and `PowerShell` with `run_in_background: true`.
-- `Agent` and `Task` with `run_in_background: true`, and without `run_in_background` at all (the host starts a subagent in the background by default). `run_in_background: false` does not count. A call made from inside a subagent does not count, and neither does any call while `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is `1` or `true`.
+- `Agent` and `Task` with `run_in_background: true`, and without `run_in_background` at all (the host starts a subagent in the background by default). `run_in_background: false` does not count. The two exceptions apply only when the field is missing: a call made from inside a subagent (its payload has `agent_id`) does not count, and neither does any such call while `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is `1` or `true`. An explicit `run_in_background: true` counts in both cases.
 
 Not counted: every other tool, `Monitor` included; a command that is moved to the background after it has started (its launch call had no `run_in_background: true`); a call whose response names no task id (it passes uncounted).
 
@@ -2127,31 +2127,39 @@ Lifecycle (`scripts/lib/background-limit.mjs`):
 - PostToolUse (`scripts/post-tool-verifier.mjs`) turns the reservation into a running record when the response names the task: the `agentId` of an async agent, or the task id of a background command.
 - PostToolUseFailure (`scripts/post-tool-use-failure.mjs`) drops the reservation of a failed call.
 - A subagent's record ends at its SubagentStop (`scripts/subagent-tracker.mjs`).
-- At Stop (`scripts/persistent-mode.mjs`), a running record stays only while the host lists its id in `background_tasks`. Without a list, running records expire after 30 minutes (`BACKGROUND_SLOT_TTL_MS`).
+- At Stop (`scripts/persistent-mode.mjs`), a running record stays only while the host lists its id in `background_tasks`; a record the host lists is marked confirmed. Without a list (no `background_tasks` array), a record the host never confirmed expires after 30 minutes (`BACKGROUND_SLOT_TTL_MS`), and a confirmed record is kept (`reconcileWithHost` in `scripts/lib/background-limit.mjs`).
 - A record ends at TaskStop, or at a TaskOutput whose status is terminal (`scripts/post-tool-verifier.mjs`).
 - A record the host has not confirmed expires after 30 minutes. A confirmed record has no time limit until the host stops listing it.
 
-So a command that has finished but has not been seen to end keeps its slot until the next Stop. The refusal message says so.
+So a background command keeps its slot until a Stop whose task list omits it, a TaskStop, or a TaskOutput that reads it as finished. The refusal message says so.
 
 The standalone template (`templates/hooks`) does not contain this code: the limit exists only with the plugin.
 
 ## Prompt Prerequisites (opt-in)
 
-Plugin hooks only. Set `promptPrerequisites.enabled: true` in a raw config file (the project's `.claude/omc.jsonc` first, then the user config). Unset, nothing is written and the hooks load no package.
+Plugin hooks only. Set `promptPrerequisites.enabled: true` in a raw config file (the project's `.claude/omc.jsonc` first, then the user config). Unset: nothing is written, and a call reads a session's state file only when it exists; a cancel prompt or an exit call clears an existing state even with the switch unset.
 
-- Start: a prompt whose resolved keywords include an execution keyword (default `ralph` and `autopilot`; `executionKeywords` replaces the list) saves the files and tool calls named in its sections. Default section headings: `MÉMOIRE`, `MEMOIRE` or `MEMORY` (memory), `SKILLS`, `VERIFY-FIRST`, `VERIFY FIRST` or `VERIFY_FIRST` (verify first), and `CONTEXT`; `sectionNames` adds names. A run that starts with no requirements clears the session's earlier state.
-- Advice (the default): before a blocking tool (default `Edit`, `MultiEdit`, `Write`, `Agent`, `Task`; `blockingTools` replaces the list) runs while requirements are open, the hook adds `[PROMPT PREREQUISITES] Advice only` with the open items.
+- Start: a prompt whose resolved keywords include an execution keyword (default `ralph` and `autopilot`; `executionKeywords` replaces the list) saves the files and tool calls named in its sections, after the run's own state has been written, so the first tool call sees both. A ralph continuation prompt saves no new requirements. Default section headings: `MÉMOIRE`, `MEMOIRE` or `MEMORY` (memory), `SKILLS`, `VERIFY-FIRST`, `VERIFY FIRST` or `VERIFY_FIRST` (verify first), and `CONTEXT`; `sectionNames` adds names. A run that starts with no requirements clears the session's earlier state.
+- The requirements end with the run: at each call the hook checks whether a mode listed in the saved `execution_keywords` is active in this session, reading the session's own state file before the legacy path (`resolveFile` in `src/lib/mode-state-io.ts`). When none is active, the requirements are cleared (`scripts/lib/prompt-prerequisites.mjs`, `decideAndRecord`).
+- Advice (the default): before a blocking tool (default `Edit`, `MultiEdit`, `Write`, `Agent`, `Task`; `blockingTools` replaces the list) runs while requirements are open, the hook adds `[PROMPT PREREQUISITES] Advice only` with the open items to the output of that call.
 - Refusal: only when the PreToolUse dispatcher is rolled back (`OMC_HOOK_ROLLBACK` names `PreToolUse` or `*`) or off (`OMC_HOOK_DISPATCHER=off`). Then the first 3 blocked calls of a session are denied; after that the hook only advises.
-- A read of a required file counts as progress, after the decision for that call. A required file that is missing or unreadable drops out of the requirements and never blocks.
+- A call counts as progress after its decision: a call whose tool matches a required tool call, or a `Read` of a required file path. A required file that is missing or unreadable drops out of the requirements and never blocks.
 - Exit: a prompt that is `cancelomc`, `stopomc`, `/cancel` or `/oh-my-claudecode:cancel`, a Skill call of `cancel`, or any `state_clear` call removes the state.
 - Another session's state is not affected.
 
-The variables `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` and `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` are not read by any code in this tree, so they have no effect and are not documented as switches.
-
-## Autopilot Switches
-
-The autopilot validation reads this variable. It changes nothing unless it is set. The Stop hook (`scripts/persistent-mode.mjs`) reads `autopilot.maxIterations` from the project file, then the user config: a positive integer below 20 caps the resumptions, and the cap's last resumption is named in a system message. A value of 20 or more, or any other value, sets no cap. The autopilot skill text (`skills/autopilot/SKILL.md`) says that `NEEDS_FIX` always uses a re-validation round; the code counts it as a failure only with this variable set, so the two disagree until one of them changes.
+Two variables change how the sections and the paths are read. Both are read only when the requirements are saved, so they take effect only with `promptPrerequisites.enabled: true`. Each changes nothing unless it is set to `1`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_AUTOPILOT_NEEDS_FIX_FAILS` | (unset) | `1` makes a `NEEDS_FIX` validation verdict count as a failure: `shouldRetryValidation` asks for another round while rounds remain, and `getIssuesToFix` returns that verdict's issues. Unset, only `REJECTED` counts, as on dev. Retries stay bounded by `maxRounds`. |
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. Read in `src/hooks/prompt-prerequisites/index.ts`. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. Read in `src/hooks/prompt-prerequisites/index.ts`. |
+
+## Autopilot Switches
+
+The autopilot validation reads this variable. It changes nothing unless it is set. The Stop hook (`scripts/persistent-mode.mjs`) reads `autopilot.maxIterations` from the project file, then the user config: a positive integer below 20 caps the resumptions, and the cap's last resumption is named in a system message. A value of 20 or more sets no user cap and the file is not read further; a value that is not a positive integer is skipped and the next file is read. With no user cap, the built-in limit of 20 resumptions (`reinforcement_count >= 20`, `scripts/persistent-mode.mjs`) applies.
+
+No installed code calls the validation functions that read this variable. `src/hooks/autopilot/validation.ts` is reached only through re-exports (`src/hooks/autopilot/index.ts`, `src/hooks/index.ts`) and tests; no hook, script, CLI command or standalone template calls `shouldRetryValidation`, `getIssuesToFix`, `recordValidationVerdict` or `startValidationRound`, so the variable changes no run today. The autopilot skill text (`skills/autopilot/SKILL.md`) says that `NEEDS_FIX` always uses a re-validation round, which is the behaviour without the variable, not the one with it.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_AUTOPILOT_NEEDS_FIX_FAILS` | (unset) | `1` makes a `NEEDS_FIX` validation verdict count as a failure: `shouldRetryValidation` asks for another round while rounds remain, and `getIssuesToFix` returns that verdict's issues. Unset, only `REJECTED` counts. Retries stay bounded by `maxRounds`. No installed code calls these functions today (see above), so the variable has no effect in a run. |
