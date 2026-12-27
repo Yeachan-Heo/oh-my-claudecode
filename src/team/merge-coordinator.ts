@@ -11,16 +11,30 @@
 import { execFileSync } from 'node:child_process';
 import {
   accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync,
-  readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync,
+  readFileSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
 import { shellQuote } from './tmux-session.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
+
+// Git hooks forwarded from the candidate tree during a pinned merge. The
+// wrapper resolves each hook from the tree checked out at hook time, so a
+// versioned core.hooksPath can add or remove validators with the merge.
+// post-merge is intentionally absent: only publication runs it.
+const CANDIDATE_HOOK_NAMES = [
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit',
+  'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit',
+  'pre-rebase', 'post-checkout', 'pre-push', 'pre-receive', 'update',
+  'proc-receive', 'post-receive', 'post-update', 'reference-transaction',
+  'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
+  'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist',
+  'p4-post-changelist', 'p4-pre-submit', 'post-index-change',
+] as const;
 
 /**
  * Validate branch name to prevent flag injection in git commands.
@@ -393,21 +407,23 @@ export function mergeWorkerBranch(
         cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
       }).trim();
       if (existsSync(postMerge)) {
-        // Only publication runs post-merge. Forward other hooks at their original
-        // paths so validators can still find siblings relative to $0.
+        // Only publication runs post-merge. Forward other hooks by resolving
+        // them from the candidate tree at hook time so versioned hooksPath
+        // additions and removals stay in sync with the merge.
         candidateHooks = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
-        const hooksDir = dirname(postMerge);
-        for (const name of readdirSync(hooksDir)) {
-          if (name === 'post-merge' || !/^[a-z-]+$/.test(name)) continue;
-          const hook = join(hooksDir, name);
-          const stat = statSync(hook, { throwIfNoEntry: false });
-          if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) continue;
+        const executableCheck = process.platform === 'win32'
+          ? '[ -f "$hook" ] || exit 0'
+          : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
+        for (const name of CANDIDATE_HOOK_NAMES) {
           const wrapper = join(candidateHooks, name);
           // Drop only the final -c override so child Git commands see the original hooksPath.
           writeFileSync(wrapper, [
             '#!/bin/sh',
             `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
-            `exec ${shellQuote(hook)} "$@"\n`,
+            `hook=$(git rev-parse --path-format=absolute --git-path ${shellQuote(`hooks/${name}`)} 2>/dev/null) || exit 0`,
+            executableCheck,
+            'exec "$hook" "$@"',
+            '',
           ].join('\n'), { mode: 0o700 });
           accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
         }

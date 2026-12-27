@@ -586,6 +586,7 @@ function advanceLeader(
   mergeCommit: string,
   hookConfig: string[] = [],
   publishedTree = repoRoot,
+  workerSha?: string,
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -593,6 +594,16 @@ function advanceLeader(
   } catch (err) {
     return { status: 'blocked', detail: gitErrorText(err) };
   }
+  const keepsHistory = (tip: string): boolean => {
+    for (const base of workerSha ? [leaderSha, workerSha] : [leaderSha]) {
+      try {
+        gitOutput(repoRoot, 'merge-base', '--is-ancestor', '--', base, tip);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
   // Read the ref again right before the update: a reset during the merge must not be carried forward.
   if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
   try {
@@ -605,6 +616,25 @@ function advanceLeader(
       // The ref-only path has no checkout update, so run the hook against the
       // candidate tree instead of repoRoot's stale or unrelated files.
       runPostMergeHook(publishedTree, hookConfig);
+      // A post-merge hook can commit generated files on the detached scratch
+      // tree. Revalidate that tip and publish it so the next refresh keeps it.
+      let hookTip: string | undefined;
+      try {
+        hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
+      } catch {
+        hookTip = undefined;
+      }
+      const currentTip = gitRevParseHead(repoRoot, leaderBranch);
+      if (currentTip !== mergeCommit) {
+        if (hookTip !== undefined && hookTip !== mergeCommit && currentTip === hookTip && keepsHistory(hookTip)) {
+          return { status: 'advanced' };
+        }
+        return { status: 'moved' };
+      }
+      if (hookTip === undefined || hookTip === mergeCommit || !keepsHistory(hookTip)) {
+        return { status: 'advanced' };
+      }
+      gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, hookTip, mergeCommit);
     }
   } catch (err) {
     if (!leaderWt) return { status: 'moved' };
@@ -1296,7 +1326,9 @@ export async function startMergeOrchestrator(
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
-        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig, mergerPath);
+        const landed = advanceLeader(
+          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig, mergerPath, tips.workerSha,
+        );
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
