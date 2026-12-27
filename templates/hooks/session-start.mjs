@@ -27,6 +27,8 @@ const { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } = await i
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Windows relay: a detached, hidden node process runs `omc update --background` through the shell (see startSilentAutoUpdateInBackground).
+const UPDATE_BACKGROUND_FLAG = '--run-silent-update';
 
 // Import timeout-protected stdin reader (prevents hangs on Linux/Windows, see issue #240, #524)
 let readStdin;
@@ -768,15 +770,11 @@ function startSilentAutoUpdateInBackground(projectDir) {
     if (updateHookSwitchedOff()) return;
     if (readJsonFile(join(configDir, '.omc-config.json'))?.silentAutoUpdate !== true) return;
     if (omcPluginEnabled() || autoUpdateDisabledInConfig(projectDir) || updateCheckedWithinDay()) return;
-    const child = spawn('omc', ['update', '--background'], {
-      // A detached child gets a console window of its own on Windows (bridge-manager.ts, research-runner.ts), so detached is Unix only.
-      // windowsHide keeps the child and the cmd shell that starts omc.cmd hidden. Not checked on Windows.
-      detached: process.platform !== 'win32',
-      stdio: 'ignore',
-      windowsHide: true,
-      // npm installs omc as omc.cmd on Windows, and only the shell starts it. The arguments are constants.
-      shell: process.platform === 'win32',
-    });
+    // Windows: npm installs omc as omc.cmd, which only the shell starts, so a detached node process (hidden, windowsHide) runs it through
+    // the flag below and outlives this hook. Not checked on Windows.
+    const child = process.platform === 'win32'
+      ? spawn(process.execPath, [__filename, UPDATE_BACKGROUND_FLAG], { detached: true, stdio: 'ignore', windowsHide: true })
+      : spawn('omc', ['update', '--background'], { detached: true, stdio: 'ignore' });
     child.on('error', () => {});
     child.unref();
   } catch {
@@ -1575,6 +1573,11 @@ ${agentsContent}
 
 if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   refreshUpdateCacheAndExit();
+} else if (process.argv[2] === UPDATE_BACKGROUND_FLAG) {
+  // Relay started by startSilentAutoUpdateInBackground on Windows. The arguments are constants; the shell starts omc.cmd.
+  const child = spawn('omc', ['update', '--background'], { stdio: 'ignore', windowsHide: true, shell: process.platform === 'win32' });
+  child.on('error', () => process.exit(0));
+  child.on('exit', () => process.exit(0));
 } else if (process.argv[2] === DEFERRED_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {
