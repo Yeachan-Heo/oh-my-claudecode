@@ -189,6 +189,23 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     expect(autopilotStateFiles(sb, first.session)).toHaveLength(1);
   });
 
+  it('mutes a mode whose state of this session is stale (older than 2 hours, as the Stop hook reads it)', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    const first = runHook(sb, 'autopilot fix the typo in the README');
+    const [file] = autopilotStateFiles(sb, first.session);
+    expect(file).toBeDefined();
+    const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const stale = JSON.parse(readFileSync(file, 'utf8'));
+    Object.assign(stale, { active: true, started_at: old, last_checked_at: old, updated_at: old });
+    writeFileSync(file, JSON.stringify(stale, null, 2));
+    const before = readFileSync(file, 'utf8');
+
+    writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+    const second = runHook(sb, 'autopilot fix the typo in the README', { session: first.session });
+    expect(second.stdout).toContain(TASK_SIZE_NOTE);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
   it('uses the section thresholds, and the defaults where a field is missing', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true, smallWordLimit: 5 } });

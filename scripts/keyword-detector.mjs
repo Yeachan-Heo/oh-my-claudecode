@@ -3000,7 +3000,7 @@ async function askAnswerNotice(directory, sessionId) {
   }
 }
 
-// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/bridge.ts. It applies only when a raw config file sets
+// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/keyword-detector/index.ts (src/hooks/bridge.ts calls it). It applies only when a raw config file sets
 // taskSizeDetection.enabled to true: the project file decides first, then the user file. The classifier is the built module, so
 // without dist every prompt passes. A prompt starting with `force:` or `!` passes. A prompt starting with `/` passes too, unless
 // OMC_SLASH_SEED_AFTER_FILTERS=1 and the slash is an explicit ralph or autopilot (omc: and oh-my-claudecode: prefixes count).
@@ -3036,13 +3036,28 @@ async function loadTaskSizeDetector() {
   }
 }
 
-// True while this session's own state of the mode is active: the filter never mutes a run that is already going on.
+// Same threshold as STALE_STATE_THRESHOLD_MS in scripts/persistent-mode.mjs.
+const TASK_SIZE_STATE_STALE_MS = 2 * 60 * 60 * 1000;
+
+// Mirrors isStaleState in scripts/persistent-mode.mjs: the newest of last_checked_at, updated_at and started_at decides, and a state
+// older than the threshold is stale. Workflow states are exempt, as in the Stop hook.
+function stateIsLive(state) {
+  if (state.workflow) return true;
+  const times = [state.last_checked_at, state.updated_at, state.started_at]
+    .filter((value) => typeof value === 'string' && value.length > 0)
+    .map((value) => new Date(value).getTime())
+    .filter(Number.isFinite);
+  if (times.length === 0) return false;
+  return Date.now() - Math.max(...times) <= TASK_SIZE_STATE_STALE_MS;
+}
+
+// True while this session's own state of the mode is active and not stale: the filter never mutes a run that is already going on.
 async function modeStateActive(directory, sessionId, name) {
   try {
     if (!sessionId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) return false;
     const { readPath } = await resolveSessionStatePathsForHook(directory, name, sessionId);
     const state = JSON.parse(readFileSync(readPath, 'utf8'));
-    return state?.active === true && state.session_id === sessionId;
+    return state?.active === true && state.session_id === sessionId && stateIsLive(state);
   } catch {
     return false;
   }
