@@ -1,20 +1,22 @@
 // Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a ralph or autopilot run saves the
-// files and tool calls it names. The PreToolUse hook then advises before a blocking tool, and refuses only when the hook dispatcher is
-// rolled back for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off). Without the key nothing is written, and the hook reads
-// the config and loads the built package only when the session has a state file. A missing, unreadable or broken file never blocks.
+// files and tool calls it names. The PreToolUse hook advises before a blocking tool. It refuses only when the hook dispatcher is rolled back
+// for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per session. Without the key
+// nothing is written, and the hook loads the built package only when the session has a state file. A missing or unreadable file never
+// blocks. Every read and write of the state runs under the state file's mutation lock.
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripJsonc } from './finalize-config.mjs';
+import { projectRootOf } from './state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const STATE_MODE = 'prompt-prerequisites';
+const REFUSAL_LIMIT = 3;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
-const PREREQUISITES_MODULE = 'hooks/prompt-prerequisites/index.js';
-const CUTOVER_MODULE = 'hooks/registry/cutover.js';
-const MODE_STATE_MODULE = 'lib/mode-state-io.js';
+const SECTION_KINDS = ['memory', 'skills', 'verifyFirst', 'context'];
 const EXIT_PROMPT_PATTERN = /\b(?:cancelomc|stopomc)\b|^\s*\/(?:oh-my-claudecode:)?cancel\b/i;
+const EXIT_HINT = 'To leave this gate, run the cancel skill (Skill tool, skill "cancel") or call state_clear.';
 
 // Mirrors src/utils/paths.ts:getConfigDir
 function configDir() {
@@ -36,29 +38,58 @@ function readRawConfig(path) {
   }
 }
 
+// The project root the rest of the hook uses: the workspace or git top of the directory, else the directory itself.
+function rootOf(directory) {
+  const cwd = directory || process.cwd();
+  return projectRootOf(cwd) ?? cwd;
+}
+
 /**
- * The promptPrerequisites section as the user wrote it, or null unless a raw config file sets enabled: true. The project file wins over
- * the user file, as loader.ts merges them. Nothing is enabled by a default.
+ * The promptPrerequisites section of the raw config files, or null unless one of them sets enabled: true. The project file is the one of
+ * the project root (rootOf), so a subdirectory finds it too. The project file wins key by key, as the user file is merged under it.
+ * sectionNames is joined field by field, so a project list does not drop the user's list of another field.
  */
 function explicitSettings(directory) {
   const sections = [
-    join(directory || process.cwd(), '.claude', 'omc.jsonc'),
-    join(configDir(), 'claude-omc', 'config.jsonc'),
-  ].map((path) => readRawConfig(path)?.promptPrerequisites).filter(isPlainObject);
+    readRawConfig(join(rootOf(directory), '.claude', 'omc.jsonc'))?.promptPrerequisites,
+    readRawConfig(join(configDir(), 'claude-omc', 'config.jsonc'))?.promptPrerequisites,
+  ].filter(isPlainObject);
   const decisive = sections.find((section) => typeof section.enabled === 'boolean');
   if (decisive?.enabled !== true) return null;
-  // The user section comes first, so the project section wins key by key.
-  return Object.assign({}, ...sections.reverse());
+  const merged = Object.assign({}, ...[...sections].reverse());
+  merged.sectionNames = Object.fromEntries(SECTION_KINDS.map((kind) => [
+    kind,
+    sections.flatMap((section) => (Array.isArray(section.sectionNames?.[kind]) ? section.sectionNames[kind] : []))
+      .filter((name) => typeof name === 'string'),
+  ]));
+  return merged;
 }
 
-// Loads a module of the built package beside this script, or of CLAUDE_PLUGIN_ROOT. A module that is missing or fails to load gives null.
-async function loadDist(relativePath) {
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+// The built package of CLAUDE_PLUGIN_ROOT, else the one beside this script. Each loader spells its dist path out in join(...) with literal
+// segments: the shipping scanner (scripts/plugin-shipping-surface.mjs) finds the generated modules only that way. A module that is missing
+// gives null.
+function pluginRoot() {
+  return process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+async function importDist(path) {
   try {
-    return await import(pathToFileURL(join(pluginRoot, 'dist', relativePath)).href);
+    return await import(pathToFileURL(path).href);
   } catch {
     return null;
   }
+}
+
+function loadPrerequisites() {
+  return importDist(join(pluginRoot(), 'dist', 'hooks', 'prompt-prerequisites', 'index.js'));
+}
+
+function loadCutover() {
+  return importDist(join(pluginRoot(), 'dist', 'hooks', 'registry', 'cutover.js'));
+}
+
+function loadModeState() {
+  return importDist(join(pluginRoot(), 'dist', 'lib', 'mode-state-io.js'));
 }
 
 // The session state file under the state root the hook already resolved: the path the built readers and writers use.
@@ -67,11 +98,11 @@ function stateFileOf(omcRoot, sessionId) {
   return join(omcRoot, 'state', 'sessions', sessionId, `${STATE_MODE}-state.json`);
 }
 
-function isReadableFile(directory, path) {
-  const absolute = isAbsolute(path) ? path : resolve(directory, path);
+// A required file counts as present when it is a readable regular file. The path is absolute by the time it is checked.
+function isReadableFile(absolutePath) {
   try {
-    accessSync(absolute, constants.R_OK);
-    return statSync(absolute).isFile();
+    accessSync(absolutePath, constants.R_OK);
+    return statSync(absolutePath).isFile();
   } catch {
     return false;
   }
@@ -89,13 +120,13 @@ function isExitToolCall(toolName, toolInput) {
 async function endPromptPrerequisites({ omcRoot, directory, sessionId }) {
   const file = stateFileOf(omcRoot, sessionId);
   if (!file || !existsSync(file)) return false;
-  const dist = await loadDist(PREREQUISITES_MODULE);
+  const dist = await loadPrerequisites();
   return dist ? dist.clearPromptPrerequisiteState(directory, sessionId) : false;
 }
 
 /**
  * A cancel prompt (cancelomc, stopomc, /cancel or /oh-my-claudecode:cancel) ends the session's prompt prerequisites before any other
- * handling of the prompt.
+ * handling of the prompt. Nothing else clears them, except a run that starts without requirements (see activatePromptPrerequisites).
  */
 export async function endPromptPrerequisitesOnExit({ omcRoot, directory, sessionId, prompt }) {
   if (typeof prompt !== 'string' || !EXIT_PROMPT_PATTERN.test(prompt)) return false;
@@ -103,40 +134,30 @@ export async function endPromptPrerequisitesOnExit({ omcRoot, directory, session
 }
 
 /**
- * Saves the prompt's prerequisites when the prompt starts a run of one of the `keywords` (ralph and autopilot by default). Otherwise the
- * session's earlier prerequisites are removed. Does nothing unless the raw config enables the feature.
+ * Saves the prerequisites of a prompt when a run starts. `keywords` are the keywords that start now, not the ones the prompt mentions: the
+ * caller passes what the hook resolved. Only the execution keywords of the config start a run. A run that starts without requirements drops
+ * the session's earlier state; a prompt that starts no run changes nothing. Does nothing unless the raw config enables the feature.
  */
 export async function activatePromptPrerequisites({ directory, sessionId, prompt, keywords }) {
   const settings = sessionId ? explicitSettings(directory) : null;
   if (!settings) return;
-  const dist = await loadDist(PREREQUISITES_MODULE);
+  const dist = await loadPrerequisites();
   if (!dist) return;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
+  const started = keywords.filter((keyword) => config.executionKeywords.includes(keyword));
+  if (started.length === 0) return;
   const parsed = dist.parsePromptPrerequisiteSections(typeof prompt === 'string' ? prompt : '', config);
-  // A file that is gone or unreadable drops out of the requirements, so it cannot hold the run.
-  const parseResult = { ...parsed, requiredFilePaths: parsed.requiredFilePaths.filter((path) => isReadableFile(directory, path)) };
-  if (!dist.shouldEnforcePromptPrerequisites(keywords, parseResult, config)) {
-    dist.clearPromptPrerequisiteState(directory, sessionId);
+  // Saved as absolute paths against the project root, so a later change of directory does not move them. A file that is gone or unreadable
+  // drops out now.
+  const requiredFilePaths = [...new Set(parsed.requiredFilePaths.map((path) => resolve(rootOf(directory), path)))]
+    .filter((path) => isReadableFile(path));
+  const parseResult = { ...parsed, requiredFilePaths };
+  if (!dist.shouldEnforcePromptPrerequisites(started, parseResult, config)) {
+    // Only an existing state is cleared: a clear of nothing would still take a lock and create the directories of the session.
+    if (dist.readPromptPrerequisiteState(directory, sessionId)) dist.clearPromptPrerequisiteState(directory, sessionId);
     return;
   }
-  dist.activatePromptPrerequisiteState(directory, sessionId, keywords, parseResult);
-}
-
-// Drops the required files that are gone or unreadable now, and saves that change. A state with nothing left to require is removed.
-async function withReadableFiles(directory, sessionId, state, dist) {
-  const completedFiles = state.completed_file_paths ?? [];
-  const requiredFiles = state.required_file_paths ?? [];
-  const kept = requiredFiles.filter((path) => completedFiles.includes(path) || isReadableFile(directory, path));
-  if (kept.length === requiredFiles.length) return state;
-  const next = { ...state, required_file_paths: kept, updated_at: new Date().toISOString() };
-  const left = dist.getRemainingPromptPrerequisites(next);
-  if (left.remainingToolCalls.length + left.remainingFilePaths.length === 0) {
-    dist.clearPromptPrerequisiteState(directory, sessionId);
-    return null;
-  }
-  const modeState = await loadDist(MODE_STATE_MODULE);
-  modeState?.writeModeState(STATE_MODE, next, directory, sessionId);
-  return next;
+  dist.activatePromptPrerequisiteState(directory, sessionId, started, parseResult);
 }
 
 function adviceText(toolName, remaining) {
@@ -144,13 +165,64 @@ function adviceText(toolName, remaining) {
     ...remaining.remainingToolCalls.map((tool) => `call ${tool}`),
     ...remaining.remainingFilePaths.map((path) => `read ${path}`),
   ];
-  return `[PROMPT PREREQUISITES] Advice only: ${toolName} runs before the prompt prerequisites are done. Still open: ${open.join(', ')}. A refusal needs OMC_HOOK_ROLLBACK=PreToolUse or OMC_HOOK_DISPATCHER=off.`;
+  return `[PROMPT PREREQUISITES] Advice only: ${toolName} runs before the prompt prerequisites are done. Still open: ${open.join(', ')}.`;
+}
+
+// Drops the required files that are gone or unreadable now and saves that change. A state with nothing left to require is removed.
+// Runs under the state file's lock, so the removal and the progress of the same call cannot overwrite each other.
+function withoutMissingFiles({ dist, modeState, directory, sessionId, state }) {
+  const required = state.required_file_paths ?? [];
+  const completed = state.completed_file_paths ?? [];
+  const kept = required.filter((path) => completed.includes(path) || isReadableFile(resolve(rootOf(directory), path)));
+  if (kept.length === required.length) return state;
+  const next = { ...state, required_file_paths: kept, updated_at: new Date().toISOString() };
+  const left = dist.getRemainingPromptPrerequisites(next);
+  if (left.remainingToolCalls.length + left.remainingFilePaths.length === 0) {
+    dist.clearPromptPrerequisiteState(directory, sessionId);
+    return null;
+  }
+  modeState.writeModeState(STATE_MODE, next, directory, sessionId);
+  return next;
+}
+
+// A Read path is relative to the session's directory, as the tool itself resolves it. The required paths are absolute, so the progress
+// comparison is made between absolute paths too.
+function absoluteReadInput(toolInput, directory) {
+  if (!toolInput || typeof toolInput !== 'object') return toolInput;
+  const key = typeof toolInput.file_path === 'string' ? 'file_path' : typeof toolInput.path === 'string' ? 'path' : null;
+  return key ? { ...toolInput, [key]: resolve(directory, toolInput[key]) } : toolInput;
+}
+
+// The decision and the progress of one call, run under the lock. The progress is recorded after the decision, so a blocking call is never
+// the one that satisfies the requirement it is judged by.
+function decideAndRecord({ dist, modeState, config, directory, sessionId, toolName, toolInput, loosen }) {
+  let state = dist.readPromptPrerequisiteState(directory, sessionId);
+  if (!state?.active) return null;
+  state = withoutMissingFiles({ dist, modeState, directory, sessionId, state });
+  if (!state) return null;
+  const remaining = dist.getRemainingPromptPrerequisites(state);
+  const open = remaining.remainingToolCalls.length + remaining.remainingFilePaths.length > 0;
+  let verdict = null;
+  if (open && dist.isPromptPrerequisiteBlockingTool(toolName, config)) {
+    const refusals = Number.isInteger(state.refusals) ? state.refusals : 0;
+    if (!loosen && refusals < REFUSAL_LIMIT) {
+      modeState.writeModeState(STATE_MODE, { ...state, refusals: refusals + 1, updated_at: new Date().toISOString() }, directory, sessionId);
+      verdict = {
+        deny: `${dist.buildPromptPrerequisiteDenyReason(state, toolName)} ${EXIT_HINT} Refusal ${refusals + 1} of ${REFUSAL_LIMIT}; after that this gate only advises.`,
+        advice: null,
+      };
+    } else {
+      verdict = { deny: null, advice: adviceText(toolName, remaining) };
+    }
+  }
+  dist.recordPromptPrerequisiteProgress(directory, sessionId, toolName, absoluteReadInput(toolInput, directory));
+  return verdict;
 }
 
 /**
  * The PreToolUse check of one call. Returns null when the call is not concerned, else { deny, advice }: deny is a refusal reason, set only
- * when the dispatcher is rolled back for PreToolUse or off; advice is a note for the model, set for a blocking tool with open
- * prerequisites otherwise.
+ * when the dispatcher is rolled back for PreToolUse or off and the session has fewer than REFUSAL_LIMIT refusals; advice is a note for the
+ * model for a blocking tool with open prerequisites otherwise. A lock that cannot be taken gives null: the call goes through.
  */
 export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, toolName, toolInput }) {
   const file = stateFileOf(omcRoot, sessionId);
@@ -161,24 +233,14 @@ export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, 
   }
   const settings = explicitSettings(directory);
   if (!settings) return null;
-  const dist = await loadDist(PREREQUISITES_MODULE);
-  if (!dist) return null;
+  const dist = await loadPrerequisites();
+  const modeState = dist ? await loadModeState() : null;
+  if (!dist || !modeState) return null;
+  const cutover = await loadCutover();
+  const loosen = cutover ? cutover.shouldLoosenOrdinaryEnforcement('PreToolUse') : true;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
-  let state = dist.readPromptPrerequisiteState(directory, sessionId);
-  if (!state?.active) return null;
-  state = await withReadableFiles(directory, sessionId, state, dist);
-  if (!state) return null;
-  const remaining = dist.getRemainingPromptPrerequisites(state);
-  const open = remaining.remainingToolCalls.length + remaining.remainingFilePaths.length > 0;
-  let verdict = null;
-  if (open && dist.isPromptPrerequisiteBlockingTool(toolName, config)) {
-    const cutover = await loadDist(CUTOVER_MODULE);
-    const loosen = cutover ? cutover.shouldLoosenOrdinaryEnforcement('PreToolUse') : true;
-    verdict = loosen
-      ? { deny: null, advice: adviceText(toolName, remaining) }
-      : { deny: dist.buildPromptPrerequisiteDenyReason(state, toolName), advice: null };
-  }
-  // Progress is recorded after the decision: a blocking call never satisfies the requirement it is judged by.
-  dist.recordPromptPrerequisiteProgress(directory, sessionId, toolName, toolInput);
-  return verdict;
+  const locked = modeState.withStateFileMutationLock(file, () => decideAndRecord({
+    dist, modeState, config, directory, sessionId, toolName, toolInput, loosen,
+  }));
+  return locked.acquired ? locked.value ?? null : null;
 }

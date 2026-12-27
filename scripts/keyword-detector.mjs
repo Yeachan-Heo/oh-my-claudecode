@@ -3057,6 +3057,14 @@ function taskSizeNote(names, reason) {
     `To run ${names.join(', ')} anyway, prefix the prompt with \`force:\` or \`!\`.`;
 }
 
+// Saves the prompt's prerequisites for the runs that start (promptPrerequisites.enabled: true). Fail-open; without the key it writes nothing.
+async function startPromptPrerequisites(directory, sessionId, prompt, keywords) {
+  try {
+    const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+    await activatePromptPrerequisites({ directory, sessionId, prompt, keywords });
+  } catch { /* fail-open: a prerequisite never breaks the hook */ }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3251,11 +3259,6 @@ async function main() {
       return;
     }
     if (workflowInvocation.kind === 'valid') {
-      // A named autopilot profile starts an autopilot run, so the prompt's prerequisites apply as for the autopilot keyword.
-      try {
-        const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
-        await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: ['autopilot'] });
-      } catch { /* fail-open */ }
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
@@ -3270,6 +3273,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
+        // A new named autopilot run starts here, so it saves the prompt's prerequisites. A resumed run starts nothing.
+        await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
         commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
@@ -3434,12 +3439,6 @@ async function main() {
 
     // The task-size filter goes first, so a heavy mode it drops starts no prerequisites either.
     const sizeFilter = await taskSizeFilter(prompt, cleanPrompt, directory);
-    // The prompt's prerequisites (promptPrerequisites.enabled: true) are saved for the PreToolUse hook. Without the key this writes nothing.
-    try {
-      const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
-      await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: uniqueMatches.map((m) => m.name).filter((name) => !sizeFilter?.isHeavy(name)) });
-    } catch { /* fail-open: a prerequisite never breaks the hook */ }
-
     // Resolve conflicts
     let resolved = resolveConflicts(uniqueMatches);
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
@@ -3473,6 +3472,10 @@ async function main() {
         hookNotes.push(`${taskSizeNote(dropped, sizeFilter.reason)}\n\n`);
       }
     }
+
+    // A run that starts now saves the prompt's prerequisites. Only the resolved keywords count: a ralph that the gate redirected or the size
+    // filter dropped starts nothing here.
+    await startPromptPrerequisites(directory, sessionId, prompt, resolved.map((m) => m.name));
 
     // Import flow tracer once (best-effort)
     let tracer = null;
@@ -3527,6 +3530,7 @@ async function main() {
           return;
         }
         if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
+          await startPromptPrerequisites(directory, sessionId, prompt, ['ralph']);
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
