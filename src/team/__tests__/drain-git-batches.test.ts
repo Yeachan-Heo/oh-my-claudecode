@@ -582,7 +582,8 @@ describe('Team drain Git batch recovery', () => {
     const refs = join(common, 'refs/heads');
     mkdirSync(refs, { recursive: true });
     const locks: Array<[string, string]> = [
-      ['nul-update', sha], ['nul-create', sha], ['nul-delete', ''], ['text-delete', ''],
+      ['nul-update', sha], ['nul-create', sha], ['nul-delete', ''],
+      ['text-delete', ''], ['foreign-same-oid', sha],
     ];
     for (const [name, content] of locks) writeFileSync(join(refs, name + '.lock'), content);
     const packedLock = join(common, 'packed-refs.lock');
@@ -598,11 +599,15 @@ describe('Team drain Git batch recovery', () => {
       writeFileSync(intent + '.owner', `${process.pid} ${start}`);
     };
     writeIntent(1, `update refs/heads/nul-update\0${sha}\0\0create refs/heads/nul-create\0${sha}\0delete refs/heads/nul-delete\0\0`, 'nul');
-    writeIntent(2, 'delete refs/heads/text-delete\n', 'text');
-    // A writable descriptor held by the writer proves ownership even for
-    // empty deletion locks and the packed store lock.
-    const ownedDelete = openSync(join(refs, 'nul-delete.lock'), 'r+');
-    const ownedPacked = openSync(packedLock, 'r+');
+    writeIntent(2, `update refs/heads/foreign-same-oid ${sha}\ndelete refs/heads/text-delete\n`, 'text');
+    // Writable descriptors held by the writer prove acquisition for updates,
+    // creates, empty deletion locks and the packed store lock.
+    const owned = [
+      openSync(join(refs, 'nul-update.lock'), 'r+'),
+      openSync(join(refs, 'nul-create.lock'), 'r+'),
+      openSync(join(refs, 'nul-delete.lock'), 'r+'),
+      openSync(packedLock, 'r+'),
+    ];
     try {
       const budget = { pins: 0, exhausted: false };
       captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, true);
@@ -613,14 +618,15 @@ describe('Team drain Git batch recovery', () => {
         expect(existsSync(pin), name).toBe(true);
         expect(statSync(pin).ino).toBe(statSync(lock).ino);
       }
-      expect(existsSync(join(scratch, 'refs/heads/text-delete.lock'))).toBe(false);
+      for (const name of ['text-delete', 'foreign-same-oid']) {
+        expect(existsSync(join(scratch, 'refs/heads', name + '.lock')), name).toBe(false);
+      }
       expect(existsSync(join(scratch, 'packed-refs.lock'))).toBe(true);
       expect(statSync(join(scratch, 'packed-refs.lock')).ino).toBe(statSync(packedLock).ino);
       expect(readdirSync(scratch).filter(name => /\.input(?:\.|$)/.test(name))).toEqual([]);
       expect(budget.pins).toBe(4);
     } finally {
-      closeSync(ownedDelete);
-      closeSync(ownedPacked);
+      for (const descriptor of owned) closeSync(descriptor);
     }
   });
 
@@ -714,6 +720,9 @@ describe('Team drain Git batch recovery', () => {
     const lock = join(common, ref + '.lock');
     mkdirSync(join(common, 'refs/heads'), { recursive: true });
     writeFileSync(lock, sha);
+    // Per-ref evidence saved while the writer still held the lock open.
+    mkdirSync(join(scratch, 'open', 'refs/heads'), { recursive: true });
+    linkSync(lock, join(scratch, 'open', ref + '.lock'));
     const intent = join(scratch, 'transaction-1.input');
     writeFileSync(intent, `create ${ref} ${sha}\n`);
     writeFileSync(intent + '.prefix', '');
@@ -735,4 +744,166 @@ describe('Team drain Git batch recovery', () => {
     expect(budget.pins).toBe(1);
     expect(statSync(join(scratch, ref + '.lock'), { bigint: true }).ino).toBe(statSync(lock, { bigint: true }).ino);
   });
+
+  it.skipIf(process.platform !== 'linux')('preserves a foreign same-OID lock while a batch intent is still reading input', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'intent-foreign-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const foreignHooks = join(repoRoot, 'foreign-hooks');
+    const ready = join(repoRoot, 'foreign.ready');
+    const release = join(repoRoot, 'foreign.release');
+    const intentReady = join(repoRoot, 'intent.ready');
+    const fifo = join(repoRoot, 'batch.fifo');
+    mkdirSync(foreignHooks, { recursive: true });
+    writeFileSync(join(foreignHooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'cat >/dev/null',
+      'touch "$FOREIGN_READY"',
+      'while [ ! -e "$FOREIGN_RELEASE" ]; do sleep 0.01; done',
+    ].join('\n') + '\n', { mode: 0o755 });
+    vi.stubEnv('FOREIGN_READY', ready);
+    vi.stubEnv('FOREIGN_RELEASE', release);
+    vi.stubEnv('INTENT_READY', intentReady);
+    vi.stubEnv('BATCH_FIFO', fifo);
+    vi.stubEnv('BATCH_SHA', sha);
+    installGitHook('post-index-change', [
+      'trap "" TERM',
+      'mkfifo "$BATCH_FIFO" || exit 1',
+      '( exec 3>"$BATCH_FIFO"; printf "update refs/heads/foreign %s\\n" "$BATCH_SHA" >&3; sleep 60 ) &',
+      'git update-ref --stdin < "$BATCH_FIFO" >/dev/null 2>&1 &',
+      'scratch="$OMC_DRAIN_RESERVATION"',
+      'while ! grep -q "refs/heads/foreign" "$scratch"/transaction-*.input 2>/dev/null; do sleep 0.01; done',
+      'touch "$INTENT_READY"',
+      'wait',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2500, merger, leaderRef);
+    let foreign: ReturnType<typeof spawn> | undefined;
+    let closed = Promise.resolve();
+    const killForeign = () => {
+      if (!foreign?.pid) return;
+      try { process.kill(-foreign.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    try {
+      const drained = runner.git(merger, 'read-tree', 'HEAD');
+      await vi.waitFor(() => expect(existsSync(intentReady)).toBe(true), { timeout: 5000, interval: 10 });
+      foreign = spawn(realGit, ['-c', `core.hooksPath=${foreignHooks}`, 'update-ref', 'refs/heads/foreign', sha], {
+        cwd: repoRoot, detached: true, stdio: 'ignore',
+        env: { ...process.env, FOREIGN_READY: ready, FOREIGN_RELEASE: release },
+      });
+      closed = new Promise<void>(resolve => foreign!.once('close', () => resolve()));
+      const lock = join(common, 'refs/heads/foreign.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(ready)).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const inode = statSync(lock, { bigint: true }).ino;
+
+      await expect(drained).rejects.toBeInstanceOf(DrainTimeout);
+      await runner.dispose();
+
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(inode);
+
+      writeFileSync(release, '');
+      await closed;
+      expect(git(repoRoot, 'rev-parse', 'refs/heads/foreign')).toBe(sha);
+    } finally {
+      try { writeFileSync(release, ''); } catch { /* fixture already removed */ }
+      await runner.dispose().catch(() => undefined);
+      killForeign();
+    }
+  }, 20000);
+
+  it.skipIf(process.platform !== 'linux')('preserves a foreign same-OID lock while a batch waits for it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'waiting-intent-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const scratch = join(dir, 'omc-drain-WAIT');
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    mkdirSync(scratch);
+    const target = 'refs/heads/waiting-target';
+    const lock = join(common, target + '.lock');
+    writeFileSync(lock, `${sha}\n`, { flag: 'wx' });
+    const batch = `create refs/heads/waiting-earlier ${sha}\nupdate ${target} ${sha}\n`;
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, batch);
+    writeFileSync(intent + '.prefix', 'main/');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', String((BigInt(Date.now()) - 60000n) * 1000000n));
+    const child = spawn(realGit, ['-c', 'core.filesRefLockTimeout=4000', 'update-ref', '--stdin'], {
+      cwd: repoRoot, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    try {
+      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      writeFileSync(intent + '.owner', `${child.pid} ${start}`);
+      child.stdin.end(batch);
+      await vi.waitFor(() => {
+        expect(existsSync(join(common, 'refs/heads/waiting-earlier.lock'))).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const inode = statSync(lock, { bigint: true }).ino;
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, false);
+
+      expect(existsSync(join(scratch, 'refs/heads/waiting-target.lock'))).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(inode);
+    } finally {
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('persists the leader ref so recovery releases the original leader pin', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const oldRef = `refs/heads/${leaderBranch}`;
+    const newRef = 'refs/heads/recovered-leader';
+    const merger = join(repoRoot, '..', 'leader-ref-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    git(repoRoot, 'branch', 'recovered-leader', sha);
+
+    const runner = createDrainGit(Date.now() + 5000, merger, oldRef);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      const created = join(dir, JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name);
+      expect(readFileSync(join(created, 'leader-ref'), 'utf8').trim()).toBe(oldRef);
+    } finally {
+      await runner.dispose();
+    }
+
+    const name = 'omc-drain-LDR123';
+    const scratch = join(dir, name);
+    const indexLock = join(dir, 'index.lock');
+    const ownerPid = spawnSync('git', ['--version']).pid!;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'leader-ref'), oldRef);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: ownerPid, name }));
+    linkSync(join(scratch, 'owner'), indexLock);
+    writeFileSync(join(scratch, 'git-pid'), String(ownerPid));
+    const oldLock = join(common, oldRef + '.lock');
+    writeFileSync(oldLock, sha);
+    linkSync(oldLock, join(scratch, 'leader-pin'));
+
+    recoverDrainReservation(dir, newRef);
+
+    expect(existsSync(indexLock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    expect(existsSync(oldLock)).toBe(false);
+    git(repoRoot, 'update-ref', oldRef, sha);
+    expect(git(repoRoot, 'rev-parse', oldRef)).toBe(sha);
+  }, 15000);
 });

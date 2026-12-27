@@ -47,6 +47,16 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | 
   renameSync(join(scratch, 'index'), join(dir, 'index'));
 }
 
+function reservedLeaderRef(scratch: string): string | undefined {
+  try {
+    const ref = readFileSync(join(scratch, 'leader-ref'), 'utf8').trim();
+    if (!ref.startsWith('refs/') || ref.split('/').some(part => !part || part === '.' || part === '..')) return;
+    return ref;
+  } catch {
+    return undefined;
+  }
+}
+
 // The exclusive link to our owner record reserves Git's index.lock name.
 function releaseReservation(scratch: string, leaderLock?: string, deadline = Infinity): void {
   const owner = join(scratch, 'owner');
@@ -129,12 +139,14 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
     try {
       remaining(deadline);
       const budget = { pins: 0, exhausted: false };
-      captureBatches(scratch, leaderRef, deadline, budget, true);
-      captureBatchIntents(scratch, leaderRef, deadline, budget, true);
+      const reservedLeader = reservedLeaderRef(scratch) ?? leaderRef;
+      captureBatches(scratch, reservedLeader, deadline, budget, true);
+      captureBatchIntents(scratch, reservedLeader, deadline, budget, true);
       if (budget.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) throw new DrainTimeout();
       if (Date.now() >= deadline && (budget.pins > 4096 || countPins(scratch) > 4096)) throw new DrainTimeout();
       if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir, undefined, deadline);
-      releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'), deadline);
+      const common = commonDir(dir);
+      releaseReservation(scratch, checkoutFile(common, reservedLeader + '.lock'), deadline);
     } catch (error) {
       renameSync(claim, child); // Allow a retry in this same runtime.
       throw error;
@@ -426,6 +438,7 @@ exec git "$@"`;
       try {
         const owner = join(temp, 'owner');
         const process_started_at = windows?.runtimeStart ?? currentStrictProcessStartIdentity();
+        writeFileSync(join(temp, 'leader-ref'), leaderRef);
         writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, process_started_at, name: basename(temp) }));
         registerWriter(temp, windows?.pid ?? process.pid, windows ? windows.hostStart : process_started_at);
         linkSync(owner, join(dir, 'index.lock'));
