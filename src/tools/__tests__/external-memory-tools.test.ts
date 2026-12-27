@@ -3,7 +3,7 @@
  * delete.enabled), their bounds, the exact-match check before any DELETE, and the host approval flag in tools/list.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
+import { clearSecurityConfigCache } from '../../lib/security-config.js';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
 } from '../../lib/memory-provider/__tests__/fake-memory-service.js';
@@ -280,5 +281,91 @@ describe('on-demand search', () => {
         else process.env[key] = value;
       }
     }
+  });
+});
+
+describe('disableExternalLLM and the external memory tools', () => {
+  const REMOTE = 'https://memory.example.test';
+  const EXTERNAL_TOOLS = ['external_memory_search', 'external_memory_get', 'external_memory_forget'];
+  let project: string;
+  let savedEnv: Record<string, string | undefined>;
+
+  /** The tools of the registry for `env` that belong to the external memory service. */
+  const externalNames = (env: NodeJS.ProcessEnv): string[] =>
+    buildAllTools(env).map(tool => tool.name).filter(name => EXTERNAL_TOOLS.includes(name));
+
+  /** The configuration outside the project; CLAUDE_PROJECT_DIR names the project, which holds the switch file. */
+  const envWith = (origin: string): NodeJS.ProcessEnv => ({ ...writeProviderFiles(dir, origin, { ...FULL }), CLAUDE_PROJECT_DIR: project });
+
+  /** Writes the project file that turns the switch on for the project. */
+  function switchOn(directory: string = project): void {
+    mkdirSync(join(directory, '.claude'), { recursive: true });
+    writeFileSync(join(directory, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+  }
+
+  beforeEach(() => {
+    project = mkdtempSync(join(tmpdir(), 'external-tools-project-'));
+    // The user config and the process environment must not decide these cases: a fresh config home and no OMC_SECURITY.
+    savedEnv = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, OMC_SECURITY: process.env.OMC_SECURITY };
+    mkdirSync(join(dir, 'home'), { recursive: true });
+    process.env.HOME = join(dir, 'home');
+    process.env.XDG_CONFIG_HOME = join(dir, 'xdg');
+    delete process.env.OMC_SECURITY;
+    clearSecurityConfigCache();
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    clearSecurityConfigCache();
+    vi.restoreAllMocks();
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  it('registers no external memory tool for a remote service under the project switch, and sends no request', () => {
+    switchOn();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    expect(externalNames(envWith(REMOTE))).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the tools for a literal loopback service under the switch, and they reach the service', async () => {
+    switchOn();
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ results: [{ id: MEMORY_ID, memory: 'alpha', user_id: SCOPE_USER }] }) }));
+    const env = envWith(service.origin);
+
+    expect(externalNames(env)).toEqual(EXTERNAL_TOOLS);
+    const result = await callTool(env, 'external_memory_search', { query: 'deploy' });
+    expect(result.isError).toBeUndefined();
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('keeps the tools for a remote service without the switch, as before', () => {
+    expect(externalNames(envWith(REMOTE))).toEqual(EXTERNAL_TOOLS);
+  });
+
+  it('applies the switch of the working directory too, when CLAUDE_PROJECT_DIR is not set', () => {
+    switchOn();
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    const env = writeProviderFiles(dir, REMOTE, { ...FULL });
+
+    expect(externalNames(env)).toEqual([]);
+  });
+
+  it('refuses a call made after the switch was written, with no request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = envWith(REMOTE);
+    const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
+    if (!tool) throw new Error('external_memory_get is not registered without the switch');
+
+    switchOn();
+    const result = await tool.handler({ memoryId: MEMORY_ID });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
