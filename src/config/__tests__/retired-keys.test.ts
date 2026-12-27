@@ -88,17 +88,24 @@ describe("retiredKeyNotice", () => {
     expect(notice).toContain("agents.<name>.model");
   });
 
-  it("says there is no single routing switch and that forceInherit sets no agent model in the plugin", () => {
+  it("says there is no single routing switch and points to GETTING-STARTED for forceInherit", () => {
     const notice = retiredKeyNotice({ env: { OMC_ROUTING_ENABLED: "false" } });
-    expect(notice).toContain("OMC_ROUTING_ENABLED: use agents.<name>.model");
+    expect(notice).toContain("OMC_ROUTING_ENABLED: use agents.<name>.model (not in standalone installs)");
     expect(notice).toContain("No single switch turns routing off");
-    expect(notice).toContain("routing.forceInherit does not give agents the session model in the plugin");
-    expect(notice).not.toContain("use routing.forceInherit");
+    expect(notice).toContain("docs/GETTING-STARTED.md, Model routing configuration");
   });
 
-  it("says in the entry when a replacement works only in the plugin", () => {
+  it("does not describe agents.<name>.model as plugin-only, since omc serve and ACP apply it too", () => {
+    for (const entry of RETIRED_KEYS) {
+      const text = `${entry.replacement} ${entry.notReplaced}`;
+      expect(text).not.toContain("plugin only");
+      expect(text).not.toContain("Only the plugin applies agents");
+    }
+  });
+
+  it("says in the entry when standalone installs do not apply the replacement", () => {
     expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "false" } })).toContain("standalone installs do not");
-    expect(retiredKeyNotice({ user: { routing: { defaultTier: "HIGH" } }, env: {} })).toContain("standalone installs do not");
+    expect(retiredKeyNotice({ user: { routing: { defaultTier: "HIGH" } }, env: {} })).toContain("Standalone installs do not apply agents.<name>.model");
   });
 });
 

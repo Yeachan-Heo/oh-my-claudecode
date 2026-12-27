@@ -414,19 +414,24 @@ You can customize the supported search, analysis, and deep-reasoning categories 
 }
 ```
 
-List only added words. A word that is already a default of its category, such as `find` or `investigate`, adds nothing.
+In the hook, the words you list are added to the defaults; a word that is already a default of its category, such as `find` or `investigate`, adds nothing. The SDK (`createOmcSession().detectKeywords`) uses your list instead of the defaults, so with the example above `investigate` no longer triggers analysis there. To keep the defaults in the SDK too, list them: `"analyze": ["debug", "analyze", "investigate", "examine"]`.
 
 > ℹ️ **Note:** Parallel work is not configured as a magic keyword. Use `/oh-my-claudecode:team` for coordinated agents, or `/oh-my-claudecode:execute` to carry an approved task through verified implementation. Keywords such as `autopilot` and `ralph` are hardcoded in the keyword-detector hook and cannot be changed via config files.
 
 ### Model routing configuration
 
-Agents run on the tier pinned in their definition, unless `agents.<name>.model` overrides it. Set `routing.forceInherit` to make omc serve and ACP agents use the session model. It is also turned on automatically there for CC Switch / LiteLLM, a custom `ANTHROPIC_BASE_URL`, Bedrock, and Vertex AI (`shouldAutoForceInherit` in `src/config/models.ts`, applied in `src/config/loader.ts`). In the plugin the hook sets no model: agents keep the model in their definition, and the hook only refuses some Agent calls that pass a model parameter.
+Agents run on the tier pinned in their definition, unless `agents.<name>.model` overrides it. This works in the plugin and in `omc serve` and ACP, not in standalone installs.
+
+`routing.forceInherit` makes agents use the session model. Who reads it, and what happens, depends on the path:
+
+- **SDK path** (`createOmcSession`, `omc serve`, ACP) reads it from the merged config: user and project `omc.jsonc`, `config.jsonc`, and the environment. Agents then take `CLAUDE_MODEL` or `ANTHROPIC_MODEL`; otherwise the first set variable of `OMC_MODEL_MEDIUM`, `CLAUDE_CODE_BEDROCK_SONNET_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, then the same for HIGH (`OMC_MODEL_HIGH`, `CLAUDE_CODE_BEDROCK_OPUS_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`), then LOW. With none of them set it changes nothing, and `agents.<name>.model` still applies. It is turned on automatically for CC Switch / LiteLLM, a custom `ANTHROPIC_BASE_URL`, Bedrock and Vertex AI (`shouldAutoForceInherit` in `src/config/models.ts`, applied in `src/config/loader.ts`). `omc serve` and ACP also load the plugin, so the hook rules below apply there too.
+- **Plugin PreToolUse hook** reads only `OMC_ROUTING_FORCE_INHERIT=true`, or the first readable of `.omc-config.json` in the Claude config directory and `.omc/config.json` in the working directory. It ignores `omc.jsonc` and the automatic setting. When it sees the switch, it sets no model: each agent keeps the model in its definition, and `agents.<name>.model` is not applied. It refuses an Agent call whose `model` it cannot resolve for the provider (a tier alias with no `ANTHROPIC_DEFAULT_*_MODEL` or `OMC_SUBAGENT_MODEL`, for example), and a call without a model when the session model carries `[1m]` or the agent's definition names a bare ID that a tier route covers.
+- **Jev model-routing**, when enabled, is the exception: a call whose model is `haiku`, `sonnet` or `opus` (its own or from its definition) gets Jev's answer even with forceInherit on.
 
 ```jsonc
 {
   "routing": {
-    // omc serve and ACP: agents use the session model
-    // (auto-activated when using CC Switch, Bedrock, or Vertex AI)
+    // SDK path (omc serve, ACP): agents use the session model where a model variable is set (see above)
     "forceInherit": false
   }
 }
@@ -443,13 +448,13 @@ Agents run on the tier pinned in their definition, unless `agents.<name>.model` 
 
 The model selected with `/model` applies to the main conversation loop only. Delegated agents (planner, architect, executor, and the rest of the catalog) run on the tier pinned in their agent definition — `opus`, `sonnet`, or `haiku` — regardless of the session model. OMC's hooks cannot observe the `/model` selection; they only see provider environment variables, which is why session-family inheritance is not automatic on standard Anthropic auth.
 
-To run delegated work on a different model, use one of the supported surfaces (all three are honored by OMC's production `PreToolUse` enforcer):
+To run delegated work on a different model, use one of the supported surfaces (the first two are honored by OMC's production `PreToolUse` enforcer; `forceInherit` is described under Model routing configuration above):
 
 - **Per-call**: pass `model` explicitly on the `Task`/`Agent` call (e.g. `model: "fable"`). An explicit model is kept by default; with Jev `model-routing` active, Jev's answer replaces an explicit `haiku`, `sonnet` or `opus`, and with `OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1` also a model such as `fable` (see the section "Model routing: what Jev sees and which calls are asked" of `docs/JEV.md`). With `OMC_JEV_MODEL_ROUTING_MARKER=1`, a first line `use fable` pins the model of one call in either case.
-- **Per-agent override**: `"agents": { "planner": { "model": "fable" } }` — precise, applies to a single agent; the resolved tier alias is injected into the Task call automatically.
-- **Everything inherits** (omc serve and ACP): `"routing": { "forceInherit": true }` — drops per-agent routing there (the "nuclear option"; auto-enabled on Bedrock/Vertex/proxy for provider compatibility). In the plugin it sets no model.
+- **Per-agent override**: `"agents": { "planner": { "model": "fable" } }` — precise, applies to a single agent; the resolved tier alias is injected into the Task call automatically in the plugin, unless the hook sees forceInherit (see above).
+- **Everything inherits**: `"routing": { "forceInherit": true }` — the "nuclear option"; see the paragraph above for where it applies. In `omc.jsonc` the plugin hook does not see it.
 
-> ℹ️ `routing.modelAliases` / `OMC_MODEL_ALIAS_OPUS=fable` remaps a tier everywhere it is pinned (e.g. every opus agent resolves to Fable while haiku/sonnet pins stay untouched). It is honored by the SDK-side `enforceModel` API, but the plugin hook path does not apply it to `Task`/`Agent` calls, so in a Claude Code plugin session prefer the per-call or per-agent surfaces above.
+> ℹ️ `routing.modelAliases` / `OMC_MODEL_ALIAS_OPUS=fable` remaps a tier everywhere it is pinned (e.g. every opus agent resolves to Fable while haiku/sonnet pins stay untouched). It is honored by the SDK-side `enforceModel` API. The plugin hook applies it to `Agent` calls that name no model and have no `agents.<name>.model`, unless the hook sees forceInherit.
 
 ### CLAUDE.md configuration
 

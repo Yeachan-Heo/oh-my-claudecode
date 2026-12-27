@@ -42,7 +42,7 @@ Shadow mode only: dry-run handlers execute and produce records, but no output is
 - runs the dispatcher in shadow mode for the same event,
 - records a `ShadowComparisonRecord` with verdict `equivalent` | `divergent` | `deferred` | `unmapped`.
 
-Decision equivalence for side-effecting handlers is **deferred by design**: shadow mode never re-executes them (that would double-apply state mutations), so records carry decision-shape digests (sha256 of `{continue, hasMessage, decisionKind}` — never content) for cutover-time comparison in #3708.
+Decision equivalence for side-effecting handlers is **deferred by design**: shadow mode never re-executes them (that would double-apply state mutations), so records carry decision-shape digests (sha256 of `{continue, hasMessage, decisionKind}` — never content).
 
 Observation is in-process only: a bounded ring buffer (most recent 500 records) retains records for inspection by tests/doctor without persisting to the filesystem. `summarizeShadowLog` provides doctor/trace-style counts; `clearShadowLog` empties the buffer.
 
