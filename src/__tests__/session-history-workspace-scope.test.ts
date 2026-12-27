@@ -530,6 +530,20 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it.each([['sessions', 'replayed'], ['state', 'summarized']])(
+    'keeps the private directory in ordinary searches when only HOME %s is shared', async (name, kept) => {
+      process.chdir(main);
+      writeJson(join(main, '.omc', 'sessions', 'summarized.json'), { session_id: 'summarized', summary: query });
+      writeJson(join(main, '.omc', 'state', 'agent-replay-replayed.jsonl'), { t: 0, agent: 'a', event: 'agent_start', task: query });
+      const ids = async () => (await searchSessionHistory({ query })).results.map(result => result.sessionId).sort();
+      expect(await ids()).toEqual(['replayed', 'summarized']);
+
+      fs.mkdirSync(join(home, '.omc'), { recursive: true });
+      fs.symlinkSync(join(main, '.omc', name), join(home, '.omc', name), 'junction');
+
+      expect(await ids()).toEqual([kept]);
+    });
+
   it('never opens the transcripts of an excluded session', async () => {
     transcript(active, 'own');
     const excluded = transcript(active, 'excluded');

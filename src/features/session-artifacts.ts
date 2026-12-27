@@ -49,9 +49,11 @@ function fileSessionId(name: string, replay: boolean): string | undefined {
   }
 }
 
+const ARTIFACT_DIRECTORIES = ['sessions', 'state'];
+
 // A shared directory can link to all of another .omc, or only to its sessions or state.
-function stateDirectoryIdentities(root: string): string[] {
-  return [root, join(root, 'sessions'), join(root, 'state')].flatMap((directory) => {
+function stateDirectoryIdentities(root: string, names = ARTIFACT_DIRECTORIES): string[] {
+  return [root, ...names.map(name => join(root, name))].flatMap((directory) => {
     const stat = statSync(directory, { bigint: true, throwIfNoEntry: false });
     return stat ? [`${stat.dev}:${stat.ino}`] : [];
   });
@@ -59,9 +61,12 @@ function stateDirectoryIdentities(root: string): string[] {
 
 /**
  * True for a real directory that shares no storage, under any name, with the .omc of HOME
- * or of a parent directory, or with one of `sharedDirectories`.
+ * or of a parent directory, or with one of `sharedDirectories`. `names` limits the check to
+ * those subdirectories of `root`.
  */
-export function isUnsharedStateDirectory(root: string, sharedDirectories: string[] = []): boolean {
+export function isUnsharedStateDirectory(
+  root: string, sharedDirectories: string[] = [], names = ARTIFACT_DIRECTORIES,
+): boolean {
   try {
     if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return false;
 
@@ -74,20 +79,20 @@ export function isUnsharedStateDirectory(root: string, sharedDirectories: string
       shared.push(join(parent, OmcPaths.ROOT));
     }
     // Compare directory identities so aliases of the same location also match.
-    const own = new Set(stateDirectoryIdentities(root));
+    const own = new Set(stateDirectoryIdentities(root, names));
     return !shared.some(directory => stateDirectoryIdentities(directory).some(identity => own.has(identity)));
   } catch {
     return false; // Inaccessible paths cannot establish ownership.
   }
 }
 
-export function isProjectStateRoot(projectRoot: string, root: string): boolean {
+export function isProjectStateRoot(projectRoot: string, root: string, names = ARTIFACT_DIRECTORIES): boolean {
   // getOmcRoot ignores sensitive workspace anchors only for local storage.
   const workspace = findWorkspaceRoot(projectRoot);
   if (workspace && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspace))) return false;
   if (probeGitTopLevel(projectRoot).status !== 'ok') return false;
 
-  if (!process.env.OMC_STATE_DIR) return isUnsharedStateDirectory(root);
+  if (!process.env.OMC_STATE_DIR) return isUnsharedStateDirectory(root, [], names);
   try {
     return lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
   } catch {
@@ -98,14 +103,15 @@ export function isProjectStateRoot(projectRoot: string, root: string): boolean {
 export function listSessionArtifacts(projectRoot: string): SessionTarget[] {
   const root = getOmcRoot(projectRoot);
   const targets: SessionTarget[] = [];
-  const projectScoped = isProjectStateRoot(projectRoot, root);
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
-    const dir = join(root, replay ? 'state' : 'sessions');
+    const name = replay ? 'state' : 'sessions';
+    const dir = join(root, name);
     const files = listJsonFiles(dir);
     if (!files.length) continue;
-    // A symlink to another project's state cannot establish ownership.
-    const direct = projectScoped && lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
+    // A symlink to another project's state cannot establish ownership. Sharing one directory
+    // says nothing about the other.
+    const direct = isProjectStateRoot(projectRoot, root, [name]) && lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
     const artifactProject = direct ? projectRoot : undefined;
     for (const filePath of files) {
       if (replay && !(filePath.includes('agent-replay-') && filePath.endsWith('.jsonl'))) continue;
