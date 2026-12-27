@@ -382,7 +382,7 @@ The brand prevents a hook from silently passing a read-fallback path to a writer
 
 #### Legacy state migration (`OMC_MIGRATE_LEGACY_STATE`)
 
-When you adopt `OMC_STATE_DIR` or `.omc-workspace` on a repo that already has a mission board file in `{worktree}/.omc/state/`, you can opt in to a one-shot copy of that file into the session-scoped path:
+With `OMC_MIGRATE_LEGACY_STATE=1`, OMC copies the mission board file `{omcRoot}/state/mission-state.json` into the session folder under the same state root. It does not copy files from `{worktree}/.omc/state/` into `OMC_STATE_DIR` or into a parent workspace; copy those by hand. To turn the session copy on:
 
 ```bash
 export OMC_MIGRATE_LEGACY_STATE=1
