@@ -79,7 +79,7 @@ const HIMALAYA_REQUIRED = 'himalaya 3.x';
 
 let warnedNoAuthserv = false;
 
-/** The mail that the source emitted, by chat id. A reply goes only to its sender. Kept in threads.json of the mailbox. */
+/** The mail that the source emitted or redelivered, by chat id. A reply goes only to its sender. Kept in threads.json of the mailbox. */
 interface EmailThread {
   to: string;
   subject: string;
@@ -618,21 +618,18 @@ async function sendToSession(deps: SessionDeps, mail: SessionMail): Promise<bool
     }
   }
   const chatId = mail.messageId ?? mail.eventId;
+  const thread: EmailThread = { to: mail.sender, subject: mail.subject, messageId: mail.messageId, references: mail.references };
   const event: ChannelEvent = {
     content: mail.content(attachments),
     sender: mail.sender,
     eventId: mail.eventId,
     meta: mail.envelopeId === undefined ? { chat_id: chatId } : { chat_id: chatId, email_id: mail.envelopeId },
+    reply: thread,
   };
   // The thread is stored before the event goes out, so a reply that follows at once finds it. A refused event gives the
   // previous thread of this chat id back.
   const previous = readThreads(deps.mailboxDir)[chatId];
-  storeThread(deps.mailboxDir, chatId, {
-    to: mail.sender,
-    subject: mail.subject,
-    messageId: mail.messageId,
-    references: mail.references,
-  });
+  storeThread(deps.mailboxDir, chatId, thread);
   const accepted = await deps.emit(event);
   if (!accepted) storeThread(deps.mailboxDir, chatId, previous);
   return accepted;
@@ -644,6 +641,15 @@ async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
   } catch (error) {
     throw new ReadFailed(errorMessage(error));
   }
+}
+
+/** Takes back the thread of a mail that is sent again after a restart, when threads.json no longer holds it. */
+function restoreThread(chatId: string, reply: unknown): void {
+  const { to, subject, messageId, references } = (reply ?? {}) as Partial<EmailThread>;
+  if (typeof to !== 'string' || typeof subject !== 'string' || typeof references !== 'string') return;
+  const dir = mailboxStateDir();
+  if (readThreads(dir)[chatId] !== undefined) return;
+  storeThread(dir, chatId, { to, subject, messageId: typeof messageId === 'string' ? messageId : undefined, references });
 }
 
 /** Sends a reply in the thread of an emitted mail. The recipient is the sender of that mail, never the model's choice. */
@@ -810,7 +816,7 @@ async function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig, 
 export function registerEmailSource(): void {
   // The lease lives in mailboxStateDir, shared by all projects. After three failed listings this session releases the lease and
   // pauses its own polls (pollMailbox); no runtime is handed the lease. No hand-over to another session is promised.
-  registerChannelSource('email', emailSource, { singleton: true, durable: true, stateDir: mailboxStateDir });
+  registerChannelSource('email', emailSource, { singleton: true, durable: true, stateDir: mailboxStateDir, restoreReply: restoreThread });
   registerSourceReply('email', replyToEmail);
 }
 
