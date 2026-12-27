@@ -9,9 +9,29 @@ import { parseBackup } from '../../backup/format.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
-import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
+import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+const engine = vi.hoisted(() => ({ missing: false }));
+vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
+  const actual = await original<typeof import('../../../../scripts/lib/observation-store.mjs')>();
+  return {
+    ...actual,
+    vacuumEventsInto: (file: string, target: string) => {
+      if (engine.missing) throw new Error('better-sqlite3 cannot be loaded');
+      return actual.vacuumEventsInto(file, target);
+    },
+  };
+});
+
+/** The parts of the better-sqlite3 handle this test uses beyond the store's own type. */
+interface SqliteHandle {
+  pragma(text: string): unknown;
+  exec(sql: string): unknown;
+  prepare(sql: string): { all(): unknown[] };
+  close(): void;
+}
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -50,6 +70,7 @@ describe('omc memory backup', () => {
   });
 
   afterEach(() => {
+    engine.missing = false;
     vi.restoreAllMocks();
   });
 
@@ -170,6 +191,27 @@ describe('omc memory backup', () => {
     writeFileSync(db, 'changed after the snapshot');
     expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
     expect(readFileSync(db, 'utf8')).toBe('not a database');
+  });
+
+  it('keeps rows that are only in the write-ahead log when no SQLite engine can copy the database', async () => {
+    const file = eventsDbPath(omcRoot);
+    const writer = openEventsFile(file) as unknown as SqliteHandle | null;
+    if (!writer) throw new Error('the events database cannot be opened');
+    writer.pragma('wal_autocheckpoint = 0');
+    writer.exec("CREATE TABLE proof (word TEXT); INSERT INTO proof VALUES ('only in the log')");
+    engine.missing = true;
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    engine.missing = false;
+    writer.exec("UPDATE proof SET word = 'changed after the snapshot'");
+    writer.close();
+
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    const restored = openEventsFile(file, { create: false }) as unknown as SqliteHandle | null;
+    try {
+      expect(restored?.prepare('SELECT word FROM proof').all()).toEqual([{ word: 'only in the log' }]);
+    } finally {
+      restored?.close();
+    }
   });
 
   it('reports status 1 when the newest snapshot fails its verification', async () => {

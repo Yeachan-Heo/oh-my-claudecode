@@ -2,7 +2,7 @@
 
 ## Release Notes
 
-Release with **15 new features**, **1 security improvement**, **20 bug fixes**, **7 other changes** across **59 merged PRs**.
+Release with **15 new features**, **1 security improvement**, **21 bug fixes**, **7 other changes** across **60 merged PRs**.
 
 ### Highlights
 
@@ -57,6 +57,7 @@ Release with **15 new features**, **1 security improvement**, **20 bug fixes**, 
 - **fix(team): start detached teams on tmux servers without a current target** (#6044)
 - **fix(hooks): apply the ralplan gate for ralph: in the standalone hook template** (#5604)
 - **fix(acp): quote Windows adapter command lines for cmd.exe** (#6117)
+- **fix: keep unsaved log rows in memory backups and time out stalled channel sends** (#6247)
 
 ### Documentation
 
@@ -79,7 +80,7 @@ Release with **15 new features**, **1 security improvement**, **20 bug fixes**, 
 
 ### Stats
 
-- **59 PRs merged** | **15 new features** | **20 bug fixes** | **1 security/hardening improvement** | **7 other changes**
+- **60 PRs merged** | **15 new features** | **21 bug fixes** | **1 security/hardening improvement** | **7 other changes**
 
 # oh-my-claudecode v5.29.2: add the /cut, add opt-in top-of-mind, recommend a secret
 

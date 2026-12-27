@@ -16,6 +16,8 @@ import { hmacSha256Hex, safeEqual, serveWebhookUntil, type WebhookRoute } from "
 export const NEXTCLOUD_TALK_PATH = "/nextcloud-talk-webhook";
 const DEFAULT_PORT = 8647;
 const DEFAULT_HOST = "127.0.0.1";
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface NextcloudTalkSettings {
   secret?: string;
@@ -99,7 +101,12 @@ export async function sendNextcloudTalk(
   };
   const url = `${baseUrl}/ocs/v2.php/apps/spreed/api/v1/bot/${encodeURIComponent(room)}/message`;
   try {
-    const response = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify({ message: payload.message }) });
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message: payload.message }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
     if (!response.ok) {
       return { platform: "nextcloud-talk", success: false, error: `Nextcloud Talk send failed: HTTP ${response.status}` };
     }
