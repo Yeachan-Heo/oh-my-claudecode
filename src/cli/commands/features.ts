@@ -25,6 +25,7 @@ import type {
   Mode,
   OnOff,
   PanelModel,
+  ScreenDeps,
   SettingView,
   Source,
   Switch,
@@ -643,13 +644,43 @@ async function doctor(id: string | undefined, options: { json?: boolean }): Prom
   say(lines.join('\n'));
 }
 
+// ---- screen
+
+/** The deps of the screen. Each save and each diagnosis goes through the functions that the commands above use. */
+function screenDeps(): ScreenDeps {
+  return {
+    model: loadPanelWith(commandDeps()),
+    reload: () => loadPanelWith(commandDeps()),
+    // `onResult` is passed on as it is: an error that it throws ends the batch, so the screen can stop between two changes.
+    apply: (changes, onResult) => applyChangesWith(commandDeps(), changes, onResult),
+    diagnose: (id) => diagnoseFeature(id, { loadedFromSettings }),
+  };
+}
+
+/**
+ * `omc features` with no option: the screen on a terminal that can show it, otherwise the list. --json, --group and --on always
+ * give the list. The screen module is loaded only here, so the other commands do not load it.
+ */
+async function features(options: ListOptions): Promise<void> {
+  if (options.json === true || options.group !== undefined || options.on === true) {
+    list(options);
+    return;
+  }
+  const { canShowScreen, runFeaturesScreen } = await import('../features-screen/terminal.js');
+  if (!canShowScreen()) {
+    list(options);
+    return;
+  }
+  process.exitCode = await runFeaturesScreen(screenDeps());
+}
+
 // ---- commands
 
 export function featuresCommand(): Command {
   const cmd = new Command('features').description('Show the OMC features and their state, and switch them in settings.json');
 
   cmd
-    .command('list', { isDefault: true })
+    .command('list')
     .description('List the features with their state')
     .option('--json', 'Output as JSON')
     .option('--group <id>', 'Only the features of one group')
@@ -700,6 +731,16 @@ export function featuresCommand(): Command {
     .description('Check a feature, or every feature that is on, and say what to do about a problem')
     .option('--json', 'Output as JSON')
     .action((id: string | undefined, options: { json?: boolean }) => run(() => doctor(id, options)));
+
+  // Set after the subcommands, which keep the defaults. The options of `omc features` stop at a subcommand name, so
+  // `omc features list --json` reaches list. An operand that is no subcommand is refused, and does not open the screen.
+  cmd
+    .enablePositionalOptions()
+    .allowExcessArguments(false)
+    .option('--json', 'Output as JSON')
+    .option('--group <id>', 'Only the features of one group')
+    .option('--on', 'Only the features that are on')
+    .action((options: ListOptions) => run(() => features(options)));
 
   return cmd;
 }

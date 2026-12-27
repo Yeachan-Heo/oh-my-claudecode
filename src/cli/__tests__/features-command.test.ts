@@ -8,8 +8,11 @@ import { applyChangesWith } from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import { featuresCommand } from '../commands/features.js';
 import { loadedFromSettings } from '../settings-env.js';
+import type { ScreenDeps } from '../../features/feature-panel/types.js';
+import { canShowScreen, runFeaturesScreen } from '../features-screen/terminal.js';
 
 vi.mock('../settings-env.js', () => ({ loadedFromSettings: new Map<string, string>() }));
+vi.mock('../features-screen/terminal.js', () => ({ canShowScreen: vi.fn(() => false), runFeaturesScreen: vi.fn(async () => 0) }));
 vi.mock('../../features/feature-panel/diagnose.js', () => ({ diagnoseFeature: vi.fn() }));
 vi.mock('../../features/feature-panel/panel.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../features/feature-panel/panel.js')>();
@@ -113,6 +116,10 @@ describe('omc features', () => {
     vi.mocked(diagnoseFeature).mockClear();
     vi.mocked(diagnoseFeature).mockResolvedValue([]);
     vi.mocked(applyChangesWith).mockClear();
+    vi.mocked(canShowScreen).mockClear();
+    vi.mocked(canShowScreen).mockReturnValue(false);
+    vi.mocked(runFeaturesScreen).mockClear();
+    vi.mocked(runFeaturesScreen).mockResolvedValue(0);
     (loadedFromSettings as Map<string, string>).clear();
     [first, second] = envSamples(2);
   });
@@ -979,6 +986,87 @@ describe('omc features', () => {
       await run('doctor', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
       expect(diagnoseFeature).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the screen or the list', () => {
+    it('opens the screen on a terminal that can show it, and prints no list', async () => {
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      await run();
+      expect(runFeaturesScreen).toHaveBeenCalledTimes(1);
+      expect(stdout.join('\n')).not.toContain('Details, effects and needs');
+    });
+
+    it('prints the list when no terminal can show the screen, and never opens the screen', async () => {
+      await run();
+      expect(runFeaturesScreen).not.toHaveBeenCalled();
+      expect(stdout.join('\n')).toContain('Details, effects and needs');
+      expect(exitCodeNow()).toBe(0);
+    });
+
+    it.each<string[]>([['--json'], ['--group', 'messages'], ['--on'], ['list'], ['list', '--json']])(
+      'on a terminal, %j prints the list and never opens the screen',
+      async (...args: string[]) => {
+        vi.mocked(canShowScreen).mockReturnValue(true);
+        await run(...args);
+        expect(runFeaturesScreen).not.toHaveBeenCalled();
+        expect(stdout.join('\n')).not.toBe('');
+        expect(exitCodeNow()).toBe(0);
+      },
+    );
+
+    it('an operand that is no subcommand is refused and opens nothing', async () => {
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      const cmd = featuresCommand();
+      cmd.exitOverride();
+      cmd.configureOutput({ writeErr: () => {} });
+      await expect(cmd.parseAsync(['no-such-word'], { from: 'user' })).rejects.toMatchObject({ code: 'commander.excessArguments' });
+      expect(runFeaturesScreen).not.toHaveBeenCalled();
+    });
+
+    it('the exit code of the screen becomes the exit code of the process', async () => {
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      vi.mocked(runFeaturesScreen).mockResolvedValue(130);
+      await run();
+      expect(exitCodeNow()).toBe(130);
+    });
+
+    it('an error that the screen throws is printed and exits 1', async () => {
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      vi.mocked(runFeaturesScreen).mockRejectedValue(new Error('the terminal could not be drawn'));
+      await run();
+      expect(exitCodeNow()).toBe(1);
+      expect(stderr.join('\n')).toContain('the terminal could not be drawn');
+    });
+
+    it('an error thrown in onResult reaches the screen, so the batch stops and the error is not swallowed', async () => {
+      const stop = new Error('stop between two changes');
+      let caught: unknown;
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      vi.mocked(runFeaturesScreen).mockImplementation(async (deps: ScreenDeps) => {
+        const view = deps.model.features.find((candidate) => candidate.id === first.id);
+        if (view === undefined) throw new Error('the registry has no view for the sample');
+        try {
+          await deps.apply([{ target: { feature: first.id }, to: 'on', expected: view.revision, force: false }], () => {
+            throw stop;
+          });
+        } catch (error) {
+          caught = error;
+        }
+        return 0;
+      });
+      await run();
+      expect(caught).toBe(stop);
+    });
+
+    it('the diagnosis of the screen is the diagnosis of doctor', async () => {
+      vi.mocked(canShowScreen).mockReturnValue(true);
+      vi.mocked(runFeaturesScreen).mockImplementation(async (deps: ScreenDeps) => {
+        await deps.diagnose('telegram');
+        return 0;
+      });
+      await run();
+      expect(diagnoseFeature).toHaveBeenCalledWith('telegram', { loadedFromSettings });
     });
   });
 });
