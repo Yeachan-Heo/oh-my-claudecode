@@ -178,7 +178,7 @@ const file: GroupFile = {
           text: 'Copies login cookies out of a browser profile into a file; Chromium cookies are unlocked with the system keyring.',
         },
       ],
-      surface: 'cli',
+      surface: 'session',
       needs: [],
       docs: 'docs/REFERENCE.md',
     },
