@@ -245,14 +245,14 @@ const file: GroupFile = {
       id: 'skill-curator',
       group: 'code',
       title: 'Learned skill curator and locks',
-      summary: 'Run the skill curator at session start, and refuse writes to learned skills that are locked.',
+      summary: 'Plugin only for the archive pass. Locks stop Write, Edit and MultiEdit, not Bash or MCP write tools.',
       switch: { kind: 'env', env: 'OMC_SKILL_CURATOR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'At session start a detached child runs the curator pass when one is due.',
+          text: 'Plugin only: at session start a detached child runs the curator pass when one is due.',
         },
         {
           kind: 'writes-files',
@@ -267,7 +267,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A write to a learned skill locked with `omc skill-curator lock` is refused.',
+          text: 'A Write, Edit or MultiEdit on a learned skill locked with `omc skill-curator lock` is refused; Bash and MCP write tools are not checked.',
         },
         {
           kind: 'removes-protection',
@@ -283,7 +283,7 @@ const file: GroupFile = {
       id: 'skill-mcp',
       group: 'code',
       title: 'Skill tools on the MCP server',
-      summary: 'Register the skill MCP tools when the MCP server starts.',
+      summary: 'Add the skill MCP tools: they start a skill stdio server, or call its http or sse server.',
       switch: { kind: 'env', env: 'OMC_SKILL_MCP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -291,6 +291,21 @@ const file: GroupFile = {
           kind: 'runs-program',
           when: 'on',
           text: 'A call to a skill MCP server starts the stdio program that the skill names.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'A call to an http or sse server sends the tool arguments to that address; the disableRemoteMcp setting refuses it.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'After a 401 from an http or sse server, OAuth listens on 127.0.0.1 for the browser callback.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'OAuth tokens of such a server are kept in a 0600 file under mcp-oauth/ in the OMC config folder.',
         },
       ],
       surface: 'session',
@@ -330,15 +345,15 @@ const file: GroupFile = {
     {
       id: 'state-migrate-refuse-symlink-ancestors',
       group: 'safety',
-      title: 'Refuse symlinked state folders',
-      summary: 'Refuse a state folder that sits behind a symlink between the home folder and the OMC root.',
+      title: 'Stricter state migration symlink check',
+      summary: 'Only the state_migrate_non_git tool refuses a root reached through a symlink under your home folder.',
       switch: { kind: 'env', env: 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A state folder under a symlink is refused, so a ~/.omc that links to another disk is not used.',
+          text: 'state_migrate_non_git refuses such a root, for example a ~/.omc that links to another disk; other state reads and writes ignore this switch.',
         },
       ],
       surface: 'both',
@@ -570,15 +585,15 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_TDD_GUARD_MODEL',
       feature: 'tdd-guard',
-      title: 'Model check of each guarded write',
-      summary: 'Ask a Claude model to judge each write to a guarded source file against the TDD rule.',
+      title: 'Model check of guarded writes',
+      summary: 'Plugin only: after the tdd skill runs, asks Claude to judge guarded writes; a failed call lets them pass.',
       switch: { kind: 'env', env: 'OMC_TDD_GUARD_MODEL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each guarded write starts one claude call.',
+          text: 'After the tdd skill runs, each guarded write or Bash command starts one claude call.',
         },
         {
           kind: 'sends-data',
@@ -588,7 +603,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A DENY answer from the model refuses the write.',
+          text: 'A DENY answer refuses the write. A failed call lets it through; with only an API key the call fails, so nothing is refused.',
         },
       ],
     },
