@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import type { Socket } from "node:net";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import {
   nip04Decrypt,
@@ -156,6 +158,25 @@ describe("nostr relay adapter", () => {
     expect(event).toMatchObject({ kind: 4, pubkey: alicePub, tags: [["p", bobPub]] });
     expect(verifyNostrEvent(event)).toBe(true);
     expect(nip04Decrypt(event.content, bobSecret, alicePub)).toBe("reply to bob");
+  });
+
+  it("drops a relay connection that is still in its handshake when publishing times out", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const socket = new PassThrough();
+      const sent = sendNostr(
+        { event: "session-stop", sessionId: "s", message: "x" } as never,
+        { OMC_NOSTR_PRIVATE_KEY: aliceSecret.toString("hex"), OMC_NOSTR_RELAYS: "ws://relay.test", OMC_NOSTR_HOME_CHANNEL: bobPub },
+        () => socket as unknown as Socket,
+      );
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(socket.destroyed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await sent).success).toBe(false);
+      expect(socket.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails when no relay accepts the message", async () => {

@@ -253,6 +253,7 @@ export async function deliverMail(trigger: MailTrigger, delivery: MailDelivery):
         eventId: delivery.key,
         sender: delivery.sender,
         meta: { ...delivery.meta, chat_id: delivery.chatId },
+        reply: delivery.thread,
       });
     } catch (error) {
       trigger.log(`${delivery.key} emit failed: ${errorMessage(error)}`);

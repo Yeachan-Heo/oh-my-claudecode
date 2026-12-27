@@ -92,6 +92,8 @@ interface PollState {
   cursor: string | null;
   /** Keys of the requests already decided, oldest first */
   seen: string[];
+  /** Generated answers whose request is not decided yet, by request key: a restart posts the rest of the same answer */
+  answers: Record<string, string>;
 }
 
 /**
@@ -162,11 +164,12 @@ function ghPages<T>(options: GithubChannelOptions, path: string, perPage = NOTIF
 }
 
 function readPollState(path: string): PollState {
-  if (!existsSync(path)) return { cursor: null, seen: [] };
+  if (!existsSync(path)) return { cursor: null, seen: [], answers: {} };
   const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<PollState>;
   return {
     cursor: typeof parsed.cursor === "string" ? parsed.cursor : null,
     seen: Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === "string") : [],
+    answers: Object.fromEntries(Object.entries(parsed.answers ?? {}).filter(([, text]) => typeof text === "string")),
   };
 }
 
@@ -255,9 +258,15 @@ async function answer(
   claims: ClaimStore,
   sessionsFile: string,
   request: Request,
+  answers: Map<string, string>,
+  save: () => void,
 ): Promise<ChannelDecision> {
-  const run = await runWithAttempts(options, request, sessionsFile);
   const base = { routeKey: request.routeKey, key: request.key };
+  // An answer that an interrupted poll began to post is finished, not generated again: its sent segments are not repeated.
+  const stored = answers.get(request.key);
+  const run: Attempted = stored === undefined
+    ? await runWithAttempts(options, request, sessionsFile)
+    : { ok: true, stdout: stored, attempts: 0 };
   if (!run.ok) {
     // A request that names the bot, or is an assignment or review request, gets a failure comment. Anything else
     // fails silently in the log: a comment in an unrelated thread should not get an error reply.
@@ -265,6 +274,10 @@ async function answer(
     return { ...base, outcome: "failed", attempts: run.attempts, errorComment };
   }
 
+  if (stored === undefined) {
+    answers.set(request.key, run.stdout);
+    save();
+  }
   const segments = splitReply(run.stdout);
   for (const [index, segment] of segments.entries()) {
     // Stops at the first segment whose outcome is unknown: the rest would follow a comment that may not have landed.
@@ -292,8 +305,9 @@ export async function pollGithubOnce(options: GithubChannelOptions): Promise<Cha
   // One second of overlap with the previous poll, so a notification that arrived during it is not missed.
   const since = new Date(Date.parse(state.cursor ?? started) - 1000).toISOString();
   const seen = new Set(state.seen);
+  const answers = new Map(Object.entries(state.answers));
   const save = (cursor: string | null): void => {
-    const next: PollState = { cursor, seen: [...seen].slice(-SEEN_LIMIT) };
+    const next: PollState = { cursor, seen: [...seen].slice(-SEEN_LIMIT), answers: Object.fromEntries(answers) };
     atomicWriteJsonSync(statePath, next);
   };
 
@@ -315,15 +329,18 @@ export async function pollGithubOnce(options: GithubChannelOptions): Promise<Cha
       } else if (!isAllowed(options, request.sender)) {
         decision = { routeKey: request.routeKey, key: request.key, outcome: "skipped", reason: "sender_not_allowed" };
       } else {
-        decision = await answer(options, claims, sessionsFile, request);
+        decision = await answer(options, claims, sessionsFile, request, answers, () => save(state.cursor));
       }
       decisions.push(decision);
       seen.add(request.key);
+      answers.delete(request.key);
       save(state.cursor);
     }
     gh(options, ["api", "--method", "PATCH", `notifications/threads/${thread.id}`]);
   }
 
+  // The cursor moves past every request listed before, so an answer that is still stored has no request left.
+  answers.clear();
   save(started);
   return decisions;
 }

@@ -41,7 +41,7 @@ const HIMALAYA_MAX_BYTES = 64 * 1024 * 1024;
 
 let warnedNoAuthserv = false;
 
-/** The mail that the source emitted in this session, by chat id. A reply goes only to its sender. */
+/** The mail that the source emitted or redelivered in this session, by chat id. A reply goes only to its sender. */
 interface EmailThread {
   to: string;
   subject: string;
@@ -223,13 +223,15 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
   const chatId = messageId ?? `email-${envelope.id}`;
   const lines = [`From: ${sender}`, `Subject: ${subject}`];
   if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
+  const thread: EmailThread = { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' };
   const event: ChannelEvent = {
     content: `${lines.join('\n')}\n\n${bodyText(raw)}`,
     sender,
     eventId: `email-${envelope.id}`,
     meta: { chat_id: chatId, email_id: envelope.id },
+    reply: thread,
   };
-  threads.set(chatId, { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' });
+  threads.set(chatId, thread);
   if (!(await poll.emit(event))) threads.delete(chatId);
 }
 
@@ -239,6 +241,13 @@ async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
   } catch (error) {
     throw new ReadFailed(errorMessage(error));
   }
+}
+
+/** Takes back the thread of a mail that is sent again after a restart. */
+function restoreThread(chatId: string, reply: unknown): void {
+  const { to, subject, messageId, references } = (reply ?? {}) as Partial<EmailThread>;
+  if (typeof to !== 'string' || typeof subject !== 'string' || typeof references !== 'string') return;
+  threads.set(chatId, { to, subject, messageId: typeof messageId === 'string' ? messageId : undefined, references });
 }
 
 /** Sends a reply in the thread of an emitted mail. The recipient is the sender of that mail, never the model's choice. */
@@ -346,7 +355,7 @@ function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailT
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
 export function registerEmailSource(): void {
-  registerChannelSource('email', emailSource, { singleton: true, durable: true });
+  registerChannelSource('email', emailSource, { singleton: true, durable: true, restoreReply: restoreThread });
   registerSourceReply('email', replyToEmail);
 }
 

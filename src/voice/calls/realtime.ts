@@ -139,6 +139,11 @@ class RealtimeBridge {
     const { settings } = this.deps;
     const connect = settings.connect ?? connectWebSocket;
     const model = await connect(settings.url ?? DEFAULT_URL, { Authorization: `Bearer ${settings.apiKey}` });
+    // The call can end while the session connects; teardown() had no socket to close then.
+    if (this.closed) {
+      model.close();
+      return;
+    }
     this.model = model;
     model.on('message', (text: string) => {
       void this.onModel(text).catch((error: unknown) => this.fail(`session: ${reason(error)}`));
