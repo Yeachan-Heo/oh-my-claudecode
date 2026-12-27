@@ -143,9 +143,9 @@ async function turnEnd($, e, next) {
 async function msgIdCommand($) {
   const rows = await $.session.messages({ last: 50 });
   if ('deny' in rows) return { text: rows.deny, isTextDisplayOnly: true };
-  const last = rows.findLast((row) => row.role === 'assistant' && row.text && row.uuid);
+  const last = rows.findLast((row) => row.role === 'assistant' && row.text?.trim() && typeof row.uuid === 'string');
   if (!last?.uuid) return { text: 'No earlier reply.', isTextDisplayOnly: true };
-  await $.prompt.fill({ text: ` #${last.uuid.slice(0, 7)} `, mode: 'insert' });
+  await $.prompt.fill({ text: ` #${last.uuid.slice(0, 7).toLowerCase()} `, mode: 'insert' });
   return {};
 }
 

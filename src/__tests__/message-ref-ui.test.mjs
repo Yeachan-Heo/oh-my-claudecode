@@ -205,12 +205,35 @@ describe('message-ref UI module', () => {
       { role: 'assistant', text: '', uuid: UUID },
       { role: 'assistant', text: 'no id' },
     ]],
+    ['only whitespace-only assistant replies', [
+      { role: 'user', text: 'hi', uuid: 'ffffffff-0000' },
+      { role: 'assistant', text: ' \n\t ', uuid: 'bbbbbbb2-0000' },
+    ]],
   ])('says there is no earlier reply and leaves the prompt alone for %s', async (_name, rows) => {
     const { $, calls } = fakeDollar();
     $.session.messages = async () => rows;
     const result = await hooks['command.run:msg-id']($, {}, async () => ({}));
     expect(result).toEqual({ text: 'No earlier reply.', isTextDisplayOnly: true });
     expect(calls.fill).toEqual([]);
+  });
+
+  it('uses the preceding reply when a whitespace-only assistant row comes last', async () => {
+    const { $, calls } = fakeDollar();
+    $.session.messages = async () => [
+      { role: 'assistant', text: 'hi', uuid: UUID },
+      { role: 'assistant', text: ' \n\t ', uuid: 'bbbbbbb2-0000' },
+    ];
+    const result = await hooks['command.run:msg-id']($, {}, async () => ({}));
+    expect(result).toEqual({});
+    expect(calls.fill).toEqual([' #a3f9c21 ']);
+  });
+
+  it('inserts the lowercase prefix that the resolver lists for an uppercase uuid', async () => {
+    const { $, calls } = fakeDollar();
+    $.session.messages = async () => [{ role: 'assistant', text: 'hi', uuid: UUID.toUpperCase() }];
+    const result = await hooks['command.run:msg-id']($, {}, async () => ({}));
+    expect(result).toEqual({});
+    expect(calls.fill).toEqual([' #a3f9c21 ']);
   });
 
   it('leaves the menu alone when the assistant reply id is not mapped', async () => {
