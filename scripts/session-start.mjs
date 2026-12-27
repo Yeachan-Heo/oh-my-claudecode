@@ -1202,7 +1202,7 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   const latestVersion = updateInfo?.latestVersion || 'latest';
   const currentVersion = updateInfo?.currentVersion || 'unknown';
   const action = updateInfo?.source === 'marketplace'
-    ? 'To update the plugin channel, run: /plugin marketplace update omc && /omc-setup'
+    ? 'To update the plugin channel, run /plugin marketplace update omc, then /omc-setup'
     : (options.autoUpgradePrompt === false
       ? 'To update later, run: omc update'
       : 'Run /update to upgrade now, or use /plugin install oh-my-claudecode');
@@ -2900,7 +2900,7 @@ async function main() {
         driftMsg += `${d.component}: ${d.current} (expected ${d.expected})\n`;
       }
       driftMsg += driftInfo.source === 'marketplace'
-        ? `\nRun '/plugin marketplace update omc && /omc-setup' to sync plugin-managed components.`
+        ? `\nRun '/plugin marketplace update omc', then '/omc-setup', to sync plugin-managed components.`
         : `\nRun 'omc update' to sync all components.`;
 
       messages.push(`<session-restore>\n\n${cleanBlock(driftMsg)}\n\n</session-restore>\n\n---\n`);
@@ -2933,7 +2933,7 @@ async function main() {
         const omcConfigPath = join(configDir, '.omc-config.json');
         const omcConfig = readJsonFile(omcConfigPath);
         if (omcConfig?.silentAutoUpdate) {
-          messages.push(`<session-restore>\n\n[OMC] silentAutoUpdate is enabled in .omc-config.json but has no effect in plugin mode: Claude Code updates the plugin through its marketplace, and silentAutoUpdate applies only to standalone installs.\nTo update, use: /plugin marketplace update omc && /omc-setup\nOr run manually: omc update\n\n</session-restore>\n\n---\n`);
+          messages.push(`<session-restore>\n\n[OMC] silentAutoUpdate is enabled in .omc-config.json but has no effect in plugin mode: Claude Code updates the plugin through its marketplace, and silentAutoUpdate applies only to standalone installs.\nTo update, run /plugin marketplace update omc, then /omc-setup\nOr run manually: omc update\n\n</session-restore>\n\n---\n`);
         }
       } catch {}
     }
