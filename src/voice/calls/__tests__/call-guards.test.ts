@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { IngressRequest } from '../../../ingress/http.js';
+import type { IngressRequest, IngressResult } from '../../../ingress/http.js';
 import { untrustedEnvelopeAround } from '../../../../scripts/lib/context-text-sanitize.mjs';
 import { CallManager, CallStore, MockProvider, type CallProvider, type ConsultInput } from '../core.js';
 import { readCallsConfig } from '../config.js';
@@ -183,6 +183,56 @@ describe('a repeated webhook with the same speech', () => {
     const transcript = manager.get(call.callId).transcript;
     expect(transcript.filter((line) => line.who === 'callee' && line.text === 'tak')).toHaveLength(2);
     expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(2);
+  });
+
+  it('twilio: keeps 64 deliveries and replays retained ones after the oldest is evicted', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'tak' };
+    const deliveries: Array<{ request: IngressRequest; params: Record<string, string>; result: IngressResult }> = [];
+    for (let index = 1; index <= 65; index += 1) {
+      const delivery = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&delivery=d${index}`);
+      const result = await handleTwilioWebhook(deps, delivery.request, params);
+      deliveries.push({ ...delivery, result });
+    }
+    expect(consult).toHaveBeenCalledTimes(65);
+    // A retained delivery replays its response without starting another turn.
+    for (const index of [1, 64]) {
+      const retained = deliveries[index];
+      expect(await handleTwilioWebhook(deps, retained.request, retained.params)).toEqual(retained.result);
+    }
+    expect(consult).toHaveBeenCalledTimes(65);
+    // The first delivery was evicted past the 64-entry bound: it runs again and answers fresh.
+    const oldest = deliveries[0];
+    const replayed = await handleTwilioWebhook(deps, oldest.request, oldest.params);
+    expect(replayed).not.toEqual(oldest.result);
+    expect(consult).toHaveBeenCalledTimes(66);
+  });
+
+  it('twilio: retries a delivery after its cached response rejects instead of replaying the rejection', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'Dzień dobry' };
+    const { request } = twilioRequest(call.callId, params);
+    const realTakeTurn = manager.takeTurn.bind(manager);
+    vi.spyOn(manager, 'takeTurn')
+      .mockRejectedValueOnce(new Error('turn lookup failed'))
+      .mockImplementation((callId, waitMs) => realTakeTurn(callId, waitMs));
+    await expect(handleTwilioWebhook(deps, request, params)).rejects.toThrow('turn lookup failed');
+    const retried = await handleTwilioWebhook(deps, request, params);
+    expect(retried.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(consult).toHaveBeenCalledTimes(1);
+    expect(await handleTwilioWebhook(deps, request, params)).toEqual(retried);
+    expect(consult).toHaveBeenCalledTimes(1);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'Dzień dobry')).toHaveLength(1);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
   });
 
   it('plivo: two parallel answer webhooks give one opening turn and one spoken line', async () => {
