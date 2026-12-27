@@ -545,7 +545,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims and the team sentinel gate check a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode; strict makes a false gate or a working-directory mismatch a FAIL. There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
+          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims checks a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode; strict makes a false gate or a working-directory mismatch a FAIL. There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
         },
         {
           kind: 'writes-files',
