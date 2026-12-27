@@ -165,9 +165,11 @@ export function runChecks(
  * guards.factcheck.strict_project_patterns, otherwise guards.factcheck.mode.
  */
 function defaultModeOf(workspace: string, config: GuardsConfig): FactcheckMode {
-  const projectDir = getWorktreeRoot(workspace) ?? workspace;
-  if (shouldUseStrictMode(basename(projectDir), config.factcheck.strict_project_patterns)) {
-    return 'strict';
+  const patterns = config.factcheck.strict_project_patterns;
+  // Only a non-empty list costs a git probe; without the key the mode is unchanged.
+  if (Array.isArray(patterns) && patterns.length > 0) {
+    const projectDir = getWorktreeRoot(workspace) ?? workspace;
+    if (shouldUseStrictMode(basename(projectDir), patterns)) return 'strict';
   }
   return config.factcheck.mode as FactcheckMode;
 }
