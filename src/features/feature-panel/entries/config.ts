@@ -218,8 +218,8 @@ const file: GroupFile = {
     {
       id: 'routing-force-inherit',
       group: 'models',
-      title: 'Agents inherit the session model',
-      summary: 'Plugin sessions ignore omc.jsonc; OMC_ROUTING_FORCE_INHERIT=true makes them inherit the session model.',
+      title: 'Agent models under force-inherit',
+      summary: 'Plugin: agents keep their model. Hooks skip omc.jsonc; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
       switch: {
         kind: 'config',
         file: 'omc-jsonc',
@@ -233,7 +233,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Agent calls with an invalid model parameter are denied while the session model is inherited.',
+          text: 'Plugin hooks set no model, unless Jev model routing is enabled, so each agent keeps its definition model; they refuse an Agent call whose model cannot be resolved for the provider, such as sonnet with no ANTHROPIC_DEFAULT_SONNET_MODEL or OMC_SUBAGENT_MODEL, also on the standard Anthropic provider; a call with no model is refused when the session model has [1m] or the agent definition names a bare Anthropic ID that a tier route covers.',
         },
       ],
       surface: 'both',
