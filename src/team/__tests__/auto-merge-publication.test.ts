@@ -38,6 +38,26 @@ describe('auto-merge publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('smudges both initial and refreshed merger files before merge validation', async () => {
+    const { repoRoot } = config;
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.case.clean', 'tr a-z A-Z');
+    git(repoRoot, 'config', '--file', policy, 'filter.case.smudge', 'tr A-Z a-z');
+    commit(repoRoot, '.gitattributes', '*.case filter=case\n');
+    commit(repoRoot, 'initial.case', 'safe lower\n');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    commit(repoRoot, 'refreshed.case', 'safe lower\n');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    installGitHook('pre-merge-commit', [
+      'grep -qx "safe lower" initial.case || exit 1',
+      'grep -qx "safe lower" refreshed.case || exit 1',
+    ].join('\n'));
+
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it('renormalizes worker content using the leader branch clean filter', async () => {
     const { repoRoot } = config;
     const policy = leaderPolicy();
@@ -92,14 +112,15 @@ describe('auto-merge publication', () => {
     let handle = await start();
     await handle.registerWorker(worker.name);
     await handle.registerWorker(receiver.name);
-    const base = fixture.getBranchSha(receiver.branch);
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
-    installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    if (restart) await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver');
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
 
     await handle.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
-    expect(fixture.getBranchSha(receiver.branch)).toBe(base);
+    expect(ancestryStatus(sha, receiver.branch)).toBe(1);
+    rmSync(hook);
     if (restart) {
       await drain(handle);
       config.serviceGeneration = 2;
@@ -111,8 +132,9 @@ describe('auto-merge publication', () => {
     git(repoRoot, 'checkout', leaderBranch);
     await handle.pollOnce();
     await handle.pollOnce();
-    expect(fixture.getBranchSha(receiver.branch)).toBe(fixture.getBranchSha(leaderBranch));
-    expect(events().filter(event => event.type === 'rebase_triggered')).toHaveLength(1);
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+    if (restart) expect(git(repoRoot, 'show', 'HEAD:receiver.txt')).toBe('receiver');
+    expect(events().filter(event => event.type === 'rebase_triggered' && event.worker === receiver.name)).toHaveLength(1);
   });
 
   it('rejects a post-merge reset that keeps only the worker history', async () => {

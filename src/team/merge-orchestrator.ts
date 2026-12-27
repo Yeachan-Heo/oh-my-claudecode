@@ -145,7 +145,7 @@ interface WorkerEntry {
   publicationBlocker?: string;
 }
 
-type PendingPublication = WorkerTips & { candidate: string };
+type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string> };
 
 interface WorkerTips {
   workerSha: string;
@@ -297,6 +297,13 @@ function leaderMergeConfig(repoRoot: string): string[] {
   }
 }
 
+// Materialize files with the leader's filters without enabling its checkout hooks.
+function conversionArgs(settings: string[]): string[] {
+  return settings
+    .filter(setting => setting.startsWith('filter.') || setting.startsWith('core.attributesfile='))
+    .flatMap(setting => ['-c', setting]);
+}
+
 function gitRevParseHead(repoRoot: string, branch: string): string {
   const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
   if (!sha) throw new Error(`Could not resolve branch ${branch}`);
@@ -337,7 +344,8 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
   ensureDirWithMode(dirname(mergerPath));
   if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) return;
-  gitOutput(repoRoot, 'worktree', 'add', '--force', '--detach', mergerPath, `refs/heads/${leaderBranch}`);
+  const conversions = conversionArgs(leaderMergeConfig(repoRoot));
+  gitOutput(repoRoot, ...conversions, 'worktree', 'add', '--force', '--detach', mergerPath, `refs/heads/${leaderBranch}`);
 }
 
 function leaderBlocker(repoRoot: string, leaderBranch: string): string | undefined {
@@ -427,7 +435,7 @@ export async function startMergeOrchestrator(
       const pending = saved.pendingFanOut;
       if (pending?.leaderBranch === leaderBranchName && pending.instanceId === config.instanceId) {
         for (const [name, tips] of Object.entries(pending.workers)) {
-          if (tips && [tips.leaderSha, tips.workerSha, tips.candidate].every(
+          if (tips && [tips.leaderSha, tips.workerSha, tips.candidate, ...Object.values(tips.receiverBases ?? {})].every(
             sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
           )) pendingFanOut.set(name, tips);
         }
@@ -541,10 +549,12 @@ export async function startMergeOrchestrator(
     return 'unknown';
   }
 
-  async function fanOutRebase(triggeringWorker: string): Promise<void> {
+  async function fanOutRebase(triggeringWorker: string, receiverBases?: Record<string, string>): Promise<void> {
     for (const other of workers.values()) {
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
+      const savedBase = receiverBases?.[other.workerName];
+      if (receiverBases && !savedBase) continue;
       const wtPath = other.workerWorktreePath;
       let pausedHere = false;
       let rebaseActive = false;
@@ -560,7 +570,7 @@ export async function startMergeOrchestrator(
         if (other.rebase || isHookPaused(wtPath)) continue;
 
         const tips = readTips(other);
-        const status = workerStatus(other, tips);
+        const status = workerStatus(other, tips, other.baseSha ?? savedBase);
         if (status !== 'integrated' && status !== 'eligible') continue;
         await logEvent({ type: 'rebase_triggered', worker: other.workerName });
 
@@ -620,6 +630,7 @@ export async function startMergeOrchestrator(
           });
           await appendToInbox(config.teamName, other.workerName, message, config.cwd).catch(() => undefined);
           await logEvent({ type: 'rebase_conflict', worker: other.workerName, data: { conflictingFiles } });
+          if (receiverBases) delete receiverBases[other.workerName];
           continue;
         }
 
@@ -628,6 +639,7 @@ export async function startMergeOrchestrator(
         if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;
           other.rebaseBaseSha = tips.leaderSha;
+          if (receiverBases) delete receiverBases[other.workerName];
         }
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
@@ -699,6 +711,16 @@ export async function startMergeOrchestrator(
     entry.baseSha = tips.workerSha;
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
+    const pending = pendingFanOut.get(entry.workerName);
+    if (pending && deadline === undefined) {
+      const before = Object.keys(pending.receiverBases ?? {}).length;
+      await fanOutRebase(entry.workerName, pending.receiverBases);
+      if (!canProcess(entry)) return 'drain-timeout';
+      const remaining = Object.keys(pending.receiverBases ?? {}).length;
+      if (!remaining) pendingFanOut.delete(entry.workerName);
+      if (!remaining || remaining !== before) persistState();
+      if (remaining) return 'publication-blocked';
+    }
     await logEvent({
       type: 'merge_succeeded',
       worker: entry.workerName,
@@ -711,9 +733,8 @@ export async function startMergeOrchestrator(
       observeTip(entry, current.workerSha);
       if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
       entry.baseSha = current.workerSha;
-    } else {
+    } else if (!pending) {
       await fanOutRebase(entry.workerName);
-      if (canProcess(entry) && pendingFanOut.delete(entry.workerName)) persistState();
     }
     return undefined;
   }
@@ -784,16 +805,17 @@ export async function startMergeOrchestrator(
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // The conflict preview reads attributes from the merger worktree.
+        const mergeConfig = leaderMergeConfig(config.repoRoot);
+        const conversions = conversionArgs(mergeConfig);
         if (status === 'eligible') {
           // Detach even a legacy merger that still shares the leader branch.
-          gitOutput(mergerPath, 'checkout', '--detach', '--force', tips.leaderSha);
+          gitOutput(mergerPath, ...conversions, 'checkout', '--detach', '--force', tips.leaderSha);
         } else {
           // Refresh the scratch index and files without writing the shared leader ref.
-          gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
+          gitOutput(mergerPath, ...conversions, 'read-tree', '--reset', '-u', tips.leaderSha);
         }
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
-        const mergeConfig = leaderMergeConfig(config.repoRoot);
         const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
@@ -858,7 +880,11 @@ export async function startMergeOrchestrator(
         const branch = gitOutput(config.repoRoot, 'branch', '--show-current');
         if (branch !== leaderBranchName) {
           if (!draining) {
-            pendingFanOut.set(entry.workerName, { ...tips, candidate });
+            const receiverBases: Record<string, string> = {};
+            for (const other of workers.values()) {
+              if (other !== entry && other.baseSha) receiverBases[other.workerName] = other.baseSha;
+            }
+            pendingFanOut.set(entry.workerName, { ...tips, candidate, receiverBases });
             persistState();
           }
           const head = gitOutput(config.repoRoot, 'rev-parse', 'HEAD');
@@ -971,6 +997,9 @@ export async function startMergeOrchestrator(
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
       pendingFanOut.delete(workerName);
+      for (const pending of pendingFanOut.values()) {
+        if (pending.receiverBases) delete pending.receiverBases[workerName];
+      }
       if (workers.delete(workerName)) persistState();
     },
 

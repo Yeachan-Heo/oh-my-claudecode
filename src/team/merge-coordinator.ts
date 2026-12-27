@@ -215,10 +215,12 @@ export function mergeWorkerBranch(
   let mergeStarted = false;
 
   try {
+    // Check smudged files with the same clean filters as the candidate merge.
+    const mergeConfig = mergeConfigArgs(target?.mergeConfig);
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
     try {
-      execFileSync('git', ['diff-index', '--quiet', 'HEAD', '--'], {
+      execFileSync('git', [...mergeConfig, 'diff-index', '--quiet', 'HEAD', '--'], {
         cwd: repoRoot, stdio: 'pipe', windowsHide: true
       });
     } catch {
@@ -256,7 +258,6 @@ export function mergeWorkerBranch(
       }
     }
 
-    const mergeConfig = mergeConfigArgs(target?.mergeConfig);
     if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
