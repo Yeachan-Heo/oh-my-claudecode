@@ -510,8 +510,8 @@ function snapshotTree(
   return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets));
 }
 
-/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<time>.<random>.tmp`, with `.lock` when git holds it. */
-const INDEX_COPY_NAME = /^omc-checkpoint-index\..+\.tmp(?:\.lock)?$/;
+/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
+const INDEX_COPY_NAME = /^omc-checkpoint-index\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
 /** A copy older than this was left by a killed snapshot; a live snapshot finishes in seconds (its timeout is 8 s). */
 const STALE_INDEX_COPY_MS = 10 * 60 * 1000;
 
@@ -520,9 +520,14 @@ function removeStaleIndexCopies(persisted: string): void {
   const dir = dirname(persisted);
   const now = Date.now();
   for (const name of readdirSync(dir)) {
-    if (!INDEX_COPY_NAME.test(name)) continue;
+    const match = INDEX_COPY_NAME.exec(name);
+    if (!match) continue;
+    // A copy keeps the persisted index's mtime, which can be arbitrarily old, so its age comes from the creation time in its
+    // name. A name whose time cannot be parsed is left alone: removing it could delete a live copy.
+    const createdAt = Number.parseInt(match[1], 36);
+    if (!Number.isFinite(createdAt) || now - createdAt <= STALE_INDEX_COPY_MS) continue;
     const stats = lstatSync(join(dir, name), { throwIfNoEntry: false });
-    if (stats && !stats.isDirectory() && now - stats.mtimeMs > STALE_INDEX_COPY_MS) rmSync(join(dir, name), { force: true });
+    if (stats && !stats.isDirectory()) rmSync(join(dir, name), { force: true });
   }
 }
 

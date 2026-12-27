@@ -469,13 +469,16 @@ describe("rollback across swapped entry types and links, refusals that name path
   it("removes the copies of killed snapshots older than ten minutes, and nothing else", () => {
     const dir = makeRepo();
     const gitDir = join(dir, ".git");
-    const stale = join(gitDir, "omc-checkpoint-index.111.aaa.bbb.tmp");
+    const oldTime = (Date.now() - 11 * 60 * 1000).toString(36);
+    const nowTime = Date.now().toString(36);
+    const stale = join(gitDir, `omc-checkpoint-index.111.${oldTime}.bbb.tmp`);
     const staleLock = `${stale}.lock`;
-    const fresh = join(gitDir, "omc-checkpoint-index.222.ccc.ddd.tmp");
+    const fresh = join(gitDir, `omc-checkpoint-index.222.${nowTime}.ddd.tmp`);
+    const unparseable = join(gitDir, "omc-checkpoint-index.333.abc.tmp");
     const unrelated = join(gitDir, "omc-checkpoint-index-notes.txt");
-    for (const path of [stale, staleLock, fresh, unrelated]) writeFileSync(path, "x");
+    for (const path of [stale, staleLock, fresh, unparseable, unrelated]) writeFileSync(path, "x");
     const past = new Date(Date.now() - 11 * 60 * 1000);
-    for (const path of [stale, staleLock, unrelated]) utimesSync(path, past, past);
+    for (const path of [unparseable, unrelated]) utimesSync(path, past, past);
     writeFileSync(join(dir, "base.txt"), "v2\n");
 
     createCheckpoint(dir, "after stale copies");
@@ -483,7 +486,50 @@ describe("rollback across swapped entry types and links, refusals that name path
     expect(existsSync(stale)).toBe(false);
     expect(existsSync(staleLock)).toBe(false);
     expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(unparseable)).toBe(true);
     expect(existsSync(unrelated)).toBe(true);
+  });
+
+  it("keeps a fresh index copy whose mtime is old, as when the persisted index is old", () => {
+    const dir = makeRepo();
+    const fresh = join(dir, ".git", `omc-checkpoint-index.111.${Date.now().toString(36)}.bbb.tmp`);
+    writeFileSync(fresh, "x");
+    const past = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(fresh, past, past);
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+
+    createCheckpoint(dir, "after fresh copy with old mtime");
+
+    expect(existsSync(fresh)).toBe(true);
+  });
+
+  it("removes an index copy whose name time is old even when its mtime is recent", () => {
+    const dir = makeRepo();
+    const oldTime = (Date.now() - 11 * 60 * 1000).toString(36);
+    const stale = join(dir, ".git", `omc-checkpoint-index.111.${oldTime}.bbb.tmp`);
+    writeFileSync(stale, "x");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+
+    createCheckpoint(dir, "after old copy with recent mtime");
+
+    expect(existsSync(stale)).toBe(false);
+  });
+
+  it("takes the age of index copy locks from the name, not the mtime", () => {
+    const dir = makeRepo();
+    const oldTime = (Date.now() - 11 * 60 * 1000).toString(36);
+    const freshLock = join(dir, ".git", `omc-checkpoint-index.111.${Date.now().toString(36)}.bbb.tmp.lock`);
+    const staleLock = join(dir, ".git", `omc-checkpoint-index.222.${oldTime}.ccc.tmp.lock`);
+    writeFileSync(freshLock, "x");
+    writeFileSync(staleLock, "x");
+    const past = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(freshLock, past, past);
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+
+    createCheckpoint(dir, "after old and fresh locks");
+
+    expect(existsSync(freshLock)).toBe(true);
+    expect(existsSync(staleLock)).toBe(false);
   });
 
   it("leaves untracked secrets out of a diff, so their content never reaches the object store", () => {
