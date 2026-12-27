@@ -105,8 +105,8 @@ import {
 } from "./worker-launch-ack.js";
 import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
-import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
-import { createCoreWorkspace } from "./herdr-core.js";
+import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
+import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
 
@@ -4279,6 +4279,31 @@ export async function sendTeamPaneKey(
   key: string,
   tmuxServerIdentity?: TmuxServerIdentity,
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    const coreKey = new Map<string, string>([
+      ["Enter", "enter"],
+      ["Return", "enter"],
+      ["C-m", "enter"],
+      ["enter", "enter"],
+      ["Escape", "esc"],
+      ["Esc", "esc"],
+      ["esc", "esc"],
+      ["C-c", "ctrl+c"],
+      ["Down", "down"],
+      ["down", "down"],
+      ["Up", "up"],
+      ["up", "up"],
+      ["Left", "left"],
+      ["left", "left"],
+      ["Right", "right"],
+      ["right", "right"],
+      ["Tab", "tab"],
+      ["tab", "tab"],
+    ]).get(key);
+    if (!coreKey) throw new Error("core_unsupported_send_key");
+    await coreCommand(paneId, "keys", [coreKey], {});
+    return;
+  }
   if (isHerdrPaneId(paneId)) {
     // Herdr accepts only its logical keys; tmux key names are translated and
     // any other name is refused rather than forwarded as an unknown key.

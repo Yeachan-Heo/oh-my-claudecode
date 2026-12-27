@@ -5,7 +5,7 @@ const execFileAsync = promisify(execFile);
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { isCorePane, isCoreWorkspace } from "./pane-id.js";
-import { coreCommand, corePanes, createCoreWorker } from "./herdr-core.js";
+import { coreCommand, corePanes, createCoreWorker, listCoreWorkerPanes } from "./herdr-core.js";
 
 /**
  * Herdr team runtime backend (issue #3241, Phase 2).
@@ -534,6 +534,19 @@ export async function listHerdrAgents(
   return agents.filter(
     (agent) => typeof agent.pane_id === "string" && agent.pane_id.length > 0,
   );
+}
+
+/** Live labelled team workers for the herdr-core transport. */
+export async function listHerdrCoreAgents(
+  options: {
+    env?: NodeJS.ProcessEnv;
+    execFn?: HerdrExecOptions["execFn"];
+  } = {},
+): Promise<HerdrAgentLikeInfo[]> {
+  return (await listCoreWorkerPanes(options)).map(({ paneId, name }) => ({
+    pane_id: paneId,
+    ...(name ? { name } : {}),
+  }));
 }
 
 /**

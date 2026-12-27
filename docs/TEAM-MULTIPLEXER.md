@@ -54,6 +54,9 @@ hc ls
 ```
 
 Each launch gets a unique `omc.team` label. Workers also carry `omc.worker`.
+Actions are bound to the core identity observed before the labelled inventory
+check (`<core-id>/<terminal>`), so a core restart or switch cannot redirect a
+command to another team's local terminal address.
 OMC does not set the app-specific `herdr.space` or `herdr.tab` labels.
 Use the identifiers returned by `hc ls` when inspecting workers. A missing
 visible window does not by itself mean a worker failed to start; use the CLI
@@ -134,13 +137,14 @@ unchanged.
   `/stop` (trimmed, case-insensitive) sends Escape to the session pane instead
   of typing text, so it interrupts the current response or tool call. Discord
   and Telegram confirm it with `Interrupt sent to the session.`
-- **Rate-limit wait daemon** (`src/features/rate-limit-wait`): when herdr is
-  elected, the daemon also scans live Herdr agent panes (`agent list` +
-  `pane read`) with the same content classifiers, revalidates them against
-  the live-agent inventory before resuming, and confirms the preselected
-  "continue" option through `agent send-keys enter`. Tmux scanning is
-  unchanged and remains pane-grammar-gated (`%N` only); herdr panes never
-  reach tmux helpers.
+- **Rate-limit wait daemon** (`src/features/rate-limit-wait`): when herdr or
+  herdr-core is elected, the daemon also scans live Herdr agent panes
+  (`agent list` + `pane read`) or labelled core worker terminals (`hc ls` +
+  `hc read`) with the same content classifiers, revalidates them against
+  the live inventory before resuming, and confirms the preselected
+  "continue" option through `agent send-keys enter` or `hc keys enter`.
+  Tmux scanning is unchanged and remains pane-grammar-gated (`%N` only);
+  herdr and core panes never reach tmux helpers.
 - **`omc` launch** (`src/cli/launch.ts`): with the herdr backend selected,
   `omc` launches Claude as a tab in a fresh Herdr workspace labelled with the
   tmux session identity (`omc-<dir>-<branch>-<ts>`), reusing the same env
