@@ -9,7 +9,7 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
-import { openWebSocket, type WsClient, type WsOptions } from "./ws-client.js";
+import { openWebSocket, type WsOptions } from "./ws-client.js";
 import {
   nip04Decrypt,
   nip04Encrypt,
@@ -154,13 +154,15 @@ export async function sendNostr(
     settings.secretKey,
   );
   const publish = async (relay: string): Promise<boolean> => {
-    let client: WsClient | undefined;
+    // Closes the connection in any state, also one that is still in its handshake when the time is up.
+    const connection = new AbortController();
     try {
       return await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(false), PUBLISH_TIMEOUT_MS);
         openWebSocket({
           url: relay,
           connect,
+          signal: connection.signal,
           onMessage: (frame) => {
             let parts: unknown[];
             try {
@@ -179,7 +181,6 @@ export async function sendNostr(
           },
         }).then(
           (opened) => {
-            client = opened;
             opened.send(JSON.stringify(["EVENT", event]));
           },
           () => {
@@ -189,7 +190,7 @@ export async function sendNostr(
         );
       });
     } finally {
-      client?.close();
+      connection.abort();
     }
   };
   const results = await Promise.all(settings.relays.map((relay) => publish(relay).catch(() => false)));

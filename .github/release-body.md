@@ -2,7 +2,7 @@
 
 ## Release Notes
 
-Release with **13 new features**, **1 security improvement**, **13 bug fixes**, **6 other changes** across **49 merged PRs**.
+Release with **15 new features**, **1 security improvement**, **15 bug fixes**, **6 other changes** across **53 merged PRs**.
 
 ### Highlights
 
@@ -19,6 +19,8 @@ Release with **13 new features**, **1 security improvement**, **13 bug fixes**, 
 - **feat(agents): register native skills in the canonical registry** (#5492)
 - **feat(watch-pr): observe unresolved threads and stack priority** (#5493)
 - **feat(ledger): add verification receipts and assessment** (#5494)
+- **feat(skills): fuse the pstack playbook catalog and capability contract** (#5487)
+- **feat(session): scope session history to the active workspace** (#5495)
 - **feat(installer): fuse the native installer and package entry** (#5496)
 - **perf(worktree-paths): skip git probes that no .git entry can answer** (#5510)
 - **feat(hooks): budget Bash output by context pressure and deliver Stop context as deltas** (#5974)
@@ -48,6 +50,8 @@ Release with **13 new features**, **1 security improvement**, **13 bug fixes**, 
 - **fix(hooks): skip pressure storage while the secret store is unreadable** (#6236)
 - **fix(deck): mask stored value whitespace in the written question** (#6237)
 - **fix(mcp): merge non-adjacent Codex mcp_servers .env and .headers subtables** (#6239)
+- **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
+- **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
 
 ### Documentation
 
@@ -69,7 +73,7 @@ Release with **13 new features**, **1 security improvement**, **13 bug fixes**, 
 
 ### Stats
 
-- **49 PRs merged** | **13 new features** | **13 bug fixes** | **1 security/hardening improvement** | **6 other changes**
+- **53 PRs merged** | **15 new features** | **15 bug fixes** | **1 security/hardening improvement** | **6 other changes**
 
 ### Install / Update
 

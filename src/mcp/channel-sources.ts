@@ -7,6 +7,8 @@ export interface ChannelEvent {
   meta?: Record<string, string | number>;
   sender?: string;
   eventId?: string;
+  /** What the source needs to reply to this event. A durable source gets it back through restoreReply after a restart. */
+  reply?: unknown;
 }
 
 export interface ChannelToolDefinition {
@@ -38,9 +40,12 @@ export interface ChannelSourceOptions {
   durable?: boolean;
   /** Events without a sender pass the gate. Use it for sources that only write local data. */
   trusted?: boolean;
+  /** Takes back the reply data of a pending event before the event is sent again. */
+  restoreReply?: (chatId: string, reply: unknown) => void;
 }
 
-export interface RegisteredChannelSource extends Required<ChannelSourceOptions> {
+export interface RegisteredChannelSource extends Required<Omit<ChannelSourceOptions, 'restoreReply'>> {
+  restoreReply?: ChannelSourceOptions['restoreReply'];
   name: string;
   factory: ChannelSourceFactory;
 }
@@ -64,6 +69,7 @@ export function registerChannelSource(
     singleton: options.singleton ?? false,
     durable: options.durable ?? false,
     trusted: options.trusted ?? false,
+    restoreReply: options.restoreReply,
   });
 }
 

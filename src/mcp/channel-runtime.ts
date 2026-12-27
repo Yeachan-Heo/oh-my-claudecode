@@ -147,7 +147,7 @@ export function startChannelSources(
         // name, so two sources that use the same id do not share an entry.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
         // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
-        if (!store.append({ eventId, content: event.content, meta })) return true;
+        if (!store.append({ eventId, content: event.content, meta, reply: event.reply })) return true;
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
@@ -159,6 +159,12 @@ export function startChannelSources(
           // Unacknowledged events from earlier runs go out before this run's events.
           for (const row of store?.takeForRedelivery() ?? []) {
             try {
+              // The gate admitted this event before it was stored, so its chat can be replied to again.
+              if (row.meta.chat_id !== undefined) {
+                const chatId = String(row.meta.chat_id);
+                rememberEmittedChat(source.name, chatId);
+                if (row.reply !== undefined) source.restoreReply?.(chatId, row.reply);
+              }
               await sendChannelEvent(server, {
                 source: source.name,
                 content: row.content,
