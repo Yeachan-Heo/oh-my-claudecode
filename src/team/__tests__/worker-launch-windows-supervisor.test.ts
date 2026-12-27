@@ -3,11 +3,37 @@ import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildWindowsSupervisorSource } from '../worker-launch-ack.js';
 
 const RETRYABLE_RM_CODES = new Set(['EBUSY', 'ENOTEMPTY', 'EPERM']);
+
+const cleanupControl = vi.hoisted(() => ({
+  active: false,
+  calls: [] as string[],
+  outcomes: [] as Array<string | null | undefined>,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rm: async (
+      path: Parameters<typeof actual.rm>[0],
+      options?: Parameters<typeof actual.rm>[1],
+    ) => {
+      if (!cleanupControl.active) return actual.rm(path, options);
+      cleanupControl.calls.push(String(path));
+      const code = cleanupControl.outcomes.shift();
+      if (code !== undefined) {
+        const error = new Error(`simulated rm failure for ${String(path)}`) as NodeJS.ErrnoException;
+        if (code !== null) error.code = code;
+        throw error;
+      }
+    },
+  };
+});
 
 async function removeRoot(root: string): Promise<void> {
   const deadline = Date.now() + 15_000;
@@ -22,6 +48,82 @@ async function removeRoot(root: string): Promise<void> {
     }
   }
 }
+
+describe('removeRoot cleanup retries', () => {
+  afterEach(() => {
+    cleanupControl.active = false;
+    cleanupControl.calls.length = 0;
+    cleanupControl.outcomes.length = 0;
+    vi.useRealTimers();
+  });
+
+  it('removes the root once without waiting when rm succeeds', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    cleanupControl.active = true;
+    const root = '/virtual/cleanup-root';
+
+    await removeRoot(root);
+
+    expect(cleanupControl.calls).toEqual([root]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['EPERM', 'EBUSY', 'ENOTEMPTY'])('retries cleanup after %s and resolves when a later attempt succeeds', async (code) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    cleanupControl.active = true;
+    cleanupControl.outcomes.push(code);
+    const root = '/virtual/cleanup-root';
+
+    const pending = removeRoot(root);
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(pending).resolves.toBeUndefined();
+    expect(cleanupControl.calls).toEqual([root, root]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { label: 'a non-retryable error code', code: 'EACCES' as string | null },
+    { label: 'an error without a code', code: null },
+  ])('propagates $label immediately without scheduling a retry', async ({ code }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    cleanupControl.active = true;
+    cleanupControl.outcomes.push(code);
+    const root = '/virtual/cleanup-root';
+
+    const error = await removeRoot(root).catch((caught: NodeJS.ErrnoException) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as NodeJS.ErrnoException).code).toBe(code ?? undefined);
+    expect(cleanupControl.calls).toEqual([root]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops retrying at the deadline and propagates the last error', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    cleanupControl.active = true;
+    cleanupControl.outcomes.push(...Array.from({ length: 100 }, () => 'EBUSY'));
+    const root = '/virtual/cleanup-root';
+
+    const settled = removeRoot(root).then(
+      () => { throw new Error('removeRoot resolved after the deadline'); },
+      (error: NodeJS.ErrnoException) => error,
+    );
+
+    await vi.advanceTimersByTimeAsync(14_750);
+    expect(cleanupControl.calls).toHaveLength(60);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(settled).resolves.toMatchObject({ code: 'EBUSY' });
+    expect(cleanupControl.calls).toHaveLength(61);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe('generated Windows worker supervisor', () => {
   it('keeps PowerShell line endings and C# literals valid across JavaScript generation', () => {
