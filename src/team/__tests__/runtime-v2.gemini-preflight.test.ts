@@ -116,16 +116,18 @@ vi.mock('../mcp-comm.js', () => ({
 
 /**
  * Removes a test home. Team state under it holds read-only guard directories, so each team state root goes through
- * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first.
+ * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first. startTeamV2 appends its start
+ * event without waiting for it, so a file can appear during the removal: it is retried, as in removeWithPushGuards.
  */
 async function removeHome(home: string): Promise<void> {
+  const removeTree = (path: string) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   const teamsRoot = join(home, '.omc', 'state', 'team');
   if (existsSync(teamsRoot)) {
     for (const team of readdirSync(teamsRoot)) {
-      await removeTeamStateTree(join(teamsRoot, team));
+      await removeTeamStateTree(join(teamsRoot, team), removeTree);
     }
   }
-  await rm(home, { recursive: true, force: true });
+  await removeTree(home);
 }
 
 describe('runtime-v2 Gemini preflight routing', () => {
