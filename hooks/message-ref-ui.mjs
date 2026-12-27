@@ -13,7 +13,7 @@
  * DISABLE_OMC=1|true and OMC_SKIP_HOOKS containing message-ref or skill-injector turn it off, as they do the hook.
  */
 
-const ROW_ID = /^(msg_[A-Za-z0-9]+)-t\d+$/;
+const ROW_ID = /^(msg_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*)-t\d+$/;
 const READ_GAP_MS = 2000;
 const RETRY_MS = 2500; // doubles with each retry: 2.5 s to 40 s, 77.5 s in all
 const MAX_RETRIES = 5;

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,15 +26,20 @@ beforeEach(async () => {
 });
 
 function fakeDollar({ env = {}, transcript = TRANSCRIPT } = {}) {
-  const calls = { fill: [], commands: [], invalidate: 0, reads: 0, timers: [] };
+  const calls = { fill: [], commands: [], invalidate: 0, reads: 0, readCalls: [], timers: [] };
   const state = { transcript };
   const values = { OMC_MESSAGE_REF: '1', ...env };
   const $ = {
     env: { get: async (name) => values[name] },
     session: { info: async () => ({ transcriptPath: '/t.jsonl' }), messages: async () => [{ role: 'assistant', text: 'hi', uuid: UUID }] },
     fs: {
-      stat: async () => ({ size: state.transcript.length }),
-      read: async () => { calls.reads += 1; return state.transcript; },
+      stat: async () => ({ size: Buffer.byteLength(state.transcript) }),
+      read: async (_path, { offset = 0, length } = {}) => {
+        calls.reads += 1;
+        calls.readCalls.push({ offset, length });
+        const bytes = Buffer.from(state.transcript);
+        return bytes.subarray(offset, length === undefined ? bytes.length : offset + length).toString('utf8');
+      },
     },
     clock: { after: (ms, run) => { calls.timers.push({ ms, run }); } },
     ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Button: 'Button' }), invalidate: () => { calls.invalidate += 1; } },
@@ -71,6 +77,30 @@ describe('message-ref UI module', () => {
     expect(tagOf(tree)).toBe('#a3f9c21');
   });
 
+  it('tags and offers the menu action for a provider-prefixed message id', async () => {
+    const transcript = line('assistant', 'msg_bdrk_01ABC', 'bdrk001-0000', [{ type: 'text', text: 'hello' }]);
+    const { $, calls } = fakeDollar({ transcript });
+    expect(tagOf(await draw($, 'msg_bdrk_01ABC-t0'))).toBe('#bdrk001');
+    const menu = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_bdrk_01ABC-t2' } } }, async () => 'EXISTING MENU');
+    const button = menu.children[1];
+    expect(button.children[0]).toBe('Reply to this (#bdrk001)');
+    await button.props.onPress();
+    expect(calls.fill).toEqual(['#bdrk001 ']);
+  });
+
+  it('reads only the last 4 MiB of an oversized transcript', async () => {
+    const oldLine = line('assistant', 'msg_OLD', 'old0000-0000', [{ type: 'text', text: 'old' }]);
+    const newLine = line('assistant', 'msg_NEW', 'new0000-0000', [{ type: 'text', text: 'recent' }]);
+    const transcript = [oldLine, JSON.stringify({ type: 'system', content: 'x'.repeat(4 * 1024 * 1024 + 1024) }), newLine].join('\n');
+    const size = Buffer.byteLength(transcript);
+    const { $, calls } = fakeDollar({ transcript });
+    const [recent, older] = await Promise.all([draw($, 'msg_NEW-t0'), draw($, 'msg_OLD-t0')]);
+    expect(tagOf(recent)).toBe('#new0000');
+    expect(older).toBe('ROW');
+    expect(calls.reads).toBe(1);
+    expect(calls.readCalls).toEqual([{ offset: size - 4 * 1024 * 1024, length: 4 * 1024 * 1024 }]);
+  });
+
   it('registers /msg-id on session.start and passes the event on', async () => {
     const { $, calls } = fakeDollar();
     expect(await hooks['session.start']($, { cwd: '/x' }, async (e) => e.cwd)).toBe('/x');
@@ -96,9 +126,12 @@ describe('message-ref UI module', () => {
     expect(await draw($, 'msg_A-t0', tagged)).toBe(tagged);
   });
 
-  it('leaves other rows alone', async () => {
-    const { $ } = fakeDollar();
-    expect(await draw($, 'not-a-message')).toBe('ROW');
+  it('leaves other rows and malformed ids alone', async () => {
+    const { $, calls } = fakeDollar();
+    for (const requestId of ['not-a-message', 'msg_-t0', 'msg_bdrk_-t0', 'msg_A', 'msg_A-t', 'msg_A-t0x']) {
+      expect(await draw($, requestId)).toBe('ROW');
+    }
+    expect(calls.reads).toBe(0);
     expect(await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'UserMessage', requestId: 'msg_A-t0' } } }, async () => 'NONE')).toBe('NONE');
   });
 
