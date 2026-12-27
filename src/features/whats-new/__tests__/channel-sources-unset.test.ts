@@ -39,19 +39,20 @@ function itemChange(item: string, to: 'on' | 'off' | 'reset', before: string | u
 }
 
 const toolGroups = (await import('../../feature-panel/entries/tool-groups.js')).default as GroupFile;
-const channelSwitches = toolGroups.features.flatMap((feature) =>
-  feature.switch.kind === 'list' && feature.switch.env === NAME ? [{ id: feature.id, item: feature.switch.item, unsetItems: feature.switch.unsetItems }] : [],
-);
+const channelEntries = toolGroups.features.filter((feature) => feature.id.startsWith('channel-'));
 
 describe('OMC_CHANNEL_SOURCES list switches', () => {
-  it('give every item the same unset list, so the inbox that runs without the variable is kept', () => {
-    expect(channelSwitches.map((row) => row.id).sort()).toEqual([
+  it('gives each channel entry a manual switch that names omc channel launch, which sets the sources', () => {
+    expect(channelEntries.map((feature) => feature.id).sort()).toEqual([
       'channel-email',
       'channel-homeassistant',
       'channel-inbox',
       'channel-msgraph',
     ]);
-    for (const row of channelSwitches) expect(row.unsetItems, row.id).toEqual(['inbox']);
+    for (const feature of channelEntries) {
+      expect(feature.switch.kind, feature.id).toBe('manual');
+      expect(feature.switch.kind === 'manual' ? feature.switch.howTo : '', feature.id).toContain('omc channel launch --sources');
+    }
   });
 
   it('keeps the inbox when another source is turned on while the variable is absent', () => {

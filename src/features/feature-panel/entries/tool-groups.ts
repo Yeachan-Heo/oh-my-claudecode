@@ -81,13 +81,14 @@ const file: GroupFile = {
       id: 'tools-channels',
       group: 'messages',
       title: 'Notification rooms',
-      summary: 'Reads and posts in notification rooms; needs OMC_REPLY_ROUTES=1, OMC_ROOM_EVENTS=1 and routes.',
+      summary: 'Reads and posts in rooms; needs reply listening, chat routes, OMC_REPLY_ROUTES=1 and OMC_ROOM_EVENTS=1.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'channels' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'room_send posts text to the chat of the room.' }],
       surface: 'session',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
+        { kind: 'feature', anyOf: ['reply-enabled'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.rooms' },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.routes' },
         { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
@@ -143,7 +144,7 @@ const file: GroupFile = {
         howTo:
           'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox. --sources takes a comma list and defaults to inbox; launch sets OMC_CHANNEL_SOURCES from it.',
       },
-      whenUnset: { state: 'depends', note: 'On when OMC_CHANNEL=1 is set and OMC_CHANNEL_SOURCES is not set.' },
+      whenUnset: { state: 'depends', note: 'On when a session runs the omc-channel server with inbox in its sources, as omc channel launch does by default.' },
       effects: [
         {
           kind: 'writes-files',
