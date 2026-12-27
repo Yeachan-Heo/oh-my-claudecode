@@ -211,6 +211,38 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
+  it.each(['existing', 'late', 'late with edit'])('protects the leader on ref lock failure (%s)', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'README.md', 'worker\n');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const path = join(repoRoot, 'README.md');
+    const original = readFileSync(path, 'utf8');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', leaderBranch + '.lock');
+    if (mode === 'existing') {
+      writeFileSync(lock, '');
+    } else {
+      installGitHook('post-index-change', [
+        `[ "$(git branch --show-current)" = "${leaderBranch}" ] || exit 0`,
+        'grep -qx worker README.md || exit 0',
+        `touch "${lock}"`,
+        mode === 'late with edit' ? 'echo local > README.md' : '',
+      ].join('\n'));
+    }
+
+    await handle.pollOnce();
+    expect(existsSync(lock)).toBe(true);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(readFileSync(path, 'utf8')).toBe(mode === 'late with edit' ? 'local\n' : original);
+    rmSync(lock);
+    if (mode === 'late with edit') return;
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', 'HEAD^{tree}'));
+    rmSync(join(repoRoot, 'fixture-hooks', 'post-index-change'), { force: true });
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.each(['staged', 'untracked'])(
     'preserves %s leader work and retries the same commit', async blocker => {
       const { repoRoot } = config;

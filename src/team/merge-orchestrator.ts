@@ -359,6 +359,27 @@ function leaderBlocker(repoRoot: string, leaderBranch: string): string | undefin
   if (gitOutput(repoRoot, 'branch', '--show-current') !== leaderBranch) return `Switch back to ${leaderBranch}.`;
 }
 
+function fastForwardLeader(repoRoot: string, branch: string, base: string, candidate: string): void {
+  const lock = gitOutput(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${branch}.lock`);
+  if (existsSync(lock)) throw new Error(`Leader ref is locked: ${lock}`);
+  try {
+    gitOutput(repoRoot, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', candidate);
+  } catch (err) {
+    // Git can write the candidate before locking the ref. Undo only that exact
+    // checkout, using a two-tree merge so Git still protects concurrent edits.
+    try {
+      gitOutput(repoRoot, 'diff', '--cached', '--quiet', candidate, '--');
+      gitOutput(repoRoot, 'diff', '--quiet', '--');
+      if (gitOutput(repoRoot, 'branch', '--show-current') === branch && gitOutput(repoRoot, 'rev-parse', 'HEAD') === base) {
+        gitOutput(repoRoot, 'read-tree', '-m', '-u', candidate, base);
+      }
+    } catch {
+      // A mismatch or refused rollback leaves the original publication error actionable.
+    }
+    throw err;
+  }
+}
+
 function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
   try {
     gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
@@ -874,7 +895,7 @@ export async function startMergeOrchestrator(
           }
           if (rebaseStateDir(wtPath) || isHookPaused(wtPath)) return 'rebase-in-progress';
           if (!canProcess(entry, deadline)) return 'drain-timeout';
-          gitOutput(config.repoRoot, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', candidate);
+          fastForwardLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate);
         } catch (err) {
           const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
           return reportBlocked(entry, stderr || (err instanceof Error ? err.message : String(err)));
