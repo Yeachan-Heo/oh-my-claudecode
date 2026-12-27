@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 
@@ -55,27 +55,16 @@ function readReferenceClosure(documentPath: string, body: string, documents = ne
   return documents;
 }
 
-function writeVerifyFixture(skillPath: string, identity: string): void {
-  mkdirSync(dirname(skillPath), { recursive: true });
-  writeFileSync(skillPath, `---\nname: verify\ndescription: ${identity}\n---\n\n# ${identity}\n\n## Launch\n\nProject verification fixture.\n`);
-}
-
 describe('native application verification loaded contracts, not live acceptance', () => {
   it.each(['create-verification-skill', 'maintain-verification-skill'])(
-    'loads %s through builtin and slash-command APIs without user-profile overrides',
+    'loads %s through the builtin API without user-profile overrides',
     async (name) => {
       const { getBuiltinSkill, getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
-      const { executeSlashCommand, findCommand } = await import('../hooks/auto-slash-command/executor.js');
       const builtin = getBuiltinSkill(name);
-      const sourcePath = getBuiltinSkillPath(name);
       expect(builtin).toMatchObject({ name, description: expect.any(String) });
-      expect(sourcePath).toBeTruthy();
-      expect(findCommand(name)?.path).toBe(sourcePath);
-      const result = executeSlashCommand({ command: name, args: '', raw: `/${name}` });
-      expect(result.success).toBe(true);
-      expect(result.replacementText).toContain(builtin!.template);
-      expect(result.replacementText).toContain('appendLedgerEntry(defaultLedgerPath(), entry)');
-      expect(result.replacementText).toContain('loaded');
+      expect(getBuiltinSkillPath(name)).toBeTruthy();
+      expect(builtin!.template).toContain('appendLedgerEntry(defaultLedgerPath(), entry)');
+      expect(builtin!.template).toContain('loaded');
     },
   );
 
@@ -128,55 +117,6 @@ describe('native application verification loaded contracts, not live acceptance'
       ]);
       expect(body).toContain('illustrative, not target-repo facts');
     }
-  });
-
-  it('detects a broken nested reference even when native resource guidance still lists its parent', async () => {
-    const { getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
-    const sourcePath = getBuiltinSkillPath('create-verification-skill')!;
-    const copiedDirectory = join(project, '.claude', 'skills', 'create-verification-skill');
-    cpSync(dirname(sourcePath), copiedDirectory, { recursive: true });
-    rmSync(join(copiedDirectory, 'references', 'feature-map-example', 'search.md'));
-    const { executeSlashCommand, findCommand } = await import('../hooks/auto-slash-command/executor.js');
-    const selected = findCommand('create-verification-skill');
-    if (!selected?.path) throw new Error('Project verification skill has no discovered source path.');
-    const selectedPath = selected.path;
-    expect(selectedPath).toBe(join(copiedDirectory, 'SKILL.md'));
-    const result = executeSlashCommand({ command: selected.name, args: '', raw: '/create-verification-skill' });
-    expect(result.success).toBe(true);
-    expect(result.replacementText).toContain('- `references/`');
-    expect(() => readReferenceClosure(selectedPath, result.replacementText!)).toThrow(/ENOENT.*search\.md/);
-  });
-
-  it('preserves canonical project verification precedence through native discovery and execution', async () => {
-    const { getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
-    const { resolveQualityGateSkillPath } = await import('../config/quality-gates.js');
-    const { executeSlashCommand, findCommand } = await import('../hooks/auto-slash-command/executor.js');
-    const { getOmcRoot } = await import('../lib/worktree-paths.js');
-    const claudePath = join(project, '.claude', 'skills', 'verify', 'SKILL.md');
-    const omcPath = join(getOmcRoot(), 'skills', 'verify', 'SKILL.md');
-    const userPath = join(config, 'skills', 'verify', 'SKILL.md');
-    for (const [path, identity] of [
-      [claudePath, 'Project Claude verification fixture'],
-      [omcPath, 'Project OMC verification fixture'],
-      [userPath, 'Isolated user verification fixture'],
-    ]) {
-      writeVerifyFixture(path, identity);
-    }
-    for (const [path, identity] of [
-      [claudePath, 'Project Claude verification fixture'],
-      [omcPath, 'Project OMC verification fixture'],
-      [userPath, 'Isolated user verification fixture'],
-    ]) {
-      expect(resolveQualityGateSkillPath('verify')).toBe(path);
-      expect(findCommand('verify')?.path).toBe(path);
-      const result = executeSlashCommand({ command: 'verify', args: '', raw: '/verify' });
-      expect(result.success).toBe(true);
-      expect(result.replacementText).toContain(`# ${identity}`);
-      rmSync(dirname(path), { recursive: true });
-    }
-    expect(resolveQualityGateSkillPath('verify')).toBe(getBuiltinSkillPath('verify'));
-    expect(findCommand('verify')?.path).toBe(getBuiltinSkillPath('verify'));
-    expect(executeSlashCommand({ command: 'verify', args: '', raw: '/verify' }).success).toBe(true);
   });
 
   it('loads maintenance ordering and separates drift, driver gaps, regressions, and blockers', async () => {

@@ -67,7 +67,6 @@ Hooks intercept Claude Code events to enable:
 |-----------|---------|
 | `keyword-detector/` | Magic keyword detection |
 | `think-mode/` | Extended thinking detection |
-| `auto-slash-command/` | Slash command expansion |
 | `non-interactive-env/` | Non-interactive environment detection |
 | `plugin-patterns/` | Plugin pattern detection |
 

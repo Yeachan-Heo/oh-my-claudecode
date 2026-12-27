@@ -211,34 +211,6 @@ export {
 } from './omc-orchestrator/index.js';
 
 export {
-  // Auto Slash Command
-  createAutoSlashCommandHook,
-  processSlashCommand,
-  detectSlashCommand,
-  extractPromptText as extractSlashPromptText,
-  parseSlashCommand,
-  removeCodeBlocks as removeSlashCodeBlocks,
-  isExcludedCommand,
-  executeSlashCommand,
-  findCommand,
-  discoverAllCommands,
-  listAvailableCommands,
-  HOOK_NAME as AUTO_SLASH_COMMAND_HOOK_NAME,
-  AUTO_SLASH_COMMAND_TAG_OPEN,
-  AUTO_SLASH_COMMAND_TAG_CLOSE,
-  SLASH_COMMAND_PATTERN,
-  EXCLUDED_COMMANDS,
-  type AutoSlashCommandHookInput,
-  type AutoSlashCommandHookOutput,
-  type ParsedSlashCommand,
-  type AutoSlashCommandResult,
-  type CommandInfo,
-  type CommandMetadata,
-  type CommandScope,
-  type ExecuteResult
-} from './auto-slash-command/index.js';
-
-export {
   // Comment Checker
   createCommentCheckerHook,
   checkForComments,

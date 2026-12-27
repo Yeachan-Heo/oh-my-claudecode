@@ -30,11 +30,4 @@ describe('$ARGUMENTS is substituted literally', () => {
     const { expandCommand } = await import('../commands/index.js');
     expect(expandCommand('argsfixture', args)?.prompt).toBe(`BEFORE <${args}> AFTER`);
   });
-
-  it.each(ARGS)('executeSlashCommand keeps %j', async (args) => {
-    const { executeSlashCommand } = await import('../hooks/auto-slash-command/executor.js');
-    const result = executeSlashCommand({ command: 'argsfixture', args, raw: `/argsfixture ${args}` });
-    expect(result.success).toBe(true);
-    expect(result.replacementText).toContain(`BEFORE <${args}> AFTER`);
-  });
 });

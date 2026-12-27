@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,14 +11,13 @@ const normalize = (text: string): string => text.replace(/^>\s?/gm, '').replace(
 
 // Expected constraints come from the pinned pstack 0.15.51 source
 // (c6a1d764ee9eb0308ee099e17c04e566c76128b9) and the r6 disposition, not from
-// the authored output. They prove instruction delivery and slash expansion only.
+// the authored output. They prove instruction delivery only.
 // They do not prove model compliance, permission enforcement, or runtime behavior.
 describe('native mapped skill contracts through the real loader', () => {
   const originalCwd = process.cwd();
   let fixtureRoot = '';
   let projectDir: string;
   let builtin: typeof import('../features/builtin-skills/index.js');
-  let slash: typeof import('../hooks/auto-slash-command/index.js');
 
   function template(name: SkillName): string {
     const skill = builtin.getBuiltinSkill(name);
@@ -56,7 +55,6 @@ describe('native mapped skill contracts through the real loader', () => {
     process.chdir(projectDir);
     vi.resetModules();
     builtin = await import('../features/builtin-skills/index.js');
-    slash = await import('../hooks/auto-slash-command/index.js');
   });
 
   afterAll(() => {
@@ -74,16 +72,9 @@ describe('native mapped skill contracts through the real loader', () => {
     expect(matches[0].template).toContain('# ');
   });
 
-  it.each(SKILLS)('/%s expands the authored instructions through the real slash path', (name) => {
-    expect(resolve(slash.findCommand(name)?.path ?? '')).toBe(
-      resolve(REPO_ROOT, 'skills', name, 'SKILL.md'),
-    );
-    const result = slash.processSlashCommand(`/${name} topic`);
-    expect(result.detected).toBe(true);
-    expect(result.parsedCommand?.args).toBe('topic');
-    expect(result.injectedMessage).toContain(`<command-name>/${name}</command-name>`);
-    expect(result.injectedMessage).toContain(template(name));
-    expect(result.injectedMessage).not.toContain('AUTO-SLASH-COMMAND ERROR');
+  it.each(SKILLS)('%s has its authored SKILL.md and renders a template', (name) => {
+    expect(readFileSync(resolve(REPO_ROOT, 'skills', name, 'SKILL.md'), 'utf8')).toContain(`name: ${name}`);
+    expect(template(name)).toContain('# ');
   });
 
   it('F01 reflect hands every transcript reader the transcript-as-data boundary', () => {

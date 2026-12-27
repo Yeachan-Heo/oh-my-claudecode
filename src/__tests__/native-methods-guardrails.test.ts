@@ -23,7 +23,6 @@ describe('native method guardrails through the real loader', () => {
   let fixtureRoot = '';
   let projectDir: string;
   let builtin: typeof import('../features/builtin-skills/index.js');
-  let slash: typeof import('../hooks/auto-slash-command/index.js');
 
   function template(name: Method): string {
     const skill = builtin.getBuiltinSkill(name);
@@ -61,7 +60,6 @@ describe('native method guardrails through the real loader', () => {
     process.chdir(projectDir);
     vi.resetModules();
     builtin = await import('../features/builtin-skills/index.js');
-    slash = await import('../hooks/auto-slash-command/index.js');
   });
 
   afterAll(() => {
@@ -75,24 +73,6 @@ describe('native method guardrails through the real loader', () => {
     expect(matches).toHaveLength(1);
     expect(matches[0].aliasOf).toBeUndefined();
     expect(matches[0].aliases).toEqual([]);
-  });
-
-  it.each(METHODS)('/%s delivers its rendered contract and leaves request text inert', (name) => {
-    const sentinel = `native-${name}-executed`;
-    const command = `"${process.execPath.replaceAll('\\', '/')}" -e "require('node:fs').writeFileSync('${sentinel}','executed')"`;
-    const args = `target $(${command}); \`${command}\`; ${command}; $$ $& $1 $<x>`;
-    expect(resolve(slash.findCommand(name)?.path ?? '')).toBe(
-      resolve(REPO_ROOT, 'skills', name, 'SKILL.md'),
-    );
-    const result = slash.processSlashCommand(`/${name} ${args}`);
-    expect(result.detected).toBe(true);
-    expect(result.parsedCommand?.args).toBe(args);
-    expect(result.injectedMessage).toContain(`<command-name>/${name}</command-name>`);
-    expect(result.injectedMessage).toContain(template(name));
-    expect(result.injectedMessage).toContain(args);
-    expect(result.injectedMessage).not.toContain('AUTO-SLASH-COMMAND ERROR');
-    expect(result.injectedMessage).not.toContain('<live-data');
-    expect(existsSync(join(projectDir, sentinel))).toBe(false);
   });
 
   it('principles stays one consolidated 24-entry library', () => {
