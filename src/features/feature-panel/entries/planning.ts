@@ -86,8 +86,8 @@ const file: GroupFile = {
     {
       id: 'replan-hints',
       group: 'planning',
-      title: 'Hints from earlier replans in ralplan',
-      summary: 'Add the hints that earlier replans left to the start of a ralplan.',
+      title: 'Hints from your ratings in ralplan',
+      summary: 'Plugin only for ralplan starts: hints from your ratings and omc hint add; omc ultragoal next adds them too.',
       switch: { kind: 'env', env: 'OMC_REPLAN_HINTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -180,15 +180,15 @@ const file: GroupFile = {
     {
       id: 'plan-phase-write-guard',
       group: 'planning',
-      title: 'Refuse edits during plan phase',
-      summary: 'While a planning mode is active, refuse file writes from the main thread and say how to end planning.',
+      title: 'Refuse file edits in plan phases',
+      summary: 'Plugin only: in ralplan or deep-interview, refuse main-thread file writes outside plan dirs; say how to stop.',
       switch: { kind: 'env', env: 'OMC_PLAN_PHASE_WRITE_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A write from the main thread is refused while a planning mode is active.',
+          text: 'In ralplan, or deep-interview in its deep-interview phase, main-thread file-tool writes outside the OMC state, plan and memory folders are refused, unless another OMC mode is live. Bash and PowerShell writes are not checked. The refusal says how to stop planning.',
         },
         {
           kind: 'writes-files',
@@ -280,7 +280,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The plan waits until you answer the blocking open questions of the intent stage.',
+          text: 'In the intent phase, a Stop is blocked as in planning, up to 30 times. Plugin only.',
         },
       ],
       surface: 'session',
@@ -639,14 +639,24 @@ const file: GroupFile = {
       name: 'OMC_TASK_LIST_STOP',
       feature: 'task-list',
       title: 'Block the stop while tasks are open',
-      summary: 'Stop the agent from ending while its main task list has open tasks, up to three times per list version.',
+      summary: 'Plugin only: with OMC_TASK_LIST=1, block stops with open tasks: main list 3 times a version, a subagent once.',
       switch: { kind: 'env', env: 'OMC_TASK_LIST_STOP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A Stop is blocked while the main task list has open tasks, up to three times per list version.',
+          text: 'A Stop is blocked while the main task list has open tasks, up to three times per list version, unless the last message ends with a question mark.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'A subagent that stops with open tasks on its own list is blocked once.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Each block is counted in a mark file of the task-list log folder.',
         },
       ],
     },
@@ -655,7 +665,7 @@ const file: GroupFile = {
       name: 'OMC_TASK_LIST_EAGER',
       feature: 'task-list',
       title: 'Ask for the plan in the task list',
-      summary: 'In the first prompt of a session, ask for the plan in the task list; native names the host task tool.',
+      summary: 'Plugin only: once a session, ask for a task plan; 1 needs OMC_TASK_LIST=1, native alone needs host task tools.',
       switch: {
         kind: 'env',
         env: 'OMC_TASK_LIST_EAGER',
@@ -664,11 +674,17 @@ const file: GroupFile = {
         onAlso: ['native'],
         modes: [
           { value: '1', label: 'ask for the plan, with OMC_TASK_LIST=1' },
-          { value: 'native', label: 'Name the host task tool' },
+          { value: 'native', label: 'Host task tool; newer models also need CLAUDE_CODE_ENABLE_TODO_TOOLS=1' },
         ],
       },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The notice is marked once per session in the task-list log folder.',
+        },
+      ],
     },
     {
       kind: 'value',
