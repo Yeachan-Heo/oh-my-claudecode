@@ -89,7 +89,7 @@ import {
   DEFAULT_TEAM_TRANSPORT_POLICY,
   getConfigGovernance,
 } from "./governance.js";
-import { inferPhase } from "./phase-controller.js";
+import { inferPhase, toPhaseableTaskMetadata } from "./phase-controller.js";
 import type {
   TeamConfig,
   TeamManifestV2,
@@ -11326,11 +11326,16 @@ export async function monitorTeamV2(
     );
   }
 
-  // Infer phase from task distribution
+  // Infer phase from task distribution. Task metadata reaches inferPhase only
+  // under the strict-failures switch once every task is terminal.
+  const strictFailures = process.env.OMC_TEAM_PHASE_STRICT_FAILURES === "1";
   const phase = inferPhase(
     allTasks.map((t) => ({
       status: t.status,
-      metadata: undefined,
+      metadata:
+        strictFailures && allTasksTerminal
+          ? toPhaseableTaskMetadata(t.metadata)
+          : undefined,
     })),
   );
 
