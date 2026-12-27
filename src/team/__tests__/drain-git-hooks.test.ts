@@ -270,6 +270,25 @@ describe('Team drain Git hook configuration', () => {
     expect(ancestryStatus(sha)).toBe(0);
   }, 10000);
 
+  it.skipIf(process.platform !== 'linux')('runs an external git helper from pre-push during a nested push in a merge hook', async () => {
+    const { repoRoot } = config;
+    const tools = join(repoRoot, '..', 'hello-tools');
+    mkdirSync(tools, { recursive: true });
+    const helper = join(tools, 'git-hello');
+    writeFileSync(helper, '#!/bin/sh\ntouch "$0.ran"\n', { mode: 0o755 });
+    vi.stubEnv('PATH', `${tools}:${process.env.PATH}`);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    installGitHook('pre-merge-commit', 'git push -q . HEAD:refs/heads/bookkeeping || exit 1');
+    installGitHook('pre-push', 'git hello || exit 1');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(existsSync(helper + '.ran')).toBe(true);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/bookkeeping')).toBe('refs/heads/bookkeeping');
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux').each([
     'preview', 'driver packing', 'external diff', 'absolute external diff', 'status monitor', 'ls-files monitor',
     'common HEAD', 'detached HEAD', 'qualified HEAD', 'foreign HEAD', 'discovered HEAD', 'delayed monitor', 'post-TERM monitor',

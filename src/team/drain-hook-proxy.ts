@@ -56,6 +56,8 @@ export function installDrainHooks(common: string, hooks: string, scratch: string
 export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
 name=\${0##*/}
 helper=$(PATH="$GIT_EXEC_PATH:$OMC_DRAIN_GIT_PATH" command -v "$name") || exit 1
+# A helper found in the shim directory is this wrapper; running it would loop.
+case "$helper" in ${pathArg(bin)}/*) echo "external: $name resolves to the drain shim" >&2; exit 1 ;; esac
 exec "$helper" "$@"
 `, { mode: 0o700 });
   const stripScope = `scope_arg=${hookScope}
@@ -301,6 +303,8 @@ ${captureIntent}        if [ "$command_name" = push ]; then
           # scoped include before running its transaction hooks. Transport
           # helpers remain reachable from the real exec path on PATH.
           export OMC_DRAIN_RECEIVE_EXEC="$GIT_EXEC_PATH"
+          # The shim replaces GIT_EXEC_PATH below; nested shims restore the real path from this.
+          export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
           if [ -n "$OMC_DRAIN_RECEIVE_EXEC" ]; then
             case ":$PATH:" in
               *":$OMC_DRAIN_RECEIVE_EXEC:"*) ;;
@@ -351,10 +355,10 @@ if [ -n "$OMC_DRAIN_RECEIVE_EXEC" ]; then
   unset OMC_DRAIN_RECEIVE_EXEC
 elif [ -n "$OMC_DRAIN_EXEC_PATH" ]; then
   export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
-  unset OMC_DRAIN_EXEC_PATH
 else
   unset GIT_EXEC_PATH
 fi
+unset OMC_DRAIN_EXEC_PATH
 export OMC_DRAIN_NESTED=1
 export OMC_DRAIN_WRITER=push
 exec git -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true receive-pack "$@"
