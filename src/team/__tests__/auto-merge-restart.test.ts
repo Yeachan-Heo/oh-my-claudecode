@@ -21,7 +21,7 @@ import {
   type OrchestratorConfig,
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
-import { atomicWriteJson } from '../fs-utils.js';
+import * as fsUtils from '../fs-utils.js';
 import { createWorkerWorktree, installWorktreeRootAgents } from '../git-worktree.js';
 import { startFallbackPoller } from '../worker-commit-cadence.js';
 
@@ -175,7 +175,7 @@ describe('M6: restart recovery', () => {
     const worker1Sha = fixture.getBranchSha(fixture.workers[0].branch);
     const worker2Sha = fixture.getBranchSha(fixture.workers[1].branch);
 
-    atomicWriteJson(persistedPath, {
+    fsUtils.atomicWriteJson(persistedPath, {
       lastShas: {
         'worker-1': worker1Sha,
         'worker-2': worker2Sha,
@@ -272,7 +272,7 @@ describe('M6: restart recovery', () => {
 
     if (state === 'stale') {
       // Recreate the older disk view of a worker whose Git merge survived.
-      atomicWriteJson(persistedPath, { lastShas: { 'worker-1': baseSha } });
+      fsUtils.atomicWriteJson(persistedPath, { lastShas: { 'worker-1': baseSha } });
     }
     const restarted = await start();
     await restarted.registerWorker('worker-1');
@@ -330,9 +330,9 @@ describe('M6: restart recovery', () => {
       const base = fixture.getBranchSha(config.leaderBranch);
       const worker = fixture.workers[0];
       const sha = await fixture.commitFile(worker.name, 'worker.txt', 'unverified work\n');
-      if (state === 'stale') atomicWriteJson(persistedPath, { lastShas: { [worker.name]: base } });
+      if (state === 'stale') fsUtils.atomicWriteJson(persistedPath, { lastShas: { [worker.name]: base } });
       if (state === 'inherited') {
-        atomicWriteJson(persistedPath, {
+        fsUtils.atomicWriteJson(persistedPath, {
           lastShas: { [worker.name]: sha },
           inheritedShas: { [worker.name]: sha },
         });
@@ -631,6 +631,43 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
+  it('keeps a peer base and skips its rebase when base retirement cannot be persisted', async () => {
+    config.instanceId = randomUUID();
+    const [first, second] = fixture.workers;
+    const initialBase = fixture.getBranchSha(second.branch);
+    const handle = await start();
+    await handle.registerWorker(first.name);
+    await handle.registerWorker(second.name);
+    await fixture.commitFile(first.name, 'first.txt', 'first worker work\n');
+    const realWrite = fsUtils.atomicWriteJson;
+    let injected = false;
+    const write = vi.spyOn(fsUtils, 'atomicWriteJson').mockImplementation((...args) => {
+      const verified = (args[1] as { verified?: { bases: Record<string, string> } }).verified;
+      if (!injected && verified?.bases[first.name] && verified.bases[second.name] === undefined) {
+        injected = true;
+        throw Object.assign(new Error('injected EIO'), { code: 'EIO' });
+      }
+      realWrite(...args);
+    });
+    try {
+      await handle.pollOnce();
+      expect(events()).toContainEqual(expect.objectContaining({
+        type: 'rebase_start_failed', worker: second.name,
+        reason: expect.stringContaining('base retirement persist failed'),
+      }));
+    } finally {
+      write.mockRestore();
+    }
+    expect(injected).toBe(true);
+    expect(fixture.getBranchSha(second.branch)).toBe(initialBase);
+    expect(savedState().verified?.bases[second.name]).toBe(initialBase);
+    // The in-memory base survived: a later commit on the peer still merges.
+    const peerCommit = await fixture.commitFile(second.name, 'second.txt', 'second worker work\n');
+    await handle.pollOnce();
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(peerCommit)).toBe(0);
+  });
+
   it('merges the worker tip rewritten by a clean fan-out rebase', async () => {
     const [first, second] = fixture.workers;
     const handle = await start();
@@ -713,7 +750,7 @@ describe('M6: restart recovery', () => {
     const { repoRoot, teamName, leaderBranch } = config;
     const worker = createWorkerWorktree(teamName, 'worker-detached', repoRoot, leaderBranch);
     const base = fixture.getBranchSha(leaderBranch);
-    atomicWriteJson(persistedPath, { lastShas: { [worker.workerName]: base } });
+    fsUtils.atomicWriteJson(persistedPath, { lastShas: { [worker.workerName]: base } });
     git(worker.path, 'checkout', '--detach');
     git(repoRoot, 'branch', '-D', worker.branch);
 

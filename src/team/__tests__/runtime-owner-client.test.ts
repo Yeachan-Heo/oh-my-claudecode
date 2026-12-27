@@ -11,6 +11,7 @@ import type { RecoverDeadWorkerV2Result } from '../types.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
+import * as ownerEpoch from '../team-owner-epoch.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { executeRecoverDeadWorkerV2Owner, finalizeRecoveryOwnerResult, prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
@@ -1159,6 +1160,37 @@ it('rejects an acknowledgement from the wrong service attempt', async () => {
     await expect(startServiceOwner(config, cwd, {})).rejects.toThrow('service_owner_registration_failed');
     await vi.waitFor(() => expect(isProcessIdentityDead(config.runtime_owner_epoch!)).toBe(true));
     expect(readFileSync(join(absPath(cwd, TeamPaths.root(config.name)), 'service-owner.log'), 'utf8')).toContain('registration failed');
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('keeps a registered service owner when a post-handshake fence read is malformed before retrying', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-fence-retry-'));
+  let owner: { pid: number; process_started_at: string } | undefined;
+  try {
+    seedV2Team(cwd);
+    const { config } = (await readRevisionedTeamConfig('recovery-team', cwd))!;
+    config.service_descriptor = {
+      schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+      workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+    };
+    const child = join(cwd, 'ready-owner.cjs');
+    writeFileSync(child, "process.once('message', input => { process.send(input.attemptId); setInterval(() => {}, 1000); });");
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    const check = vi.spyOn(ownerEpoch, 'checkOwnerFence')
+      .mockImplementationOnce(() => ({ ok: false, reason: 'malformed' }));
+    try {
+      await startServiceOwner(config, cwd, {});
+      owner = config.runtime_owner_epoch;
+      expect(check).toHaveBeenCalled();
+      expect(owner).toBeDefined();
+      expect(isProcessIdentityDead(owner!)).toBe(false);
+    } finally {
+      check.mockRestore();
+      if (owner && currentProcessStartIdentity(owner.pid) === owner.process_started_at) process.kill(owner.pid, 'SIGKILL');
+    }
   } finally {
     vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });

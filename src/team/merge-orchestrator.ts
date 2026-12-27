@@ -582,16 +582,20 @@ export async function startMergeOrchestrator(
   let polling = false;
   let paused = false;
 
-  function persistState(merging?: WorkerEntry): void {
+  function persistState(excluded?: WorkerEntry): void {
+    // Build the snapshot without mutating the in-memory map first so a failed write
+    // keeps the last durable bases and a later poll retries the change. Callers that
+    // retire a base before rewriting a branch pass the worker and fail closed on error.
+    const nextBases = new Map(bases);
     if (config.instanceId) {
       for (const worker of workers.values()) {
-        if (worker !== merging && worker.baseSha) bases.set(worker.workerName, worker.baseSha);
-        else bases.delete(worker.workerName);
+        if (worker !== excluded && worker.baseSha) nextBases.set(worker.workerName, worker.baseSha);
+        else nextBases.delete(worker.workerName);
       }
     }
     const payload: PersistedState = {
       ...(config.instanceId ? {
-        verified: { instanceId: config.instanceId, leaderBranch: leaderBranchName, bases: Object.fromEntries(bases) },
+        verified: { instanceId: config.instanceId, leaderBranch: leaderBranchName, bases: Object.fromEntries(nextBases) },
       } : {}),
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
@@ -600,8 +604,10 @@ export async function startMergeOrchestrator(
     };
     try {
       atomicWriteJson(persistedPath, payload);
+      bases.clear();
+      for (const [name, sha] of nextBases) bases.set(name, sha);
     } catch (error) {
-      if (merging) throw error;
+      if (excluded) throw error;
     }
   }
 
@@ -749,7 +755,19 @@ export async function startMergeOrchestrator(
         // replacement is verified must not leave the inherited base for a successor to merge.
         const baseBeforeRebase = other.baseSha;
         other.baseSha = undefined;
-        if (config.instanceId) persistState();
+        if (config.instanceId) {
+          try {
+            persistState(other);
+          } catch (error) {
+            other.baseSha = baseBeforeRebase;
+            await logEvent({
+              type: 'rebase_start_failed',
+              worker: other.workerName,
+              reason: `base retirement persist failed: ${error instanceof Error ? error.message : String(error)}`,
+            });
+            continue;
+          }
+        }
         try {
           // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
           gitOutput(wtPath, 'rebase', leaderBranchName);

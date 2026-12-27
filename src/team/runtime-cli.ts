@@ -32,6 +32,7 @@ import { runWorkerActivationGate, type RecoveryActivationGate } from './worker-a
 import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from './worker-launch-ack.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
+import type { ServiceOwnershipStatus } from './merge-orchestrator.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { observeTeamSessionTargetPresence, runTmuxServerIdentityGuard } from './tmux-session.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
@@ -479,17 +480,25 @@ export interface PersistentRecoveryOwnerLoopOptions {
   processIntents?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<void>;
   reconcileServices?: (config: PersistedTeamConfig, cwd: string) => Promise<'synced' | 'repair_required'>;
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
-  verifyFence?: (input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
+  verifyFence?: (input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number) => boolean | ServiceOwnershipStatus;
   shouldContinue?: (iteration: number) => boolean;
   shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; timeoutMs?: number }) => Promise<void>;
 }
 
-function ownsPersistentRecoveryFence(input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number): boolean {
-  if (expectedEpoch !== undefined && fence.epoch !== expectedEpoch) return false;
+function ownsPersistentRecoveryFence(input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number): ServiceOwnershipStatus {
+  if (expectedEpoch !== undefined && fence.epoch !== expectedEpoch) return 'lost';
   const owner = checkOwnerFence(input.cwd, input.teamName, fence);
-  if (!owner.ok || owner.record.pid !== process.pid || owner.record.process_started_at !== currentProcessStartIdentity()) return false;
-  try { requireOwnerProcessIdentity(owner.record); } catch { return false; }
-  return true;
+  // A malformed epoch read is inconclusive, not proof that a live owner lost the fence.
+  if (!owner.ok) return owner.reason === 'malformed' ? 'unknown' : 'lost';
+  const processStartedAt = currentProcessStartIdentity();
+  if (!processStartedAt) return 'unknown';
+  if (owner.record.pid !== process.pid || owner.record.process_started_at !== processStartedAt) return 'lost';
+  try { requireOwnerProcessIdentity(owner.record, process.pid, processStartedAt); } catch { return 'lost'; }
+  return 'owned';
+}
+
+function asServiceOwnershipStatus(value: boolean | ServiceOwnershipStatus): ServiceOwnershipStatus {
+  return value === true ? 'owned' : value === false ? 'lost' : value;
 }
 
 /**
@@ -515,6 +524,11 @@ export async function runPersistentRecoveryOwnerLoop(
   const monitor = options.monitor ?? monitorTeamV2;
   const sleep = options.sleep ?? (async ms => { await new Promise(resolve => setTimeout(resolve, ms)); });
   const shutdown = options.shutdown ?? shutdownTeamV2;
+  const fenceOwnership = (fence: OwnerFence): ServiceOwnershipStatus => {
+    const status = options.verifyFence?.(input, fence, options.expectedEpoch)
+      ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch);
+    return asServiceOwnershipStatus(status);
+  };
   const resumeShutdown = async (config: PersistedTeamConfig) => {
     const attempt = config.shutdown_attempt;
     try {
@@ -552,9 +566,15 @@ export async function runPersistentRecoveryOwnerLoop(
       || activeRecovery?.worker_name !== input.workerName || activeRecovery?.owner_epoch !== configured.epoch
       || activeRecovery?.owner_nonce !== configured.nonce)) return;
     const fence = { epoch: configured.epoch, nonce: configured.nonce };
-    const fenceOwned = options.verifyFence?.(input, fence, options.expectedEpoch)
-      ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch);
-    if (!fenceOwned) return;
+    const ownership = fenceOwnership(fence);
+    if (ownership === 'lost') return;
+    if (ownership === 'unknown') {
+      // Writes stay fenced while the owner-fence read is inconclusive; retry on the next poll.
+      iteration += 1;
+      if (!(options.shouldContinue?.(iteration) ?? true)) return;
+      await sleep(options.pollIntervalMs ?? 250);
+      continue;
+    }
     if (current.config.service_descriptor?.auto_merge_enabled && !activeRecovery &&
         await processOwnerShutdown(input.teamName, input.cwd, expectedInstanceId, shutdownTeamV2, configured)) return;
     if (current.config.lifecycle_state === 'shutting_down') {
@@ -631,9 +651,15 @@ export async function runPersistentRecoveryOwnerLoop(
       || (input.bootstrap && (afterOwner?.pid !== input.bootstrap.pid || afterOwner?.process_started_at !== input.bootstrap.processStartedAt
         || afterOwner?.nonce !== input.bootstrap.nonce))
       || (bootstrapBindingRequired && input.bootstrap && (afterActive?.request_id !== input.requestId || afterActive?.recovery_id !== input.bootstrap.recoveryId
-        || afterActive?.owner_epoch !== afterOwner?.epoch || afterActive?.owner_nonce !== afterOwner?.nonce))
-      || !(options.verifyFence?.(input, fence, options.expectedEpoch)
-        ?? ownsPersistentRecoveryFence(input, fence, options.expectedEpoch))) return;
+        || afterActive?.owner_epoch !== afterOwner?.epoch || afterActive?.owner_nonce !== afterOwner?.nonce))) return;
+    const afterOwnership = fenceOwnership(fence);
+    if (afterOwnership === 'lost') return;
+    if (afterOwnership === 'unknown') {
+      iteration += 1;
+      if (!(options.shouldContinue?.(iteration) ?? true)) return;
+      await sleep(options.pollIntervalMs ?? 250);
+      continue;
+    }
     if (afterIntents.config.lifecycle_state === 'shutting_down') {
       await resumeShutdown(afterIntents.config);
       iteration += 1;
@@ -1424,9 +1450,16 @@ async function runServiceOwner(): Promise<void> {
   const config = current?.config;
   const owner = config?.runtime_owner_epoch;
   const service = config?.service_descriptor;
-  if (!config || config.instance_id !== instanceId || !owner || !ownsPersistentRecoveryFence(input, owner, 1)
-      || !service?.auto_merge_enabled || service.service_generation !== generation || service.service_attempt_id !== attemptId
-      || await reconcileCommittedTeamServices(config, cwd, bases) !== 'synced') {
+  if (!config || config.instance_id !== instanceId || !owner || !service?.auto_merge_enabled
+      || service.service_generation !== generation || service.service_attempt_id !== attemptId) {
+    throw new Error('service_owner_registration_failed');
+  }
+  let registrationOwnership = ownsPersistentRecoveryFence(input, owner, 1);
+  for (let retry = 0; registrationOwnership === 'unknown' && retry < 20; retry += 1) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    registrationOwnership = ownsPersistentRecoveryFence(input, owner, 1);
+  }
+  if (registrationOwnership !== 'owned' || await reconcileCommittedTeamServices(config, cwd, bases) !== 'synced') {
     throw new Error('service_owner_registration_failed');
   }
   process.send(attemptId);

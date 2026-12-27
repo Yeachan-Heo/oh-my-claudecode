@@ -1355,9 +1355,12 @@ export async function reconcileCommittedTeamServices(
     while (Date.now() < deadline) {
       await assertTeamStatePathSafe(cwd, path);
       const fence = checkOwnerFence(cwd, config.name, owner);
-      if (!fence.ok || fence.record.pid !== owner.pid || fence.record.process_started_at !== owner.process_started_at)
+      if (!fence.ok) {
+        // A malformed epoch read is inconclusive: keep waiting for the receipt until the deadline.
+        if (fence.reason !== "malformed") return "repair_required";
+      } else if (fence.record.pid !== owner.pid || fence.record.process_started_at !== owner.process_started_at) {
         return "repair_required";
-      if (await readFile(path, "utf8").catch(() => null) === receipt) {
+      } else if (await readFile(path, "utf8").catch(() => null) === receipt) {
         return currentProcessStartIdentity(owner.pid) === owner.process_started_at && await assertLifecycleStillActive()
           ? "synced"
           : "repair_required";

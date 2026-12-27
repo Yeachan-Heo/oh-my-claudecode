@@ -3,8 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { publishOwnerEpoch } from '../team-owner-epoch.js';
-import { absPath, TeamPaths } from '../state-paths.js';
+import * as ownerEpoch from '../team-owner-epoch.js';
+import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+
+const { publishOwnerEpoch, currentProcessStartIdentity } = ownerEpoch;
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const monitorMocks = vi.hoisted(() => ({
@@ -266,6 +268,36 @@ describe('auto-merge service lifecycle', () => {
     } finally {
       registered.mockRestore();
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps polling for a committed scale receipt across a malformed owner-fence read', async () => {
+    const cwd = workdir('scale-receipt-fence');
+    const name = 'scale-receipt-fence';
+    const owner = publishOwnerEpoch(cwd, name, 1, { pid: process.ppid });
+    const team = lifecycleConfig(name, cwd, {
+      runtime_owner_epoch: owner,
+      active_scale_up: {
+        operation_id: 'op-1', phase: 'committed', pid: process.pid,
+        process_started_at: currentProcessStartIdentity() ?? 'linux:1', state_revision: 1,
+        instance_id: 'instance-a', created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({ config: team, stateRevision: 1 });
+    const receipt = JSON.stringify(['instance-a', 'op-1', owner.epoch, owner.nonce,
+      team.service_descriptor!.service_generation, team.service_descriptor!.service_attempt_id]);
+    const receiptPath = join(teamStateRoot(cwd, name), 'scale-up-services.json');
+    mkdirSync(join(receiptPath, '..'), { recursive: true });
+    writeFileSync(receiptPath, receipt);
+    const check = vi.spyOn(ownerEpoch, 'checkOwnerFence')
+      .mockImplementationOnce(() => ({ ok: false, reason: 'malformed' }));
+    const started = Date.now();
+    try {
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
+      expect(check).toHaveBeenCalled();
+      expect(Date.now() - started).toBeGreaterThanOrEqual(90);
+    } finally {
+      check.mockRestore();
     }
   });
 

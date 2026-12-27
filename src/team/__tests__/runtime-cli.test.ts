@@ -28,6 +28,7 @@ import {
 import { aliasActiveRecoveryRequest, canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import { publishOwnerEpoch } from '../team-owner-epoch.js';
 
 let fixtureRoot: string | undefined;
 let previousHome: string | undefined;
@@ -1386,6 +1387,55 @@ describe('detached persistent recovery owner', () => {
       tmux_session: `${teamName}:0`, next_task_id: 1, lifecycle_state: 'active', ...overrides,
     };
   }
+  it('keeps writes fenced across an inconclusive owner-fence read and exits on confirmed loss', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-owner-fence-unknown-'));
+    try {
+      const teamName = 'persistent-team';
+      await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      const owner = publishOwnerEpoch(cwd, teamName, 1);
+      writeFileSync(configPath, JSON.stringify(ownerLoopConfig(teamName, { state_revision: 1, runtime_owner_epoch: owner })));
+      const epochPath = absPath(cwd, TeamPaths.ownerEpoch(teamName, 1));
+      const epochBytes = readFileSync(epochPath, 'utf8');
+      writeFileSync(epochPath, '{');
+      const services = vi.fn(async () => 'synced' as const);
+      const intents = vi.fn(async () => undefined);
+      let sleeps = 0;
+      await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId: INSTANCE_ID }, {
+        expectedEpoch: 1,
+        reconcileServices: services,
+        processIntents: intents,
+        monitor: async () => null,
+        shouldContinue: iteration => iteration < 2,
+        sleep: async () => {
+          sleeps += 1;
+          expect(services).not.toHaveBeenCalled();
+          expect(intents).not.toHaveBeenCalled();
+          writeFileSync(epochPath, epochBytes);
+        },
+      });
+      expect(sleeps).toBe(1);
+      expect(services).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runtime_owner_epoch: owner }), cwd);
+      expect(intents).toHaveBeenCalledTimes(1);
+
+      publishOwnerEpoch(cwd, teamName, 2);
+      const lostServices = vi.fn(async () => 'synced' as const);
+      let lostSleeps = 0;
+      await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId: INSTANCE_ID }, {
+        expectedEpoch: 1,
+        reconcileServices: lostServices,
+        processIntents: vi.fn(),
+        monitor: async () => null,
+        shouldContinue: () => true,
+        sleep: async () => { lostSleeps += 1; },
+      });
+      expect(lostServices).not.toHaveBeenCalled();
+      expect(lostSleeps).toBe(0);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
   it('enters persistent maintenance after a transient bootstrap retry clears the durable attempt', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-persistent-owner-'));
     try {

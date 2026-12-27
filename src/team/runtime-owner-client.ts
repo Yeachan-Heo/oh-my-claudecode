@@ -547,8 +547,13 @@ export async function startServiceOwner(
     await Promise.race([ready, new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('service_owner_timeout')), 15_000);
     })]);
-    if (child.exitCode !== null || child.signalCode !== null || !checkOwnerFence(cwd, config.name, owner).ok) {
-      throw new Error('service_owner_fence_lost');
+    for (let retry = 0; ; retry += 1) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('service_owner_fence_lost');
+      const fence = checkOwnerFence(cwd, config.name, owner);
+      if (fence.ok) break;
+      // A malformed epoch read is inconclusive; retry briefly before killing the registered owner.
+      if (fence.reason !== 'malformed' || retry >= 20) throw new Error('service_owner_fence_lost');
+      await new Promise(resolve => setTimeout(resolve, 25));
     }
   } catch (error) {
     child.kill('SIGKILL');
