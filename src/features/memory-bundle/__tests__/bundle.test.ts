@@ -570,6 +570,58 @@ describe('omc memory export, lint and import', () => {
     expect(readPage(dest, 'alpha.md')?.content).toBe(alpha.content);
   });
 
+  it('spares both skill files that share one id when one was edited here and both leave the source', async () => {
+    writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
+    writeText(join(src, '.omc', 'skills', 'a--b.md'), '# same\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-shared-key-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(dest, '.omc', 'skills', 'a', 'b.md'), '# edited here\n');
+
+    rmSync(join(src, '.omc', 'skills', 'a'), { recursive: true });
+    rmSync(join(src, '.omc', 'skills', 'a--b.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a', 'b.md'), 'utf8')).toBe('# edited here\n');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a--b.md'), 'utf8')).toBe('# same\n');
+  });
+
+  it('spares a journaled skill once a second file with the same id appears here', async () => {
+    writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-second-file-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(dest, '.omc', 'skills', 'a--b.md'), '# same\n');
+
+    rmSync(join(src, '.omc', 'skills', 'a'), { recursive: true });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a', 'b.md'), 'utf8')).toBe('# same\n');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a--b.md'), 'utf8')).toBe('# same\n');
+  });
+
+  it('keeps a local skill file and an imported one that share an id, when the imported one is edited and the bundle drops it', async () => {
+    writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-own-dash-');
+    writeText(join(dest, '.omc', 'skills', 'a--b.md'), '# same\n');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(dest, '.omc', 'skills', 'a', 'b.md'), '# edited here\n');
+
+    rmSync(join(src, '.omc', 'skills', 'a'), { recursive: true });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a', 'b.md'), 'utf8')).toBe('# edited here\n');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a--b.md'), 'utf8')).toBe('# same\n');
+  });
+
   it('prunes the pages of every earlier import of one bundle, not only those of the last import', async () => {
     await fixtureProject(src);
     const bundle = join(target, 'B');
