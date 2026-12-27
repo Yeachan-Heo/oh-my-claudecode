@@ -52,6 +52,7 @@ function setup() {
   return {
     configA,
     configB,
+    omcHome,
     // The lock is one file in the OMC state root, whichever config dir a run uses.
     sharedLock: join(omcHome, 'state', 'update-install.lock'),
     fetchStub,
@@ -67,6 +68,13 @@ async function loadModules() {
 
 function installs(): unknown[][] {
   return vi.mocked(execSync).mock.calls.filter(([command]) => command === NPM_INSTALL);
+}
+
+// The lock cannot be created, and the cause is not a busy lock. EACCES, EROFS and ENOSPC take the same path; root in CI cannot
+// produce EACCES, so the test makes the state path a regular file, which fails the create for a different reason.
+function blockStateDirectory(omcHome: string): void {
+  mkdirSync(omcHome, { recursive: true });
+  writeFileSync(join(omcHome, 'state'), 'not a directory\n');
 }
 
 describe('silentAutoUpdate exclusive lock', () => {
@@ -99,6 +107,20 @@ describe('silentAutoUpdate exclusive lock', () => {
     expect(existsSync(join(configA, '.omc-silent-update.json'))).toBe(false);
   });
 
+  it('ends a silent run with a log line and no install when the lock cannot be created', async () => {
+    const { configA, omcHome, sharedLock } = setup();
+    blockStateDirectory(omcHome);
+    const { updater } = await loadModules();
+
+    expect(await updater.silentAutoUpdate()).toBeNull();
+
+    expect(installs()).toHaveLength(0);
+    const log = readFileSync(join(configA, '.omc-update.log'), 'utf-8');
+    expect(log).toContain('the update lock is unavailable');
+    expect(log).toContain(sharedLock);
+    expect(existsSync(join(configA, '.omc-silent-update.json'))).toBe(false);
+  });
+
   it('releases the shared lock after a run, so the next call can check again', async () => {
     const { sharedLock } = setup();
     const { updater } = await loadModules();
@@ -121,6 +143,8 @@ describe('manual omc update and the shared update lock', () => {
 
       expect(result.success).toBe(false);
       expect(result.message).toContain(BUSY_MESSAGE);
+      expect(result.message).toContain(sharedLock);
+      expect(result.message).toContain('wait 30 seconds');
       expect(installs()).toHaveLength(0);
       expect(fetchStub).not.toHaveBeenCalled();
     } finally {
@@ -164,6 +188,24 @@ describe('manual omc update and the shared update lock', () => {
     }
 
     expect(installs()).toHaveLength(0);
+  });
+
+  it('installs once with one warning that names the lock path when the lock cannot be created', async () => {
+    const { omcHome, sharedLock } = setup();
+    blockStateDirectory(omcHome);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { updater } = await loadModules();
+
+    try {
+      const result = await updater.performUpdate({ verbose: false });
+
+      expect(result.message).not.toContain(BUSY_MESSAGE);
+      expect(installs()).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain(sharedLock);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('does not take the lock for omc update --check', async () => {

@@ -28,7 +28,7 @@ import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { getGlobalOmcStatePath, purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
-import { acquireFileLock, releaseFileLock } from '../lib/file-lock.js';
+import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../lib/file-lock.js';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 // Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
@@ -1157,25 +1157,54 @@ export interface PerformUpdateOptions {
  * at once. A busy lock installs nothing and says so. `omc update --check` does not reach this function.
  */
 export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
-  const lock = await acquireFileLock(updateInstallLockPath());
-  if (!lock) {
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'busy') {
     return {
       success: false,
       previousVersion: getInstalledVersion()?.version ?? null,
       newVersion: 'unknown',
-      message: 'Another OMC update is already running in the background (silent auto-update or another `omc update`). Nothing was installed; run `omc update` again when it finishes.',
+      message: busyLockMessage(),
     };
+  }
+  if (outcome.state === 'unavailable') {
+    // The lock file cannot be created, so this is not a second update: install as before the lock existed, with one warning.
+    console.warn(`[omc] Update lock unavailable (${outcome.reason}); installing without it.`);
+    return performUpdateLocked(options);
   }
   try {
     return await performUpdateLocked(options);
   } finally {
-    releaseFileLock(lock);
+    releaseFileLock(outcome.handle);
+  }
+}
+
+type UpdateLockOutcome =
+  | { state: 'held'; handle: FileLockHandle }
+  | { state: 'busy' }
+  | { state: 'unavailable'; reason: string };
+
+// One attempt, no wait. A lock file that cannot be created (EACCES, EROFS, ENOSPC, a state path that is not a directory) is
+// 'unavailable', not busy: the caller says why instead of claiming another update runs.
+async function takeUpdateInstallLock(): Promise<UpdateLockOutcome> {
+  const lockPath = updateInstallLockPath();
+  try {
+    const handle = await acquireFileLock(lockPath);
+    return handle ? { state: 'held', handle } : { state: 'busy' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const cause = code ?? (error instanceof Error ? error.message : String(error));
+    return { state: 'unavailable', reason: `${lockPath}: ${cause}` };
   }
 }
 
 // The lock sits in the global OMC state root, not in CLAUDE_CONFIG_DIR, so every config dir of this user shares one lock.
 function updateInstallLockPath(): string {
   return getGlobalOmcStatePath('update-install.lock');
+}
+
+// The lock path is named so the user can see what holds it. A lock left by an interrupted update is reaped only after 30 s.
+function busyLockMessage(): string {
+  return `Another OMC update is already running in the background (silent auto-update or another \`omc update\`). Nothing was installed. Lock: ${updateInstallLockPath()}. If an earlier update was interrupted, wait 30 seconds and run \`omc update\` again.`;
 }
 
 // Caller holds the update lock.
@@ -1616,15 +1645,19 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
   // One update at a time, across sessions and config dirs, runs the 24 h check, the backoff and the install. A run that does not get
   // the lock ends here, with no install and no state write. The lock helper reaps it only when its holder is dead; a live holder, npm included, keeps it.
-  const lock = await acquireFileLock(updateInstallLockPath());
-  if (!lock) {
-    silentLog('Silent auto-update is already running in another session', logFile);
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'unavailable') {
+    silentLog(`Silent auto-update did not run: the update lock is unavailable (${outcome.reason})`, logFile);
+    return null;
+  }
+  if (outcome.state === 'busy') {
+    silentLog(`Silent auto-update is already running in another session (lock: ${updateInstallLockPath()}; after an interrupted update, wait 30 seconds)`, logFile);
     return null;
   }
   try {
     return await runSilentAutoUpdate(config);
   } finally {
-    releaseFileLock(lock);
+    releaseFileLock(outcome.handle);
   }
 }
 
