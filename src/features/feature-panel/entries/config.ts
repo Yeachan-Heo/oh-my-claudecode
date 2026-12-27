@@ -433,19 +433,19 @@ const file: GroupFile = {
       id: 'security-restrict-tool-paths',
       group: 'safety',
       title: 'Keep tool paths in the project',
-      summary: 'AST tools and OMC tools that take a file path refuse paths outside the project root.',
+      summary: 'AST and most OMC file tools refuse paths outside the project root; LSP tools do not.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.restrictToolPaths', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'ast_grep_search, ast_grep_replace, oc_path, the repo map and the OMC tools that take a file path (document, archive, SQLite, encoding, media, vision, artifact, binary, debug) refuse paths outside the project root. Claude Code\'s own Read and Bash are not limited.',
+          text: 'ast_grep_search, ast_grep_replace, oc_path, repo_map, document_read, archive_read, sqlite_read, text_read, media_read, media_frame, vision_describe, binary_open, conflict_list, the debug launch program and artifact_publish refuse paths outside the project root. Language server tools (lsp_*) and Claude Code\'s own Read and Bash are not limited.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'The tools listed above can reach paths outside the project root. Patch, image, jq, compress, TTS output and sandbox store tools stay inside the project either way.',
+          text: 'The tools listed above can reach paths outside the project root. These stay inside the project either way: text_edit, apply_patch, apply_patch_undo, edit_file, conflict_resolve, jq_query, image and GIF inputs, compress, TTS output, the sandbox store, Telegram file sends, research_exec data and test_report_import.',
         },
       ],
       surface: 'session',
@@ -561,14 +561,14 @@ const file: GroupFile = {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: ralph, autopilot and other heavy modes do not start for a small prompt.',
+      summary: 'Plugin only: a small plain prompt starts no heavy mode; slash commands are not size-checked by default.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Heavy modes are held back for a small prompt. Prefix the prompt with force: or ! to run them anyway. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
+          text: 'Heavy modes are held back for a small prompt. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
         },
       ],
       surface: 'session',
@@ -586,7 +586,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'A prompt with an execution mode keyword (promptPrerequisites.executionKeywords: ralph, autopilot, ultragoal or ralplan; by default ralph and autopilot) saves the files and tool calls under those headings, or under promptPrerequisites.sectionNames. The tool calls it recognizes are notepad_read, project_memory_read and supermemory search. The state ends when none of the run modes is active. Plugin hooks only.',
+          text: 'A prompt with an execution mode keyword (promptPrerequisites.executionKeywords: ralph, autopilot, ultragoal or ralplan; by default ralph and autopilot) saves the file paths and tool calls in the text under a markdown heading named MEMORY (or MÉMOIRE, MEMOIRE), SKILLS, VERIFY-FIRST (or VERIFY FIRST, VERIFY_FIRST) or CONTEXT, or under a name in promptPrerequisites.sectionNames. That text runs to the next heading. The tool calls it recognizes are notepad_read, project_memory_read and supermemory search. The state ends when none of the run modes is active. Plugin hooks only.',
         },
         {
           kind: 'blocks',
@@ -872,7 +872,7 @@ const file: GroupFile = {
       name: 'OMC_SLASH_SEED_AFTER_FILTERS',
       feature: 'task-size',
       title: 'Size-check explicit /ralph, /autopilot',
-      summary: 'With 1, a small /ralph or /autopilot prompt is muted, except a short /ralph: it goes to ralplan.',
+      summary: 'With 1, /ralph and /autopilot are size-checked too; unset, slash prompts skip the check.',
       switch: { kind: 'env', env: 'OMC_SLASH_SEED_AFTER_FILTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
