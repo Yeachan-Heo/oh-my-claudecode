@@ -56,6 +56,7 @@ export function parseBatchTransactions(
   const record = (command: string, name: string, value?: string) => {
     const transaction = open();
     if (noDeref && name === 'HEAD') transaction.noDeref = true;
+    noDeref = false; // Git applies the option to the next ref command only.
     const { refs, locked } = transaction;
     if (!name) return;
     locked.add(name);

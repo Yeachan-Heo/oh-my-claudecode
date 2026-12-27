@@ -601,13 +601,23 @@ export function captureActiveGitLocks(
     if (!chain) return;
     const headLock = checkoutFile(context.writer, 'HEAD.lock');
     if (!headLock) return;
-    // A symbolic HEAD lock stays empty; detached HEAD and --no-deref write the OID.
-    const headExpected = noDeref || chain.length === 0 ? expectedOid : '';
-    pinLock(pid, headLock, join(scratch, context.pseudoPrefix + 'HEAD-pin'), headExpected, openOnly);
-    if (noDeref) return;
-    for (let index = 0; index < chain.length; index++) {
+    // Detached HEAD and --no-deref write the OID; a symbolic HEAD lock stays empty.
+    const headTarget = join(scratch, context.pseudoPrefix + 'HEAD-pin');
+    if (noDeref || chain.length === 0) {
+      pinLock(pid, headLock, headTarget, expectedOid, openOnly);
+      return;
+    }
+    // An empty lock names no owner: a foreign writer's symbolic lock looks the
+    // same. Git locks the chain in order, so claim the empty locks by content
+    // only when the last lock, which holds the OID, is this writer's.
+    const last = chain[chain.length - 1];
+    const lastLock = checkoutFile(common, last + '.lock');
+    const proven = expectedOid !== '' && lastLock !== undefined && ownsLock(pid, lastLock, expectedOid, openOnly) !== undefined;
+    pinLock(pid, headLock, headTarget, '', openOnly || !proven);
+    for (const name of chain) {
       if (Date.now() >= deadline) return;
-      pin(pid, chain[index], index === chain.length - 1 ? expectedOid : '', openOnly);
+      if (name === last) pin(pid, name, expectedOid, openOnly);
+      else pin(pid, name, '', openOnly || !proven);
     }
   };
   for (const pid of pids) {

@@ -651,6 +651,62 @@ fi
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('keeps a foreign empty HEAD.lock while a stopped HEAD writer still waits for it', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const newSha = commitForHead(repo, sha);
+    const lock = join(common, 'HEAD.lock');
+    writeFileSync(lock, '');
+    const writer = start(['update-ref', 'HEAD', newSha]);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(writer.child.exitCode).toBeNull();
+      process.kill(writer.child.pid!, 'SIGSTOP');
+      await vi.waitFor(() => expect(readFileSync(`/proc/${writer.child.pid}/stat`, 'utf8')).toMatch(/\) T /),
+        { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'common-HEAD-pin'))).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux').each(['text', 'nul'])('applies option no-deref to the next ref only (%s)', async (format) => {
+    const { repo, common, scratch, sha } = activeFixture();
+    const newSha = commitForHead(repo, sha);
+    const hooks = join(root!, 'option-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const input = join(root!, 'option.batch');
+    writeFileSync(input, format === 'nul'
+      ? `option no-deref\0update refs/heads/other\0${newSha}\0\0update HEAD\0${newSha}\0\0`
+      : `option no-deref\nupdate refs/heads/other ${newSha}\nupdate HEAD ${newSha}\n`);
+    const fd = openSync(input, 'r');
+    const child = spawn('git', [
+      '-c', `core.hooksPath=${hooks}`, 'update-ref', '--stdin', ...(format === 'nul' ? ['-z'] : []),
+    ], { cwd: repo, detached: true, stdio: [fd, 'ignore', 'ignore'] });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    try {
+      await vi.waitFor(() => expect(existsSync(join(hooks, 'reference-transaction.ready'))).toBe(true),
+        { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, child.pid);
+      for (const [pin, lock] of [
+        ['common-HEAD-pin', 'HEAD.lock'], ['leader-pin', 'refs/heads/main.lock'], ['refs/heads/other.lock', 'refs/heads/other.lock'],
+      ]) {
+        expect(lstatSync(join(scratch, pin), { bigint: true }).ino).toBe(lstatSync(join(common, lock), { bigint: true }).ino);
+      }
+    } finally {
+      stopChild(child);
+      await closed;
+      closeSync(fd);
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('pins only our linked HEAD and keeps a foreign HEAD.lock', async () => {
     const { repo, common, scratch, sha } = activeFixture();
     const linked = join(root!, 'linked-head');
