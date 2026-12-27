@@ -387,6 +387,33 @@ describe('message-ref hook script', () => {
     expect(ctx).toContain('your reply 1 replies ago, from before compaction');
   });
 
+  it('keeps a compact boundary after the last turn so earlier replies are quoted as compacted', () => {
+    const file = writeTranscript([
+      linkedRecord(prompt(), 'u1', null),
+      linkedRecord(said(OLD, 'Old reply body'), OLD, 'u1'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: OLD },
+    ]);
+    const ctx = run('#aaaaaaa', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('<referenced-reply id="aaaaaaa">\nOld reply body\n</referenced-reply>');
+    expect(ctx).toContain('from before compaction');
+  });
+
+  it('ignores a trailing compact boundary that belongs to an abandoned branch', () => {
+    const file = writeTranscript([
+      linkedRecord(prompt(), 'u1', null),
+      linkedRecord(said(OLD, 'Abandoned reply'), OLD, 'u1'),
+      linkedRecord(prompt('next'), 'u2', 'u1'),
+      linkedRecord(said(LAST, 'Active reply'), LAST, 'u2'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: OLD },
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#ccccccc  Active reply');
+    expect(list).not.toContain('Abandoned reply');
+    const ctx = run('#ccccccc', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('#ccccccc is your last reply, the one starting "Active reply".');
+    expect(ctx).not.toContain('<referenced-reply');
+  });
+
   const NOTICE = '<task-notification>\n<status>completed</status>\n</task-notification>';
   it.each([
     ['isMeta record', { ...prompt('injected'), isMeta: true }],

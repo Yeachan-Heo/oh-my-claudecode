@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { messageRefContext } from '../../scripts/lib/message-ref.mjs';
+import { messageRefContext, replyList } from '../../scripts/lib/message-ref.mjs';
 
 globalThis.h = (tag, props, ...children) => ({ tag, props, children });
 const hooksDir = join(import.meta.dirname, '..', '..', 'hooks');
@@ -84,6 +84,45 @@ describe('message-ref UI module', () => {
     const tree = await draw($, 'msg_A-t0');
     expect(tree.children[0]).toBe('ROW');
     expect(tagOf(tree)).toBe('#a3f9c21');
+  });
+
+  it('tags the same id #? lists when an empty text entry precedes the reply text', async () => {
+    const transcript = [
+      line('assistant', 'msg_A', 'aaaaaaa1-0000', [{ type: 'text', text: ' \n ' }]),
+      line('assistant', 'msg_A', 'bbbbbbb2-0000', [{ type: 'text', text: 'hello' }]),
+    ].join('\n');
+    const { $ } = fakeDollar({ transcript });
+    expect(tagOf(await draw($, 'msg_A-t0'))).toBe('#bbbbbbb');
+    const directory = mkdtempSync(join(tmpdir(), 'message-ref-ui-list-'));
+    try {
+      const file = join(directory, 'transcript.jsonl');
+      writeFileSync(file, transcript);
+      const list = replyList({ prompt: '#?', transcript_path: file });
+      expect(list).toContain('#bbbbbbb  hello');
+      expect(list).not.toContain('#aaaaaaa');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['an API-error reply', { type: 'assistant', uuid: 'eeeeeee5-0000', isApiErrorMessage: true, message: { id: 'msg_E', content: [{ type: 'text', text: 'API error body' }] } }],
+    ['a synthetic reply', { type: 'assistant', uuid: 'fffffff6-0000', message: { id: 'msg_S', model: '<synthetic>', content: [{ type: 'text', text: 'Synthetic reply body' }] } }],
+    ['a sidechain reply', { type: 'assistant', uuid: 'ddddddd4-0000', isSidechain: true, message: { id: 'msg_D', content: [{ type: 'text', text: 'Sidechain reply body' }] } }],
+    ['a meta reply', { type: 'assistant', uuid: 'ccccccc3-0000', isMeta: true, message: { id: 'msg_M', content: [{ type: 'text', text: 'Meta reply body' }] } }],
+    ['a compact summary', { type: 'assistant', uuid: 'bbbbbbb2-0000', isCompactSummary: true, message: { id: 'msg_C', content: [{ type: 'text', text: 'Summary body' }] } }],
+  ])('does not tag %s that #? does not list', async (_name, entry) => {
+    const transcript = JSON.stringify(entry);
+    const { $ } = fakeDollar({ transcript });
+    expect(await draw($, `${entry.message.id}-t0`)).toBe('ROW');
+    const directory = mkdtempSync(join(tmpdir(), 'message-ref-ui-list-'));
+    try {
+      const file = join(directory, 'transcript.jsonl');
+      writeFileSync(file, transcript);
+      expect(replyList({ prompt: '#?', transcript_path: file })).toBe('No earlier replies in this session.');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('tags and offers the menu action for a provider-prefixed message id', async () => {

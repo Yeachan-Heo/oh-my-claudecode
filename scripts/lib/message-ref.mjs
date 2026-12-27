@@ -86,6 +86,14 @@ function activeBranch(records, whole) {
       break;
     }
   }
+  // A compact_boundary written after the last turn is not a turn; keep it when it belongs to the active branch.
+  for (let index = leaf + 1; index < records.length; index += 1) {
+    const record = records[index];
+    if (record.subtype !== 'compact_boundary') continue;
+    const parent = record.parentUuid || record.logicalParentUuid;
+    const parentIndex = parent ? indexByUuid.get(parent) : undefined;
+    if (parentIndex !== undefined && chain.has(parentIndex)) chain.add(index);
+  }
   return records.filter((_, index) => chain.has(index));
 }
 
@@ -103,8 +111,8 @@ const isPrompt = record => entriesOf(record).some(entry => entry.kind === 'user'
  * turn (a turn can write text, call tools, then write more). A prompt the person typed starts a new
  * one. An injected record (isMeta, task notification) starts one only when the assistant had ended
  * its turn, as with /loop; in the middle of a turn it does not split the reply. The ID is the uuid of its first text entry, and the uuid of any of its
- * text entries also names it (a mod can tag each text block). Subagent, API-error and
- * synthetic entries are not replies. `inContext` is false for replies that
+ * text entries also names it (a mod can tag each text block). Subagent, API-error,
+ * synthetic, meta and compact-summary entries are not replies. `inContext` is false for replies that
  * start before the last `compact_boundary` entry, including one that continues
  * past it; with no boundary every reply counts as in context.
  */
@@ -120,7 +128,7 @@ function parseReplies(text, whole) {
       lastBoundary = replies.length;
     } else if (record.type === 'user') {
       if (ended || isPrompt(record)) current = null;
-    } else if (record.type === 'assistant' && !record.isApiErrorMessage && record.message?.model !== '<synthetic>') {
+    } else if (record.type === 'assistant' && !record.isApiErrorMessage && record.message?.model !== '<synthetic>' && record.isMeta !== true && record.isCompactSummary !== true) {
       ended = record.message?.stop_reason === 'end_turn';
       const part = textOf(record.message?.content);
       if (!part) continue;

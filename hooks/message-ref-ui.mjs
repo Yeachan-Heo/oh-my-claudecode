@@ -108,12 +108,17 @@ export function mapReplies(text) {
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     const id = entry?.message?.id;
-    const content = entry?.message?.content;
-    const hasText = Array.isArray(content) && content.some((block) => block?.type === 'text');
-    if (entry?.type === 'assistant' && typeof id === 'string' && typeof entry.uuid === 'string' && hasText && !idByMessage.has(id)) {
+    if (entry?.type === 'assistant' && !entry.isSidechain && !entry.isApiErrorMessage && entry.isMeta !== true && entry.isCompactSummary !== true && entry.message?.model !== '<synthetic>' && typeof id === 'string' && typeof entry.uuid === 'string' && textOf(entry.message?.content) && !idByMessage.has(id)) {
       idByMessage.set(id, entry.uuid.slice(0, 7).toLowerCase());
     }
   }
+}
+
+// The resolver's text rule: only text blocks, joined and trimmed, with at least one character left.
+function textOf(content) {
+  return Array.isArray(content)
+    ? content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
+    : '';
 }
 
 // Another copy of this module (the standalone message-ref plugin next to OMC, or a reload) may have
