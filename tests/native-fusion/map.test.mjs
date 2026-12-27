@@ -139,6 +139,22 @@ test('quoted, escaped and post-terminator examples stay task data', () => {
   }
 });
 
+test('even backslash runs leave the following quote active', () => {
+  const work = { intent: 'work' };
+  for (const quote of ['"', "'", '`']) {
+    const example = `\\\\${quote}see --playbook feature here${quote}`;
+    assert.equal(invoke(example, work), null, example);
+    const args = `--playbook bug-fix repair ${example}`;
+    assert.deepEqual(invoke(args, work).dispatch, { skill: 'oh-my-claudecode:debug', args });
+  }
+  for (const quote of ['"', '`']) {
+    const closed = `update ${quote}path\\\\${quote} --playbook feature`;
+    assert.deepEqual(invoke(closed, work).dispatch, { skill: 'oh-my-claudecode:execute', args: closed });
+    const open = `update ${quote}path\\${quote} --playbook feature`;
+    assert.equal(invoke(open, work), null, open);
+  }
+});
+
 test('equals selectors preserve the exact raw arguments', () => {
   const args = '  --playbook=feature do this task  ';
   assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
