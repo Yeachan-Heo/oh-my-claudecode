@@ -152,7 +152,10 @@ async function waitUntil(check: () => boolean, timeoutMs = 4000): Promise<void> 
   }
 }
 
-async function startRig(script: Script, limits: { silenceMs?: number; handoverMs?: number } = {}): Promise<Rig> {
+async function startRig(
+  script: Script,
+  limits: { silenceMs?: number; handoverMs?: number; hangupGraceMs?: number; hangupMarginMs?: number } = {},
+): Promise<Rig> {
   const writer = new FakeWriter();
   const agents: FakeAgent[] = [];
   const starts: FastAgentOptions[] = [];
@@ -169,6 +172,8 @@ async function startRig(script: Script, limits: { silenceMs?: number; handoverMs
     },
     silenceMs: limits.silenceMs ?? 60_000,
     handoverMs: limits.handoverMs ?? 60_000,
+    hangupGraceMs: limits.hangupGraceMs ?? 400,
+    hangupMarginMs: limits.hangupMarginMs ?? 3_000,
   });
   const server = createServer();
   server.on('upgrade', (request, socket, head) => {
@@ -460,7 +465,7 @@ describe('fast call relay', () => {
   });
 
   it('ends the call once the farewell has been spoken, and records the farewell before the end', async () => {
-    const current = await startRig(farewell);
+    const current = await startRig(farewell, { hangupMarginMs: 600 });
     rig = current;
     const recordedBeforeEnd: boolean[] = [];
     const endCall = current.writer.end.bind(current.writer);
@@ -473,11 +478,12 @@ describe('fast call relay', () => {
     send(phone.client, prompt('Dziękuję, to wszystko.'));
     await waitUntil(() => tokens(phone.messages).includes(''));
     const farewellSentAt = Date.now();
-    // The estimate of the farewell is about one second, so the call is still open here.
+    // The estimate of the farewell is about one second and the margin 600 ms, so the call is still open here.
     await sleep(300);
     expect(current.writer.ended).toEqual([]);
     await waitUntil(() => current.writer.ended.length === 1);
     expect(Date.now() - farewellSentAt).toBeGreaterThanOrEqual(600);
+    expect(Date.now() - farewellSentAt).toBeGreaterThanOrEqual(1500);
     expect(recordedBeforeEnd).toEqual([true]);
     await sleep(100);
     expect(current.writer.ended).toEqual([CALL_ID]);
@@ -498,7 +504,44 @@ describe('fast call relay', () => {
     expect(Date.now() - offAt).toBeLessThan(500);
   });
 
-  it('a callee line before the farewell is spoken keeps the call open', async () => {
+  it('the end event alone ends the call once, after the grace time', async () => {
+    const current = await startRig(farewell);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    const offAt = Date.now();
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await waitUntil(() => current.writer.ended.length === 1);
+    expect(Date.now() - offAt).toBeGreaterThanOrEqual(350);
+    await sleep(600);
+    expect(current.writer.ended).toEqual([CALL_ID]);
+  });
+
+  it('an interrupt right after the end event keeps the call open and records the cut farewell', async () => {
+    const current = await startRig(farewell);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    send(phone.client, { type: 'interrupt', utteranceUntilInterrupt: 'Do', durationUntilInterruptMs: 100 });
+    await waitUntil(() => current.writer.turns.some((turn) => turn.timing?.interrupted === true));
+    await sleep(600);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+    expect(current.writer.trims).toEqual([{ callId: CALL_ID, sent: 'Do widzenia.', heard: 'Do' }]);
+    const cut = current.writer.turns.find((turn) => turn.timing?.interrupted === true);
+    expect(cut?.lines).toEqual([
+      { who: 'callee', text: 'Dziękuję, to wszystko.' },
+      { who: 'agent', text: 'Do widzenia.' },
+    ]);
+  });
+
+  it('a callee line inside the grace time after the end event keeps the call open', async () => {
     const current = await startRig(async (input, context) => {
       if (input.opening) return reply('');
       if (input.heard === 'Dziękuję, to wszystko.') {
@@ -513,6 +556,46 @@ describe('fast call relay', () => {
     await setUp(current, phone);
     send(phone.client, prompt('Dziękuję, to wszystko.'));
     await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await sleep(100);
+    send(phone.client, prompt('Jeszcze jedno pytanie.'));
+    await waitUntil(() => tokens(phone.messages).includes('Chwileczkę.'));
+    await sleep(1000);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+  });
+
+  it('a farewell whose speech runs out without the end event ends the call only after the margin', async () => {
+    const current = await startRig(farewell, { hangupMarginMs: 1000 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    const sentAt = Date.now();
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    // The estimate of the farewell is about one second, so the margin ends the call about two seconds after it was sent.
+    await sleep(1500);
+    expect(current.writer.ended).toEqual([]);
+    await waitUntil(() => current.writer.ended.length === 1);
+    expect(Date.now() - sentAt).toBeGreaterThanOrEqual(1900);
+  });
+
+  it('a callee line before the farewell is spoken keeps the call open', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      if (input.heard === 'Dziękuję, to wszystko.') {
+        context.say('Do widzenia.');
+        return { ...reply('Do widzenia.'), hangup: true };
+      }
+      context.say('Chwileczkę.');
+      return reply('Chwileczkę.');
+    }, { hangupMarginMs: 100 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
     send(phone.client, prompt('Jeszcze jedno pytanie.'));
     await waitUntil(() => tokens(phone.messages).includes('Chwileczkę.'));
     await sleep(1200);
@@ -521,7 +604,7 @@ describe('fast call relay', () => {
   });
 
   it('a callee interrupt before the farewell is spoken keeps the call open', async () => {
-    const current = await startRig(farewell);
+    const current = await startRig(farewell, { hangupMarginMs: 100 });
     rig = current;
     const phone = await connectCall(current);
     await setUp(current, phone);
@@ -534,7 +617,7 @@ describe('fast call relay', () => {
   });
 
   it('an owner line before the farewell is spoken keeps the call open', async () => {
-    const current = await startRig(farewell);
+    const current = await startRig(farewell, { hangupMarginMs: 100 });
     rig = current;
     const phone = await connectCall(current);
     await setUp(current, phone);
@@ -578,7 +661,7 @@ describe('fast call relay', () => {
   });
 
   it('a failed hang-up leaves the call open, as the silence counter does', async () => {
-    const current = await startRig(farewell);
+    const current = await startRig(farewell, { hangupMarginMs: 100 });
     rig = current;
     current.writer.end = async () => {
       throw new Error('the provider refused the hang-up');

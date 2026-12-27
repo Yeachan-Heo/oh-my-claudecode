@@ -25,6 +25,10 @@ export interface RelayDeps {
   silenceMs?: number;
   /** How long a failed call waits for the action callback before it is failed and hung up. Defaults to 15 s. */
   handoverMs?: number;
+  /** Grace time after Twilio's off event before a farewell ends the call. Defaults to 400 ms. */
+  hangupGraceMs?: number;
+  /** Time after the estimated end of a farewell that Twilio never reported as over. Defaults to 3 s. */
+  hangupMarginMs?: number;
 }
 
 export interface Relay {
@@ -41,12 +45,18 @@ const DEFAULT_HANDOVER_MS = 15_000;
 const SILENT_PERIODS_LIMIT = 3;
 /** Speech rate used to estimate how long the agent talks when Twilio does not report the end of its speech. */
 const SPEECH_CHARS_PER_SECOND = 12;
+/** Time between Twilio's off event and the end of a call whose farewell was spoken, so an interrupt that follows at once still cuts it. */
+const DEFAULT_HANGUP_GRACE_MS = 400;
+/** Time after the estimated end of a farewell that Twilio never reported as over, before the call ends. */
+const DEFAULT_HANGUP_MARGIN_MS = 3_000;
 
 export function createRelay(deps: RelayDeps): Relay {
   const sessions = new Map<string, FastSession>();
   const limits: SessionLimits = {
     silenceMs: deps.silenceMs ?? DEFAULT_SILENCE_MS,
     handoverMs: deps.handoverMs ?? DEFAULT_HANDOVER_MS,
+    hangupGraceMs: deps.hangupGraceMs ?? DEFAULT_HANGUP_GRACE_MS,
+    hangupMarginMs: deps.hangupMarginMs ?? DEFAULT_HANGUP_MARGIN_MS,
   };
   return {
     async open(record: CallRecord): Promise<LiveCall> {
@@ -83,6 +93,8 @@ function refuse(socket: Duplex, status: number, text: string): void {
 interface SessionLimits {
   silenceMs: number;
   handoverMs: number;
+  hangupGraceMs: number;
+  hangupMarginMs: number;
 }
 
 /** One agent reply: the callee words it answers, the text sent to Twilio so far, and the text still waiting for the connection. */
@@ -138,6 +150,8 @@ class FastSession implements LiveCall {
   /** Estimated end of the agent's speech, used when Twilio does not report it. */
   private speechDeadline = 0;
   private speechTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  /** The pending end of a farewell call: the grace time after Twilio's off event, or the margin after the estimate ran out. */
+  private hangupTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private silenceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private silentPeriods = 0;
   private handoverTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -186,7 +200,7 @@ class FastSession implements LiveCall {
     if (this.failure !== undefined) throw new Error('the call is switching to classic: say the line again in a moment');
     if (!this.ready) throw new Error('the call is not connected yet');
     if (text.trim() === '') throw new Error('the line is empty');
-    this.hangupPending = false;
+    this.cancelHangup();
     const current = this.turn;
     if (current !== undefined) this.stop(current, true);
     this.flushUnrecorded();
@@ -202,7 +216,6 @@ class FastSession implements LiveCall {
   close(): LiveRest {
     if (this.closed) return { lines: [], unanswered: null, opening: false };
     this.closed = true;
-    this.hangupPending = false;
     const current = this.turn;
     if (current !== undefined) this.stop(current, false);
     this.clearTimers();
@@ -271,7 +284,7 @@ class FastSession implements LiveCall {
   private onPrompt(voicePrompt: string, last: boolean): void {
     const text = voicePrompt.trim();
     // Any words of the callee keep the call open: a farewell that the callee answers is not the end.
-    if (text !== '') this.hangupPending = false;
+    if (text !== '') this.cancelHangup();
     if (!last || text === '' || this.closed || this.failure !== undefined) return;
     this.silentPeriods = 0;
     const agent = this.agent;
@@ -291,7 +304,7 @@ class FastSession implements LiveCall {
 
   private onInterrupt(heard: string): void {
     if (this.closed || this.failure !== undefined) return;
-    this.hangupPending = false;
+    this.cancelHangup();
     const current = this.turn;
     if (current !== undefined) this.stop(current, false);
     this.stopSpeech();
@@ -319,7 +332,8 @@ class FastSession implements LiveCall {
     } else {
       this.speaking = false;
       this.stopSpeech();
-      if (this.turn === undefined) this.flushUnrecorded();
+      // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
+      if (this.turn === undefined && !this.hangupPending) this.flushUnrecorded();
       this.endAfterFarewell();
     }
     this.refresh();
@@ -432,14 +446,37 @@ class FastSession implements LiveCall {
   }
 
   /**
-   * Ends the call once the farewell has been spoken: the agent is no longer speaking, by Twilio's off event or by the end of the
-   * estimate. The farewell is recorded first. A failed hang-up leaves the call open, and the silence counter tries again.
+   * Starts the grace time once the farewell is no longer being spoken: Twilio's off event has come, or no estimate of text is
+   * still running. A farewell whose end Twilio never reports is ended by the margin after its estimate instead.
    */
   private endAfterFarewell(): void {
+    if (!this.hangupPending || this.speaking || this.speechTimer !== undefined) return;
+    this.scheduleHangup(this.limits.hangupGraceMs);
+  }
+
+  /** Ends the call after the delay. A later schedule replaces the pending one. */
+  private scheduleHangup(delayMs: number): void {
+    if (this.hangupTimer !== undefined) clearTimeout(this.hangupTimer);
+    this.hangupTimer = setTimeout(() => this.hangupDue(), delayMs);
+  }
+
+  /**
+   * Records the farewell, then ends the call. Speech that started again during the delay holds the end: the estimate of that
+   * speech schedules it again once that speech is over. A failed hang-up leaves the call open, as the silence counter does.
+   */
+  private hangupDue(): void {
+    this.hangupTimer = undefined;
     if (!this.hangupPending || this.speaking || this.speechTimer !== undefined) return;
     this.hangupPending = false;
     this.flushUnrecorded();
     void this.manager.end(this.callId).catch(() => undefined);
+  }
+
+  /** Drops a pending hang-up: a callee or owner line, an interrupt, a failure or the close of the call. */
+  private cancelHangup(): void {
+    this.hangupPending = false;
+    if (this.hangupTimer !== undefined) clearTimeout(this.hangupTimer);
+    this.hangupTimer = undefined;
   }
 
   /** The greeting is recorded without timing: the time spent dialling before the callee answers is not a turn. */
@@ -463,7 +500,7 @@ class FastSession implements LiveCall {
   private fail(failure: string): void {
     if (this.closed || this.failure !== undefined) return;
     this.failure = failure;
-    this.hangupPending = false;
+    this.cancelHangup();
     const turn = this.turn;
     if (turn !== undefined) this.stop(turn, false);
     this.stopSpeech();
@@ -526,10 +563,11 @@ class FastSession implements LiveCall {
     if (this.speechTimer !== undefined) clearTimeout(this.speechTimer);
     this.speechTimer = setTimeout(() => {
       this.speechTimer = undefined;
-      // The estimate has run out, so the agent is taken as done speaking even if Twilio never says so. The unrecorded lines
-      // wait for the off event, a new turn or the close, because the callee may still cut in until then.
+      // The estimate has run out, so the agent is taken as done speaking even if Twilio never says so. A pending hang-up waits
+      // the margin for an off event that does not come. The unrecorded lines wait for the off event, a new turn, the hang-up or
+      // the close, because the callee may still cut in until then.
       this.speaking = false;
-      this.endAfterFarewell();
+      if (this.hangupPending) this.scheduleHangup(this.limits.hangupMarginMs);
       this.refresh();
     }, this.speechDeadline - now);
   }
@@ -546,6 +584,7 @@ class FastSession implements LiveCall {
   }
 
   private clearTimers(): void {
+    this.cancelHangup();
     this.clearSilence();
     this.stopSpeech();
     if (this.handoverTimer !== undefined) clearTimeout(this.handoverTimer);
