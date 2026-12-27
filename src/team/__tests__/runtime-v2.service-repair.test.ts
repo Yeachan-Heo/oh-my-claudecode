@@ -219,6 +219,56 @@ describe('auto-merge service lifecycle', () => {
     expect(mergeMocks.drainAndStop).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps writes fenced while reporting an unreadable ownership check as unknown', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'service-ownership-unknown-'));
+    const name = 'unknown-owner';
+    const workerName = 'worker-1';
+    const branch = worktrees.getBranchName(name, workerName);
+    execFileSync('git', ['init', '-q', cwd]);
+    const workspace = join(cwd, 'pkg');
+    mkdirSync(workspace);
+    const path = worktrees.getWorktreePath(workspace, name, workerName);
+    const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue(branch);
+    try {
+      const owner = publishOwnerEpoch(cwd, name, 1);
+      const team = config({
+        name, lifecycle_state: 'active', runtime_owner_epoch: owner,
+        worker_count: 1, workers: [{ ...config().workers[0], worktree_created: true, worktree_branch: branch, worktree_path: path }],
+      });
+      team.leader_cwd = workspace;
+      team.service_descriptor!.workspace_root = workspace;
+      const configPath = absPath(cwd, TeamPaths.config(name));
+      writeFileSync(configPath, JSON.stringify(team));
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
+      const options = mergeMocks.startMergeOrchestrator.mock.calls[0]![0];
+      const guard = options.ownsService;
+      const status = options.checkServiceOwnership;
+      expect(status()).toBe('owned');
+      expect(guard()).toBe(true);
+
+      writeFileSync(configPath, '{"name":');
+      expect(status()).toBe('unknown');
+      expect(guard()).toBe(false);
+      writeFileSync(configPath, JSON.stringify(team));
+      expect(status()).toBe('owned');
+
+      const epochPath = absPath(cwd, TeamPaths.ownerEpoch(name, 1));
+      const epochBytes = readFileSync(epochPath, 'utf-8');
+      writeFileSync(epochPath, '{');
+      expect(status()).toBe('unknown');
+      expect(guard()).toBe(false);
+      writeFileSync(epochPath, epochBytes);
+      expect(status()).toBe('owned');
+
+      writeFileSync(configPath, JSON.stringify({ ...team, service_descriptor: { ...team.service_descriptor, service_attempt_id: 'new' } }));
+      expect(status()).toBe('lost');
+      expect(guard()).toBe(false);
+    } finally {
+      registered.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('keeps a working team handled: it reconciles the team and keeps polling', async () => {
     const dir = workdir('working');
     monitorMocks.readRevisionedTeamConfig.mockResolvedValue({ config: lifecycleConfig('working', dir), stateRevision: 1 });

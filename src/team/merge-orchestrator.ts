@@ -84,6 +84,8 @@ import {
 // Public API
 // ---------------------------------------------------------------------------
 
+export type ServiceOwnershipStatus = 'owned' | 'lost' | 'unknown';
+
 export interface OrchestratorConfig {
   teamName: string;
   instanceId?: string;
@@ -98,6 +100,11 @@ export interface OrchestratorConfig {
   serviceGeneration?: number;
   serviceAttemptId?: string;
   ownsService?: () => boolean;
+  /**
+   * Tri-state ownership check for the poll timer. `unknown` (an inconclusive read)
+   * skips the tick without clearing the timer; writes stay fenced because ownsService is false.
+   */
+  checkServiceOwnership?: () => ServiceOwnershipStatus;
 }
 
 export interface OrchestratorHandle {
@@ -540,11 +547,17 @@ export async function startMergeOrchestrator(
   if (service && live && (live.generation > service.generation || (live.generation === service.generation && live.attemptId !== service.attemptId))) {
     throw new Error('auto_merge_service_owned_by_live_generation');
   }
-  const ownsService = (): boolean => {
+  const serviceOwnership = (): ServiceOwnershipStatus => {
     const current = liveServiceOwners.get(config.teamName);
-    if (service && (current?.generation !== service.generation || current.attemptId !== service.attemptId)) return false;
-    return config.ownsService?.() ?? true;
+    if (service && (current?.generation !== service.generation || current.attemptId !== service.attemptId)) return 'lost';
+    try {
+      if (config.checkServiceOwnership) return config.checkServiceOwnership();
+      return config.ownsService ? (config.ownsService() ? 'owned' : 'lost') : 'owned';
+    } catch {
+      return 'unknown';
+    }
   };
+  const ownsService = (): boolean => serviceOwnership() === 'owned';
 
   const workers = new Map<string, WorkerEntry>();
   // Keep unregistered workers' bases through the successor's incremental registration.
@@ -977,6 +990,12 @@ export async function startMergeOrchestrator(
         const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
         if (landed.status === 'moved') return 'worker-base-unknown';
         if (landed.status === 'blocked') {
+          // The scratch merge retired the persisted base before Git ran. Restore it when the leader did not move so a
+          // later poll can retry after the blocker is removed, and let the finally block publish it.
+          if (baseBeforeMerge && isCurrentWorker(entry)
+              && gitRevParseHead(config.repoRoot, leaderBranchName) === tips.leaderSha) {
+            entry.baseSha = baseBeforeMerge;
+          }
           // Count it as a failure so the poll interval backs off while the leader stays blocked.
           entry.consecutiveFailures += 1;
           const key = `${tips.leaderSha}:${workerSha}`;
@@ -1089,10 +1108,13 @@ export async function startMergeOrchestrator(
   // The timer is referenced on purpose: the poll loop keeps the process alive
   // until drainAndStop clears it, or until a superseding owner takes the service.
   const interval = setInterval(() => {
-    if (!ownsService()) {
+    const ownership = serviceOwnership();
+    if (ownership === 'lost') {
       clearInterval(interval);
       return;
     }
+    // An inconclusive read pauses this tick; the next tick verifies ownership again.
+    if (ownership !== 'owned') return;
     pollTickCount += 1;
     void runPollOnce().catch(() => {
       // Errors bubble up here as a defence; per-worker failures already

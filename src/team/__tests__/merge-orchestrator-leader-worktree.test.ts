@@ -130,6 +130,30 @@ describe('auto-merge into a leader worktree', () => {
     });
   });
 
+  it('restores the verified base when a leader edit blocks the merge and merges after the edit is removed', async () => {
+    await setup(true);
+    config.instanceId = randomUUID();
+    const base = git(config.repoRoot, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker('worker-1', base);
+    writeFileSync(join(config.repoRoot, 'README.md'), '# leader edit in progress\n');
+    const workerSha = await fixture.commitFile('worker-1', 'README.md', '# worker edit\n');
+
+    await handle.pollOnce();
+
+    expect(git(config.repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(leaderInbox()).toContain('## Auto-merge waiting');
+    const statePath = join(config.repoRoot, '.omc', 'state', 'team', fixture.teamName, 'auto-merge-state.json');
+    expect((JSON.parse(readFileSync(statePath, 'utf-8')) as {
+      verified?: { bases?: Record<string, string> };
+    }).verified?.bases?.['worker-1']).toBe(base);
+
+    git(config.repoRoot, 'checkout', '--', 'README.md');
+    await handle.pollOnce();
+    expect(isAncestorOfLeader(workerSha)).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
   it('does not overwrite an ignored leader file with a tracked worker file of the same name', async () => {
     await setup(true);
     appendFileSync(join(config.repoRoot, git(config.repoRoot, 'rev-parse', '--git-path', 'info/exclude')), 'secret.env\n');

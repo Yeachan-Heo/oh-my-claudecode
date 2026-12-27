@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { TeamConfig } from '../types.js';
 import { ensureWorkerWorktree, getWorktreePath, workerWorktreeBaseCommit } from '../git-worktree.js';
 import { startMergeOrchestrator } from '../merge-orchestrator.js';
-import { runAutoMergeServiceLoop, type AutoMergeServiceInput } from '../runtime-v2.js';
+import { reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from '../runtime-v2.js';
+import { absPath, TeamPaths } from '../state-paths.js';
+import { publishOwnerEpoch } from '../team-owner-epoch.js';
 
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
@@ -139,6 +141,88 @@ describe('auto-merge service with real git', () => {
 
     expect(isOnLeader(repo, commit)).toBe(true);
     expect(status()).toMatchObject({ state: 'drained', unmerged: [] });
+  });
+
+  it('keeps polling the merge after a transient ownership read failure', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-ams-owner-read-'));
+    dirs.push(base);
+    const team = 'owner-read-team';
+    const worker = 'worker-1';
+    const { repo, worktree, root } = createTeamRepo(base, team, worker);
+    const instanceId = randomUUID();
+    const owner = publishOwnerEpoch(repo, team, 1);
+    const configPath = join(root, 'config.json');
+    const teamConfig = {
+      name: team,
+      task: 'git',
+      worker_count: 1,
+      max_workers: 20,
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      created_at: new Date().toISOString(),
+      tmux_session: `${team}:0`,
+      next_task_id: 1,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      state_revision: 1,
+      instance_id: instanceId,
+      runtime_owner_epoch: owner,
+      worktree_mode: 'named',
+      workspace_mode: 'worktree',
+      leader_cwd: repo,
+      lifecycle_state: 'active',
+      workers: [{
+        name: worker,
+        index: 1,
+        role: 'claude',
+        assigned_tasks: [],
+        worker_cli: 'claude',
+        worktree_path: worktree,
+        worktree_branch: `omc-team/${team}/${worker}`,
+        worktree_repo_root: repo,
+        launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/true', args: [] },
+      }],
+      service_descriptor: {
+        schema_version: 1,
+        service_generation: 1,
+        service_attempt_id: 'a1',
+        auto_merge_enabled: true,
+        workspace_root: repo,
+        leader_branch: 'lead',
+        cadence_policy: 'worker-auto-commit-v1',
+      },
+    } as unknown as TeamConfig;
+    writeFileSync(configPath, JSON.stringify(teamConfig));
+    try {
+      await expect(reconcileCommittedTeamServices(teamConfig, repo)).resolves.toBe('synced');
+
+      // A torn config read for one poll tick must not permanently stop the merge timer.
+      writeFileSync(configPath, '{"name":');
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      writeFileSync(configPath, JSON.stringify(teamConfig));
+
+      // A torn owner-fence read is also inconclusive, not lost ownership.
+      const epochPath = absPath(repo, TeamPaths.ownerEpoch(team, 1));
+      const epochBytes = readFileSync(epochPath, 'utf-8');
+      writeFileSync(epochPath, '{');
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      writeFileSync(epochPath, epochBytes);
+
+      // Commit while the timer is running; only the poll timer can merge it now.
+      writeFileSync(join(worktree, 'recovered.txt'), 'worker output\n');
+      git(worktree, 'add', 'recovered.txt');
+      git(worktree, 'commit', '-qm', 'recovered');
+      const commit = git(worktree, 'rev-parse', 'HEAD');
+      await waitFor(() => isOnLeader(repo, commit), 8000);
+      expect(isOnLeader(repo, commit)).toBe(true);
+    } finally {
+      await reconcileCommittedTeamServices({
+        ...teamConfig,
+        service_descriptor: { ...teamConfig.service_descriptor!, auto_merge_enabled: false, cadence_policy: 'disabled' },
+      }, repo).catch(() => undefined);
+    }
   });
 
   it('merges the commits after a rebase aborted across the registration', async () => {

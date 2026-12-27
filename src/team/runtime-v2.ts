@@ -262,6 +262,7 @@ import {
   startMergeOrchestrator,
   recoverFromRestart,
   type OrchestratorHandle,
+  type ServiceOwnershipStatus,
 } from "./merge-orchestrator.js";
 import {
   ensureLeaderInbox,
@@ -1366,20 +1367,25 @@ export async function reconcileCommittedTeamServices(
     return "repair_required";
   }
   // Pollers can fire between loop iterations, including while recovery is busy.
-  const ownsService = owner ? (): boolean => {
+  // An inconclusive read is `unknown`: writes stay fenced, but the merge poll timer keeps retrying.
+  const checkServiceOwnership = owner ? (): ServiceOwnershipStatus => {
     try {
-      if (owner.pid !== process.pid || !checkOwnerFence(cwd, config.name, owner).ok) return false;
+      if (owner.pid !== process.pid) return "lost";
+      const fence = checkOwnerFence(cwd, config.name, owner);
+      if (!fence.ok) return fence.reason === "malformed" ? "unknown" : "lost";
       const live = JSON.parse(readConfigFileSync(absPath(cwd, TeamPaths.config(config.name)), "utf8")) as TeamConfig;
       return live.instance_id === config.instance_id &&
         live.runtime_owner_epoch?.epoch === owner.epoch &&
         live.runtime_owner_epoch.nonce === owner.nonce &&
         live.service_descriptor?.service_generation === descriptor.service_generation &&
         live.service_descriptor.service_attempt_id === descriptor.service_attempt_id &&
-        live.lifecycle_state !== "stopped";
+        live.lifecycle_state !== "stopped"
+        ? "owned" : "lost";
     } catch {
-      return false;
+      return "unknown";
     }
   } : undefined;
+  const ownsService = checkServiceOwnership ? (): boolean => checkServiceOwnership() === "owned" : undefined;
   if (ownsService && !ownsService()) return "repair_required";
   try {
     const workspace = descriptor.workspace_root;
@@ -1423,6 +1429,7 @@ export async function reconcileCommittedTeamServices(
         serviceGeneration: descriptor.service_generation,
         serviceAttemptId: descriptor.service_attempt_id,
         ownsService,
+        checkServiceOwnership,
       });
       registerTeamOrchestrator(config.name, orchestrator, {
         serviceGeneration: descriptor.service_generation,
