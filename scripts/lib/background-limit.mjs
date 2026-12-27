@@ -219,7 +219,8 @@ export function releaseAgentRecord({ omcRoot, sessionId, agentId }) {
 
 /**
  * At Stop, and at SubagentStop when it carries background_tasks. With a task list: a running record stays, and is refreshed, only while the
- * host lists its id as running; every other record goes. Without a list (not an array): running records expire after SLOT_TTL_MS. Reservations
+ * host lists its id as running; every other record goes. Without a list (not an array): a record the host never confirmed expires after
+ * SLOT_TTL_MS, and a confirmed one stays. Reservations
  * expire after RESERVATION_TTL_MS in both cases. Called only with the limit set and the state file present.
  */
 export function reconcileWithHost(omcRoot, sessionId, hostTasks, now = Date.now()) {
