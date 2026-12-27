@@ -129,11 +129,11 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('1000000');
     });
 
-    it('keeps the compaction window at least 100000 while the model window is smaller', () => {
+    it('a known default window is a hard window: the compaction window equals it, also below 100000', () => {
       const base = fixture('64k', { models: { sonnet: { id: 'fixture-64k' }, default: 'sonnet' }, cache: fixtureCache({ 'fixture-64k': { context: 64000 } }) });
       const e = sessionEnv(base);
       expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('64000');
-      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('64000');
     });
 
     it('lets an explicit profile contextWindow win over the catalog', () => {
@@ -288,6 +288,15 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(later.calls).toHaveLength(1);
       expect(later.calls[0].headers['If-None-Match']).toBe('"a"');
       expect(JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8')).fetchedAt).toBe(new Date(T0 + 25 * HOUR).toISOString());
+    });
+
+    it('a failed refresh is not retried within 24 h: a later start with both switches on starts nothing', async () => {
+      const dir = join(tmp.dir, 'throttle');
+      mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok({})).fetchImpl, now })).toMatchObject({ status: 'failed' });
+      expect(JSON.parse(readFileSync(catalog.attemptFile(dir), 'utf8')).attemptedAt).toBe(new Date(now).toISOString());
+      expect(catalog.startCatalogRefresh({ OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' }, dir)).toBe(false);
     });
 
     it('a silent upstream ends at the timeout with status failed and leaves the cache as it was', async () => {

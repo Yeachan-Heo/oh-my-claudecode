@@ -24,6 +24,7 @@ export function findProtectedRule(rules: EffectRule[], toolName: string, toolInp
 
 /** Whether a call writes the rules file or moves/removes its `.omc` directory, compared without case. */
 export function isEffectRulesWrite(toolName: string, toolInput: unknown): boolean;
+export function removesPolicyDirectory(toolName: string, toolInput: unknown): boolean;
 
 /** Shell commands and MCP calls, whose effects cannot be checked from the call itself. */
 export function isGuardedToolName(toolName: string): boolean;

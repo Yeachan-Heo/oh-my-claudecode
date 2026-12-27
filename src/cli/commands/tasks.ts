@@ -1,6 +1,7 @@
 /**
  * `omc tasks` - the task lists of the agents of a session, as the hooks saved them (opt-in: OMC_TASK_LIST=1), and the edits of the user on
- * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md. The session is --session, else the
+ * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md, and the sync of the main list with Azure DevOps
+ * work items (ado, opt-in: OMC_TASK_ADO=1). The session is --session, else the
  * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
  * settings.json is found too.
  */
@@ -9,6 +10,7 @@ import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer } from '../../lib/task-events-server.js';
+import { adoCommand, type AdoFlags } from '../../features/ado-sync/command.js';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
@@ -37,6 +39,8 @@ export interface TasksOptions {
   stdin?: NodeJS.ReadableStream;
   /** Where events tail and export write their records (default: process.stdout, awaiting drain on backpressure). */
   write?: (text: string) => unknown;
+  /** The flags of omc tasks ado (the sync with Azure DevOps). */
+  ado?: AdoFlags;
 }
 
 export interface TasksResult {
@@ -73,6 +77,15 @@ function compareKeys(a: string, b: string): number {
   if (a === MAIN) return -1;
   if (b === MAIN) return 1;
   return a < b ? -1 : 1;
+}
+
+/** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
+function gateBlock(item: TaskListItem): string {
+  const gate = (item as { gate?: { type?: string; state?: string; until?: string } }).gate;
+  if (gate === undefined || gate.state === 'satisfied') return '';
+  // A timer whose time has come is satisfied whatever state was stored (the same comparison as `omc gate check`).
+  if (gate.type === 'timer' && gate.state !== 'failed' && Date.parse(gate.until ?? '') <= Date.now()) return '';
+  return `  blocked: ${gate.type}${gate.state === 'failed' ? ' (failed)' : ''}`;
 }
 
 /**
@@ -113,7 +126,7 @@ function renderList(record: TaskListRecord): string {
   const done = record.items.filter((item: TaskListItem) => item.status === 'completed').length;
   const header = `${record.agent}  agent_type: ${record.agent_type ?? '-'}  updated: ${record.updated}  Tasks ${done}/${record.items.length} done`;
   const rows = record.items.map(
-    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}`,
+    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}${gateBlock(item)}`,
   );
   return [header, ...rows].join('\n');
 }
@@ -285,6 +298,7 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
   const [action, ...words] = argv;
   const value = words.join(' ').trim();
   if (action === 'events') return eventsCommand(words, cwd, env, options);
+  if (action === 'ado') return adoCommand(words, { env, flags: options.ado ?? {}, agent: options.agent, session: () => sessionOf(options, env) });
   if (action === 'export') return exportMainList(value, cwd, env, options);
   if (action === 'import') return importMainList(value, cwd, env, options);
   if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);

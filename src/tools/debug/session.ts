@@ -60,6 +60,8 @@ export class DebugSession {
   functionBreakpoints: NamedBreakpoint[] = [];
   instructionBreakpoints: InstructionBreakpoint[] = [];
   dataBreakpoints: DataBreakpoint[] = [];
+  /** The access types each data id listed in data_breakpoint_info, checked by set_data_breakpoint. */
+  readonly dataAccessTypes = new Map<string, string[]>();
   private outputChunks: Buffer[] = [];
   private outputStart = 0;
   private outputHeadOffset = 0;
@@ -67,6 +69,10 @@ export class DebugSession {
   private readonly stoppedThreads = new Map<number, string | undefined>();
   private allThreadsStopped = false;
   private disposing: Promise<void> | null = null;
+  /** Ends the adapter when this process exits, so a server with no shutdown hook does not leave it running. */
+  private readonly onExit = (): void => {
+    this.client.dispose();
+  };
 
   private constructor(adapter: string, cwd: string, client: DapClient) {
     this.id = randomBytes(4).toString('hex');
@@ -83,8 +89,9 @@ export class DebugSession {
       onClose: () => session?.handleClientClosed(),
     });
     session = new DebugSession(spec.name, spec.cwd, client);
-    // The child can fail on nextTick, before this await resumes, so the onClose observer may have seen no session yet.
+    // Defensive: a client closed before this await resumed had no session for onClose to reach. A spawn failure never gets here; spawnDapClient rejects it.
     if (client.isClosed) session.handleClientClosed();
+    process.once('exit', session.onExit);
     return session;
   }
 
@@ -197,6 +204,7 @@ export class DebugSession {
 
   private async disconnect(): Promise<void> {
     this.state = 'terminated';
+    process.off('exit', this.onExit);
     if (!this.client.isClosed) {
       const terminateDebuggee = this.mode === 'launched';
       await this.client
@@ -367,7 +375,7 @@ export async function endSession(session: DebugSession): Promise<void> {
 
 /**
  * Close the current session and its adapter, and wait for every disposal that is still running.
- * Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
+ * standalone-server.ts calls it when the MCP server stops.
  */
 export async function shutdownDebugSessions(): Promise<void> {
   shuttingDown = true;

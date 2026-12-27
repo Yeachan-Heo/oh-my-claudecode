@@ -7,6 +7,7 @@ import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from './s
 import { CustomNote } from './types.js';
 import { trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
+import { hasPrivate, stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 /**
  * Per-projectRoot async mutex to prevent concurrent load-modify-save races.
@@ -56,12 +57,15 @@ export async function learnFromToolOutput(
         return;
       }
 
+      // OMC_PRIVATE_TAGS=1: private blocks never reach the memory. Paths of a tool call that carries one are not recorded.
+      const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
+      const recordPaths = !(privateTags && hasPrivate(toolInput));
       let updated = false;
 
       // Track file accesses from Read/Edit/Write tools
       if (toolName === 'Read' || toolName === 'Edit' || toolName === 'Write') {
         const filePath = toolInput?.file_path || toolInput?.filePath;
-        if (filePath) {
+        if (filePath && recordPaths) {
           memory.hotPaths = trackAccess(memory.hotPaths, filePath, projectRoot, 'file');
           updated = true;
         }
@@ -70,16 +74,17 @@ export async function learnFromToolOutput(
       // Track directory accesses from Glob/Grep
       if (toolName === 'Glob' || toolName === 'Grep') {
         const dirPath = toolInput?.path;
-        if (dirPath) {
+        if (dirPath && recordPaths) {
           memory.hotPaths = trackAccess(memory.hotPaths, dirPath, projectRoot, 'directory');
           updated = true;
         }
       }
 
       // Detect directives from user messages
-      if (userMessage) {
+      const message = privateTags && userMessage ? stripPrivate(userMessage) : userMessage;
+      if (message) {
         memory.userDirectives = Array.isArray(memory.userDirectives) ? memory.userDirectives : [];
-        const detectedDirectives = detectDirectivesFromMessage(userMessage);
+        const detectedDirectives = detectDirectivesFromMessage(message);
         for (const directive of detectedDirectives) {
           memory.userDirectives = addDirective(memory.userDirectives, directive);
           updated = true;
@@ -96,7 +101,7 @@ export async function learnFromToolOutput(
 
       try {
         // Extract environment hints from output
-        const hints = extractEnvironmentHints(toolOutput);
+        const hints = extractEnvironmentHints(privateTags ? stripPrivate(toolOutput) : toolOutput);
         if (hints.length > 0) {
           memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
           for (const hint of hints) {

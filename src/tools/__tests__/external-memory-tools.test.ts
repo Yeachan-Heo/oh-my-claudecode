@@ -1,0 +1,284 @@
+/**
+ * External memory tools: the on-demand search (only without autoRecall), explicit get and forget (only with
+ * delete.enabled), their bounds, the exact-match check before any DELETE, and the host approval flag in tools/list.
+ */
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
+import {
+  SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
+} from '../../lib/memory-provider/__tests__/fake-memory-service.js';
+
+const MEMORY_ID = 'm1';
+const record = (memory: string, userId = SCOPE_USER) => JSON.stringify({ id: MEMORY_ID, memory, user_id: userId });
+
+let dir: string;
+let service: FakeService | null = null;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'external-tools-'));
+});
+
+afterEach(async () => {
+  if (service) await service.close();
+  service = null;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function callTool(env: NodeJS.ProcessEnv, name: string, args: Record<string, unknown>) {
+  const tool = buildAllTools(env).find(candidate => candidate.name === name);
+  if (!tool) throw new Error(`tool ${name} is not registered`);
+  return tool.handler(args);
+}
+
+function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
+  return result.content[0].text;
+}
+
+const FULL = { delete: { enabled: true, timeoutMs: 2000 }, autoRecall: false } as const;
+
+describe('pre-approval in an SDK session', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('leaves external_memory_forget and memory_feedback out of allowedTools, since the host confirms each call', async () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { ...FULL });
+    for (const [key, value] of Object.entries({ ...env, OMC_MEMORY_UTILITY: '1' })) {
+      if (value !== undefined) vi.stubEnv(key, value);
+    }
+    vi.resetModules();
+    const server = await import('../../mcp/omc-tools-server.js');
+    expect(server.omcToolNames).toEqual(expect.arrayContaining(['mcp__t__external_memory_forget', 'mcp__t__memory_feedback']));
+    const { createOmcSession } = await import('../../index.js');
+    const session = createOmcSession({ skipConfigLoad: true, skipContextInjection: true });
+    const allowed = session.queryOptions.options.allowedTools ?? [];
+    expect(allowed).toContain('mcp__t__external_memory_get');
+    expect(allowed).not.toContain('mcp__t__external_memory_forget');
+    expect(allowed).not.toContain('mcp__t__memory_feedback');
+  });
+
+  it('lists the per-call confirmation flag on the in-process server as well as the standalone registry', async () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { ...FULL });
+    for (const [key, value] of Object.entries({ ...env, OMC_MEMORY_UTILITY: '1' })) {
+      if (value !== undefined) vi.stubEnv(key, value);
+    }
+    vi.resetModules();
+    const { omcToolsServer } = await import('../../mcp/omc-tools-server.js');
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([omcToolsServer.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const tools = (await client.listTools()).tools;
+      expect(tools.find(tool => tool.name === 'external_memory_forget')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'memory_feedback')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'external_memory_get')?._meta).toBeUndefined();
+    } finally {
+      await client.close();
+      await omcToolsServer.instance.close();
+    }
+  });
+});
+
+describe('registration', () => {
+  it('registers the search tool only when autoRecall is not set, and the delete pair only with delete.enabled', () => {
+    const names = (env: NodeJS.ProcessEnv) => buildAllTools(env).map(tool => tool.name);
+    const withRecall = writeProviderFiles(dir, 'http://127.0.0.1:1', { delete: { enabled: true, timeoutMs: 2000 } });
+    expect(names(withRecall)).not.toContain('external_memory_search');
+    expect(names(withRecall)).toContain('external_memory_get');
+    expect(names(withRecall)).toContain('external_memory_forget');
+
+    const noRecall = writeProviderFiles(dir, 'http://127.0.0.1:1', { autoRecall: false });
+    expect(names(noRecall)).toContain('external_memory_search');
+    expect(names(noRecall)).not.toContain('external_memory_get');
+    expect(names(noRecall)).not.toContain('external_memory_forget');
+
+    expect(names({})).not.toContain('external_memory_search');
+  });
+
+  it('lists the approval flag on forget only, and the read-only and destructive annotations', () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { autoRecall: false, delete: { enabled: true, timeoutMs: 2000 } });
+    const entries = buildListToolsResponse(undefined, buildAllTools(env)).tools;
+    const forget = entries.find(entry => entry.name === 'external_memory_forget');
+    const get = entries.find(entry => entry.name === 'external_memory_get');
+    expect(forget).toBeDefined();
+    expect(get).toBeDefined();
+    expect((forget as unknown as { _meta?: unknown })._meta).toEqual({ 'anthropic/requiresUserInteraction': true });
+    expect(forget?.annotations?.destructiveHint).toBe(true);
+    expect(forget?.annotations?.readOnlyHint).toBe(false);
+    expect((get as unknown as { _meta?: unknown })._meta).toBeUndefined();
+    expect(get?.annotations?.readOnlyHint).toBe(true);
+
+    const bare = writeProviderFiles(dir, 'http://127.0.0.1:1', { autoRecall: false });
+    const bareEntries = buildListToolsResponse(undefined, buildAllTools(bare)).tools;
+    expect(bareEntries.map(entry => entry.name)).not.toContain('external_memory_forget');
+    expect(bareEntries.map(entry => entry.name)).not.toContain('external_memory_get');
+  });
+});
+
+describe('explicit forget', () => {
+  it('stops after the precheck when the expected content differs: not_deleted, and no DELETE', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('alpha') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha ' });
+    expect(JSON.parse(textOf(result)).status).toBe('not_deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET']);
+  });
+
+  it('runs exactly GET, DELETE, GET and reports deleted when the second GET finds nothing', async () => {
+    let gets = 0;
+    service = await startFakeService(request => {
+      if (request.method !== 'GET') return { status: 200, body: '{}' };
+      gets += 1;
+      return gets === 1 ? { status: 200, body: record('alpha') } : { status: 404 };
+    });
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    expect(JSON.parse(textOf(result)).status).toBe('deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE', 'GET']);
+  });
+
+  it('reports not_deleted when the record is still there after DELETE', async () => {
+    service = await startFakeService(request => (request.method === 'DELETE' ? { status: 200, body: '{}' } : { status: 200, body: record('alpha') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    expect(JSON.parse(textOf(result)).status).toBe('not_deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE', 'GET']);
+  });
+
+  it('reports unknown when DELETE fails, and does not repeat it', async () => {
+    service = await startFakeService(request => (request.method === 'DELETE' ? { status: 500 } : { status: 200, body: record('alpha') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    expect(JSON.parse(textOf(result)).status).toBe('unknown');
+    expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE']);
+  });
+
+  it('gives up on a precheck that never answers: not_deleted, after the timeout, and no DELETE', async () => {
+    service = await startFakeService(() => 'hang');
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const started = Date.now();
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    const elapsed = Date.now() - started;
+    expect(JSON.parse(textOf(result)).status).toBe('not_deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET']);
+    expect(elapsed).toBeGreaterThanOrEqual(1900);
+    expect(elapsed).toBeLessThan(5000);
+  });
+
+  it('reports unknown when the control read after a successful DELETE never answers, within the timeout', async () => {
+    let gets = 0;
+    service = await startFakeService(request => {
+      if (request.method === 'DELETE') return { status: 200, body: '{}' };
+      gets += 1;
+      return gets === 1 ? { status: 200, body: record('alpha') } : 'hang';
+    });
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const started = Date.now();
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    const elapsed = Date.now() - started;
+    expect(JSON.parse(textOf(result)).status).toBe('unknown');
+    expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE', 'GET']);
+    expect(elapsed).toBeGreaterThanOrEqual(1900);
+    expect(elapsed).toBeLessThan(5000);
+  });
+
+  it('refuses a record of another scope before any DELETE', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('alpha', 'someone-else') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    expect(JSON.parse(textOf(result)).status).toBe('not_deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET']);
+  });
+
+  it('refuses ids that are not one safe segment, and content above 4000 code points, without any request', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('alpha') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    for (const memoryId of ['..', '.', 'a/b', '', 'x'.repeat(257), 'has space']) {
+      const result = await callTool(env, 'external_memory_forget', { memoryId, expectedContent: 'alpha' });
+      expect(result.isError).toBe(true);
+    }
+    const tooLong = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'x'.repeat(4001) });
+    expect(tooLong.isError).toBe(true);
+    expect(service.requests).toHaveLength(0);
+  });
+});
+
+describe('explicit get', () => {
+  it('returns the full target inside the untrusted envelope with < escaped', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('<i>alpha</i>') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_get', { memoryId: MEMORY_ID });
+    const parsed = JSON.parse(textOf(result));
+    expect(parsed.status).toBe('found');
+    expect(parsed.untrusted_deletion_target.memoryId).toBe(MEMORY_ID);
+    expect(parsed.untrusted_deletion_target.content).toBe('<i>alpha</i>');
+    expect(textOf(result)).not.toContain('<i>alpha');
+  });
+
+  it('reports unavailable for a record of another scope', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('alpha', 'someone-else') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_get', { memoryId: MEMORY_ID });
+    expect(JSON.parse(textOf(result)).status).toBe('unavailable');
+  });
+
+  it('refuses an id with a slash without any request', async () => {
+    service = await startFakeService(() => ({ status: 200, body: record('alpha') }));
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const result = await callTool(env, 'external_memory_get', { memoryId: 'a/b' });
+    expect(result.isError).toBe(true);
+    expect(service.requests).toHaveLength(0);
+  });
+});
+
+describe('on-demand search', () => {
+  it('returns the envelope of the search results when autoRecall is not set', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ results: [{ id: MEMORY_ID, memory: 'alpha', user_id: SCOPE_USER }] }) }));
+    const env = writeProviderFiles(dir, service.origin, { autoRecall: false });
+    const result = await callTool(env, 'external_memory_search', { query: 'deploy' });
+    expect(JSON.parse(textOf(result)).untrusted_external_context.items).toEqual([{ id: MEMORY_ID, content: 'alpha' }]);
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('refuses the search in an off-record session before any request, and sends it once the session is on record again', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ results: [{ id: MEMORY_ID, memory: 'alpha', user_id: SCOPE_USER }] }) }));
+    const env = writeProviderFiles(dir, service.origin, { autoRecall: false });
+    const switchEnv = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(dir, 'jev') };
+    const saved = {
+      OMC_OFF_RECORD: process.env.OMC_OFF_RECORD,
+      OMC_JEV_LOG_DIR: process.env.OMC_JEV_LOG_DIR,
+      CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID,
+    };
+    try {
+      Object.assign(process.env, switchEnv, { CLAUDE_CODE_SESSION_ID: 'sess-off-record' });
+      expect(setOffRecord({ sessionId: 'sess-off-record', offRecord: true }, switchEnv)).toBe(true);
+      const refused = await callTool(env, 'external_memory_search', { query: 'deploy' });
+      expect(refused.isError).toBe(true);
+      expect(textOf(refused)).toContain('off-record');
+      expect(service.requests).toHaveLength(0);
+
+      expect(setOffRecord({ sessionId: 'sess-off-record', offRecord: false }, switchEnv)).toBe(true);
+      const allowed = await callTool(env, 'external_memory_search', { query: 'deploy' });
+      expect(allowed.isError).toBeUndefined();
+      expect(JSON.parse(textOf(allowed)).untrusted_external_context.items).toEqual([{ id: MEMORY_ID, content: 'alpha' }]);
+      expect(service.requests).toHaveLength(1);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+});

@@ -20,7 +20,7 @@
  *     human-approval node, exactly like typing y at the stdin prompt
  */
 
-import { existsSync, readdirSync, realpathSync } from "fs";
+import { closeSync, constants as fsConstants, existsSync, readdirSync, realpathSync, writeSync } from "fs";
 import { join } from "path";
 
 import {
@@ -29,6 +29,7 @@ import {
   storedFileValue,
 } from "../human-answer.js";
 import type {
+  GateOutcome,
   GraphHumanAnswer,
   GraphHumanAskField,
 } from "../types.js";
@@ -40,12 +41,17 @@ import {
   writeOperationFileAtomically,
 } from "./safe-fs.js";
 import { publishAnswerFiles, removePublishedFiles, sourceFileValue } from "./human-ask-files.js";
+import { defaultGhRunner, type GhRunner } from "../../factory/map-ingest.js";
+import { evaluateGate, type GateSpec } from "../gates.js";
+import { gateSpecSchema } from "../schema.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import type { DirectoryOperations } from "./contained-fd.js";
 import type {
   ApprovalRequest,
   HumanApprovalPrompter,
+  GatePrompter,
+  GateRequest,
   HumanAskPrompter,
   HumanAskRequest,
 } from "./types.js";
@@ -73,6 +79,14 @@ export interface PendingApprovalRecord {
 export interface AnswerDecisionRecord {
   readonly kind: "answer";
   readonly answer: unknown;
+  readonly decided_at: string;
+  readonly decided_by?: string;
+}
+
+/** Decision artifact of a gate node (`kind: "gate"`): written by `omc gate check` when the gate is satisfied. */
+export interface GateDecisionRecord {
+  readonly kind: "gate";
+  readonly outcome: "satisfied";
   readonly decided_at: string;
   readonly decided_by?: string;
 }
@@ -127,6 +141,38 @@ const DECISION_VALUES: ReadonlySet<string> = new Set(["approved", "denied"]);
 const PENDING_COMPONENTS = [APPROVALS_DIR, PENDING_DIR] as const;
 const DECISIONS_COMPONENTS = [APPROVALS_DIR, DECISIONS_DIR] as const;
 
+/** One line per answer event of a run: recorded, refused, accepted or rejected. Lives in the approvals directory. */
+const ANSWER_LOG = "answers.log";
+
+interface AnswerEvent {
+  readonly event: "recorded" | "refused" | "accepted" | "rejected";
+  readonly run_id: string;
+  readonly activation_id: string;
+  /** The decision of an approval request (approved or denied); human-ask answers carry none. */
+  readonly decision?: Decision;
+  readonly reason?: string;
+}
+
+/**
+ * Appends one answer event to the run's answer log. The log is an audit record: a failure to write it is not
+ * reported as a failed answer, because the decision itself was already decided by the first write.
+ */
+function logAnswerEvent(runDir: RunDirHandle, event: AnswerEvent): void {
+  const line = `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`;
+  try {
+    withApprovalOperations(runDir, [APPROVALS_DIR], true, (operations) => {
+      const fd = operations.open(ANSWER_LOG, fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_WRONLY, 0o600);
+      try {
+        writeSync(fd, line);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  } catch {
+    // Best effort: see above.
+  }
+}
+
 /**
  * Approval artifacts live two components below the run directory, so the
  * nested traversal is the containment boundary: both `approvals` and its
@@ -154,7 +200,9 @@ function artifactFileName(activationId: string): string {
  * Parse one decision artifact. Returns null for anything that is not a
  * well-formed decision — malformed files are ignored, never trusted.
  */
-export function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | AnswerDecisionRecord | null {
+export function parseDecisionArtifact(
+  raw: string,
+): ApprovalDecisionRecord | AnswerDecisionRecord | GateDecisionRecord | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -164,6 +212,7 @@ export function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | Ans
   if (typeof parsed !== "object" || parsed === null) return null;
   const candidate = parsed as Record<string, unknown>;
   if (candidate.kind === "answer") return parseAnswerArtifact(candidate);
+  if (candidate.kind === "gate") return parseGateArtifact(candidate);
   if (!DECISION_VALUES.has(candidate.decision as string)) return null;
   if (
     candidate.decided_at !== undefined &&
@@ -202,14 +251,34 @@ function parseAnswerArtifact(candidate: Record<string, unknown>): AnswerDecision
   };
 }
 
-function isAnswerDecision(decision: ApprovalDecisionRecord | AnswerDecisionRecord): decision is AnswerDecisionRecord {
-  return "kind" in decision;
+function parseGateArtifact(candidate: Record<string, unknown>): GateDecisionRecord | null {
+  if (candidate.outcome !== "satisfied") return null;
+  if (candidate.decided_at !== undefined && typeof candidate.decided_at !== "string") return null;
+  if (candidate.decided_by !== undefined && typeof candidate.decided_by !== "string") return null;
+  return {
+    kind: "gate",
+    outcome: "satisfied",
+    decided_at: typeof candidate.decided_at === "string" ? candidate.decided_at : new Date().toISOString(),
+    ...(typeof candidate.decided_by === "string" ? { decided_by: candidate.decided_by } : {}),
+  };
+}
+
+function isAnswerDecision(
+  decision: ApprovalDecisionRecord | AnswerDecisionRecord | GateDecisionRecord,
+): decision is AnswerDecisionRecord {
+  return "kind" in decision && decision.kind === "answer";
+}
+
+function isGateDecision(
+  decision: ApprovalDecisionRecord | AnswerDecisionRecord | GateDecisionRecord,
+): decision is GateDecisionRecord {
+  return "kind" in decision && decision.kind === "gate";
 }
 
 function readDecisionFile(
   runDir: RunDirHandle,
   activationId: string,
-): ApprovalDecisionRecord | AnswerDecisionRecord | null {
+): ApprovalDecisionRecord | AnswerDecisionRecord | GateDecisionRecord | null {
   const fileName = artifactFileName(activationId);
   try {
     return withApprovalOperations(runDir, DECISIONS_COMPONENTS, false, (operations) =>
@@ -279,8 +348,9 @@ export function createRemoteApprovalGate(
       const startedAtMs = now();
       for (;;) {
         const decision = readDecisionFile(runDir, request.activation_id);
-        if (decision !== null && !isAnswerDecision(decision)) {
-          // Resolution observed: retire the pending artifact (best-effort).
+        if (decision !== null && !("kind" in decision)) {
+          // Resolution observed: log the decision, approved or denied alike, then retire the pending artifact (best-effort).
+          logAnswerEvent(runDir, { event: "accepted", run_id: request.run_id, activation_id: request.activation_id, decision: decision.decision });
           retirePendingArtifact(runDir, request.activation_id);
           return decision.decision;
         }
@@ -332,6 +402,7 @@ export function listPendingApprovals(runsRoot: string): PendingApprovalEntry[] {
             const parsed = JSON.parse(
               readOperationFileNoFollow(operations, file),
             ) as Partial<PendingApprovalRecord>;
+            if ((parsed as { kind?: unknown }).kind === "gate") continue;
             if (
               typeof parsed.run_id !== "string" ||
               typeof parsed.node_id !== "string" ||
@@ -391,14 +462,49 @@ export function writeApprovalDecision(
     decided_at: new Date().toISOString(),
     ...(decidedBy !== undefined ? { decided_by: decidedBy } : {}),
   };
+  const ids = { run_id: runId, activation_id: activationId };
+  // The first decision stands, approved or denied: a whole-file exclusive link, so a second decision is refused and logged.
+  let existed = false;
   withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
-    writeOperationFileAtomically(
-      operations,
-      artifactFileName(activationId),
-      `${JSON.stringify(record, null, 2)}\n`,
-    );
+    try {
+      linkOperationFileExclusively(operations, artifactFileName(activationId), `${JSON.stringify(record, null, 2)}\n`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      existed = true;
+    }
   });
+  if (existed) {
+    logAnswerEvent(runDir, { event: "refused", ...ids, decision, reason: "already decided" });
+    throw new Error(`question "${activationId}" in run "${runId}" is already decided`);
+  }
+  logAnswerEvent(runDir, { event: "recorded", ...ids, decision });
   return record;
+}
+
+/**
+ * The approval decision already recorded for a gate, or null when there is none or it cannot be read.
+ * A human-ask answer is not an approval decision.
+ */
+export function readRecordedApprovalDecision(runsRoot: string, runId: string, activationId: string): Decision | null {
+  try {
+    assertSafeContainedFileName(runId);
+    assertSafeContainedFileName(activationId);
+    if (!existsSync(join(runsRoot, runId))) return null;
+    const decision = readDecisionFile(resolveRunDirHandle(runsRoot, runId), activationId);
+    return decision !== null && !("kind" in decision) ? decision.decision : null;
+  } catch {
+    return null;
+  }
+}
+
+/** realpath of a path that exists, or null when it does not. Any other error still throws. */
+function realpathIfPresent(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 function readPendingRecord(runDir: RunDirHandle, activationId: string): PendingApprovalRecord | null {
@@ -430,6 +536,14 @@ export interface HumanAskPrompterOptions {
  */
 export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanAskPrompter {
   const runDirFor = (): RunDirHandle => resolveRunDirHandle(options.runsRoot, options.runId);
+  // An accepted or rejected decision is logged once per prompter, not on every poll tick.
+  const logged = new Set<string>();
+  const logOnce = (runDir: RunDirHandle, event: AnswerEvent, decidedAt: string): void => {
+    const key = `${event.event}\n${event.activation_id}\n${decidedAt}`;
+    if (logged.has(key)) return;
+    logged.add(key);
+    logAnswerEvent(runDir, event);
+  };
   return {
     open(request: HumanAskRequest, nowMs: number): number {
       assertSafeContainedFileName(request.activation_id);
@@ -468,12 +582,23 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
       const runDir = runDirFor();
       const decision = readDecisionFile(runDir, request.activation_id);
       if (decision === null || !isAnswerDecision(decision)) return null;
-      const roots = [realpathSync(options.projectRoot), realpathSync(runDir.path)];
+      // The roots writeHumanAnswer checked the answer against: the project root recorded when the question was opened.
+      // A resumed run may run from another directory, so the cwd of this process is not the same root.
+      const pending = readPendingRecord(runDir, request.activation_id);
+      // A recorded project root that no longer exists (a removed worktree) is not a root; the run directory still is.
+      const projectRoot = realpathIfPresent(pending?.project_root ?? options.projectRoot);
+      const roots = [...(projectRoot === null ? [] : [projectRoot]), realpathSync(runDir.path)];
+      const ids = { run_id: request.run_id, activation_id: request.activation_id };
       try {
-        return checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));
+        const answer = checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));
+        logOnce(runDir, { event: "accepted", ...ids }, decision.decided_at);
+        return answer;
       } catch (error) {
-        // A decision that fails validation is ignored, exactly like a malformed file.
-        if (error instanceof HumanAnswerInvalidError) return null;
+        // A decision that fails validation is ignored, exactly like a malformed file, and the refusal is logged.
+        if (error instanceof HumanAnswerInvalidError) {
+          logOnce(runDir, { event: "rejected", ...ids, reason: error.message }, decision.decided_at);
+          return null;
+        }
         throw error;
       }
     },
@@ -523,7 +648,12 @@ export function writeHumanAnswer(options: {
     new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
   // The first answer stands. Refused before anything is copied, so a second
   // answer never replaces the files the first answer points at.
-  if (hasDecisionFile(runDir, options.activationId)) throw alreadyAnswered();
+  const ids = { run_id: options.runId, activation_id: options.activationId };
+  const refused = (): Error => {
+    logAnswerEvent(runDir, { event: "refused", ...ids, reason: "already answered" });
+    return alreadyAnswered();
+  };
+  if (hasDecisionFile(runDir, options.activationId)) throw refused();
   const answer = publishAnswerFiles(runDir, options.activationId, checked, pending.publish ?? []);
   const record: AnswerDecisionRecord = {
     kind: "answer",
@@ -539,7 +669,7 @@ export function writeHumanAnswer(options: {
         // An existing decision file of any kind is kept, so a second answer is always refused.
         linkOperationFileExclusively(operations, fileName, `${JSON.stringify(record, null, 2)}\n`);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw alreadyAnswered();
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw refused();
         throw error;
       }
     });
@@ -547,6 +677,7 @@ export function writeHumanAnswer(options: {
     removePublishedFiles(runDir, answer, pending.publish ?? []);
     throw error;
   }
+  logAnswerEvent(runDir, { event: "recorded", ...ids });
   return record;
 }
 
@@ -555,6 +686,212 @@ function hasDecisionFile(runDir: RunDirHandle, activationId: string): boolean {
   return withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) =>
     operations.readDir().includes(artifactFileName(activationId)),
   ) ?? false;
+}
+
+/** Pending artifact of a gate node (`kind: "gate"`); `created_at` starts the timeout. */
+export interface GatePendingRecord {
+  readonly kind: "gate";
+  readonly run_id: string;
+  readonly node_id: string;
+  readonly activation_id: string;
+  readonly title: string;
+  readonly created_at: string;
+  readonly gate: GateSpec;
+  readonly timeout_ms: number;
+  readonly escalate: boolean;
+}
+
+/** One open gate as `omc gate check` and `listOpenGates` report it. */
+export interface OpenGate {
+  readonly run_id: string;
+  readonly node_id: string;
+  readonly activation_id: string;
+  readonly title: string;
+  readonly created_at: string;
+  readonly gate: { readonly gate: GateSpec; readonly timeout_ms: number };
+}
+
+export interface GatePrompterOptions {
+  readonly runsRoot: string;
+  readonly runId: string;
+  /** Runs `gh` for gh_run and gh_pr gates; defaults to the real gh CLI. */
+  readonly ghRunner?: GhRunner;
+  /** Escalation hook: receives one line when an escalating gate fails or expires. Errors are swallowed. */
+  readonly notifier?: (message: string) => void | Promise<void>;
+  /** Receives one line each time an open gate's check gets a new diagnosis (gh unavailable, gh call failed). Defaults to stderr. */
+  readonly reporter?: (line: string) => void;
+}
+
+function readGateRecord(runDir: RunDirHandle, activationId: string): GatePendingRecord | null {
+  try {
+    const parsed = withApprovalOperations(runDir, PENDING_COMPONENTS, false, (operations) =>
+      JSON.parse(readOperationFileNoFollow(operations, artifactFileName(activationId))) as Partial<GatePendingRecord>,
+    );
+    return parsed?.kind === "gate" ? (parsed as GatePendingRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * File-backed gate source. `open` writes the pending gate once; `poll` reports a
+ * decision file (written by `omc gate check`) or evaluates the gate itself; `close`
+ * retires the pending file after the runner has committed the outcome.
+ */
+export function createGatePrompter(options: GatePrompterOptions): GatePrompter {
+  const runDirFor = (): RunDirHandle => resolveRunDirHandle(options.runsRoot, options.runId);
+  const ghRunner = options.ghRunner ?? defaultGhRunner;
+  const reporter = options.reporter ?? ((line: string): void => void process.stderr.write(`${line}\n`));
+  // The diagnosis last reported per activation: an open gate reports its diagnosis once per change, not on every poll.
+  const reportedDiagnoses = new Map<string, string>();
+  return {
+    open(request: GateRequest, nowMs: number): void {
+      assertSafeContainedFileName(request.activation_id);
+      const runDir = runDirFor();
+      if (readGateRecord(runDir, request.activation_id) !== null) return;
+      const record: GatePendingRecord = {
+        kind: "gate",
+        run_id: request.run_id,
+        node_id: request.node_id,
+        activation_id: request.activation_id,
+        title: request.title,
+        created_at: new Date(nowMs).toISOString(),
+        gate: request.gate,
+        timeout_ms: request.timeout_ms,
+        escalate: request.escalate,
+      };
+      withApprovalOperations(runDir, PENDING_COMPONENTS, true, (operations) => {
+        writeOperationFileAtomically(
+          operations,
+          artifactFileName(request.activation_id),
+          `${JSON.stringify(record, null, 2)}\n`,
+        );
+      });
+    },
+    poll(request: GateRequest, nowMs: number): GateOutcome | null {
+      const runDir = runDirFor();
+      const decision = readDecisionFile(runDir, request.activation_id);
+      if (decision !== null && isGateDecision(decision)) return "satisfied";
+      const pending = readGateRecord(runDir, request.activation_id);
+      // A start time that does not parse is read as now: the pending file was written by this runner, so this is only a damaged file.
+      const parsedStart = pending === null ? NaN : Date.parse(pending.created_at);
+      const startedAtMs = Number.isFinite(parsedStart) ? parsedStart : nowMs;
+      const evaluation = evaluateGate(
+        { gate: request.gate, timeout_ms: request.timeout_ms },
+        nowMs,
+        startedAtMs,
+        ghRunner,
+      );
+      if (evaluation.status === "open") {
+        if (evaluation.diagnosis === undefined) {
+          reportedDiagnoses.delete(request.activation_id);
+        } else if (reportedDiagnoses.get(request.activation_id) !== evaluation.diagnosis) {
+          reportedDiagnoses.set(request.activation_id, evaluation.diagnosis);
+          reporter(`Gate ${request.node_id} (${request.title}) is still open: ${evaluation.diagnosis}. Run ${request.run_id}.`);
+        }
+        return null;
+      }
+      reportedDiagnoses.delete(request.activation_id);
+      if (evaluation.status !== "satisfied" && request.escalate && options.notifier !== undefined) {
+        const detail = evaluation.diagnosis === undefined ? "" : `: ${evaluation.diagnosis}`;
+        try {
+          const delivered = options.notifier(
+            `Gate ${request.node_id} (${request.title}) ${evaluation.status}${detail}. Run ${request.run_id}.`,
+          );
+          if (delivered !== undefined) void Promise.resolve(delivered).catch(() => undefined);
+        } catch {
+          // Escalation is best-effort; the gate outcome never depends on it.
+        }
+      }
+      return evaluation.status;
+    },
+    close(request: GateRequest): void {
+      retirePendingArtifact(runDirFor(), request.activation_id);
+    },
+  };
+}
+
+/** Gates whose pending file exists in a runs root (read-only; malformed files are skipped). */
+export function listOpenGates(runsRoot: string): OpenGate[] {
+  let runIds: string[];
+  try {
+    runIds = readdirSync(runsRoot);
+  } catch {
+    return [];
+  }
+  const gates: OpenGate[] = [];
+  for (const runId of runIds) {
+    let runDir: RunDirHandle;
+    try {
+      runDir = resolveRunDirHandle(runsRoot, runId);
+    } catch {
+      continue;
+    }
+    try {
+      withApprovalOperations(runDir, PENDING_COMPONENTS, false, (operations) => {
+        for (const file of operations.readDir()) {
+          if (!file.endsWith(".json")) continue;
+          try {
+            const parsed = JSON.parse(readOperationFileNoFollow(operations, file)) as Partial<GatePendingRecord>;
+            if (
+              parsed.kind !== "gate" ||
+              typeof parsed.run_id !== "string" ||
+              typeof parsed.node_id !== "string" ||
+              typeof parsed.activation_id !== "string" ||
+              typeof parsed.title !== "string" ||
+              typeof parsed.created_at !== "string" ||
+              parsed.gate === undefined ||
+              typeof parsed.timeout_ms !== "number"
+            ) {
+              continue;
+            }
+            // `omc gate check` acts on these files unattended: the gate is read with the schema of the runner, and a start time that
+            // does not parse would make every elapsed comparison false (a timer never fires, a gh gate never expires).
+            const gate = gateSpecSchema.safeParse(parsed.gate);
+            if (!gate.success || !Number.isFinite(Date.parse(parsed.created_at))) continue;
+            gates.push({
+              run_id: parsed.run_id,
+              node_id: parsed.node_id,
+              activation_id: parsed.activation_id,
+              title: parsed.title,
+              created_at: parsed.created_at,
+              gate: { gate: gate.data, timeout_ms: parsed.timeout_ms },
+            });
+          } catch {
+            continue;
+          }
+        }
+      });
+    } catch {
+      continue;
+    }
+  }
+  return gates.sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
+/** Records that a gate is satisfied (`omc gate check`); the runner's poll observes it on its next tick. */
+export function writeGateDecision(
+  runsRoot: string,
+  runId: string,
+  activationId: string,
+  decidedBy?: string,
+): void {
+  assertSafeContainedFileName(runId);
+  assertSafeContainedFileName(activationId);
+  const runDir = resolveRunDirHandle(runsRoot, runId);
+  const record: GateDecisionRecord = {
+    kind: "gate",
+    outcome: "satisfied",
+    decided_at: new Date().toISOString(),
+    ...(decidedBy !== undefined ? { decided_by: decidedBy } : {}),
+  };
+  withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
+    writeOperationFileAtomically(
+      operations,
+      artifactFileName(activationId),
+      `${JSON.stringify(record, null, 2)}\n`,
+    );
+  });
 }
 
 /**

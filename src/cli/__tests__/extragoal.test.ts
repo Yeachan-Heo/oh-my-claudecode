@@ -638,7 +638,7 @@ describe('extragoal skill', () => {
     expect(readFileSync(skillPath, 'utf8')).toMatch(/CLAUDE_PLUGIN_ROOT/);
   });
 
-  it('says on the skill and in the help that the gate does not support Windows yet', () => {
+  it('says on the skill and in the help how the gate handles Windows', () => {
     expect(readFileSync(skillPath, 'utf8')).toMatch(/Windows/);
     expect(runCli(REPO_ROOT, ['extragoal', 'help']).stdout).toMatch(/Windows/);
   });

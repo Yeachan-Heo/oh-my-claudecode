@@ -1,3 +1,4 @@
+import { execFileSync, spawn } from 'node:child_process';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,21 @@ export interface StubProject {
  * config (permissions, nonInteractivePermissions).
  */
 export function projectWithAlias(args: string[], acp: Record<string, unknown> = {}): StubProject {
-  const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-'));
+  return writeAliasProject(mkdtempSync(join(tmpdir(), 'omc-acp-')), args, acp);
+}
+
+/**
+ * projectWithAlias in a fresh git repository, with OMC_STATE_DIR removed: the state root is the repository's own .omc, as for a user
+ * without a centralized state directory. Restored by useAcpEnv.
+ */
+export function gitProjectWithAlias(args: string[], acp: Record<string, unknown> = {}): StubProject {
+  delete process.env.OMC_STATE_DIR;
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-git-'));
+  execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore' });
+  return writeAliasProject(cwd, args, acp);
+}
+
+function writeAliasProject(cwd: string, args: string[], acp: Record<string, unknown>): StubProject {
   const root = getOmcRoot(cwd);
   mkdirSync(root, { recursive: true });
   const log = join(cwd, 'stub.log');
@@ -45,6 +60,13 @@ export function adapterPid(log: string): number {
   const match = /^pid (\d+)/m.exec(readFileSync(log, 'utf8'));
   if (!match) throw new Error('stub did not record its pid');
   return Number(match[1]);
+}
+
+/** A pid of a process that has exited, so nothing owns it. */
+export async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise((resolve) => child.once('exit', resolve));
+  return child.pid!;
 }
 
 export function isAlive(pid: number): boolean {

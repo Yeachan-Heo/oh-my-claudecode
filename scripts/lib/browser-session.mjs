@@ -8,7 +8,7 @@
  * launcher stops Chrome. A recorded pid is signalled only when its start time still matches, so a reused pid is left
  * alone. All state changes run under a lock directory, so two launchers cannot both start Chrome.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -18,9 +18,10 @@ import {
   findFreePort,
   parseCdpUrl,
   redactUrl,
+  profileExecutable,
   refusePersonalProfile,
 } from './browser-profiles.mjs';
-import { detectBrowser } from './browser-detect.mjs';
+import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
 const START_TIMEOUT_MS = 20_000;
 const LOCK_TIMEOUT_MS = 30_000;
@@ -46,34 +47,23 @@ export function isAlive(pid) {
   }
 }
 
-/**
- * The start time of a process, which changes when its pid is reused. Linux reads /proc; other Unix systems ask ps.
- * Returns null where neither works, such as Windows.
- */
+/** The start identity of a process, which changes when its pid is reused (see recordedStartIdentity). Null when unreadable. */
 export function startTimeOf(pid) {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    // Fields after the command name start at field 3 (state); starttime is field 22.
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
-  } catch {
-    // No /proc: ask ps below.
-  }
-  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
-  const out = ps.status === 0 ? ps.stdout.trim() : '';
-  return out === '' ? null : out;
+  return recordedStartIdentity(pid);
 }
 
 /**
- * Whether `pid` is still the process recorded with start time `recorded`. A record without a start time (written by an
- * older launcher) is not trusted. Where the start time cannot be read on this platform, the live pid is taken as the
- * recorded process, which is what the launcher did before start times were recorded.
+ * How the Chrome recorded for `pid` with start identity `recorded` stands now: 'gone' (no live process), 'same', 'other' (the pid
+ * belongs to another process now) or 'unknown' (no identity recorded, or none readable now). Only 'same' is that Chrome.
  */
+function chromeIdentity(pid, recorded) {
+  if (!isAlive(pid)) return 'gone';
+  return compareStartIdentity(pid, recorded);
+}
+
+/** Whether `pid` is the process recorded with start identity `recorded`. Only a recorded identity that reads back equal proves it. */
 export function ownsPid(pid, recorded) {
-  if (!isAlive(pid)) return false;
-  if (recorded === undefined) return false;
-  const current = startTimeOf(pid);
-  if (recorded === null || current === null) return true;
-  return current === recorded;
+  return chromeIdentity(pid, recorded) === 'same';
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -127,6 +117,11 @@ export async function resolveAttachEndpoint(cdpUrl) {
 
 function statePath(stateRoot, profileName) {
   return join(stateRoot, `${profileName}.json`);
+}
+
+/** What the operator is told about a Chrome whose start identity cannot be read: which file to delete, and when. */
+export function unverifiedChromeAdvice(pid, file) {
+  return `If pid ${pid} is that Chrome, stop it by hand, then delete ${file}. If pid ${pid} is not that Chrome, delete ${file} and do not stop the process.`;
 }
 
 function readState(stateRoot, profileName) {
@@ -252,7 +247,17 @@ function staleOwnerOf(lockPath) {
   const space = owner.indexOf(' ');
   const pid = Number(space < 0 ? owner : owner.slice(0, space));
   const start = space < 0 ? '' : owner.slice(space + 1);
-  return ownsPid(pid, start === '' ? null : start) ? null : owner;
+  return lockOwnerLive(pid, start) ? null : owner;
+}
+
+/**
+ * Whether a lock owner is alive. A live pid whose identity reads back different from the identity the owner recorded is
+ * another process, so the lock is stale. An owner without a recorded identity, or whose identity cannot be read now, counts as
+ * live: a lock is never taken from a process that may still hold it.
+ */
+function lockOwnerLive(pid, start) {
+  const identity = chromeIdentity(pid, start);
+  return identity === 'same' || identity === 'unknown';
 }
 
 function directoryIdentity(path) {
@@ -380,9 +385,19 @@ function recordedPorts(stateRoot) {
   return ports;
 }
 
+/** The start identity of a Chrome this launcher has just spawned. A read can fail transiently, so it is read a few times. */
+async function identityOfNewChild(pid) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const identity = recordedStartIdentity(pid);
+    if (identity !== null) return identity;
+    await sleep(100);
+  }
+  return null;
+}
+
 /** Starts a managed Chrome. Its endpoint must answer within `timeoutMs`; a Chrome that does not is stopped before the throw. */
 async function startChrome(profile, env, stateRoot, timeoutMs) {
-  const { path: executable } = detectBrowser({ env });
+  const { path: executable } = profileExecutable(profile, env);
   const port = await findFreePort({ exclude: recordedPorts(stateRoot) });
   const userDataDir = browserDataDir(profile.name);
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
@@ -394,9 +409,16 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
   });
   child.on('error', (error) => startErrors.push(error));
   child.unref();
+  if (child.pid === undefined) throw new Error(`Chrome could not be started from ${executable}`);
+  // A record without a start identity could never be told from a reused pid, so a Chrome whose identity cannot be read is stopped.
+  const chromeStart = await identityOfNewChild(child.pid);
+  if (chromeStart === null) {
+    await stopAndWait(child.pid, () => !hasExited(child));
+    throw new Error(`cannot read the start identity of the new Chrome ${child.pid}; it was stopped and not recorded`);
+  }
   const starting = {
     chromePid: child.pid,
-    chromeStart: startTimeOf(child.pid),
+    chromeStart,
     port,
     webSocketDebuggerUrl: null,
     startedAt: new Date().toISOString(),
@@ -413,18 +435,21 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
     return state;
   } catch (error) {
     // A Chrome that never answered holds the user-data-dir: stop it here and wait. Its record goes only once it is gone.
-    if (!hasExited(child)) await stopAndWait(child.pid);
+    if (!hasExited(child)) await stopAndWait(child.pid, () => !hasExited(child));
     if (recorded) rmSync(statePath(stateRoot, profile.name), { force: true });
     throw error;
   }
 }
 
 /**
- * A recorded managed Chrome is reusable when it is still the recorded process and its DevTools endpoint answers. A
- * recorded pid that now belongs to another process is not signalled. Resolves to the endpoint of a reusable Chrome, or null.
+ * A recorded managed Chrome is reusable when its DevTools endpoint answers and it is still the recorded process, or when its
+ * identity cannot be read and its endpoint answers. A pid that now belongs to another process is not this Chrome, so its record
+ * is replaced by a new start. Resolves to the endpoint of a reusable Chrome, or null when a new one must start.
  */
 async function managedReusable(state, stateRoot, profileName) {
-  if (!state || !ownsPid(state.chromePid, state.chromeStart)) return null;
+  if (!state) return null;
+  const identity = chromeIdentity(state.chromePid, state.chromeStart);
+  if (identity === 'gone' || identity === 'other') return null;
   // A busy Chrome can miss one probe, so it is probed a few times before it is judged unresponsive.
   for (let attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
     try {
@@ -433,6 +458,14 @@ async function managedReusable(state, stateRoot, profileName) {
       await sleep(PROBE_RETRY_MS);
     }
   }
+  if (identity === 'unknown') {
+    // Neither signalled nor overwritten: the record stays until the operator decides which process and file to remove.
+    const file = statePath(stateRoot, profileName);
+    throw new Error(
+      `Chrome ${state.chromePid} of browser profile ${profileName} has no readable start identity and does not answer on port ${state.port}; ` +
+        `its state file ${file} is kept. ${unverifiedChromeAdvice(state.chromePid, file)}`,
+    );
+  }
   // Other live sessions may be using this Chrome: it is not stopped under them. Their leases keep it.
   if (liveLeases(stateRoot, profileName).length > 0) {
     throw new Error(
@@ -440,7 +473,7 @@ async function managedReusable(state, stateRoot, profileName) {
         'stop those sessions first',
     );
   }
-  await stopAndWait(state.chromePid);
+  await stopAndWait(state.chromePid, () => chromeIdentity(state.chromePid, state.chromeStart) === 'same');
   return null;
 }
 
@@ -460,14 +493,24 @@ async function waitForExit(pid, timeoutMs) {
 }
 
 /**
- * Stops a Chrome and returns once it has exited: SIGTERM, then SIGKILL when it has not left within EXIT_TIMEOUT_MS. Throws when
- * it is still alive after SIGKILL, so no replacement starts on a data directory the old process still holds.
+ * Stops a Chrome and returns once it has exited: SIGTERM, then SIGKILL when it has not left within its timeout. `stillOurs` is
+ * asked right before each signal, so a pid that was reused, or whose identity cannot be confirmed now, is never signalled. Throws
+ * when the process is still alive after SIGKILL, so no replacement starts on a data directory the old process still holds.
  */
-async function stopAndWait(pid) {
-  signalPid(pid, 'SIGTERM');
-  if (await waitForExit(pid, EXIT_TIMEOUT_MS)) return;
-  signalPid(pid, 'SIGKILL');
-  if (await waitForExit(pid, KILL_TIMEOUT_MS)) return;
+async function stopAndWait(pid, stillOurs) {
+  for (const [signal, timeoutMs] of [
+    ['SIGTERM', EXIT_TIMEOUT_MS],
+    ['SIGKILL', KILL_TIMEOUT_MS],
+  ]) {
+    if (!isAlive(pid)) return;
+    if (!stillOurs()) {
+      // The Chrome may have exited while its identity was read: an exit is not a reused pid.
+      if (!isAlive(pid)) return;
+      throw new Error(`pid ${pid} is not confirmed to be the recorded Chrome; it was not signalled`);
+    }
+    signalPid(pid, signal);
+    if (await waitForExit(pid, timeoutMs)) return;
+  }
   throw new Error(`Chrome ${pid} did not exit after SIGKILL; stop it by hand before starting this profile again`);
 }
 
@@ -514,7 +557,7 @@ export async function acquireBrowser({
     } catch (error) {
       if (startedChrome) {
         try {
-          await stopAndWait(state.chromePid);
+          await stopAndWait(state.chromePid, () => chromeIdentity(state.chromePid, state.chromeStart) === 'same');
         } catch (cleanupError) {
           const original = error instanceof Error ? error.message : String(error);
           const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
@@ -528,27 +571,44 @@ export async function acquireBrowser({
   }, lockTimeoutMs);
 }
 
-/** Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. */
+/**
+ * Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. Returns { stopped,
+ * unstoppedPid, unstoppedFile }: unstoppedPid is set when the Chrome's identity cannot be read; it is not signalled, its record is
+ * kept, and unstoppedFile is that record's path.
+ */
 export async function releaseBrowser({ profile, ownerPid }) {
   const stateRoot = browserStateDir();
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {
     removeLease(stateRoot, profile.name, ownerPid);
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
+    let unstoppedPid = null;
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      // The state record stays when the Chrome cannot be stopped: it is the only pointer to that process.
-      if (ownsPid(state?.chromePid, state?.chromeStart)) await stopAndWait(state.chromePid);
-      rmSync(statePath(stateRoot, profile.name), { force: true });
+      const identity = state ? chromeIdentity(state.chromePid, state.chromeStart) : 'gone';
+      if (identity === 'unknown') {
+        // The record stays: its pid is the only pointer to a process whose identity cannot be checked.
+        unstoppedPid = state.chromePid;
+      } else {
+        if (identity === 'same') {
+          await stopAndWait(state.chromePid, () => chromeIdentity(state.chromePid, state.chromeStart) === 'same');
+        }
+        rmSync(statePath(stateRoot, profile.name), { force: true });
+      }
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });
+    if (unstoppedPid !== null) return { stopped: false, unstoppedPid, unstoppedFile: statePath(stateRoot, profile.name) };
     return { stopped: profile.mode === 'managed' };
   });
 }
 
-/** Current managed state for diagnostics: { running, port } or null when no state is recorded. */
+/**
+ * Current managed state for diagnostics: { running, unverified, pid, port, file } or null when no state is recorded. `unverified` is
+ * a record whose Chrome has no readable start identity.
+ */
 export function managedState(profileName) {
   const state = readState(browserStateDir(), profileName);
   if (!state) return null;
-  return { running: ownsPid(state.chromePid, state.chromeStart), port: state.port };
+  const identity = chromeIdentity(state.chromePid, state.chromeStart);
+  return { running: identity === 'same', unverified: identity === 'unknown', pid: state.chromePid, port: state.port, file: statePath(browserStateDir(), profileName) };
 }

@@ -23,8 +23,11 @@ export interface AccountPoolView {
   benched: { reason: string; reset: number } | null;
   /** Last change of account of this session; null when there was none. */
   lastChange: AccountChange | null;
-  /** Rate limit notice of this session (one hour old at most): the account that hit the limit and the next free one, null when none. `command` is null
-   * when no account is free or when the command is longer than NOTICE_COMMAND_MAX; `file` is the notice file that holds the command. */
+  /**
+   * Rate limit notice of this session (one hour old at most): the account that hit the limit, the next free one (null when none) and the command
+   * that resumes the session there. `command` is null when no account is free or when the command is longer than NOTICE_COMMAND_MAX; `file` is the
+   * notice file that holds the command.
+   */
   notice: { session: string; account: string; next: string | null; command: string | null; file: string } | null;
   /** True when the gateway process recorded in proxy.pid is not running (a session with the gateway marker only). */
   gatewayDown: boolean;
@@ -149,12 +152,13 @@ function lastChangeLabel(change: AccountChange): string {
   return `${move} (${causeWord(change.cause)}, reset ${formatTime(change.reset)})`;
 }
 
-// The notice: the account that hit the limit, then the command that resumes this session on the next free account (ids only).
+// The notice: the account that hit the limit, then the command that resumes this session on the next free account.
 function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
-  // The writer sets no command without a next account, so a next account with no command means the command is too long for the line.
-  if (notice.command === null && notice.next !== null) return `limit on ${notice.account}, continue on ${notice.next}: command in ${notice.file}`;
-  if (notice.command === null) return `limit on ${notice.account}, no free account`;
-  return `limit on ${notice.account}, continue: ${notice.command}`;
+  // The command itself goes on its own line (noticeCommandOf): the pool line is truncated to the terminal width and a cut command does not run.
+  if (notice.command !== null) return `limit on ${notice.account}, continue with the command printed below`;
+  if (notice.next === null) return `limit on ${notice.account}, no free account`;
+  // The writer sets no command without a next account, so a next account with no command means the command is too long to show.
+  return `limit on ${notice.account}, continue on ${notice.next}: command in ${notice.file}`;
 }
 
 /** One line for the HUD. */
@@ -165,4 +169,9 @@ export function renderAccountPool(view: AccountPoolView): string {
   if (view.lastChange) parts.push(lastChangeLabel(view.lastChange));
   if (view.gatewayDown) parts.push('account gateway down');
   return parts.join(' · ');
+}
+
+/** The resume command of the notice, or null. The HUD prints it whole on its own line, never inside the pool line that is truncated to the width. */
+export function noticeCommandOf(view: AccountPoolView): string | null {
+  return view.notice?.command ?? null;
 }

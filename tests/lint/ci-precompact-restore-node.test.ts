@@ -72,7 +72,7 @@ describe('CI PreCompact restore job install path', () => {
     // Moving the restore suites off Node 20 is only safe while the Node 20
     // source build stays exercised elsewhere.
     expect(setupNodeVersion(jobBlock('test-windows'))).toBe('20');
-    expect(setupNodeVersion(jobBlock('test'))).toBe('20');
+    expect(setupNodeVersion(jobBlock('test-shard'))).toBe('20');
     expect(jobBlock('native-fusion').join('\n')).toContain("node: ['20', '24']");
   });
 });

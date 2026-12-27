@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -47,10 +47,8 @@ function runHook(
   mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
   const copiedScriptPath = join(root, 'scripts', 'project-memory-posttool.mjs');
   writeFileSync(copiedScriptPath, readFileSync(SCRIPT_PATH));
-  writeFileSync(
-    join(root, 'scripts', 'lib', 'stdin.mjs'),
-    readFileSync(join(process.cwd(), 'scripts', 'lib', 'stdin.mjs')),
-  );
+  // The hook imports its helpers from scripts/lib (stdin, off-record-gate and the modules those import).
+  cpSync(join(process.cwd(), 'scripts', 'lib'), join(root, 'scripts', 'lib'), { recursive: true });
   const memoryPath = join(root, '.omc', 'project-memory.json');
   const memory = seededProjectMemory(root);
   writeFileSync(memoryPath, memory);
@@ -132,9 +130,9 @@ describe('project-memory-posttool through run.cjs', () => {
     return root;
   }
 
-  function readPayload(root: string): string {
+  function readPayload(root: string, sessionId = 'project-memory-posttool-run-cjs'): string {
     return JSON.stringify({
-      session_id: 'project-memory-posttool-run-cjs',
+      session_id: sessionId,
       cwd: root,
       hook_event_name: 'PostToolUse',
       tool_name: 'Read',
@@ -171,14 +169,14 @@ describe('project-memory-posttool through run.cjs', () => {
     return result;
   }
 
-  function runDirect(root: string) {
+  function runDirect(root: string, env: Record<string, string> = {}, sessionId?: string) {
     const home = mkdtempSync(join(tmpdir(), 'project-memory-posttool-home-'));
     tempDirs.push(home);
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
       cwd: root,
       encoding: 'utf8',
-      input: readPayload(root),
-      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', HOME: home },
+      input: readPayload(root, sessionId),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', HOME: home, ...env },
       timeout: 30_000,
     });
     expect(result.status, result.stderr).toBe(0);
@@ -195,5 +193,41 @@ describe('project-memory-posttool through run.cjs', () => {
     const directRoot = makeProject();
     runDirect(directRoot);
     expect(hotPathsAfter(directRoot)).toEqual(hotPathsAfter(wrappedRoot));
+  }, 60_000);
+
+  // The switch and the marker of a session: OMC_JEV_LOG_DIR/off-record/<session id>, as setOffRecord writes it.
+  function jevDirOf(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'project-memory-posttool-jev-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  itWithDist('does not record a hot path in a session switched off-record', () => {
+    const root = makeProject();
+    const logDir = jevDirOf();
+    const sessionId = 'project-memory-posttool-off-record';
+    mkdirSync(join(logDir, 'off-record'), { recursive: true });
+    writeFileSync(join(logDir, 'off-record', sessionId), '');
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir }, sessionId);
+    expect(hotPathsAfter(root)).toEqual([]);
+  }, 60_000);
+
+  itWithDist('control: records a hot path in a session with the switch on and no marker', () => {
+    const root = makeProject();
+    const logDir = jevDirOf();
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir }, 'project-memory-posttool-on-record');
+    expect(hotPathsAfter(root)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+  }, 60_000);
+
+  itWithDist('does not record a hot path when the marker cannot be read', () => {
+    const root = makeProject();
+    // The state directory is a file, so the marker cannot be read: the session counts as off-record.
+    const logFile = join(jevDirOf(), 'jev-is-a-file');
+    writeFileSync(logFile, '');
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile }, 'project-memory-posttool-unreadable');
+    expect(hotPathsAfter(root)).toEqual([]);
   }, 60_000);
 });

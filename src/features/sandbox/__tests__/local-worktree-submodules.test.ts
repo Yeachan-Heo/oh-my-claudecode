@@ -12,6 +12,7 @@ import {
   withNestedUnpushedSubmodule,
   withUnpushedSubmodule,
 } from './local-worktree-fixtures.js';
+import { createCheckpoint } from '../../checkpoint/index.js';
 
 /** The message of the error `fn` throws, or an empty string when it does not throw. */
 function messageOf(fn: () => unknown): string {
@@ -90,6 +91,56 @@ describe('local_worktree sandbox provider', () => {
 
     expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
     expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+  });
+  it('refuses a snapshot of an embedded repository without a commit, and names its directory', () => {
+    const embedded = join(repo, 'embedded');
+    mkdirSync(embedded);
+    git(embedded, ['init', '-q']);
+    writeFileSync(join(embedded, 'nested.txt'), 'nested\n');
+    const provider = createLocalWorktreeProvider(repo);
+
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
+    expect(messageOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toContain(
+      'nested repository embedded has no commit checked out',
+    );
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+  });
+  it('forks the OMC state directory: a tracked file with its uncommitted change, and untracked files too', () => {
+    mkdirSync(join(repo, '.omc', 'skills'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'committed\n');
+    git(repo, ['add', '.omc/skills/README.md']);
+    git(repo, ['commit', '-q', '-m', 'track the omc skills']);
+    writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'uncommitted\n');
+    mkdirSync(join(repo, '.omc', 'skills', 'new'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'skills', 'new', 'SKILL.md'), 'new skill\n');
+    writeFileSync(join(repo, '.omc', 'untracked.txt'), 'untracked\n');
+    const provider = createLocalWorktreeProvider(repo);
+
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+
+    expect(readFileSync(join(branch.location, '.omc', 'skills', 'README.md'), 'utf8')).toBe('uncommitted\n');
+    expect(readFileSync(join(branch.location, '.omc', 'skills', 'new', 'SKILL.md'), 'utf8')).toBe('new skill\n');
+    expect(readFileSync(join(branch.location, '.omc', 'untracked.txt'), 'utf8')).toBe('untracked\n');
+  });
+  it('leaves an embedded repository out of an automatic checkpoint, while the sandbox still refuses it', () => {
+    const embedded = join(repo, 'embedded');
+    mkdirSync(embedded);
+    git(embedded, ['init', '-q']);
+    git(embedded, ['config', 'user.email', 'owner@example.invalid']);
+    git(embedded, ['config', 'user.name', 'owner']);
+    writeFileSync(join(embedded, 'nested.txt'), 'nested\n');
+    git(embedded, ['add', 'nested.txt']);
+    git(embedded, ['commit', '-q', '-m', 'nested']);
+
+    // The default skips nested repositories: an automatic checkpoint holds the rest of the worktree and no gitlink.
+    const id = createCheckpoint(repo, 'auto t1 main: task');
+    const files = git(repo, ['ls-tree', '-r', '--name-only', id]).split('\n');
+    expect(files).toContain('b.txt');
+    expect(files.some((file) => file.startsWith('embedded'))).toBe(false);
+
+    const provider = createLocalWorktreeProvider(repo);
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
   });
   it('reads submodule declarations from the snapshot tree', () => {
     withLocalSubmodule(repo, () => {

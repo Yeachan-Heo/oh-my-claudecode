@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isProcessAlive } from '../../platform/process-utils.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const paneMocks = vi.hoisted(() => {
   const state: {
@@ -261,7 +262,7 @@ afterEach(() => {
   vi.clearAllMocks();
   paneMocks.clearPaneLiveness();
   paneMocks.blockPane(undefined);
-  if (cwd) rmSync(cwd, { recursive: true, force: true });
+  if (cwd) removeWithPushGuards(cwd);
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;

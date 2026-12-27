@@ -58,20 +58,42 @@ const taskListRef = (value: unknown): boolean => taskListPositive(value) || task
 
 const taskListRefSchema = z.union([z.number().int().min(1).max(TASK_LIST_MAX), z.string().max(TASK_LIST_TEXT_MAX)]);
 
+// The gate of a task is in the schema only with the switch of gate nodes (OMC_GRAPH_WAITS=1), which the server reads when it starts.
+const taskListGate = z.object({
+  type: z.enum(['timer', 'gh_run', 'gh_pr']),
+  until: z.string().max(64).optional().describe('timer: ISO time the task is unblocked at'),
+  id: z.string().max(18).optional().describe('gh_run: GitHub Actions run number'),
+  number: z.number().int().min(1).max(2147483647).optional().describe('gh_pr: pull request number'),
+}).optional().describe('Blocks the task until the event happens (a timer with a valid ISO time counts from that time); a gated task is not open work for the Stop reminder');
+
+const taskListItem = z.object({
+  content: z.string().max(TASK_LIST_TEXT_MAX).describe('One checkable result'),
+  status: z.enum(TASK_LIST_STATUSES),
+  note: z.string().max(TASK_LIST_TEXT_MAX).optional().describe('Task in progress: 1-2 sentences, what you are doing now and why'),
+  phase: z.string().max(TASK_LIST_PHASE_MAX).optional().describe('Group the task belongs to (e.g. Auth, Verify); the list answer heads with the phase of the task in progress'),
+});
+
 const taskListSchema = {
-  items: z.array(z.object({
-    content: z.string().max(TASK_LIST_TEXT_MAX).describe('One checkable result'),
-    status: z.enum(TASK_LIST_STATUSES),
-    note: z.string().max(TASK_LIST_TEXT_MAX).optional().describe('Task in progress: 1-2 sentences, what you are doing now and why'),
-    phase: z.string().max(TASK_LIST_PHASE_MAX).optional().describe('Group the task belongs to (e.g. Auth, Verify); the list answer heads with the phase of the task in progress'),
-  })).optional().describe('The whole list in order; replaces the previous one'),
+  items: z.array(process.env.OMC_GRAPH_WAITS === '1' ? taskListItem.extend({ gate: taskListGate }) : taskListItem).optional().describe('The whole list in order; replaces the previous one'),
   advance: z.boolean().optional().describe('Complete the task in progress and start the next pending one'),
   done: z.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe('Tasks to mark completed: 1-based numbers, or the text of the task'),
   drop: z.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe('Tasks to mark abandoned: 1-based numbers, or the text of the task'),
   start: taskListRefSchema.optional().describe('Task to mark in_progress: a 1-based number, or the text of the task'),
 };
 
-type TaskListItem = { content?: unknown; status?: unknown; note?: unknown; phase?: unknown };
+type TaskListItem = { content?: unknown; status?: unknown; note?: unknown; phase?: unknown; gate?: unknown };
+
+// A gate as the task list accepts it: a timer with its time, a run with its number, or a pull request with its number (the state is never taken from a call).
+// Gates need the switch of gate nodes (OMC_GRAPH_WAITS=1): without it the list ignores them, so a gate is not a reason to refuse the list.
+const gateOk = (gate: unknown): boolean => {
+  if (gate === undefined || process.env.OMC_GRAPH_WAITS !== '1') return true;
+  if (typeof gate !== 'object' || gate === null) return false;
+  const g = gate as { type?: unknown; until?: unknown; id?: unknown; number?: unknown };
+  if (g.type === 'timer') return typeof g.until === 'string' && g.until.length <= 64 && Number.isFinite(Date.parse(g.until));
+  if (g.type === 'gh_run') return typeof g.id === 'string' && /^\d{1,18}$/.test(g.id);
+  if (g.type === 'gh_pr') return Number.isInteger(g.number) && (g.number as number) >= 1;
+  return false;
+};
 
 // An item as the schema declares it, checked here because the standalone server hands over the raw arguments: content a non-empty
 // string, status one of the four, note absent or a string, phase absent or a non-empty string of at most TASK_LIST_PHASE_MAX characters.
@@ -83,7 +105,8 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
   x.content.trim() !== '' &&
   TASK_LIST_STATUSES.includes(x.status as typeof TASK_LIST_STATUSES[number]) &&
   (x.note === undefined || (typeof x.note === 'string' && x.note.length <= TASK_LIST_TEXT_MAX)) &&
-  (x.phase === undefined || (typeof x.phase === 'string' && x.phase.trim() !== '' && x.phase.length <= TASK_LIST_PHASE_MAX));
+  (x.phase === undefined || (typeof x.phase === 'string' && x.phase.trim() !== '' && x.phase.length <= TASK_LIST_PHASE_MAX)) &&
+  gateOk(x.gate);
 
 export const taskListTool = {
   name: 'task_list',
@@ -94,7 +117,7 @@ export const taskListTool = {
     const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
     const items = input.items === undefined ? undefined : taskListArray(input.items);
     if (input.items !== undefined && (!items || items.length === 0 || items.length > 50 || !(items as TaskListItem[]).every(taskListItemOk))) {
-      return fail('items: 1-50 tasks, each with a non-empty content, a status pending, in_progress, completed or abandoned, a note that, when present, is a string of at most 2000 characters (content too), and a phase that, when present, is a non-empty string of at most 80 characters.');
+      return fail(`items: 1-50 tasks, each with a non-empty content, a status pending, in_progress, completed or abandoned, a note that, when present, is a string of at most 2000 characters (content too), and a phase that, when present, is a non-empty string of at most 80 characters.${process.env.OMC_GRAPH_WAITS === '1' ? ' A gate that, when present, is {type: "timer", until: ISO time}, {type: "gh_run", id: run number as text} or {type: "gh_pr", number: pull request number}.' : ''}`);
     }
     const done = input.done === undefined ? undefined : taskListArray(input.done);
     if (input.done !== undefined && (!done || done.length > TASK_LIST_MAX || !done.every(taskListRef))) return fail('done: a list of at most 50 entries, each a task number from 1 to 50 or the text of a task (at most 2000 characters).');

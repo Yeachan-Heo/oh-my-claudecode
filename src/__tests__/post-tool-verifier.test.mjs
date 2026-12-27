@@ -223,9 +223,25 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+  it('records the project root with the statistics of each session with OMC_TOOLPRUNE=apply too', () => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      const saved = recordCalls(tempDir, 'session-apply', ['Read'], { OMC_TOOLPRUNE: 'apply' });
+      expect(saved.sessions['session-apply']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it.each(['off', 'garbage'])('writes no project path into the statistics with OMC_TOOLPRUNE=%s', (mode) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, `session-mode-${mode}`, ['Read'], { OMC_TOOLPRUNE: mode });
+      expect(saved.sessions[`session-mode-${mode}`]).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions[`session-mode-${mode}`]).not.toHaveProperty('project');
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset, whatever the runner exports', () => {
+    withTempDir((tempDir) => {
+      // An empty value replaces an inherited OMC_TOOLPRUNE in the child process, so the case does not depend on the runner's environment.
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read'], { OMC_TOOLPRUNE: '' });
       expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
       expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
@@ -1561,6 +1577,44 @@ describe('headings inside <remember> notes in the template hook', () => {
 
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
+
+describe('dollar signs inside <remember priority> notes in the template hook', () => {
+  // `$'`, `$&`, `$$` and "$`" have a meaning in the second argument of String.replace.
+  const notes = [
+    "match '^foo$' only",
+    'keep $& as it is',
+    'escape it as $$5',
+    'run `echo $` first',
+    "awk '{print $1}'",
+    'plain text',
+  ];
+
+  it.each(notes.flatMap((note) => [[note, 'LF'], [note, 'CRLF']]))('writes %s unchanged into a notepad with %s line endings', (note, ending) => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: 'Task',
+        tool_input: {},
+        tool_response: text,
+        cwd: tempDir,
+      });
+      const notepadPath = join(tempDir, '.omc', 'notepad.md');
+      const afterPriority = (notepad) => notepad.slice(notepad.indexOf('## Working Memory'));
+
+      remember('<remember priority>old note</remember>');
+      remember('<remember>working note</remember>');
+      const before = `${readFileSync(notepadPath, 'utf-8')}my own line\n`.replace(/\n/g, ending === 'CRLF' ? '\r\n' : '\n');
+      writeFileSync(notepadPath, before);
+
+      remember(`<remember priority>${note}</remember>`);
+
+      const after = readFileSync(notepadPath, 'utf-8');
+      expect(after).toContain(`\n${note}\n`);
+      expect(after).not.toContain('old note');
+      expect(after.match(/^## .*$/gm)).toHaveLength(3);
+      expect(afterPriority(after)).toBe(afterPriority(before));
+    });
   });
 });
 

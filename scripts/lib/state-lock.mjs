@@ -117,6 +117,46 @@ export function processStartIdentity(pid, timeoutMs = 3000) {
   }
 }
 
+/**
+ * The start identity that the Chrome launcher and the remote runner record for a pid. On Windows it is processStartIdentity.
+ * Elsewhere it is read the way those records always were: field 22 of /proc/<pid>/stat on Linux, the ps lstart text on other
+ * Unix systems, so records written before stay valid. Null when the identity cannot be read, or the process is gone.
+ */
+export function recordedStartIdentity(pid) {
+  if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID === String(pid)) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === 'win32') {
+    const identity = processStartIdentity(pid);
+    return identity === 'absent' ? null : identity;
+  }
+  if (process.platform === 'linux') {
+    // Linux records field 22 of /proc only. ps would give date text that never equals that number, so a readable record would
+    // look like another process; an unreadable /proc entry is unknown.
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
+    } catch {
+      return null;
+    }
+  }
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
+  const out = ps.status === 0 ? ps.stdout.trim() : '';
+  return out === '' ? null : out;
+}
+
+/**
+ * How the process `pid` compares with the start identity `recorded` for it: 'same', 'other' (another process holds the pid now),
+ * or 'unknown' (no identity was recorded, or none can be read now, so the process is neither confirmed nor ruled out). Callers
+ * check that the pid is alive first.
+ */
+export function compareStartIdentity(pid, recorded) {
+  if (typeof recorded !== 'string' || recorded === '') return 'unknown';
+  const current = recordedStartIdentity(pid);
+  if (current === null) return 'unknown';
+  return current === recorded ? 'same' : 'other';
+}
+
 function mutationDbPath(lockPath) {
   let current = dirname(lockPath);
   while (basename(current) !== 'state') {

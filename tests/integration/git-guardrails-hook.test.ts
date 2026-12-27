@@ -288,6 +288,9 @@ describe('git-guardrails hook', () => {
     ["git restore '?*'", 'git restore . (working-tree discard)'],
     ['git checkout . $(git rev-parse HEAD)', 'git checkout . (working-tree discard)'],
     ['git restore . $(git diff --name-only)', 'git restore . (working-tree discard)'],
+    // A substitution glued to an option or a path keeps the word the splitter reads: the option or the whole-tree path is still there.
+    ['git reset --hard$(true)', 'git reset --hard'],
+    ['git restore "$(pwd)/."', 'git restore . (working-tree discard)'],
     // Hook bypass: commit and push with --no-verify (or -n on commit, also in a cluster). A push with the flag is blocked by its own label.
     ['git commit --no-verify -m "msg"', 'git commit --no-verify'],
     ['git commit -m "msg" --no-verify', 'git commit --no-verify'],
@@ -306,6 +309,52 @@ describe('git-guardrails hook', () => {
     ['git commit -c HEAD -n', 'git commit --no-verify'],
     ['git commit -t msg.txt -n', 'git commit --no-verify'],
     ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // Hook bypass by config: a -c, --config-env or GIT_CONFIG_* setting that names core.hooksPath skips the hooks, whatever the subcommand is.
+    ['git -c core.hooksPath=/dev/null commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c user.name=x -c core.hooksPath=/dev/null status', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c Core.HooksPath=/dev/null push origin feature', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env=core.hooksPath=HOOKS status', 'git hook bypass by config (core.hooksPath)'],
+    ['HOOKS=/dev/null git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git status', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hooksPath=/dev/null\'" git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hookspath\'=\'/dev/null\'" git status', 'git hook bypass by config (core.hooksPath)'],
+    // An append (NAME+=v) to a config name: the value in effect is not known, so the setting is refused, whatever it appends. The two steps of a value the
+    // text sets, then appends to, are refused too: the append is not composed with the value before it.
+    ['GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS+="\'core.hooksPath\'=\'/dev/null\'" git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_KEY_0=core.; GIT_CONFIG_KEY_0+=hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0=core.; export GIT_CONFIG_KEY_0+=hooksPath; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "core.$X=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "$K=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c alias.s=\'status\' -c core.hooksPath=/dev/null s', 'git hook bypass by config (core.hooksPath)'],
+    // Merge with its hooks skipped: --no-verify, or an unambiguous prefix of it, after any option that takes no value.
+    ['git merge --no-verify feature', 'git merge --no-verify'],
+    ['git merge feature --no-verify', 'git merge --no-verify'],
+    ['git merge -m "msg" --no-verify feature', 'git merge --no-verify'],
+    ['git merge -s ours --no-verify feature', 'git merge --no-verify'],
+    ['git merge -Xours --no-verify feature', 'git merge --no-verify'],
+    ['git merge --no-v feature', 'git merge --no-verify'],
+    ['git -c alias.h=\'merge --no-verify\' h feature', 'git merge --no-verify'],
+    // Pull, rebase and am with the flag. Their -n is --no-stat (pull, rebase) or the flag (am), and a value option takes the word after it.
+    ['git pull --no-verify origin main', 'git pull --no-verify'],
+    ['git pull origin main --no-v', 'git pull --no-verify'],
+    ['git pull -s ours --no-verify origin main', 'git pull --no-verify'],
+    ['git pull --depth 1 --no-verify origin main', 'git pull --no-verify'],
+    ['git rebase --no-verify main', 'git rebase --no-verify'],
+    ['git rebase --onto main --no-verify feature', 'git rebase --no-verify'],
+    ['git am -n patch.mbox', 'git am --no-verify'],
+    ['git am -p1 -n patch.mbox', 'git am --no-verify'],
+    ['git am --no-verify patch.mbox', 'git am --no-verify'],
+    // The same bypass under xargs, and an ANSI-C word that does not decode in the flag's place: refused, as in commit.
+    ['echo --no-verify | xargs git merge feature', 'git merge --no-verify'],
+    ["git merge $'--no-verif\\u0079' feature", 'git merge with an ambiguous ANSI-C word to inspect'],
+    ["git pull $'--no-verif\\u0079' origin main", 'git pull with an ambiguous ANSI-C word to inspect'],
+    ["git am $'-\\u006e' patch.mbox", 'git am with an ambiguous ANSI-C word to inspect'],
+    // A hook bypass by config does not hide a destructive command after it in the same line.
+    ['git -c core.hooksPath=/dev/null status && git reset --hard', 'git reset --hard'],
     // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
     ['git commit -n -m x && git reset --hard', 'git reset --hard'],
     // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
@@ -993,6 +1042,34 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).not.toContain('destroys or publishes');
   });
 
+  it('refuses a hook bypass by config with a message to run the command without the setting', async () => {
+    const result = await runHook('git -c core.hooksPath=/dev/null status', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git hook bypass by config (core.hooksPath)"');
+    expect(result.stderr).toContain('Run the command without a core.hooksPath setting');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
+  it('refuses a merge with --no-verify with a message to run the merge without the flag', async () => {
+    const result = await runHook('git merge --no-verify feature', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git merge --no-verify"');
+    expect(result.stderr).toContain('Run the merge without --no-verify');
+  });
+
+  it('refuses a pull with --no-verify with a message to run the pull without the flag', async () => {
+    const result = await runHook('git pull --no-verify origin main', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git pull --no-verify"');
+    expect(result.stderr).toContain('Run the pull without --no-verify');
+  });
+
+  it('refuses a -c word that a variable names, with a message that its name can be written out literally', async () => {
+    const result = await runHook('git -c "$OPT" status', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('written out literally');
+  });
+
   // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
   // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The commit label is decided by the second detector, which reads the whole text
   // once: parsedSubcommands collects the substitutions of every unquoted body from that one parse, so git commit -n is found in the loop over the subcommands,
@@ -1045,11 +1122,12 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(2);
   });
 
-  it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
+  it('refuses a commit under xargs with a message to run it as its own command, not through xargs', async () => {
     const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
-    expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).toContain('Run it as its own command, not through xargs');
   });
 
   // The body of a here-document that a shell runs is read with the variables of the text, so an alias the text exports is read in it.
@@ -1106,6 +1184,39 @@ describe('git-guardrails hook', () => {
     'git -c user.name=x lfs pull',
     'GIT_CONFIG_PARAMETERS="\'user.name\'=\'x\'" git lfs pull',
     'git -c alias.log=\'reset --hard\' log',
+    // Config settings that are not core.hooksPath pass, as -c, --config-env and GIT_CONFIG_* settings; a name the guard cannot read is refused only where
+    // its readable start may be core.hooksPath, so alias.$N passes.
+    'git -c user.name=agent commit -m msg',
+    'git -c user.email=agent@example.invalid -c user.name=agent merge feature',
+    'git --config-env=user.name=GIT_USER commit -m msg',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=agent git commit -m msg',
+    'GIT_CONFIG_PARAMETERS="\'user.name=agent\'" git commit -m msg',
+    'git -c core.hooksPathX=/dev/null status',
+    'git -c "alias.$N=x" commit -m msg',
+    // A merge that names no --no-verify, or whose --no-verify is the value of an option (-m "--no-verify" is a message), or is -n (--no-stat), passes.
+    'git merge feature',
+    'git merge --no-ff feature',
+    'git merge -n feature',
+    'git merge -m "--no-verify" feature',
+    'git merge --no-verify-signatures feature',
+    // Pull, rebase and am without the flag: -n is --no-stat in pull and rebase, a value option takes the word after it, and a message is a message.
+    'git pull origin main',
+    'git pull -n origin main',
+    'git pull -s ours origin main',
+    'git pull --depth 1 origin main',
+    'git rebase -n main',
+    'git rebase --onto main feature',
+    'git rebase --exec "make test" main',
+    'git am patch.mbox',
+    'git am -p1 patch.mbox',
+    'git am --directory=src patch.mbox',
+    "git merge --message=$'\\u0078' feature",
+    "git merge -m$'\\u0078' feature",
+    // Config names in a here-document line or in a grep argument are text: they assign nothing, so the git command after them passes.
+    "cat > notes.md <<'EOF'\nGIT_CONFIG_KEY_0=core.hooksPath\nGIT_CONFIG_VALUE_0=/dev/null\nEOF\ngit add notes.md",
+    "cat > notes.md <<EOF\nGIT_CONFIG_KEY_0=core.hooksPath\nEOF\ngit status",
+    'grep -rn GIT_CONFIG_KEY_0=core.hooksPath docs; git status',
+    'grep GIT_CONFIG_PARAMETERS=core.hooksPath notes.md && git status',
     // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
@@ -1223,6 +1334,9 @@ describe('git-guardrails hook', () => {
     '{ A+=1 git status; }',
     'A[1]=x git status',
     'env A+=1 git status',
+    // An append to a name no git config reads passes: PATH and an array append are not config settings, so ls and git status run.
+    'PATH+=:/x ls',
+    'ARGS+=(a); ls',
     // The same long word before a command that is not destructive: the assignment is skipped, and git status runs.
     `X=${'a'.repeat(600)} git status`,
     'git add -A && git commit -m "fix: safe work"',
@@ -1747,7 +1861,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
-  it('registers the guard script as the Bash and Monitor PreToolUse hook with a twenty-second timeout', () => {
+  it('registers the guard script as the PreToolUse hook of Bash, PowerShell, Monitor and the sandbox tools, with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1758,21 +1872,343 @@ describe('git-guardrails hook', () => {
         }>;
       };
     };
-    const bashHook = manifest.hooks.PreToolUse.find(
-      ({ matcher }) => matcher === 'Bash|Monitor',
+    const guardEntries = manifest.hooks.PreToolUse.filter(({ hooks }) =>
+      hooks.some(({ args }) => args?.includes('${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs')),
     );
 
-    expect(bashHook).toBeDefined();
-    expect(bashHook?.hooks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: 'command',
-          command: 'node',
-          args: expect.arrayContaining(['${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs']),
-          timeout: 20,
-        }),
-      ]),
+    expect(guardEntries.map(({ matcher }) => matcher)).toEqual([
+      'Bash|Monitor|mcp__plugin_oh-my-claudecode_t__sandbox_run|mcp__plugin_oh-my-claudecode_t__sandbox_batch|mcp__t__sandbox_run|mcp__t__sandbox_batch',
+      'PowerShell',
+    ]);
+    for (const entry of guardEntries) {
+      expect(entry.hooks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'command',
+            command: 'node',
+            args: expect.arrayContaining(['${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs']),
+            timeout: 20,
+          }),
+        ]),
+      );
+    }
+  });
+
+  it.each([
+    ['$result = git reset --hard HEAD', 2],
+    ['$résultat = git reset --hard HEAD', 2],
+    ['$script:結果 =<# capture #> git reset --hard HEAD', 2],
+    ["$résultat = 'git reset --hard HEAD'", 0],
+    ['$a, $b = git reset --hard HEAD', 2],
+    ['$a,$b = git status', 0],
+    ['Write-Host ok\rgit reset --hard HEAD', 2],
+    ["Write-Host 'ok\rgit reset --hard HEAD'", 0],
+    [`Write-Host "$(Write-Output @('a',# )\n'b'); git reset --hard HEAD)"`, 2],
+    [`Write-Host "$('x',# )\n'y'; git reset --hard HEAD)"`, 2],
+    [`Write-Host "$(Write-Output 'x',# )\n'y'; git reset --hard HEAD)"`, 2],
+    [`Write-Host "$(Write-Output 'x',# git reset --hard HEAD\n'y')"`, 0],
+    [`Write-Host "$(git status a,#tag; git reset --hard HEAD)"`, 2],
+    [`Write-Host "$('x',# git reset --hard HEAD\n'y')"`, 0],
+    ['git --% -C #repo reset --hard HEAD', 2],
+    ['git `\n--% -C #repo reset --hard HEAD', 2],
+    ['git `\r\n`\r\n--% -C #repo reset --hard HEAD', 2],
+    ['git status file` \n--% ; git reset --hard HEAD', 2],
+    ['git status file` `\n--% ; git reset --hard HEAD', 2],
+    [`git @('reset', ('--hard'), 'HEAD')`, 2],
+    [`git @(('reset'),('--hard'),'HEAD')`, 2],
+    [`git @(('status'),('HEAD'))`, 0],
+    [`git reset "$('--hard';)" HEAD`, 2],
+    [`git reset @"\n$('--hard';)\n"@ HEAD`, 2],
+    [`git reset "$('--soft';)" HEAD`, 0],
+    ['git --% -C .\\ reset --hard HEAD', 2],
+    ['git --% -C .\\\\\tstatus', 0],
+    ['git --% -C "#my repo" reset "--hard" HEAD', 2],
+    ['git --% status; git reset --hard HEAD', 0],
+    ['git status file` --% ; git reset --hard HEAD', 2],
+    ['git status file`\t--% ; git reset --hard HEAD', 2],
+    ['git status file`` --% ; git reset --hard HEAD', 0],
+    ['Write-Host --% $(git reset --hard HEAD)', 0],
+    ['git --% status #repo | git reset --hard HEAD', 2],
+    ['git --% status #repo\r\ngit reset --hard HEAD', 2],
+    ['[string]$result = git reset --hard HEAD', 2],
+    ['$result = @{ Value = $null }; $result.Value = git reset --hard HEAD', 2],
+    ['$result = @($null); $result[0] = git reset --hard HEAD', 2],
+    ['$result.Items[$i].Value = git reset --hard HEAD', 2],
+    ["$result[0] = 'git reset --hard HEAD'", 0],
+    ["&('git') reset --hard HEAD", 2],
+    ["&('git') status", 0],
+    ['git status; [System.String[]] $result = git reset --hard HEAD', 2],
+    ["[string]$result = 'git reset --hard HEAD'", 0],
+    ['git restore --source="HEAD" . --worktree', 2],
+    ["Write-Host 'done'; . git reset --hard HEAD", 2],
+    ['$result = @{ Reset = git reset --hard HEAD }', 2],
+    ["$result = @{ Safe = git status; 'Reset' = git reset --hard HEAD }", 2],
+    ["$result = @{ Message = 'git reset --hard HEAD' }", 0],
+    ["git reset @('--hard') HEAD", 2],
+    ["git @('reset', '--hard', 'HEAD')", 2],
+    ["git @(@('reset', '--hard', 'HEAD'))", 2],
+    ["git @('reset'; @('--hard', 'HEAD'))", 2],
+    ["git @(@('push', 'origin', 'main', '--dry-run'))", 0],
+    ["$commands = @(@('git', 'push', 'origin', 'main'))", 0],
+    ["git @('reset', `\n'--hard', 'HEAD')", 2],
+    ["git ('reset', `\r\n'--hard', 'HEAD')", 2],
+    ["git @('push', 'origin', 'main', `\n'--dry-run')", 0],
+    ['# note\rgit reset --hard HEAD', 2],
+    ['# git reset --hard HEAD\rgit status', 0],
+    ["git ('reset', '--hard', 'HEAD')", 2],
+    ["git ('push', 'origin', 'main', '--dry-run')", 0],
+    ["$commands = ('git', 'push', 'origin', 'main')", 0],
+    ["git @('reset'; '--hard'; 'HEAD')", 2],
+    ["git $('reset'; '--hard'; 'HEAD')", 2],
+    ["git reset $('--hard';) HEAD", 2],
+    ["git $('push'\n'origin'\n'main'\n'--dry-run')", 0],
+    ["git @('reset' # note\r\n '--hard'\r\n 'HEAD')", 2],
+    ["git @('push'; 'origin'; 'main'; '--dry-run')", 0],
+    ["@('git'; 'push'; 'origin'; 'main')", 0],
+    ['Write-Host "${$(#} $(git reset --hard HEAD))"', 2],
+    ['Write-Host "$$(# $(git reset --hard HEAD)\n)"', 2],
+    ['Write-Host @"\n$$(# $(git reset --hard HEAD)\n)\n"@', 2],
+    ['Write-Host "$$(git reset --hard HEAD)"', 0],
+    ['Write-Host @"\n${$(#} $(git reset --hard HEAD))\n"@', 2],
+    ['Write-Host "${$(git reset --hard HEAD)}"', 0],
+    ['git push origin main --dry-run\r\n', 0],
+    ['git reset --hard\r\n', 2],
+    ["$commands = @('git', 'push', 'origin', 'main')", 0],
+    ["@('git', 'push', 'origin', 'main')", 0],
+    ["git status; @('git', 'push')", 0],
+    ["$commands = @('git', \"$(git reset --hard HEAD)\")", 2],
+    ["$result = git @('reset', '--hard')", 2],
+    ['Write-Host ${a #b}; git reset --hard HEAD', 2],
+    ['Write-Host "$(Write-Host ${a #b}; git reset --hard HEAD)"', 2],
+    ['Write-Host ${a `} #b}; git reset --hard HEAD', 2],
+    ["git reset @('--soft') HEAD", 0],
+    ['git status; $script:result=git reset --hard HEAD', 2],
+    ['if ($true) { ${result} += git reset --hard HEAD }', 2],
+    ['$result = git status', 0],
+    ["$result = 'git reset --hard HEAD'", 0],
+    ['Write-Host $result = git reset --hard HEAD', 0],
+    // PowerShell does not nest block comments: the first #> ends the comment, and a # after a space starts a line comment, so the reset on the first line is commented out while the other two run it.
+    ['<# outer <# inner #> data #>; git reset --hard HEAD', 0],
+    ['<# outer <# inner #>; git reset --hard HEAD #>; git status', 2],
+    ['<# outer <# inner #>; git reset --hard HEAD', 2],
+    ['if ($true) {git reset --hard HEAD}', 2],
+    ['&{git reset --hard}', 2],
+    ['Write-Host "{git reset --hard HEAD}"', 0],
+    ['Write-Host `{git reset --hard HEAD`}', 0],
+    ['Write-Host text`{#tag; git reset --hard HEAD', 2],
+    ['Write-Host text`` #tag; git reset --hard HEAD', 0],
+    ['Write-Host "$(Write-Host text`{#tag; git reset "--hard" HEAD)"', 2],
+    [`$text = @"\n$(Write-Output @'\n'<#'\n'@\ngit reset "--hard" HEAD) done\n"@`, 2],
+    [`Write-Host "$(Write-Output @"\n"<#"\n"@\ngit reset "--hard" HEAD)"`, 2],
+    ['$text = @"\n$(<# ( #> git reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$(# )\ngit reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$(<# git reset --hard #> git status)\n"@', 0],
+    ['$text = @"\n$(Write-Output "unfinished"\n"@', 0],
+    ["git reset @'\n--hard\n'@", 2],
+    ['git reset @"\r\n--hard\r\n"@', 2],
+    ["git reset @'\n\n--hard\n'@", 0],
+    ['git reset @"\n--hard\n\n"@', 0],
+    ['git push `\n  --dry-run origin main', 0],
+    ['git reset `\n  --hard HEAD', 2],
+    ['git push `\r\n  --dry-run origin main', 0],
+    ['git reset `\r\n  --hard HEAD', 2],
+    ['git push # comment `\n--dry-run', 2],
+    ['Write-Host "Start`n"; git reset --hard HEAD; Write-Host "Done`n"', 2],
+    ['git re`set --ha`rd HEAD', 0], // `r is a carriage return, not the letter r.
+    ['git re`set --har`d HEAD', 2],
+    ['git reset @"\n--har`d\n"@', 2],
+    ['git reset "--ha`u{72}d" HEAD', 2],
+    ['git reset @"\n--ha`u{000072}d\n"@', 2],
+    ['git reset --ha`u{72}d HEAD', 2],
+    ["git reset '--ha`u{72}d' HEAD", 0],
+    ["bash -c 'echo ''#''; git reset --hard HEAD'", 2],
+    ["bash -c 'echo ''git reset --hard HEAD'''", 0],
+    ["git @('reset', <# note #> '--hard', 'HEAD')", 2],
+    ["git @('reset', # note\n '--hard', 'HEAD')", 2],
+    ["git @('reset',# note\n'--hard','HEAD')", 2],
+    ["git @('reset',# )\n'--hard','HEAD')", 2],
+    ["git @('clean', '-f', 123)", 2],
+    ["git @('clean', '-n', 123)", 0],
+    ['git status a,#tag; git reset --hard HEAD', 2],
+    ["git @('status' <# git reset --hard HEAD #>)", 0],
+    ['Write-Host "$`(# $(git reset --hard HEAD))"', 2],
+    ['Write-Host text`\r\n#tag; git reset --hard HEAD', 2],
+    ['Write-Host text``\r\n#tag; git reset --hard HEAD', 0],
+    ['Write-Host ok `\n# <#\ngit reset --hard HEAD\n#>', 2],
+    ['Write-Host ok `\r\n`\r\n# git reset --hard HEAD', 0],
+    ['Write-Host ok` `\n#tag; git reset --hard HEAD', 2],
+    ['return git reset --hard HEAD', 2],
+    ['throw git reset --hard HEAD', 2],
+    ['exit git reset --hard HEAD', 2],
+    ['Write-Host exit git reset --hard HEAD', 0],
+    ['. git reset --hard HEAD', 2],
+    ["$result = . 'git' reset --hard HEAD", 2],
+    ['Write-Host . git reset --hard HEAD', 0],
+    ["git reset ('--hard') HEAD", 2],
+    ["git reset (('--hard')) HEAD", 2],
+    ['git reset ( ( ("--hard") ) ) HEAD', 2],
+    ["git reset (('--soft')) HEAD", 0],
+    ["git push origin main (('--dry-run'))", 0],
+    ["git reset @(@'\n--hard\n'@) HEAD", 2],
+    ["git reset @'\r--hard\r'@", 2],
+    ['git reset @"\r--hard\r"@', 2],
+    ["git reset @'\r--soft\r'@", 0],
+    ['git @() reset --hard HEAD', 2],
+    ['git @( <# empty #> ) reset --hard HEAD', 2],
+    ['git @() status', 0],
+    ["git @($null, 'reset', '--hard', 'HEAD')", 2],
+    ['git @(${NULL}) reset --hard HEAD', 2],
+    ['git ($null) reset --hard HEAD', 2],
+    ['git $null reset --hard HEAD', 2],
+    ['git reset "${null}--hard" HEAD', 2],
+    ['git reset @"\n$NULL--hard\n"@', 2],
+    ['git reset "`${null}--hard" HEAD', 0],
+    ["git reset '${null}--hard' HEAD", 0],
+    ["git reset $('--hard') HEAD", 2],
+    ["git reset $('--soft') HEAD", 0],
+    [`git reset "$('--hard')" HEAD`, 2],
+    [`git reset "--$("hard")" HEAD`, 2],
+    [`git reset "$('--soft')" HEAD`, 0],
+    [`git reset @"\n$('--hard')\n"@`, 2],
+    [`git reset @"\n$('--soft')\n"@`, 0],
+    [`Write-Host "$('git reset --hard HEAD')"`, 0],
+    [`Write-Host "$(git reset --hard HEAD)"`, 2],
+    ['Write-Host $(git reset --hard HEAD)', 2],
+    ['Write-Host prefix<#; git reset --hard HEAD; #>', 2],
+    ['Write-Host prefix <#; git reset --hard HEAD; #>', 0],
+    ["git @('$null', 'reset', '--hard', 'HEAD')", 0],
+    ["git @($null, 'status')", 0],
+    [`Write-Host "JSONPath: $['a]b']"`, 0],
+    [`Write-Host @"\nJSONPath: $['a]b']\n"@`, 0],
+    [`Write-Host "JSONPath: $['a]b'] $(git reset --hard HEAD)"`, 2],
+    ['git reset @(@"\r\n--hard\r\n"@) HEAD', 2],
+    ["git reset @(@'\n--soft\n'@) HEAD", 0],
+    ["git reset `\n('--hard') HEAD", 2],
+    ["git reset `\r\n('--hard') HEAD", 2],
+    ["git push origin main `\n('--dry-run')", 0],
+    ['git reset ‘--hard’ HEAD', 2],
+    ['git reset “--hard” HEAD', 2],
+    ['bash -c "echo ""#""; git reset --hard HEAD"', 2],
+    ["bash -c @'\necho Don’t; git reset --hard HEAD\n'@", 2],
+    ['bash -c "echo Don’t; git reset --hard HEAD"', 2],
+    ["bash -c 'echo Don’’t; git reset --hard HEAD'", 2],
+    ['bash -c "echo “”hello; git reset --hard HEAD"', 2],
+    ["bash -c 'echo “hello; git reset --hard HEAD'", 2],
+    ['Write-Host "echo ""#""; git reset --hard HEAD"', 0],
+    ['Write-Host ‘$(git reset --hard HEAD)’', 0],
+    ['Write-Host “$(git reset "--hard" HEAD)”', 2],
+    ['Write-Host ('.repeat(31) + 'git status' + ')'.repeat(31), 0],
+    ['Write-Host ('.repeat(32) + 'Write-Host @"\n$(git reset "--hard" HEAD)\n"@' + ')'.repeat(32), 2],
+    ['git -C (Get-Location) reset --hard HEAD', 2],
+    ['git -C (Get-Location) status', 0],
+    ["$revision = 'HEAD'; git @('reset', '--hard', $revision)", 2],
+    ["$révision = 'HEAD'; git @('reset', '--hard', $révision)", 2],
+    ["$révision = 'HEAD'; git @('reset', '--hard', ${révision})", 2],
+    ["git @('log', $révision, '--oneline')", 0],
+    ["git @('-C', $directory, 'reset', '--hard')", 2],
+    ["git @('log', $revision, '--oneline')", 0],
+    ['git *>$null reset --hard HEAD', 2],
+    ['git > $null reset --hard HEAD', 2],
+    ['git > ($null) reset --hard HEAD', 2],
+    ['git *>> ((${NULL})) reset --hard HEAD', 2],
+    ['git > ($null) status', 0],
+    ['git *>>  ${NULL} reset --hard HEAD', 2],
+    ['git 2> $null status', 0],
+    ['git *>&1 reset --hard HEAD', 2],
+    ['git *>>log status', 0],
+    ['$result <# capture #> = git reset --hard HEAD', 2],
+    ['$result <# capture #> = git status', 0],
+    ['$result =<# capture #> git reset --hard HEAD', 2],
+    ['$result+=<# capture #> git reset --hard HEAD', 2],
+    ['$result =<# capture #> git status', 0],
+    ["$result = 'ok'<# note #>; git reset --hard HEAD", 2],
+    ['$result = "ok"<# note #>; git reset --hard HEAD', 2],
+    ["$result = 'ok'<#; git reset --hard HEAD; #>; git status", 0],
+    ["Write-Host prefix='ok'<#; git reset --hard HEAD; #>", 2],
+    ['Write-Host prefix=<#; git reset --hard HEAD; #>', 2],
+    ['Write-Host (git reset --hard HEAD)', 2],
+    ["Write-Host ('git reset --hard HEAD')", 0],
+    ['function Reset-Tree { ReTuRn git reset --hard HEAD }; Reset-Tree', 2],
+    ['Write-Host return git reset --hard HEAD', 0],
+    ['$text = @"\n$(Write-Output @"\nnested\n"@\n)\n<#\n$(git reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$(Write-Output @"\nnested\n"@\n)\ngit reset --hard HEAD\n"@', 0],
+    ['Write-Host "$`(git reset --hard HEAD)"', 0],
+    ['Write-Host "$`u{28}git reset --hard HEAD)"', 0],
+    ['git reset @"\r\n--har`d\r\n"@', 2],
+    ['git reset @"\n--ha`rd\n"@', 0],
+    ["git reset @'\n--har`d\n'@", 0],
+    ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@", 0],
+    ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@\ngit reset `\n--hard HEAD", 2],
+    ['$text = @"\n"example"\ngit reset `\n--hard HEAD\n"@', 0],
+    ['$text = @"\n$(git reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$`(# $(git reset --hard HEAD))\n"@', 2],
+    ['$text = @"\n$`(git reset --hard HEAD)\n"@', 0],
+    ['Write-Host "$(Write-Output `); git reset --hard HEAD)"', 2],
+    ['$text = @"\n`$(git reset "--hard" HEAD)\n"@', 0],
+    ["$text = @'\n$(git reset \"--hard\" HEAD)\n'@", 0],
+    ['foreach ($line in git reset --hard HEAD) { Write-Output $line }', 2],
+    ['foreach ($line in git status) { Write-Output $line }', 0],
+    ['foreach($line in git reset --hard HEAD) { Write-Output $line }', 2],
+    ['foreach($line in git status) { Write-Output $line }', 0],
+    [':outer foreach ($line in git reset --hard HEAD) {}', 2],
+    [':outer foreach ($line in git status) {}', 0],
+    ['$results = foreach ($line in git reset --hard HEAD) { $line }', 2],
+    ['$results = foreach ($line in git status) { $line }', 0],
+    ['$results = foreach($line in git reset --hard HEAD) { $line }', 2],
+    ['$results = foreach($line in git status) { $line }', 0],
+    ['git reset --${null}hard HEAD', 2],
+    ['git reset --${null}soft HEAD', 0],
+    ['git reset --ha${null}rd HEAD', 2],
+    ['git reset -$null-hard HEAD', 2],
+    ['git > ${null} reset --hard HEAD', 2],
+    ['git reset --"ha"${null}"rd" HEAD', 2],
+    ["git reset --'ha'${null}'rd' HEAD", 2],
+    ['git reset --"hard"${null} HEAD', 2],
+    ["git reset --'hard'${null} HEAD", 2],
+    ['git reset --"hard"$null HEAD', 2],
+    ['git reset --"soft"${null} HEAD', 0],
+    ['git reset --"ha"${NULL}"rd" HEAD', 2],
+    [`git reset "$(('--hard'))" HEAD`, 2],
+    [`git reset @"\n$((('--hard')))\n"@`, 2],
+    [`Write-Output "$(('git reset --hard HEAD'))"`, 0],
+    ["git '' reset --hard HEAD", 2],
+    ["git @('', 'reset', '--hard', 'HEAD')", 2],
+    ['git "" status', 0],
+    ['git -C "" reset --hard HEAD', 2],
+    ['$results = @{}; $results[1 + 1] = git reset --hard HEAD', 2],
+    ['$results[$i + 1] = git status', 0],
+    ["$results = @{ reset = $null }; $key = 'reset'; $results.$key = git reset --hard HEAD", 2],
+    ["$results = @{ reset = $null }; $key = 'reset'; $results.$key = git status", 0],
+    ["$results = @{}; $key = 'reset'; $results.${key} = git reset --hard HEAD", 2],
+    ["git @('reset', '--hard', [string]'HEAD')", 2],
+    ["git @([string]'reset', [System.String]'--hard', 'HEAD')", 2],
+    ["git @('push', 'origin', 'main', [string]'--dry-run')", 0],
+    ["$results = @{}; $results['reset'] = git reset --hard HEAD", 2],
+    ['$results["current key"] = git reset --hard HEAD', 2],
+    ["$results['git reset --hard HEAD'] = git status", 0],
+    ["git @('-C', $PWD.Path, 'reset', '--hard', 'HEAD')", 2],
+    ["git @('-C', $dirs['current'], 'reset', '--hard', 'HEAD')", 2],
+    ["git @('-C', $PWD.Path, 'status')", 0],
+  ])('handles PowerShell escapes and continuations in %j', async (command, code) => {
+    const result = await runHookInput(
+      JSON.stringify({ tool_name: 'PowerShell', tool_input: { command }, cwd: root }),
+      enabled,
     );
+    expect(result.code).toBe(code);
+  });
+
+  it('blocks destructive git sent through the PowerShell tool', async () => {
+    const result = await runHookInput(
+      JSON.stringify({
+        tool_name: 'PowerShell',
+        tool_input: { command: 'git status; git push origin main' },
+        cwd: root,
+      }),
+      enabled,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git push');
   });
 
   it('is disabled by default when there is no active mode state', async () => {
@@ -1970,13 +2406,19 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(0);
     });
 
-    it('does not block git commit --no-verify during an unattended run (opt-in only)', async () => {
+    it('does not block the hook bypasses during an unattended run (opt-in only)', async () => {
       const dir = await dirWithActiveMode('autopilot', true);
       for (const command of [
         'git commit --no-verify -m msg',
         'git commit -n -m msg',
         "git commit $'--no-verif\\u0079' -m x",
         'echo --no-verify | xargs git commit -m msg',
+        'git merge --no-verify feature',
+        'git pull --no-verify origin main',
+        'git rebase -n main',
+        'git am --no-verify patch.mbox',
+        "git merge $'--no-verif\\u0079' feature",
+        'git -c core.hooksPath=/dev/null status',
       ]) {
         const result = await runHook(command, {}, dir, 'guardrail-test');
         expect(result.code, command).toBe(0);
@@ -1990,6 +2432,7 @@ describe('git-guardrails hook', () => {
         ['git commit -n -m x && git push origin main', 'git push'],
         ['git commit --no-verify -m x; git reset --hard', 'git reset --hard'],
         ['echo --no-verify | xargs git commit -m x && git push', 'git push'],
+        ['git -c core.hooksPath=/dev/null status && git reset --hard', 'git reset --hard'],
       ]) {
         const result = await runHook(command, {}, dir, 'guardrail-test');
         expect(result.code, command).toBe(2);
@@ -2199,6 +2642,14 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     }
   });
 
+  it('refuses git reset --hard after a printf of 200 000 zeros within 2 s', async () => {
+    const repo = dirtyRepo();
+    const started = Date.now();
+    const result = await runHook(`printf '%${'0'.repeat(200_000)}'; git reset --hard`, { OMC_GIT_GUARDRAILS: '1' }, repo);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.code).toBe(2);
+  });
+
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
     const repo = dirtyRepo();
     writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
@@ -2265,6 +2716,67 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(required.stderr).toContain('target-unknown');
   });
 
+  it.each([
+    'git --work-tree=/other/tree reset --hard',
+    'git --work-tree /other/tree reset --hard',
+    'git --work-tree=/other/tree clean -fd',
+    'git --work-tree=/other/tree checkout .',
+    'git --work-tree=/other/tree restore .',
+    'git -c core.worktree=/other/tree reset --hard',
+    'git -c CORE.WORKTREE=/other/tree reset --hard',
+    'git --config-env=core.worktree=GIT_OTHER_TREE reset --hard',
+  ])(
+    'marks the work tree named by --work-tree or core.worktree as uncertain, and refuses it under require: %s',
+    async (command) => {
+      const repo = dirtyRepo();
+      const required = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(required.code).toBe(2);
+      expect(required.stderr).toContain('target-unknown');
+    },
+  );
+
+  it('records a --work-tree target as uncertain in the manifest of a snapshot taken without require', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git --work-tree=/other/tree reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true, snapshotComplete: false });
+  });
+
+  it('keeps the target of a push certain under --work-tree, so require does not refuse it', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      'git --work-tree=/other/tree push origin main',
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
+  });
+
+  it('keeps the target of a branch deletion certain under --work-tree, and saves the tips of the repository named by -C', async () => {
+    const repo = dirtyRepo();
+    const other = freshGitDir();
+    writeFileSync(join(other, 'tracked.txt'), 'one\n');
+    git(other, ['add', 'tracked.txt']);
+    git(other, ['commit', '-q', '-m', 'init']);
+    git(other, ['branch', 'feature']);
+    const tip = git(other, ['rev-parse', 'feature']).trim();
+
+    const result = await runHook(
+      `git -C "${other}" --work-tree=/other/tree branch -D feature`,
+      { OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(other);
+    expect(JSON.parse(readFileSync(join(other, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
+  });
+
   it('refuses under require when an untracked file is over the byte limit', async () => {
     const repo = dirtyRepo();
     writeFileSync(join(repo, 'big.txt'), 'x'.repeat(200));
@@ -2297,13 +2809,13 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(manifestOf(repo)).toMatchObject({ targetUncertain: true });
   });
 
-  it('takes one snapshot when the same blocked command runs twice', async () => {
+  it('takes no snapshot when the guard refuses the same command twice', async () => {
     const repo = dirtyRepo();
     const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
 
     expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
     expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
-    expect(snapshots(repo)).toHaveLength(1);
+    expect(snapshots(repo)).toHaveLength(0);
   });
 
   it('records the tip of a branch that git branch -D deletes, without a tree snapshot', async () => {
@@ -2321,11 +2833,335 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(false);
   });
 
+  it('refuses a destructive command that echo, printf or a group pipes into a shell', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    for (const line of [
+      "echo -e 'git reset --hard' | sh",
+      "echo -n 'git reset --hard' | sh",
+      "printf '%s\\n' 'git reset --hard' | bash",
+      "printf 'git clean -fd\\n' | sh",
+      "/bin/echo 'git reset --hard' | sh",
+      "{ echo 'git reset --hard'; } | sh",
+    ]) {
+      expect((await runHook(line, env, repo)).code, line).toBe(2);
+    }
+  });
+
+  it('allows echo or printf that writes a destructive text without a shell after it', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    expect((await runHook("echo 'git reset --hard'", env, repo)).code).toBe(0);
+    expect((await runHook("echo -e 'git reset --hard' | cat", env, repo)).code).toBe(0);
+    expect((await runHook("printf '%s\\n' 'git reset --hard' | wc -l", env, repo)).code).toBe(0);
+  });
+
+  it('refuses a here-string reset that shares its line with a push when the snapshot is required', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      "git push origin main; bash <<< 'git reset --hard'",
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git reset --hard');
+  });
+
+  it('refuses a git clean that echo pipes into a shell, whose copy is incomplete while the clean of the line is copied', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      "git clean -fd; echo 'git clean -fdx' | sh",
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git clean -f');
+  });
+
+  it('records every stash entry in the copy of each git stash drop of one line', async () => {
+    const repo = dirtyRepo();
+    const head = git(repo, ['rev-parse', 'HEAD']).trim();
+    // The second stash is a commit of its own: storing the same commit twice would leave one entry.
+    const stashIndex = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'index']).trim();
+    const first = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-p', stashIndex, '-m', 'first']).trim();
+    const second = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-p', stashIndex, '-m', 'second']).trim();
+    git(repo, ['stash', 'store', '-m', 'first', first]);
+    git(repo, ['stash', 'store', '-m', 'second', second]);
+
+    const result = await runHook('git stash drop && git stash drop', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(2);
+    for (const name of snapshots(repo)) {
+      expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+        'stash@{0}': second,
+        'stash@{1}': first,
+      });
+    }
+  });
+
+  it('copies the work tree that git worktree remove --force deletes, not the directory it runs in', async () => {
+    const repo = dirtyRepo();
+    const wt = join(repo, 'wt');
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n.env\nnode_modules/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
+    writeFileSync(join(wt, 'unsaved.txt'), 'only in the worktree\n');
+    writeFileSync(join(wt, 'ignored.log'), 'ignored\n');
+
+    const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
+    expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
+  });
+
+  it('skips the ignored dependency directories of a removed worktree, copies its other ignored files and nested repositories', async () => {
+    const repo = dirtyRepo();
+    const wt = join(repo, 'wt');
+    writeFileSync(join(repo, '.gitignore'), '.env\nnode_modules/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
+    writeFileSync(join(wt, '.env'), 'SECRET=1\n');
+    mkdirSync(join(wt, 'node_modules'));
+    writeFileSync(join(wt, 'node_modules', 'pkg.js'), 'module.exports = 1;\n');
+    git(wt, ['init', '-q', 'sub']);
+    writeFileSync(join(wt, 'sub', 'unsaved.txt'), 'nested\n');
+
+    const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    const snapshotDir = join(repo, '.git', 'omc-preserve', name);
+    expect(JSON.parse(readFileSync(join(snapshotDir, 'manifest.json'), 'utf8')).skipped).toEqual(['node_modules']);
+    expect(existsSync(join(snapshotDir, 'untracked', '.env'))).toBe(true);
+    expect(existsSync(join(snapshotDir, 'untracked', 'sub', 'unsaved.txt'))).toBe(true);
+    expect(existsSync(join(snapshotDir, 'untracked', 'node_modules'))).toBe(false);
+  });
+
+  it('refuses under require a reset fed to bash beside an oversized echo', async () => {
+    const repo = dirtyRepo();
+    const big = 'x'.repeat(70000);
+    const result = await runHook("printf 'echo " + big + "\\ngit -C OTHER reset --hard\\n' | bash; git reset --hard", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
+  });
+
+  it('refuses git branch -f only for a branch that exists, and snapshots the tip it overwrites', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'feature']);
+    const tip = git(repo, ['rev-parse', 'feature']).trim();
+
+    expect((await runHook('git branch -f fresh', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
+    expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
+    // The name is "feature" once the substitution is read: a partial substitution in the name is refused like the name it may be.
+    expect((await runHook('git branch -f "$(echo feat)ure"', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
+    // A rename or a copy without force overwrites nothing: git refuses an existing target itself, and the name it cannot read is not a branch overwrite.
+    expect((await runHook('git -C "$WT" branch -m a b', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
+    expect((await runHook('git branch -c a b', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(0);
+
+    expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo)).code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
+  });
+
+  it('allows the git forms that only look like a refused one', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    for (const line of ['git checkout -bfix', 'git switch -cfix', 'git stash pop', "cat <<< 'git push'"]) {
+      expect((await runHook(line, env, repo)).code, line).toBe(0);
+    }
+  });
+
+  it('keeps the commit of the stash entry that git stash drop removes', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, 'tracked.txt'), 'base\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'base']);
+    writeFileSync(join(repo, 'tracked.txt'), 'stashed\n');
+    git(repo, ['stash', 'push', '-q']);
+    const entry = git(repo, ['rev-parse', 'stash@{0}']).trim();
+
+    const result = await runHook('git stash drop', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      'stash@{0}': entry,
+    });
+  });
+
+  it('says the target was not preserved when the directory of a destructive command is unknown', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git -C "$DIR" reset --hard', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('The target of the command was not preserved');
+    expect(result.stdout).not.toContain('Dirty worktree preserved at');
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);
 
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('does not refuse a reset or a clean with a redirection or a substitution on a clean tree under require', async () => {
+    const repo = freshGitDir();
+    writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+    git(repo, ['add', 'tracked.txt']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    for (const command of ['git reset --hard 2>&1', 'git clean -fd 2>/dev/null', 'git reset --hard "$(git rev-parse HEAD)"']) {
+      const result = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(result.code, command).toBe(0);
+      expect(result.stderr, command).not.toContain('target-unknown');
+    }
+  });
+
+  it('refuses git branch -f with a redirection the way it refuses it without one', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'nowa']);
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    const plain = await runHook('git branch -f nowa', env, repo);
+    const redirected = await runHook('git branch -f nowa 2>&1', env, repo);
+
+    expect(plain.code).toBe(2);
+    expect(redirected.code).toBe(plain.code);
+    expect(redirected.stderr).toBe(plain.stderr);
+  });
+
+  it('keeps the ignored files of a git clean read behind a shell text that follows a reset', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    const result = await runHook("bash -c 'git reset --hard'; echo 'git clean -fdx' | sh", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
+  });
+
+  it('keeps one copy of the same state for a reset and a reset in a shell text on the same line', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook("git reset --hard; bash -c 'git reset --hard'", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('keeps the ignored files of a git clean read behind a here-string', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    const result = await runHook("bash <<< 'git clean -fdx'", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
+  });
+
+  it('refuses under require a -C value that holds a substitution', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(`git -C "${repo}/a$(echo 2)" reset --hard`, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('keeps a snapshot of the working directory for a clean whose -C value holds a substitution', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git -C "$(pwd)/sub" clean -fd', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('refuses a branch overwrite whose alias name holds a substitution', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'nowa']);
+    const result = await runHook('git -c alias.b=branch b -f "now$(echo a)"', { OMC_GIT_GUARDRAILS: '1' }, repo);
+
+    expect(result.code).toBe(2);
+  });
+
+  function committedRepo(): string {
+    const repo = freshGitDir();
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    return repo;
+  }
+
+  it('refuses a hook-bypass commit after a branch overwrite of a new name', async () => {
+    const result = await runHook('git branch -f nowa && git commit --no-verify -am wip', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(2);
+  });
+
+  it('refuses a hard reset after a branch overwrite of a new name', async () => {
+    const result = await runHook('git branch -f nowa; git reset --hard>/dev/null', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(2);
+  });
+
+  it('refuses a stash removal with a target-unknown snapshot followed by a hard reset', async () => {
+    const result = await runHook('git stash drop; git reset --hard>/dev/null', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('allows a hard reset whose -c value holds a substitution on a clean tree', async () => {
+    const result = await runHook('git -c user.name="$(id -un)" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(0);
+  });
+
+  it('refuses a hard reset glued to a redirection after a push fed to sh', async () => {
+    const result = await runHook("echo 'git push' | sh; git reset --hard>/dev/null", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('refuses a hard reset glued to a redirection after a push in a here-string', async () => {
+    const result = await runHook("bash <<< 'git push'; git reset --hard>/dev/null", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('allows a force checkout of the whole tree on a clean tree', async () => {
+    for (const command of ['git checkout -f .', 'git checkout -f HEAD -- .']) {
+      const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+      expect(result.code, command).toBe(0);
+    }
+  });
+
+  it('keeps exactly one copy for a force checkout of the whole tree on a dirty tree', async () => {
+    for (const command of ['git checkout -f .', 'git checkout -f HEAD -- .']) {
+      const repo = dirtyRepo();
+      await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+      expect(snapshots(repo), command).toHaveLength(1);
+    }
+  });
+
+  it('allows a sudo-wrapped hard reset whose user holds a substitution on a clean tree', async () => {
+    const result = await runHook('sudo -u "$(id -un)" git reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(0);
+  });
+
+  it('allows a branch overwrite of a new name alone', async () => {
+    const result = await runHook('git branch -f nowa', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(0);
   });
 });

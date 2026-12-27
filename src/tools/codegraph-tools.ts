@@ -181,7 +181,7 @@ export interface CodegraphRun {
 }
 
 /** The CLI executable: OMC_CODEGRAPH_BIN when it is set (an absolute path to a file), otherwise `codegraph` from PATH. */
-function codegraphExecutable(): string {
+export function codegraphExecutable(): string {
   const configured = process.env.OMC_CODEGRAPH_BIN?.trim();
   if (!configured) return 'codegraph';
   if (!isAbsolute(configured) || !statSync(configured, { throwIfNoEntry: false })?.isFile()) {

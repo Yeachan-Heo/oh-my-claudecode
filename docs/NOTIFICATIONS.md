@@ -1,0 +1,334 @@
+# Chat notification adapters
+
+Chat platforms are adapters under `src/notifications/platforms/`. Each one is off unless its switch is set to `1`:
+`OMC_<ID>=1`, with dashes in the id read as underscores (`google-chat` uses `OMC_GOOGLE_CHAT`).
+
+The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simplex`, `sms`, `line`, `google-chat`,
+`raft`, `buzz`, `dingtalk`, `wecom` and `weixin`. Each section below lists the variables the code reads.
+
+## Setup
+
+1. Set the adapter's switch and its settings. The adapter is configured by these variables alone.
+2. Choose the events in `.omc-config.json`. A `notifications` block sets the events; its `enabled` must be a boolean:
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "events": { "session-end": { "enabled": true } }
+  }
+}
+```
+
+3. `OMC_NOTIFY=0` turns all notifications off.
+
+Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
+notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
+approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
+compact-start. Two events are sent at any verbosity once they are switched on: `ask-user-question` with
+`events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
+`events.compact-start.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+
+## Who can answer
+
+- A sender must be named in `OMC_<ID>_ALLOWED_USERS` (comma-separated) or in the pairing file. The default is to deny.
+  This check applies to inbound messages of every adapter.
+- IRC compares nicks without case. Other platforms compare sender ids exactly.
+- Pairing: an unknown sender triggers a pairing code that the adapter sends to the owner. The owner approves it with
+  `omc notify pair approve <platform> <code>`. The approval adds the sender to `allow-<platform>.json` in the global
+  notify state directory.
+
+## Handoff gate
+
+An adapter's notifications can be held while the user is at the terminal. This is configured per adapter:
+
+- `OMC_<ID>_HANDOFF_IDLE_SECONDS`: digits. Without it, the adapter forwards every notification and
+  `OMC_<ID>_HANDOFF_PRESENCE_CMD` is ignored.
+- `OMC_<ID>_HANDOFF_PRESENCE_CMD`: a shell command. Exit status 0 sends the notification at once.
+
+With the settings present, the rules are:
+
+- Screen unlocked: the notification is not sent, and it is not sent later.
+- Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`).
+  On macOS it is read from `ioreg`.
+- Screen state unknown: the notification is sent.
+- `IDLE_SECONDS` only switches the gate on. Its value is not read, and there is no countdown.
+
+## Replies
+
+Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or `notifications.reply.enabled: true`.
+`OMC_REPLY_ENABLED=false` overrides the file.
+
+- A message that replies to a notification OMC sent is matched by its message id to the session that sent that
+  notification.
+- Other messages reach a session only through a chat route. Routes need `OMC_REPLY_ROUTES=1` and are configured in
+  `notifications.reply.routes`. A route names the platform and chat it covers, the senders in its `allowFrom` (required),
+  and a target: a `session` or a `pane`.
+- Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
+  injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
+  `/activation always` until the daemon restarts.
+- `OMC_REPLY_DEBOUNCE_MS` sets the debounce of one sender's texts in one conversation. The default is 1500 ms.
+
+## Adapters
+
+### ntfy
+
+Switch: `OMC_NTFY=1`.
+
+- `OMC_NTFY_TOPIC`: the topic. Required for sending and inbound.
+- `OMC_NTFY_SERVER_URL`: default `https://ntfy.sh`.
+- `OMC_NTFY_PUBLISH_TOPIC`: the topic to publish to. Default: `OMC_NTFY_TOPIC`.
+- `OMC_NTFY_TOKEN`: a Bearer token, or `user:password` for Basic auth. Inbound does not start without it, because
+  a public topic's name is its only secret.
+- `OMC_NTFY_MARKDOWN=1`: send Markdown.
+
+The sender identity is the topic. Allow-listing a topic trusts every publisher on it. Messages carrying the tag `omc`
+are this adapter's own output and are not delivered.
+
+### IRC
+
+Switch: `OMC_IRC=1`.
+
+- `OMC_IRC_SERVER`, `OMC_IRC_NICK`, `OMC_IRC_CHANNEL` (comma-separated): required.
+- `OMC_IRC_PORT`: 1 to 65535. Without it, the port follows TLS.
+- `OMC_IRC_TLS=0`: plain text. TLS is the default.
+- `OMC_IRC_SERVER_PASSWORD`, `OMC_IRC_NICKSERV_PASSWORD`: optional.
+
+Senders are the names in `OMC_IRC_ALLOWED_USERS`. When the server confirms the account-tag capability, a sender is the
+NickServ account it reports, and a message without one is dropped. Without that capability a sender is its nick, which
+anyone can take. NickServ enforcement must be on for every account in `OMC_IRC_ALLOWED_USERS`.
+
+A send connects with the nick plus a suffix, so it does not clash with the inbound connection. IRC has no message ids,
+so each received line gets its own id.
+
+### Mattermost
+
+Switch: `OMC_MATTERMOST=1`.
+
+- `OMC_MATTERMOST_URL`, `OMC_MATTERMOST_TOKEN`: required.
+- `OMC_MATTERMOST_CHANNEL`: the channel notifications are posted to. Required for sending.
+- `OMC_MATTERMOST_CHANNEL_PROMPTS`: a JSON object of channel id to prompt. Invalid JSON stops the adapter.
+
+Inbound needs a global WebSocket: Node 22, or Node 20.10+ with `--experimental-websocket`. Sending works without it.
+
+A direct message is always accepted. A channel post is accepted when it mentions the bot or answers a notification this
+adapter sent.
+
+Limit: posts written while the WebSocket was down are not fetched after the reconnect. The adapter reconnects but does
+not request the posts it missed.
+
+### Matrix
+
+Switch: `OMC_MATRIX=1`.
+
+- `OMC_MATRIX_HOMESERVER_URL`, `OMC_MATRIX_TOKEN` (access token): required.
+- `OMC_MATRIX_ROOM_ID`: the room notifications are posted to. Required for sending.
+- `OMC_MATRIX_E2EE_MODE`: `off` (default), `optional` or `required`. Any other value is an error. This build has no
+  end-to-end encryption library: `required` refuses to start, and `optional` runs unencrypted with a warning.
+
+In rooms, a message is accepted when it mentions the bot. A reply to a notification OMC sent is accepted without a
+mention. Direct messages are always accepted. A thumbs up or thumbs down on an approval notification is an approval
+decision. The sync position is stored, so a restart resumes from it.
+
+### Signal
+
+Switch: `OMC_SIGNAL=1`. Requires a `signal-cli` daemon.
+
+- `OMC_SIGNAL_ACCOUNT`: the linked number. Required.
+- `OMC_SIGNAL_RECIPIENT`: the number notifications go to. Required for sending.
+- `OMC_SIGNAL_BASE_URL`: default `http://127.0.0.1:8080`.
+- `OMC_SIGNAL_SELF_CHAT=1`: note-to-self mode. Sending goes only to the linked account, and only notes to self are
+  received.
+
+Group messages are ignored. Outside self-chat mode, messages from the linked account are not received. A data message
+without a `sourceNumber` is not delivered, because there is no number to answer.
+
+The default port 8080 is also the default of the SMS webhook. If both run, set `OMC_SMS_WEBHOOK_PORT`.
+
+### SimpleX
+
+Switch: `OMC_SIMPLEX=1`. Requires a `simplex-chat` daemon started with `simplex-chat -p 5225`.
+
+- `OMC_SIMPLEX_ALLOWED_USERS`: numeric contact ids. These are both the senders and the send targets. Sending fails
+  without at least one numeric contact id. Add a contact id first, because the pairing code of an unknown sender cannot
+  reach the owner until a contact exists.
+- `OMC_SIMPLEX_GROUP_ALLOWED`: group ids, or `*` for any group. Groups are ignored when it is empty.
+- `OMC_SIMPLEX_FILES_FOLDER`: the daemon's `--files-folder`. Received files are delivered only from inside it.
+
+Requires Node 22+, or Node 20.10+ started with `--experimental-websocket` (for example through `NODE_OPTIONS`). Without
+a WebSocket, sending fails with that message, and inbound logs one error and does not start.
+
+A reply that quotes a notification goes to the session that sent it. The reply is recognized only for the first contact
+of a multi-contact send.
+
+Limit: a send opens its own connection to the daemon. Inbound events that arrive during a parallel send may be lost.
+
+### SMS (Twilio)
+
+Switch: `OMC_SMS=1`.
+
+Sending uses the Twilio REST API. It needs all of:
+
+- `OMC_SMS_ACCOUNT_SID`, `OMC_SMS_AUTH_TOKEN`
+- `OMC_SMS_PHONE_NUMBER`: the sender, in E.164. It is also the echo filter.
+- `OMC_SMS_HOME_CHANNEL`: the recipient, in E.164.
+
+Inbound is a webhook at `/webhooks/twilio`:
+
+- `OMC_SMS_WEBHOOK_URL`: the public URL that Twilio calls. The request signature is checked against it.
+- `OMC_SMS_WEBHOOK_HOST`: default `127.0.0.1`.
+- `OMC_SMS_WEBHOOK_PORT`: default `8080`.
+- `OMC_SMS_INSECURE_NO_SIGNATURE=true`: skips the signature check. Only the exact value `true` counts. For local
+  development only. It is refused unless the webhook host is loopback.
+
+The webhook does not start without `OMC_SMS_PHONE_NUMBER`, or with an invalid port.
+
+### LINE
+
+Switch: `OMC_LINE=1`.
+
+- `OMC_LINE_CHANNEL_ACCESS_TOKEN`: required to send.
+- `OMC_LINE_CHANNEL_SECRET`: required to listen. The `X-Line-Signature` header is checked as the base64 HMAC-SHA256 of
+  the body.
+- `OMC_LINE_HOME_CHANNEL`: the push target for notifications that answer no waiting message.
+- `OMC_LINE_ALLOWED_GROUPS`: group and room ids. Groups and rooms are accepted only from this list.
+- `OMC_LINE_SLOW_RESPONSE_THRESHOLD`: seconds before the "Get answer" button appears. Default 45. `0` disables the
+  button.
+
+The webhook is `POST /line/webhook` on `127.0.0.1:8646`.
+
+Senders pass the sender gate. In groups and rooms, the group must also be in `OMC_LINE_ALLOWED_GROUPS`.
+
+A message is answered with its reply token, which is single-use and lasts about a minute. A slow answer shows the
+button. Tapping it delivers the answer with the token of the postback. The Push API is the fallback when no token can be
+used. A reply to an unknown or expired message gets a fixed expiry text.
+
+A reply is sent only for a message that the session accepts.
+
+### Google Chat
+
+Switch: `OMC_GOOGLE_CHAT=1`. All three of these are required and checked for format:
+
+- `OMC_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE`: the path to the service account key JSON.
+- `OMC_GOOGLE_CHAT_SUBSCRIPTION`: `projects/<project>/subscriptions/<name>`, a Pub/Sub pull subscription for Chat events.
+- `OMC_GOOGLE_CHAT_SPACE`: `spaces/<id>`. Notifications and pairing codes are posted here.
+
+Senders are identified by email. Every received Pub/Sub message is acknowledged, including the ones the sender gate
+drops.
+
+A reply in the thread of a notification goes to the session of that notification. A message that starts its own
+thread is not matched to a session.
+
+Limits: each post holds at most 4000 characters, so a long notification is posted as several messages. The thread
+is recognized only under the last part of such a notification.
+
+### Raft
+
+Switch: `OMC_RAFT=1`.
+
+- `OMC_RAFT_PROFILE`: the agent profile slug. Required. The adapter does not start without it.
+- `OMC_RAFT_ALLOWED_USERS=raft-bridge`: wakes arrive as the sender `raft-bridge`, which the sender gate refuses by
+  default.
+
+A wake reaches a pane only through a reply route for platform `raft`, chat `wake` and `allowFrom` `raft-bridge`, and
+only when the reply listener runs with `OMC_REPLY_ROUTES=1`.
+
+### Buzz
+
+[Buzz](https://github.com/block/buzz) is a self-hostable workspace on Nostr. OMC talks to it through the `buzz` CLI,
+which must be on `PATH`. Build it from the Buzz repository (`cargo build --release -p buzz-cli`).
+
+Setup:
+
+1. Use a dedicated Nostr keypair for OMC and make it a member of the relay and of the channels it should use.
+2. Set the switch and the settings:
+
+```bash
+export OMC_BUZZ=1
+export OMC_BUZZ_RELAY_URL="https://community.example.com"
+export OMC_BUZZ_PRIVATE_KEY="..."        # hex; passed only to the buzz CLI process
+export OMC_BUZZ_HOME_CHANNEL="<channel-uuid>"   # notifications and pairing codes are posted here
+export OMC_BUZZ_CHANNELS="<uuid>,<uuid>"        # optional: more channels to watch
+export OMC_BUZZ_ALLOWED_USERS="<64-char lowercase hex pubkey>"  # senders allowed to write
+```
+
+Behaviour:
+
+- Notifications are posted to `OMC_BUZZ_HOME_CHANNEL`. A notification sent with a reply anchor (the id of an inbound
+  message) is posted under that message's thread root.
+- Inbound messages are polled every 4 seconds with `buzz messages get`. Messages from the identity itself are ignored.
+  The identity is read with `buzz users get`.
+- In channels, only messages that p-tag the identity are delivered, plus replies to messages OMC posted. Direct
+  messages are always delivered.
+- A channel met for the first time is polled from the daemon's start. Each channel's read position (its cursor and the
+  events read in the 60 second overlap before it) is kept in `buzz-state.json`. After a restart, the first poll of a
+  channel asks from its stored cursor minus 60 seconds: messages sent while the daemon was down are delivered, and events
+  already read are not. That poll asks for up to 500 events. A refused poll is repeated on the next sweep with the same limit; after three
+  refusals in a row, the channel is polled with 50 events, with a WARN, until a poll succeeds. A poll that returns 50
+  events or more logs a WARN, because the rest of the backlog may not be fetched. Later polls ask from the channel's last event, with the same 60 second overlap, and never
+  from before the daemon's start. The adapter does not check timestamps itself, so a CLI that ignores `--since` also
+  returns older messages.
+- A message is delivered once, by event id.
+- `OMC_BUZZ_ALLOWED_USERS` holds hex pubkeys, compared as written. Use lowercase hex. An npub entry never matches a
+  sender.
+- The private key is passed only to the `buzz` child process. It is redacted from error output.
+
+#### Relay bridge with buzz-acp
+
+`buzz-acp` is a separate program. It can run an ACP agent over stdio for a Buzz channel. The `BUZZ_*` variables below
+are read by `buzz-acp`, not by OMC. OMC's ACP agent is started through its `omc-acp` bin:
+
+```bash
+export BUZZ_RELAY_URL="wss://community.example.com"
+export BUZZ_PRIVATE_KEY="..."
+export BUZZ_ACP_AGENT_COMMAND="omc-acp"
+export OMC_ACP_AGENT=1
+
+buzz-acp
+```
+
+`OMC_ACP_AGENT=1` must be in the environment of the agent process. Without it, `omc-acp` exits (see `docs/ACP.md`).
+Leave `BUZZ_ACP_AGENT_ARGS` unset. Headless bridges answer ACP permission requests themselves, so set
+`BUZZ_ACP_AGENT_OWNER` to restrict who can prompt the agent, and run the bridge under a dedicated operating-system
+account.
+
+### DingTalk
+
+Switch: `OMC_DINGTALK=1`.
+
+- `OMC_DINGTALK_CLIENT_ID` (AppKey), `OMC_DINGTALK_CLIENT_SECRET` (AppSecret): required.
+- `OMC_DINGTALK_ALLOWED_USERS`: staffIds. Inbound warns when it is empty: a pairing code then goes to the latest
+  conversation of an allowed sender, so list the owner's staffId.
+
+Sending needs a live `sessionWebhook` from an allowed sender, which exists only after that sender has messaged the
+robot. Inbound runs over a stream connection and needs a WebSocket implementation in the Node runtime.
+
+### WeCom
+
+Switch: `OMC_WECOM=1`.
+
+Sending needs:
+
+- `OMC_WECOM_CORP_ID`, `OMC_WECOM_AGENT_ID`, `OMC_WECOM_SECRET`
+- `OMC_WECOM_ALLOWED_USERS`: the recipients. Sending fails without one.
+
+The callback (inbound) needs `OMC_WECOM_TOKEN`, `OMC_WECOM_ENCODING_AES_KEY` and `OMC_WECOM_PORT`. Without them the
+callback does not start. `OMC_WECOM_HOST` defaults to `127.0.0.1`.
+
+### WeChat
+
+Switch: `OMC_WEIXIN=1`.
+
+- `OMC_WEIXIN_TOKEN`: the bot token. Required.
+- `OMC_WEIXIN_BASE_URL`: default `https://ilinkai.weixin.qq.com`.
+- `OMC_WEIXIN_ALLOWED_USERS`: the notification recipients, and the sender allow list. Sending fails without a recipient.
+  Set one first, because the pairing code of an unknown sender cannot reach the owner until a recipient exists.
+
+Inbound is a long-poll loop.
+
+## Limits
+
+- SimpleX needs Node 22, or Node 20.10+ with `--experimental-websocket`. Inbound events that arrive during a parallel
+  send may be lost.
+- Mattermost does not fetch posts from the time the connection was lost.
+- Google Chat recognizes a thread only under the last part of a long notification.

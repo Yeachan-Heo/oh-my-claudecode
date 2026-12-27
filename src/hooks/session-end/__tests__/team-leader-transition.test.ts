@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -35,7 +36,37 @@ vi.mock('../../../team/runtime-v2.js', async (_importOriginal) => {
   };
 });
 
+const handoverMocks = vi.hoisted(() => ({
+  failRebind: false,
+  beforeRebind: null as null | (() => void),
+  probe: vi.fn(),
+}));
+
+vi.mock('../../../team/monitor.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../team/monitor.js')>('../../../team/monitor.js');
+  return {
+    ...actual,
+    rebindTeamLeaderSession: async (...args: Parameters<typeof actual.rebindTeamLeaderSession>) => {
+      if (handoverMocks.failRebind) throw new Error('rebind failed');
+      handoverMocks.beforeRebind?.();
+      return actual.rebindTeamLeaderSession(...args);
+    },
+  };
+});
+
+vi.mock('../../../team/team-owner-epoch.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../team/team-owner-epoch.js')>('../../../team/team-owner-epoch.js');
+  return {
+    ...actual,
+    currentProcessStartIdentity: (pid?: number, timeoutMs?: number) => {
+      handoverMocks.probe(pid, timeoutMs);
+      return actual.currentProcessStartIdentity(pid, timeoutMs);
+    },
+  };
+});
+
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
+import { PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
 import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
 import { recordTeamLeaderTransition, teamTransitionMarkerPath } from '../team-leader-transition.js';
 import { prepareCoreManifest } from '../cleanup-manifest.js';
@@ -134,10 +165,15 @@ describe('team leader handover on /clear and /resume', () => {
   it('a process that is not the recorded host does not take the team over', async () => {
     writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    // A copy of the marker under the pid of the parent process: a process that is not the recorded host must not consume it.
+    const foreignMarker = teamTransitionMarkerPath(dir, process.ppid);
+    fs.mkdirSync(path.dirname(foreignMarker), { recursive: true });
+    fs.copyFileSync(markerPath(), foreignMarker);
     process.env.OMC_SESSION_OWNER_PID = String(process.ppid);
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, SUCCESSOR_SESSION, 'clear')).resolves.toEqual([]);
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(foreignMarker)).toBe(false);
   });
 
   it('a marker whose host start identity differs from the live host does not act', async () => {
@@ -154,12 +190,47 @@ describe('team leader handover on /clear and /resume', () => {
   it('a stale marker does not act', async () => {
     writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as Record<string, unknown>;
-    fs.writeFileSync(markerPath(), JSON.stringify({ ...marker, created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString() }));
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as { sessions: Array<{ ended_at: string }> };
+    for (const end of marker.sessions) end.ended_at = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    fs.writeFileSync(markerPath(), JSON.stringify(marker));
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
     expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('an end counts for 30 minutes from its own end, not from a later end on the host', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as { sessions: Array<{ ended_at: string }> };
+    for (const end of marker.sessions) end.ended_at = new Date(Date.now() - 31 * 60_000).toISOString();
+    fs.writeFileSync(markerPath(), JSON.stringify(marker));
+    recordTeamLeaderTransition(dir, SUCCESSOR_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a team name from mode state is not handed over when the team has no directory', async () => {
+    const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: OLD_SESSION, team_name: 'ghost-team', current_phase: 'team-exec' }));
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a team directory without config or manifest counts, so its hand-over fails and the marker stays', async () => {
+    fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
+    const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: OLD_SESSION, team_name: 'bare-team', current_phase: 'team-exec' }));
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(fs.existsSync(markerPath())).toBe(true);
   });
 
   it('a consumed marker does not act a second time', async () => {
@@ -167,8 +238,65 @@ describe('team leader handover on /clear and /resume', () => {
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
     await rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear');
 
+    writeTeam(OLD_SESSION); // led by the old session again: only a consumed marker could move it
     await expect(rebindSessionOwnedTeamsOnTransition(dir, SUCCESSOR_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a second end before the hand-over keeps the first leader session in the marker', async () => {
+    const middleSession = '22222222-2222-4222-8222-222222222224';
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    recordTeamLeaderTransition(dir, middleSession, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a failed hand-over keeps the marker for the next SessionStart of the host', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    handoverMocks.failRebind = true;
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`team ${TEAM}`));
+    } finally {
+      handoverMocks.failRebind = false;
+      stderr.mockRestore();
+    }
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(true);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('an end whose host start cannot be read records no marker and says so', () => {
+    writeTeam(OLD_SESSION);
+    const unknownHostPid = 2147483646;
+    process.env.OMC_SESSION_OWNER_PID = String(unknownHostPid);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining('team leader hand-over'));
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(fs.existsSync(teamTransitionMarkerPath(dir, unknownHostPid))).toBe(false);
+  });
+
+  it('the record and the hand-over probe the host start with the hook timeout', async () => {
+    handoverMocks.probe.mockClear();
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    await rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear');
+
+    expect(handoverMocks.probe).toHaveBeenCalledWith(process.pid, PROCESS_START_PROBE_TIMEOUT_MS);
+    expect(handoverMocks.probe.mock.calls.every(([, timeoutMs]) => timeoutMs === PROCESS_START_PROBE_TIMEOUT_MS)).toBe(true);
   });
 
   it('outside git the marker and the team live under the home state anchor, and nothing lands in the directory or the process directory', async () => {
@@ -201,6 +329,58 @@ describe('team leader handover on /clear and /resume', () => {
       else process.env.USERPROFILE = previousUserProfile;
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('a session end that lands during the hand-over stays in the marker', async () => {
+    const laterSession = '22222222-2222-4222-8222-222222222224';
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    handoverMocks.beforeRebind = () => recordTeamLeaderTransition(dir, laterSession, 'clear');
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    } finally {
+      handoverMocks.beforeRebind = null;
+    }
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(JSON.parse(fs.readFileSync(markerPath(), 'utf8')).sessions.map((end: { session_id: string }) => end.session_id)).toEqual([laterSession]);
+  });
+
+  it('a team led by a session the left-over marker does not name is waited for until that end is recorded', async () => {
+    const laterSession = '22222222-2222-4222-8222-222222222224';
+    writeTeam(laterSession);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const writer = setTimeout(() => recordTeamLeaderTransition(dir, laterSession, 'clear'), 100);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    } finally {
+      clearTimeout(writer);
+    }
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a team whose config is missing is not counted as handed over: the marker stays', async () => {
+    writeTeam(OLD_SESSION);
+    fs.rmSync(absPath(dir, TeamPaths.config(TEAM)));
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(fs.existsSync(markerPath())).toBe(true);
+  });
+
+  it('a team with unreadable config and manifest is reported and keeps the marker', async () => {
+    writeTeam(OLD_SESSION);
+    fs.writeFileSync(absPath(dir, TeamPaths.config(TEAM)), '{not json');
+    fs.writeFileSync(absPath(dir, TeamPaths.manifest(TEAM)), '{not json');
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`team ${TEAM}`));
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(fs.existsSync(markerPath())).toBe(true);
   });
 
   it('team-cleanup with a clear manifest keeps the team', async () => {

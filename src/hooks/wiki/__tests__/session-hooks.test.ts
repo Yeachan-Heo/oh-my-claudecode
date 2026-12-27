@@ -7,10 +7,64 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { execFileSync } from 'child_process';
+import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
 import { commitWikiSessionEndCaptureIntent, onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
-import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+
+describe('Wiki session start notice for note conflicts', () => {
+  const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
+  const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
+  let root: string;
+  let originalCwd: string;
+  let originalGuard: string | undefined;
+
+  beforeEach(async () => {
+    originalCwd = process.cwd();
+    originalGuard = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    root = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-session-notes-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    if (originalGuard === undefined) delete process.env.OMC_MEMORY_GUARD;
+    else process.env.OMC_MEMORY_GUARD = originalGuard;
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  it('reports a conflict between two notes when the wiki directory does not exist', async () => {
+    // The note handler refuses to write without a project memory file, so the test writes one first.
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    expect(fs.existsSync(getWikiDir(root))).toBe(false);
+
+    expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
+
+  it('reports a conflict between two notes in the repository root when the session starts from a subdirectory', async () => {
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
+
+    expect(onSessionStart({ cwd: sub }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
+});
 
 describe('Wiki Session Hooks', () => {
   let tempDir: string;
@@ -190,6 +244,26 @@ describe('feedProjectMemory (environment.md)', () => {
 
     const env = readPage(tempDir, 'environment.md');
     expect(env!.content).toContain('**Frameworks:** React, Express');
+  });
+
+  it('creates environment.md from the repository root project-memory when the session starts from a subdirectory', () => {
+    const root = fs.realpathSync(tempDir);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    ensureWikiDir(root);
+    writeProjectMemory({
+      lastScanned: '2026-01-01T00:00:00.000Z',
+      projectRoot: root,
+      techStack: { languages: ['TypeScript'] },
+    });
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
+
+    onSessionStart({ cwd: sub });
+
+    const env = readPage(root, 'environment.md');
+    expect(env).not.toBeNull();
+    expect(env!.content).toContain('**Languages:** TypeScript');
   });
 
   it('updates environment.md when project-memory is newer', () => {

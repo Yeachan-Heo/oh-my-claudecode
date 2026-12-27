@@ -1,0 +1,182 @@
+/* global process */
+// Discipline mode (OMC_DISCIPLINE=1, or ~/.omc/discipline.json written by `omc discipline on`). Off by default.
+// The PostToolUse hook counts edits and passing checks per session in state/sessions/<id>/discipline.json. The Stop gate
+// blocks a completion claim while the last edit has no passing check after it, at most MAX_BLOCKS_PER_EDIT times per edit.
+// The gate names and the switch idea follow claude-octopus (MIT), .cursor-plugin/commands/octo-discipline.md; the text is written here.
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, extname, join } from 'node:path';
+import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { claimsCompletion } from './completion-claim.mjs';
+import { tokenizeBash, wordValue } from './shell-parse.mjs';
+
+export const DISCIPLINE_STATE_NAME = 'discipline';
+export const DISCIPLINE_STATE_FILE = 'discipline.json';
+const DISCIPLINE_CONFIG_FILE = 'discipline.json';
+const MAX_BLOCKS_PER_EDIT = 3;
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+// Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
+const NO_CHECK_FLAGS = new Set(['--version', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+// A version flag given alone prints the version and checks nothing. The flags are per runner: `pytest -v` runs the suite.
+const VERSION_FLAGS = new Map([
+  ['eslint', ['-v', '-V']], ['tsc', ['-v', '-V']], ['jest', ['-v', '-V']], ['vitest', ['-v', '-V']],
+  ['ruff', ['-V']], ['mypy', ['-V']], ['pytest', ['-V']], ['rspec', ['-v']],
+]);
+// A package manager runs a script by name: `npm run lint`, `pnpm lint`, `yarn test:unit`. Only these named checks count.
+const CHECK_SCRIPT = /^(test(:[\w.-]+)?|lint|typecheck)$/;
+// Edits of these files are not counted: docs and the state of the workflow are not what a check verifies.
+const NON_CODE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
+
+export const DISCIPLINE_DIRECTIVE = [
+  '<discipline>',
+  'Discipline mode is on. Apply these gates without being asked:',
+  '1. Plan before code: for a non-trivial change, state the approach first (skills: plan, deep-interview).',
+  '2. Verify before done: before you say "done", "fixed" or "passing", run the check and read its output (skill: verify).',
+  '3. Review after a non-trivial change: check it against the spec and for quality, through a subagent (skill: review).',
+  '4. Response to review: verify each review comment against the code before applying it.',
+  '5. Investigation: for a bug, an error or a failing test, find the root cause before proposing a fix (skill: trace).',
+  '6. Knowledge work: for research, writing or design, lock the goal and the audience first (skill: remember keeps the decisions).',
+  '7. Decisions: compare options with criteria and scores, not prose.',
+  'Off: `omc discipline off` or OMC_DISCIPLINE=0.',
+  '</discipline>',
+].join('\n');
+
+const STOP_REASON = '[OMC DISCIPLINE] Files were edited after the last passing check. Run the test, lint or typecheck command '
+  + 'and read its output before you say the work is done.';
+
+function readJson(file) {
+  try {
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+// The switch file is user configuration in ~/.omc, not workspace state.
+function configPath(home) {
+  const omcDir = join(home, '.omc');
+  return join(omcDir, DISCIPLINE_CONFIG_FILE);
+}
+
+/** True when discipline mode is on: OMC_DISCIPLINE=1 or 0 decides; otherwise the config file's `enabled` does. */
+export function disciplineOn(env = process.env, home = homedir()) {
+  const value = String(env?.OMC_DISCIPLINE ?? '').trim();
+  if (value === '1') return true;
+  if (value === '0') return false;
+  return existsSync(configPath(home)) && readJson(configPath(home)).enabled === true;
+}
+
+/** Writes the switch file `{enabled, since}` atomically. Returns its path. */
+export function writeDisciplineConfig(enabled, home = homedir(), now = new Date()) {
+  const file = configPath(home);
+  mkdirSync(dirname(file), { recursive: true });
+  atomicWriteFileSync(file, `${JSON.stringify({ enabled, since: now.toISOString() }, null, 2)}\n`);
+  return file;
+}
+
+// The tool a command runs and its arguments: `npx tsc -V`, `pnpm exec tsc -v` and `pnpm tsc -v` all run tsc.
+function runnerOf(words) {
+  const [first, second, third] = words;
+  if (first === 'npx' || first === 'bunx') return { tool: second, args: words.slice(2) };
+  if (PACKAGE_MANAGERS.has(first) && second === 'exec') return { tool: third, args: words.slice(3) };
+  if (first !== 'npm' && PACKAGE_MANAGERS.has(first) && VERIFY_TOOLS.has(second)) return { tool: second, args: words.slice(2) };
+  return { tool: first, args: words.slice(1) };
+}
+
+/** True for a single verification command: a test, lint or typecheck runner, with no shell operator (its exit code is the check's). */
+export function isVerifyCommand(command) {
+  if (typeof command !== 'string' || command.trim() === '') return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
+  const [first, second, third] = words;
+  if (first === undefined) return false;
+  const { tool, args } = runnerOf(words);
+  if (args.length === 1 && VERSION_FLAGS.get(tool)?.includes(args[0])) return false;
+  if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
+  if (VERIFY_TOOLS.has(first)) return true;
+  if (PACKAGE_MANAGERS.has(first)) {
+    if (second === 'run' || second === 'run-script') return CHECK_SCRIPT.test(third ?? '');
+    if (second === 'exec') return VERIFY_TOOLS.has(third);
+    // pnpm, yarn and bun also run a tool by name: `pnpm vitest run`, `yarn eslint .`.
+    if (first !== 'npm' && VERIFY_TOOLS.has(second)) return true;
+    // npm has one shortcut, `npm test`; pnpm, yarn and bun also run a script named by their first argument.
+    return first === 'npm' ? second === 'test' : CHECK_SCRIPT.test(second ?? '');
+  }
+  if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
+  return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
+}
+
+function readState(path) {
+  return existsSync(path) ? readJson(path) : {};
+}
+
+/**
+ * Applies `change(state)` to the state file under its lock and writes the result atomically. Returns true only when the write
+ * landed. withStateFileLockSync reports a lock it did not acquire by returning `{ acquired: false }`, not by throwing, so that
+ * result is checked here, and any error of the write is a failure too.
+ */
+function update(path, change) {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const result = withStateFileLockSync(path, () => {
+      const state = readState(path);
+      atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
+    });
+    return result.acquired === true;
+  } catch {
+    return false;
+  }
+}
+
+/** True for an edit of code: not a Markdown or text file, and not a file under `.omc`. */
+function isCodeEdit(filePath) {
+  if (typeof filePath !== 'string' || filePath === '') return true;
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized.split('/').includes('.omc')) return false;
+  return !NON_CODE_EXTENSIONS.has(extname(normalized).toLowerCase());
+}
+
+/** Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
+export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false, background = false }) {
+  if (failed) return;
+  const isEdit = EDIT_TOOLS.has(toolName);
+  // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
+  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && !background && isVerifyCommand(command))) return;
+  const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
+  update(path, (state) => {
+    const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;
+    return { ...state, seq, [field]: seq };
+  });
+}
+
+/**
+ * The Stop gate: a block when the last edit has no passing check after it and the message claims completion. After
+ * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say. The block
+ * does not spend its counter by itself: the caller calls `count()` when the block goes out as a block. `count()` returns true
+ * only when the counter was written; a block whose counter is not written must not go out. A caller that releases the Stop
+ * instead (a soft exit) does not call it, so the release spends nothing.
+ */
+export function disciplineStopBlock(path, message) {
+  const state = readState(path);
+  const edit = state.lastEditSeq;
+  if (!Number.isInteger(edit)) return null;
+  if (Number.isInteger(state.lastVerifySeq) && state.lastVerifySeq > edit) return null;
+  if (!claimsCompletion(message)) return null;
+  const blocks = state.blockedSeq === edit && Number.isInteger(state.blocks) ? state.blocks : 0;
+  if (blocks >= MAX_BLOCKS_PER_EDIT) return null;
+  return {
+    decision: 'block',
+    reason: STOP_REASON,
+    discipline: true,
+    count: () => update(path, (current) => {
+      const spent = current.blockedSeq === edit && Number.isInteger(current.blocks) ? current.blocks : 0;
+      return { ...current, blockedSeq: edit, blocks: spent + 1 };
+    }),
+  };
+}

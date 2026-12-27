@@ -30,6 +30,7 @@ const ALL_SHADOW = [
   'learner-extraction',
   'slop-warning',
   'simplifier-trigger',
+  'content-rule-judge',
 ];
 
 /** The configuration of one environment; the key is set unless the environment overrides it. */

@@ -5,13 +5,16 @@
 // "anthropic") must reach the provider byte for byte unchanged.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
+import { streamTranslated } from '../../../scripts/provider/provider-proxy.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const KEY = 'FAKE-KEY-WIRE-0123456789';
@@ -278,6 +281,22 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   it('responses stream broken by the provider: the client gets an error event and no message_stop', async () => {
     await brokenStream('resp-model', { type: 'response.output_text.delta', delta: 'a' });
   }, 15000);
+
+  it('a document block in a user turn goes out as a text block that names it, without its content, and the session goes on', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('document');
+    const port = await startProxy(c, fake.url);
+    try {
+      const document = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } };
+      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [document] }] });
+      expect(reply.status).toBe(200);
+      expect(fake.requests).toHaveLength(1);
+      expect(fake.requests[0].body).toContain('[content block of type document was not passed on because the model cannot read it]');
+      expect(fake.requests[0].body).not.toContain('JVBERi0=');
+    } finally {
+      await c.stop();
+    }
+  });
 
   it('a responses answer with status failed is an error in the Anthropic envelope, not an empty message', async () => {
     let answer = { status: 'failed', error: { message: 'boom' }, output: [] };
@@ -805,6 +824,26 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 15000);
 
+  it('a translator that throws when the provider stream ends answers with one translation failure and closes the answer', async () => {
+    const translator = {
+      binary: false,
+      finished: false,
+      stopKnown: false,
+      start: () => 'start;',
+      push: (text) => text,
+      end: () => { throw new Error('translator end failed'); },
+      fail: (message) => `fail:${message};`,
+    };
+    const written = [];
+    const res = { writeHead() {}, write: (text) => { written.push(text); return true; }, once() {}, end() { written.push('<end>'); } };
+    const upstreamRes = Object.assign(new EventEmitter(), { pause() {}, resume() {}, destroy() {}, complete: true });
+    const answered = streamTranslated(res, upstreamRes, translator, 120000);
+    upstreamRes.emit('data', Buffer.from('partial'));
+    upstreamRes.emit('end');
+    await answered;
+    expect(written).toEqual(['start;', 'partial', 'fail:translation failed;', '<end>']);
+  });
+
   it('a provider that goes silent after its headers ends the stream with an error event naming the silence', async () => {
     const fake = await fakeProvider((rec, res) => {
       sseHead(res);
@@ -880,6 +919,70 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       await run(['stop', '--state-dir', c.stateDir], c.env);
     }
   }, 60000);
+
+  it('a start with a fallback profile that has extra headers keeps a running server without a fallback, replaces one whose fallback headers differ, and keeps one whose fallback disappears', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('fallback-values', { pool: true, models: PLAIN });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const editDoc = (edit) => {
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      edit(doc);
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    };
+    const setBackup = (extraHeaders) => editDoc((doc) => {
+      doc.profiles.acme.accountPool.fallbackProfile = 'backup';
+      doc.profiles.backup = {
+        baseUrl: fake.url, stateDir: join(c.dir, 'state-backup'), accounts: [poolAccount(c.dir, 'gamma', BACKUP_KEY)],
+        accountPool: { enabled: true }, models: PLAIN, extraHeaders,
+      };
+    });
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      // The fallback profile appears with extra headers: the running server keeps its settings and values, with a warning.
+      setBackup({ 'x-zapas': 'one' });
+      const appeared = await run(args, c.env);
+      expect(appeared.code, appeared.err).toBe(0);
+      expect(appeared.out).toContain('already running');
+      expect(appeared.err).toContain('other fallback');
+      expect(appeared.err).not.toContain('other request values');
+      expect(pid()).toBe(running);
+      // The running server has no fallback values. It is stopped and started again, so it runs with the fallback profile that has extra headers.
+      const stopped = await run(['stop', '--state-dir', c.stateDir], c.env);
+      expect(stopped.code, stopped.err).toBe(0);
+      const restarted = await run(args, c.env);
+      expect(restarted.code, restarted.err).toBe(0);
+      expect(restarted.out).not.toContain('already running');
+      const withOne = pid();
+      expect(withOne).not.toBe(running);
+      // Both profiles have a fallback and its extra headers differ: the server is replaced.
+      setBackup({ 'x-zapas': 'two' });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).not.toContain('already running');
+      expect(pid()).not.toBe(withOne);
+      const withTwo = pid();
+      // The main profile gets an extra body: the server is replaced for the request values, the fallback stays.
+      editDoc((doc) => { doc.profiles.acme.extraBody = { top_k: 20 }; });
+      const bodyChanged = await run(args, c.env);
+      expect(bodyChanged.code, bodyChanged.err).toBe(0);
+      expect(bodyChanged.out).not.toContain('already running');
+      expect(pid()).not.toBe(withTwo);
+      const withBody = pid();
+      // The fallback profile disappears: the running server is kept with a warning and keeps its pid.
+      editDoc((doc) => { delete doc.profiles.acme.accountPool.fallbackProfile; });
+      const disappeared = await run(args, c.env);
+      expect(disappeared.code, disappeared.err).toBe(0);
+      expect(disappeared.out).toContain('already running');
+      expect(disappeared.err).toContain('other fallback');
+      expect(pid()).toBe(withBody);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 120000);
 
   it('a start that changes the model ids of a fallback profile replaces the server for a translated tier and keeps it for an anthropic one', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
@@ -1008,6 +1111,32 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(sha256(fake.requests[0].body)).toBe(sha256(payload));
     } finally {
       await c.stop();
+    }
+  });
+
+  it('a local/ prefix is removed from the model of a translated request; the client keeps the profile id; an anthropic model is sent unchanged', async () => {
+    const LOCAL = 'local/Qwen/Qwen2.5-Coder-7B-Instruct';
+    const answer = { id: 'c1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+    const fake = await fakeProvider((rec, res) => json(res, 200, answer));
+    const c = newCase('local-prefix', { models: { ...MODELS, opus: { id: LOCAL, wireApi: 'chat-completions' } } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, model: LOCAL });
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(fake.requests[0].body).model).toBe('Qwen/Qwen2.5-Coder-7B-Instruct');
+      expect(reply.json().model).toBe(LOCAL);
+    } finally {
+      await c.stop();
+    }
+    const plain = JSON.stringify({ model: 'local/x', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
+    const fakePlain = await fakeProvider((rec, res) => json(res, 200, { id: 'msg_2', type: 'message' }));
+    const cPlain = newCase('local-plain', { models: { ...PLAIN, haiku: { id: 'local/x' } } });
+    const portPlain = await startProxy(cPlain, fakePlain.url);
+    try {
+      await post(portPlain, '/v1/messages', plain);
+      expect(sha256(fakePlain.requests[0].body)).toBe(sha256(plain));
+    } finally {
+      await cPlain.stop();
     }
   });
 
@@ -1573,5 +1702,631 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     } finally {
       await c.stop();
     }
+  });
+
+  // Tool shim: a model without native tool calling. The provider gets the tools in its system prompt and no tools field;
+  // a call written as <tool_call>{json}</tool_call> in its answer becomes a tool_use block for the client.
+  // A profile translates all of its tiers or none (a mix is a profile error), so haiku gets a translated wireApi too.
+  const SHIM_MODELS = {
+    opus: { id: 'shim-model', wireApi: 'chat-completions', toolShim: true },
+    sonnet: { id: 'resp-model', wireApi: 'responses' },
+    haiku: { id: 'plain-model', wireApi: 'chat-completions' },
+  };
+  const SHIM_CALL = '<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>';
+  const SHIM_TOOLS = [{ name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } }];
+  const shimUser = { model: 'shim-model', max_tokens: 50, messages: [{ role: 'user', content: 'read a' }], tools: SHIM_TOOLS };
+
+  it('tool shim switch: a running server is replaced when the switch changes, both ways', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('shim-switch', { models: SHIM_MODELS });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const off = await run(args, c.env);
+      expect(off.code, off.err).toBe(0);
+      const offPid = pid();
+      const on = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(on.code, on.err).toBe(0);
+      expect(on.out).not.toContain('already running');
+      expect(pid()).not.toBe(offPid);
+      const onPid = pid();
+      const same = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(same.out).toContain('already running');
+      expect(pid()).toBe(onPid);
+      const back = await run(args, c.env);
+      expect(back.out).not.toContain('already running');
+      expect(pid()).not.toBe(onPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('tool shim: code is text by the CommonMark fence and span rules, and a call outside code is a call', async () => {
+    const readUse = expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } });
+    const quoted = 'Format:\n```\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n```\nThat is the format.';
+    const writing = '<tool_call>{"name":"Write","arguments":{"file_path":"/a","content":"a </tool_call> b"}}</tool_call>';
+    const twoTicks = '<tool_call>{"name":"Bash","arguments":{"command":"echo a`b"}}</tool_call>'
+      + '<tool_call>{"name":"Read","arguments":{"file_path":"/c`d"}}</tool_call>';
+    const text = (answer) => [{ type: 'text', text: answer }];
+    const cases = [
+      { answer: quoted, content: text(quoted), stop: 'end_turn' },
+      { answer: writing, content: [expect.objectContaining({ type: 'tool_use', name: 'Write', input: { file_path: '/a', content: 'a </tool_call> b' } })], stop: 'tool_use' },
+      { answer: `Format: \`${SHIM_CALL}\` is the format.`, content: text(`Format: \`${SHIM_CALL}\` is the format.`), stop: 'end_turn' },
+      { answer: `Format: \`\`${SHIM_CALL}\`\` is the format.`, content: text(`Format: \`\`${SHIM_CALL}\`\` is the format.`), stop: 'end_turn' },
+      { answer: `\`\`\`\`\n\`\`\`\n${SHIM_CALL}\n\`\`\`\``, content: text(`\`\`\`\`\n\`\`\`\n${SHIM_CALL}\n\`\`\`\``), stop: 'end_turn' },
+      { answer: `~~~\n\`\`\`\n${SHIM_CALL}\n~~~`, content: text(`~~~\n\`\`\`\n${SHIM_CALL}\n~~~`), stop: 'end_turn' },
+      { answer: `- \`\`\`\n  ${SHIM_CALL}\n  \`\`\``, content: text(`- \`\`\`\n  ${SHIM_CALL}\n  \`\`\``), stop: 'end_turn' },
+      { answer: `> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``, content: text(`> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``), stop: 'end_turn' },
+      { answer: `- \`\`\`\n  x\n  \`\`\`\n${SHIM_CALL}`, content: [...text('- ```\n  x\n  ```'), readUse], stop: 'tool_use' },
+      { answer: `\`\`\`npm test\`\`\` runs the tests.\n${SHIM_CALL}`, content: [...text('```npm test``` runs the tests.'), readUse], stop: 'tool_use' },
+      { answer: `1. Format:\n\n    ~~~\n    ${SHIM_CALL}\n    ~~~`, content: text(`1. Format:\n\n    ~~~\n    ${SHIM_CALL}\n    ~~~`), stop: 'end_turn' },
+      { answer: `10. Format:\n\n     ~~~\n     ${SHIM_CALL}\n  ~~~`, content: text(`10. Format:\n\n     ~~~\n     ${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `1. Format:\n\n    ~~~\n    x\n    ~~~\n${SHIM_CALL}`, content: [...text('1. Format:\n\n    ~~~\n    x\n    ~~~'), readUse], stop: 'tool_use' },
+      { answer: `> \`\`\`\n> x\n${SHIM_CALL}`, content: [...text('> ```\n> x'), readUse], stop: 'tool_use' },
+      { answer: `\`\`\`\n${SHIM_CALL}`, content: text(`\`\`\`\n${SHIM_CALL}`), stop: 'end_turn' },
+      { answer: twoTicks, content: [expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo a`b' } }), expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/c`d' } })], stop: 'tool_use' },
+      { answer: `\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``, content: text(`\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nReading now.\n${SHIM_CALL}`, content: [...text('Type:\n\n    ```\n\nReading now.'), readUse], stop: 'tool_use' },
+      { answer: `- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n${SHIM_CALL}`, content: [...text('- a\n  - b\n    - ```\n      ls\n      ```'), readUse], stop: 'tool_use' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``, content: text(`- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``), stop: 'end_turn' },
+      { answer: `1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `-\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`-\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`, content: text(`>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`), stop: 'end_turn' },
+      { answer: `- a\n\n  ~~~\n  x\n\t~~~\n\n  ${SHIM_CALL}`, content: [...text('- a\n\n  ~~~\n  x\n\t~~~'), readUse], stop: 'tool_use' },
+      { answer: `1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``, content: text(`1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``), stop: 'end_turn' },
+      { answer: `- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n  \`\`\`\n\n${SHIM_CALL}`, content: text(`- a\n  \`\`\`\n\n${SHIM_CALL}`), stop: 'end_turn' },
+    ];
+    const fake = await fakeProvider((rec, res, n) => json(res, 200, {
+      id: `chatcmpl-q${n}`,
+      choices: [{ message: { role: 'assistant', content: cases[n - 1].answer }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-parse', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const { answer, content, stop } of cases) {
+        const reply = await post(port, '/v1/messages', shimUser);
+        expect(reply.json().content, answer).toEqual(content);
+        expect(reply.json().stop_reason, answer).toBe(stop);
+      }
+      expect(JSON.parse(fake.requests[0].body).messages[0].content).toContain('A call inside a fenced code block or inside backticks is only an example');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: 50 000 code spans in one paragraph are paired in one pass, and the call after them is read in time', async () => {
+    const readUse = expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } });
+    const prose = '`a` '.repeat(50000).trim();
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-spans',
+      choices: [{ message: { role: 'assistant', content: `${prose} ${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-spans', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const started = Date.now();
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(reply.json().content).toEqual([{ type: 'text', text: prose }, readUse]);
+      expect(reply.json().stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: containers nested deeper than 32 are text, so 5000 list markers and 20 000 blank lines are read in time', async () => {
+    const markers = '- '.repeat(5000).trim();
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-depth',
+      choices: [{ message: { role: 'assistant', content: `${markers}${'\n'.repeat(20000)}${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-depth', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const started = Date.now();
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(reply.json().content).toEqual([{ type: 'text', text: markers }, expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } })]);
+      expect(reply.json().stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: with tool_choice none or no tools the prompt lists no tools and the answer is not read for calls; any and tool ask for a call', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-c',
+      choices: [{ message: { role: 'assistant', content: SHIM_CALL }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-choice', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const none = await post(port, '/v1/messages', { ...shimUser, tool_choice: { type: 'none' } });
+      expect(none.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+      expect(none.json().stop_reason).toBe('end_turn');
+      expect(fake.requests[0].body).not.toContain('file_path');
+      const noTools = await post(port, '/v1/messages', { model: 'shim-model', max_tokens: 50, messages: [{ role: 'user', content: 'read a' }] });
+      expect(noTools.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+      expect(noTools.json().stop_reason).toBe('end_turn');
+      const forced = await post(port, '/v1/messages', { ...shimUser, tool_choice: { type: 'tool', name: 'Read' } });
+      expect(forced.json().stop_reason).toBe('tool_use');
+      expect(JSON.parse(fake.requests[2].body).messages[0].content).toContain('You must call the tool Read in this answer.');
+      const any = await post(port, '/v1/messages', { ...shimUser, tool_choice: { type: 'any' } });
+      expect(any.json().stop_reason).toBe('tool_use');
+      expect(JSON.parse(fake.requests[3].body).messages[0].content).toContain('You must call one of the tools below in this answer.');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: an answer without a call streams its whole text; a responses model with the shim streams its call', async () => {
+    const fake = await fakeProvider((rec, res, n) => {
+      sseHead(res);
+      if (n === 1) {
+        chunk(res, { id: 'c7', choices: [{ delta: { content: 'All done.' }, finish_reason: null }] });
+        chunk(res, { id: 'c7', choices: [{ delta: {}, finish_reason: 'stop' }] });
+        res.write('data: [DONE]\n\n');
+      } else {
+        chunk(res, { type: 'response.output_text.delta', delta: SHIM_CALL });
+        chunk(res, { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 5, output_tokens: 4 } } });
+      }
+      res.end();
+    });
+    const models = { ...SHIM_MODELS, sonnet: { id: 'resp-model', wireApi: 'responses', toolShim: true } };
+    const c = newCase('shim-stream-plain', { models });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const plain = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      const plainEvents = sseEvents(plain.text);
+      expect(plainEvents.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe('All done.');
+      expect(plainEvents.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('end_turn');
+      const call = await post(port, '/v1/messages', { ...shimUser, model: 'resp-model', stream: true });
+      const callEvents = sseEvents(call.text);
+      expect(callEvents.find((e) => e.event === 'content_block_start').data.content_block).toMatchObject({ type: 'tool_use', name: 'Read' });
+      expect(callEvents.some((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta')).toBe(false);
+      expect(callEvents.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: a <tool_call> in the answer text becomes a tool_use block; the provider gets no tools field', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s1',
+      choices: [{ message: { role: 'assistant', content: `Reading it. ${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 5 },
+    }));
+    const c = newCase('shim', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(reply.status).toBe(200);
+      const body = JSON.parse(fake.requests[0].body);
+      expect(body.tools).toBeUndefined();
+      expect(body.messages[0].role).toBe('system');
+      expect(body.messages[0].content).toContain('file_path');
+      const answer = reply.json();
+      expect(answer.content[0]).toEqual({ type: 'text', text: 'Reading it.' });
+      expect(answer.content[1].type).toBe('tool_use');
+      expect(answer.content[1].name).toBe('Read');
+      expect(answer.content[1].input).toEqual({ file_path: '/a' });
+      expect(answer.content[1].id).toMatch(/^toolu_[0-9a-f]{24}$/);
+      expect(answer.stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: the call streams as a tool_use block and no text delta is sent for it', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c5', choices: [{ delta: { content: '<tool_call>{"name":"Read",' }, finish_reason: null }] });
+      chunk(res, { id: 'c5', choices: [{ delta: { content: '"arguments":{"file_path":"/a"}}</tool_call>' }, finish_reason: null }] });
+      chunk(res, { id: 'c5', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('shim-stream', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      const start = events.find((e) => e.event === 'content_block_start');
+      expect(start.data.content_block).toMatchObject({ type: 'tool_use', name: 'Read', input: {} });
+      expect(events.some((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta')).toBe(false);
+      const input = events.filter((e) => e.event === 'content_block_delta').map((e) => e.data.delta.partial_json).join('');
+      expect(JSON.parse(input)).toEqual({ file_path: '/a' });
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('tool_use');
+      expect(events.at(-1).event).toBe('message_stop');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: a call whose JSON does not parse stays plain text with no tool_use', async () => {
+    const broken = '<tool_call>{"name": Read}</tool_call>';
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s2',
+      choices: [{ message: { role: 'assistant', content: broken }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-bad', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(reply.json().content).toEqual([{ type: 'text', text: broken }]);
+      expect(reply.json().stop_reason).toBe('end_turn');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim on: a tier without toolShim keeps its tools and its answer text', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s4',
+      choices: [{ message: { role: 'assistant', content: SHIM_CALL }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-plain', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, model: 'plain-model' });
+      expect(JSON.parse(fake.requests[0].body).tools[0].function.name).toBe('Read');
+      expect(reply.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: an unclosed fence hides the call in the stream too: the whole text streams as text', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c8', choices: [{ delta: { content: 'Format:\n```\n' }, finish_reason: null }] });
+      chunk(res, { id: 'c8', choices: [{ delta: { content: SHIM_CALL }, finish_reason: null }] });
+      chunk(res, { id: 'c8', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('shim-stream-fence', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      const events = sseEvents(reply.text);
+      expect(events.some((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use')).toBe(false);
+      expect(events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe(`Format:\n\`\`\`\n${SHIM_CALL}`);
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('end_turn');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: text before the call and a tag split across two chunks give one tool_use block', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c6', choices: [{ delta: { content: 'Reading now. <tool_' }, finish_reason: null }] });
+      chunk(res, { id: 'c6', choices: [{ delta: { content: 'call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>' }, finish_reason: null }] });
+      chunk(res, { id: 'c6', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('shim-stream-split', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      const start = events.find((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+      expect(start.data.content_block).toMatchObject({ name: 'Read' });
+      const text = events
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta.text !== undefined)
+        .map((e) => e.data.delta.text)
+        .join('');
+      expect(text).toBe('Reading now.');
+      const input = events
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta.partial_json !== undefined)
+        .map((e) => e.data.delta.partial_json)
+        .join('');
+      expect(JSON.parse(input)).toEqual({ file_path: '/a' });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim off (switch unset): the request keeps its tools and the call stays text', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s3',
+      choices: [{ message: { role: 'assistant', content: SHIM_CALL }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-off', { models: SHIM_MODELS });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(JSON.parse(fake.requests[0].body).tools[0].function.name).toBe('Read');
+      expect(reply.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: earlier calls and results of the turn reach the provider as text', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s4',
+      choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-history', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    const toolId = 'toolu_0123456789abcdef01234567';
+    try {
+      const reply = await post(port, '/v1/messages', {
+        ...shimUser,
+        messages: [
+          { role: 'user', content: 'read a' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: '/a' } }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'file body' }] },
+        ],
+      });
+      expect(reply.status).toBe(200);
+      const body = JSON.parse(fake.requests[0].body);
+      expect(JSON.stringify(body)).not.toContain('tool_calls');
+      expect(body.messages[2].content).toBe(SHIM_CALL);
+      expect(body.messages[3].content).toBe(`<tool_result tool_use_id="${toolId}">\nfile body\n</tool_result>`);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: a provider error answer without a stream keeps its message, and an overflow keeps its capability token', async () => {
+    let answer = { error: { message: 'boom' } };
+    const fake = await fakeProvider((rec, res) => json(res, 200, { id: 'c-e', ...answer }));
+    const c = newCase('shim-error', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const failed = await post(port, '/v1/messages', shimUser);
+      expect(failed.status).toBe(502);
+      expect(failed.json()).toEqual({ type: 'error', error: { type: 'api_error', message: 'boom' } });
+      answer = { error: { code: 'context_length_exceeded', message: 'too long' } };
+      const overflow = await post(port, '/v1/messages', shimUser);
+      expect(overflow.status).toBe(400);
+      expect(overflow.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'capability_rejected: prompt_too_long. too long' } });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: a server tool such as web_search is refused with 400 in shim mode too, and no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('shim-server-tool', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }];
+      const reply = await post(port, '/v1/messages', { ...shimUser, tools });
+      expect(reply.status).toBe(400);
+      expect(reply.text).toContain('web_search');
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim switch in the fallback profile: a running server is replaced when the switch changes, both ways', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const fallbackModels = {
+      opus: { id: 'backup-chat', wireApi: 'chat-completions', toolShim: true },
+      sonnet: { id: 'backup-chat', wireApi: 'chat-completions' },
+      haiku: { id: 'backup-chat', wireApi: 'chat-completions' },
+    };
+    const c = newCase('shim-switch-fallback', { pool: true, fallback: { baseUrl: fake.url, models: fallbackModels } });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const off = await run(args, c.env);
+      expect(off.code, off.err).toBe(0);
+      const offPid = pid();
+      const on = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(on.code, on.err).toBe(0);
+      expect(on.out).not.toContain('already running');
+      expect(on.err).not.toContain('it is kept');
+      expect(pid()).not.toBe(offPid);
+      const onPid = pid();
+      const same = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(same.out).toContain('already running');
+      expect(pid()).toBe(onPid);
+      const back = await run(args, c.env);
+      expect(back.code, back.err).toBe(0);
+      expect(back.out).not.toContain('already running');
+      expect(back.err).not.toContain('it is kept');
+      expect(pid()).not.toBe(onPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('tool shim on a model whose wireApi is anthropic is refused with the name of the field', async () => {
+    const c = newCase('shim-anthropic', { models: { ...PLAIN, haiku: { id: 'plain-model', toolShim: true } } });
+    const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain('models.haiku.toolShim');
+  });
+});
+
+// Unit checks of the translation functions, without the proxy: model ids, refused blocks and tools, the stream translator.
+const wire = createRequire(import.meta.url)('../../../scripts/provider/lib/wire.cjs');
+
+describe('wire translation units', () => {
+  const RESP = { model: 'resp-model', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] };
+  const eventsOf = (text) => text.split('\n\n').filter(Boolean).map((block) => ({
+    event: block.split('\n')[0].slice(7),
+    data: JSON.parse(block.split('\n')[1].slice(6)),
+  }));
+
+  it('the one-million marker is ignored when the model is matched and never reaches the provider', () => {
+    const models = {
+      opus: { id: 'chat-model[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'resp-model', wireApi: 'responses' }, haiku: { id: 'plain-model', wireApi: 'chat-completions' },
+    };
+    expect(wire.wireApiFor(models, 'chat-model')).toBe('chat-completions');
+    expect(wire.wireApiFor(models, 'chat-model[1m]')).toBe('chat-completions');
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'chat-model[1m]' }, new wire.ToolIds()).body.model).toBe('chat-model');
+  });
+
+  it('a model that no tier names takes the sonnet format in a translated profile, and anthropic in a plain one', () => {
+    const translated = { opus: { id: 'a', wireApi: 'chat-completions' }, sonnet: { id: 'b', wireApi: 'responses' }, haiku: { id: 'c', wireApi: 'chat-completions' } };
+    expect(wire.wireApiFor(translated, 'other-model')).toBe('responses');
+    const plain = { opus: { id: 'a' }, sonnet: { id: 'b' }, haiku: { id: 'c' } };
+    expect(wire.wireApiFor(plain, 'other-model')).toBe('anthropic');
+  });
+
+  it('the output limit goes out as max_completion_tokens for reasoning models only', () => {
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'o3' }, new wire.ToolIds()).body.max_completion_tokens).toBe(5);
+    expect(wire.prepareRequest('chat-completions', { ...RESP, model: 'chat-model' }, new wire.ToolIds()).body.max_tokens).toBe(5);
+  });
+
+  it('a server tool is dropped beside function tools, and refused when it is the only or the forced tool', () => {
+    const server = { type: 'web_search_20250305', name: 'web_search' };
+    const out = wire.prepareRequest('chat-completions', { ...RESP, tools: [server, { name: 'Read', input_schema: { type: 'object' } }] }, new wire.ToolIds());
+    expect(out.body.tools.map((t) => t.function.name)).toEqual(['Read']);
+    expect(() => wire.prepareRequest('chat-completions', { ...RESP, tools: [server] }, new wire.ToolIds())).toThrow(/server tools/);
+    expect(() => wire.prepareRequest('responses', { ...RESP, tools: [server], tool_choice: { type: 'tool', name: 'web_search' } }, new wire.ToolIds())).toThrow(/server tools/);
+  });
+
+  it('a document block in history becomes a text block that names its type and says it was not passed on, the session goes on', () => {
+    const doc = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
+    const chat = wire.prepareRequest('chat-completions', { ...RESP, messages: [{ role: 'user', content: [{ type: 'text', text: 'read' }, doc] }] }, new wire.ToolIds());
+    expect(JSON.stringify(chat.body.messages)).toContain('[content block of type document was not passed on because the model cannot read it]');
+    expect(JSON.stringify(chat.body.messages)).not.toContain('AAAA');
+    expect(JSON.stringify(chat.body.messages)).toContain('read');
+    const responses = wire.prepareRequest('responses', { ...RESP, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [doc] }] }] }, new wire.ToolIds());
+    expect(JSON.stringify(responses.body.input)).toContain('[content block of type document was not passed on because the model cannot read it]');
+    expect(JSON.stringify(responses.body.input)).not.toContain('AAAA');
+  });
+
+  it('a fragment without an index that repeats the id of an indexed call goes to that call, not to a new block', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_0', function: { name: 'Read', arguments: '{"a":' } }] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: 'call_0', function: { arguments: '1}' } }] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+    text += translator.push('data: [DONE]\n\n');
+    const events = eventsOf(text);
+    const starts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+    expect(starts).toHaveLength(1);
+    const input = events.filter((e) => e.event === 'content_block_delta' && e.data.index === starts[0].data.index).map((e) => e.data.delta.partial_json).join('');
+    expect(JSON.parse(input)).toEqual({ a: 1 });
+  });
+
+  it('two calls with one provider id and two indexes are two blocks, each with its own arguments', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [
+      { index: 0, id: 'call_0', function: { name: 'Read', arguments: '{"a":1}' } },
+      { index: 1, id: 'call_0', function: { name: 'Grep', arguments: '{"b":2}' } },
+    ] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+    text += translator.push('data: [DONE]\n\n');
+    const events = eventsOf(text);
+    const starts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+    expect(starts).toHaveLength(2);
+    expect(starts[0].data.content_block.id).not.toBe(starts[1].data.content_block.id);
+    const inputOf = (index) => events.filter((e) => e.event === 'content_block_delta' && e.data.index === index).map((e) => e.data.delta.partial_json).join('');
+    expect(JSON.parse(inputOf(starts[0].data.index))).toEqual({ a: 1 });
+    expect(JSON.parse(inputOf(starts[1].data.index))).toEqual({ b: 2 });
+  });
+
+  it('a chat stream that named its stop reason is complete at end() even without [DONE]', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hi' } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    expect(translator.stopKnown).toBe(true);
+    expect(translator.finished).toBe(false);
+    text += translator.end('');
+    expect(translator.finished).toBe(true);
+    expect(eventsOf(text).some((e) => e.event === 'message_stop')).toBe(true);
+  });
+
+  it('the same provider call id in two answers gets two client ids, and each maps back to the provider id', () => {
+    const ids = new wire.ToolIds();
+    const answer = () => ({ choices: [{ message: { tool_calls: [{ id: 'call_0', function: { name: 'Read', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] });
+    const a = wire.toAnthropicResponse('chat-completions', answer(), 'm', ids);
+    const b = wire.toAnthropicResponse('chat-completions', answer(), 'm', ids);
+    expect(a.content[0].id).not.toBe(b.content[0].id);
+    expect(ids.toProvider(b.content[0].id)).toBe('call_0');
+  });
+
+  it('parallel tool calls without index get one block each, and each keeps its own arguments', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [
+      { id: 'call_a', function: { name: 'Read', arguments: '{"file_path":"/a"}' } },
+      { id: 'call_b', function: { name: 'Read', arguments: '{"file_path":"/b"}' } },
+    ] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+    text += translator.push('data: [DONE]\n\n');
+    const events = eventsOf(text);
+    const starts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+    expect(starts).toHaveLength(2);
+    expect(starts[0].data.content_block.id).not.toBe(starts[1].data.content_block.id);
+    const inputOf = (index) => events.filter((e) => e.event === 'content_block_delta' && e.data.index === index).map((e) => e.data.delta.partial_json).join('');
+    expect(JSON.parse(inputOf(starts[0].data.index))).toEqual({ file_path: '/a' });
+    expect(JSON.parse(inputOf(starts[1].data.index))).toEqual({ file_path: '/b' });
+  });
+
+  it('a stream line that is JSON but not an object ends the answer with an error', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    const events = eventsOf(translator.push('data: null\n\n'));
+    expect(events[0].event).toBe('error');
+    expect(translator.finished).toBe(true);
+  });
+
+  it('a context overflow in the stream is an invalid_request_error with the token, and a secret in its text is masked', () => {
+    const secret = 'FAKE-KEY-' + 'WIRE-STREAM-0987654321';
+    const translator = wire.createStreamTranslator('responses', { model: 'm', ids: new wire.ToolIds(), redact: (text) => text.split(secret).join('[REDACTED]') });
+    const text = translator.push(`data: ${JSON.stringify({ type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: `too long for ${secret}` } } })}\n\n`);
+    const error = eventsOf(text).find((e) => e.event === 'error');
+    expect(error.data.error.type).toBe('invalid_request_error');
+    expect(error.data.error.message).toContain('capability_rejected: prompt_too_long');
+    expect(error.data.error.message).toContain('[REDACTED]');
+    expect(text).not.toContain(secret);
+  });
+
+  it('a secret that sits past the 2000th character of an error body is masked, not cut before the mask runs', () => {
+    const secret = 'FAKE-KEY-' + 'WIRE-BODY-5566778899';
+    const body = `${'x'.repeat(1980)}${secret}`;
+    const failure = wire.classifyUpstreamError(401, body, (text) => text.split(secret).join('[REDACTED]'));
+    expect(failure.error.message).not.toContain('FAKE-KEY-');
+    expect(failure.error.message.endsWith('[REDACTED]')).toBe(true);
+  });
+
+  it('an unterminated stream line over the limit throws in the parser, which the translator turns into an error', () => {
+    expect(() => new wire.SseParser(16).push('x'.repeat(32))).toThrow(/too large/);
   });
 });

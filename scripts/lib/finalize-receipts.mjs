@@ -224,6 +224,16 @@ export function commandProblems(commands) {
 }
 
 /**
+ * Records a receipt for a finalize command that a verified CI run passed on this commit. No command runs here; the
+ * receipt names the CI run in `runId`.
+ */
+export function recordCiReceipt(dir, { name, lane, run, head, runId }) {
+  const receipt = { name, lane: lane ?? null, head, runSha256: commandRunHash(run), exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
+  writeReceipt(dir, receipt);
+  return receipt;
+}
+
+/**
  * A receipt is valid when its command, with the same run text, passed on the commit of `state` (see repoState) and the working
  * tree is clean. `state` is read once per evaluation, so the checks of several commands share the same git calls.
  */

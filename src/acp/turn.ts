@@ -16,10 +16,9 @@ import type { PermissionContext } from './permissions.js';
 import { processStartedAt } from './process-identity.js';
 import {
   claimSessionTurn,
-  isPidAlive,
+  newControlEndpoint,
   readSession,
   saveSession,
-  socketPathFor,
   touch,
   type SessionRecord,
 } from './registry.js';
@@ -70,16 +69,8 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
   const resume = options.resume;
   const isSession = options.mode === 'session';
   if (resume?.status === 'closed') throw new AcpError('ACP_SESSION_CLOSED', `ACP_SESSION_CLOSED: session ${resume.id} is closed`);
-  // A running record names its owner: only a live owner makes the session busy. A dead owner leaves a stale record, which resumes.
-  if (resume?.status === 'running' && resume.ownerPid !== undefined && isPidAlive(resume.ownerPid)) {
-    throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: session ${resume.id} has a running turn`);
-  }
   if (resume && !resume.agentSessionId) {
     throw new AcpError('ACP_RESUME_UNSUPPORTED', `ACP_RESUME_UNSUPPORTED: session ${resume.id} has no agent session to continue`);
-  }
-  if (isSession && process.platform === 'win32') {
-    // The control socket is a file path, which Node on Windows does not accept for IPC: refused before the adapter starts.
-    throw new AcpError('ACP_PLATFORM_UNSUPPORTED', 'ACP_PLATFORM_UNSUPPORTED: session mode needs a POSIX host (its control socket is a file path)');
   }
   const now = new Date().toISOString();
   const base: SessionRecord = resume ?? {
@@ -93,7 +84,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     updatedAt: now,
   };
   const eventsPath = eventsPathFor(cwd, base.id);
-  // The exclusive claim is what makes two turns of one session impossible; the status check above only gives the clearer error.
+  // The exclusive claim is what makes two turns of one session impossible, and it alone decides whether an earlier turn is still running.
   const releaseClaim = claimSessionTurn(cwd, base.id);
 
   let text = '';
@@ -138,6 +129,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       ? await withDeadline(connection.resumeSession(resume.agentSessionId!, cwd), options.timeoutMs, 'session/resume')
       : await withDeadline(connection.newSession(cwd), options.timeoutMs, 'session/new');
     const adapterStartedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
+    const controlEndpoint = isSession ? newControlEndpoint(cwd, base.id) : undefined;
     const running: SessionRecord = {
       ...base,
       agentSessionId: sessionId,
@@ -147,13 +139,14 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       ownerPid: process.pid,
       ...(connection.pid !== undefined ? { adapterPid: connection.pid } : {}),
       ...(adapterStartedAt !== undefined ? { adapterStartedAt } : {}),
+      ...(controlEndpoint !== undefined ? { controlEndpoint } : {}),
     };
     saveSession(touch(running));
     heartbeat = setInterval(() => beatSession(cwd, running.id), HEARTBEAT_MS);
     heartbeat.unref();
 
-    if (isSession) {
-      control = await listenControl(socketPathFor(cwd, running.id), {
+    if (controlEndpoint !== undefined) {
+      control = await listenControl(controlEndpoint, {
         steer: (instruction) => {
           if (!accepting) return { ok: false, error: 'the turn has ended; start a new turn with spawn --resume' };
           queue.push(instruction);
@@ -207,7 +200,7 @@ export function beatSession(cwd: string, id: string): void {
 
 /**
  * Writes the record after a turn: a run is closed; a session is idle again unless it was closed while the turn ran.
- * The owner and adapter pids are cleared, so the record no longer names a running adapter.
+ * The owner and adapter pids and the control endpoint are cleared, so the record no longer names a running adapter or a listening turn.
  */
 function recordTurnEnd(cwd: string, base: SessionRecord, isSession: boolean, stopReason: string | undefined): void {
   const latest = readSession(cwd, base.id) ?? base;
@@ -216,6 +209,7 @@ function recordTurnEnd(cwd: string, base: SessionRecord, isSession: boolean, sto
   delete next.ownerPid;
   delete next.adapterPid;
   delete next.adapterStartedAt;
+  delete next.controlEndpoint;
   if (stopReason !== undefined) next.lastStopReason = stopReason;
   saveSession(touch(next));
 }

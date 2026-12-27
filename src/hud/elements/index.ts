@@ -25,6 +25,7 @@ export { detectApiKeySource, renderApiKeySource, type ApiKeySource } from './api
 export { renderAccount } from './account.js';
 export { renderMissionBoard } from './mission-board.js';
 export { renderJev } from './jev.js';
+export { renderAttention } from './attention.js';
 export { renderSessionSummary, type SessionSummaryState } from './session-summary.js';
 export { renderLastTool } from './last-tool.js';
 export { renderHostname } from './hostname.js';

@@ -547,6 +547,39 @@ describe('unified MCP registry sync', () => {
     expect(codexConfig).not.toContain('startup_timeout_sec = 15');
   });
 
+  it('keeps dormant registry servers out of the Claude and Codex config', () => {
+    process.env.OMC_EXT_MANAGER = '1';
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      echo: { command: 'node', args: ['echo.mjs'], dormant: true },
+      gitnexus: { command: 'gitnexus', args: ['mcp'], dormant: false },
+    }, null, 2));
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.serverNames).toEqual(['gitnexus']);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: { gitnexus: { command: 'gitnexus', args: ['mcp'] } },
+    });
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).not.toContain('echo');
+    expect(inspectUnifiedMcpRegistrySync().claudeMissing).toEqual([]);
+    expect(inspectUnifiedMcpRegistrySync().codexMissing).toEqual([]);
+  });
+
+  it('writes dormant registry servers to the host configs while the extension manager is off', () => {
+    delete process.env.OMC_EXT_MANAGER;
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      echo: { command: 'node', args: ['echo.mjs'], dormant: true },
+    }, null, 2));
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.serverNames).toEqual(['echo']);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toMatchObject({
+      mcpServers: { echo: { command: 'node', args: ['echo.mjs'] } },
+    });
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).toContain('[mcp_servers.echo]');
+  });
+
   it('removes legacy mcpServers from settings.json while preserving unrelated Claude settings', () => {
     const existingSettings = {
       theme: 'dark',
@@ -1567,7 +1600,7 @@ describe('unified MCP registry sync', () => {
     expect(status.claudeMismatched).toEqual([]);
   });
 
-  it('rejects physical multiline arrays (issue #3601)', () => {
+  it('reads physical multiline arrays in full and reports a server whose args the registry lacks (issue #3601)', () => {
     const registry = {
       multiline: { command: 'python', args: ['prefix', 'second'] },
     };
@@ -1593,8 +1626,10 @@ describe('unified MCP registry sync', () => {
 
     const status = inspectUnifiedMcpRegistrySync();
 
+    // `multiline` has its args read in full, so it matches. `multiline_control` has the same args in Codex but none in the
+    // registry, which is a real mismatch; before the args were read, the missing args hid it.
     expect(status.codexMissing).toEqual([]);
-    expect(status.codexMismatched).toEqual(['multiline']);
+    expect(status.codexMismatched).toEqual(['multiline_control']);
     expect(status.claudeMissing).toEqual([]);
     expect(status.claudeMismatched).toEqual([]);
   });

@@ -1,3 +1,5 @@
+/** Types of state-root.mjs (the TypeScript sources import the state root resolvers). */
+
 /** The paths of a session-scoped state file, as resolved for a hook. */
 export interface SessionStatePaths {
   readPath: string;
@@ -14,6 +16,9 @@ export interface SessionStatePathOptions {
 
 /** The absolute path of the .omc root of a worktree directory, respecting OMC_STATE_DIR. */
 export function resolveOmcStateRoot(directory: string): Promise<string>;
+
+/** The project identifier of a working tree: the name of its centralized OMC state directory. */
+export function projectIdentifierOf(directory: string, env?: Record<string, string | undefined>): Promise<string>;
 
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(

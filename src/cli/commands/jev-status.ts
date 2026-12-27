@@ -18,7 +18,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
   readJevLiveState,
@@ -387,6 +387,7 @@ export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty valu
 
 function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
+  if (config.endpointProfileReason) return `endpoint profile not used, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
   if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }

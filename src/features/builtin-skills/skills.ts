@@ -12,7 +12,7 @@
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, dirname, basename, resolve, relative, isAbsolute, win32 } from 'path';
 import { fileURLToPath } from 'url';
-import type { BuiltinSkill } from './types.js';
+import type { BuiltinSkill, SkillMcpConfig, SkillMcpServerConfig } from './types.js';
 import { parseFrontmatter, parseFrontmatterAliases } from '../../utils/frontmatter.js';
 import { rewriteOmcCliInvocations } from '../../utils/omc-cli-rendering.js';
 import { parseSkillPipelineMetadata, renderSkillPipelineGuidance } from '../../utils/skill-pipeline.js';
@@ -227,16 +227,86 @@ export function renderBundledSkillBody(skillName: string, body: string): string 
     : rewrittenBody;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isPlainObject(value) && Object.values(value).every((item) => typeof item === 'string');
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const protocol = new URL(value).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** One server of `mcp-servers`, or undefined when its fields do not fit its type. */
+function normalizeSkillMcpServer(value: unknown): SkillMcpServerConfig | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const type = value.type ?? 'stdio';
+  if (type === 'stdio') {
+    const { command, args, env } = value;
+    if (typeof command !== 'string' || command.trim() === '') return undefined;
+    if (args !== undefined && (!Array.isArray(args) || !args.every((item) => typeof item === 'string'))) return undefined;
+    if (env !== undefined && !isStringRecord(env)) return undefined;
+    return {
+      type: 'stdio',
+      command,
+      ...(args === undefined ? {} : { args: args as string[] }),
+      ...(isStringRecord(env) ? { env } : {}),
+    };
+  }
+  if (type === 'http' || type === 'sse') {
+    const { url, headers } = value;
+    if (typeof url !== 'string' || !isHttpUrl(url)) return undefined;
+    if (headers !== undefined && !isStringRecord(headers)) return undefined;
+    const kind = type === 'sse' ? 'sse' : 'http';
+    return { type: kind, url, ...(isStringRecord(headers) ? { headers } : {}) };
+  }
+  return undefined;
+}
+
+/**
+ * Reads the `mcp-servers` frontmatter value: one line of JSON, server name to server. A broken value or server is
+ * dropped with a warning that names the skill and never the value, so the skill still loads without it.
+ */
+export function parseSkillMcpServers(skillName: string, raw: string | undefined): SkillMcpConfig | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.warn(`skill ${skillName}: mcp-servers is not valid JSON; its MCP servers are ignored`);
+    return undefined;
+  }
+  if (!isPlainObject(parsed)) {
+    console.warn(`skill ${skillName}: mcp-servers is not a JSON object; its MCP servers are ignored`);
+    return undefined;
+  }
+  const config: SkillMcpConfig = {};
+  for (const [serverName, value] of Object.entries(parsed)) {
+    const server = normalizeSkillMcpServer(value);
+    if (server) config[serverName] = server;
+    else console.warn(`skill ${skillName}: MCP server ${serverName} is not valid and is ignored`);
+  }
+  return Object.keys(config).length > 0 ? config : undefined;
+}
+
 /**
  * Load a single skill from a SKILL.md file
  */
-function loadSkillFromFile(skillPath: string, skillName: string): BuiltinSkill[] {
+export function loadSkillFromFile(skillPath: string, skillName: string): BuiltinSkill[] {
   try {
     const content = readFileSync(skillPath, 'utf-8');
     const { metadata, body } = parseFrontmatter(content);
     const resolvedName = metadata.name || skillName;
     const safePrimaryName = toSafeSkillName(resolvedName);
     const pipeline = parseSkillPipelineMetadata(metadata);
+    const mcpConfig = parseSkillMcpServers(safePrimaryName, metadata['mcp-servers']);
     const fullBody = readBundledSkillBody(skillPath, metadata, body);
     const renderedBody = renderBundledSkillBody(safePrimaryName, fullBody);
     const template = [
@@ -278,6 +348,7 @@ function loadSkillFromFile(skillPath: string, skillName: string): BuiltinSkill[]
         agent: metadata.agent,
         argumentHint: metadata['argument-hint'],
         pipeline: name === safePrimaryName ? pipeline : undefined,
+        mcpConfig,
       });
     }
 

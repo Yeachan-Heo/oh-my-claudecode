@@ -13,6 +13,7 @@ import {
   teamWorkspaceHash,
   TeamPaths,
 } from './state-paths.js';
+import { removeTeamStateTree } from './external-push-guard.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import {
   currentProcessStartIdentity,
@@ -744,8 +745,7 @@ export async function releaseFailedStartupReservationUnderLock(
     catch (error: unknown) { fail('team_instance_state_corrupt', `team_state_root_unreadable:${String(error)}`); }
     if (entries.length > 0) fail('team_instance_startup_not_empty', 'failed_startup_root_not_empty');
     try {
-      if (options.io?.removeTree) await options.io.removeTree(binding.state_root);
-      else await rm(binding.state_root, { recursive: true, force: true });
+      await removeTeamStateTree(binding.state_root, options.io?.removeTree);
     } catch (error: unknown) {
       throw new TeamInstanceError('team_instance_remove_failed', `empty_startup_root_remove_failed:${String(error)}`, { cause: error });
     }
@@ -799,8 +799,7 @@ async function removeDetachedRoot(
   if (kind === 'missing') return;
   if (kind !== 'directory') fail('team_instance_cleanup_inconsistent', 'detached_root_not_directory');
   try {
-    if (options.io?.removeTree) await options.io.removeTree(detached);
-    else await rm(detached, { recursive: true, force: true });
+    await removeTeamStateTree(detached, options.io?.removeTree);
   } catch (error: unknown) {
     throw new TeamInstanceError('team_instance_remove_failed', `detached_root_remove_failed:${String(error)}`, { cause: error });
   }

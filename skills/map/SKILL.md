@@ -11,6 +11,8 @@ You know something needs doing; you do not know which skill owns it. Find the jo
 
 ## Explicit bundled recipes
 
+For a turn mentioning `--playbook`, resolve and run the bundled helper from this skill's installed directory: use `node "${CLAUDE_SKILL_DIR}/select.mjs"` when that helper exists, otherwise fall back to the first existing helper among `node "${CLAUDE_PLUGIN_ROOT}/skills/map/select.mjs"`, `node "${OMC_PLUGIN_ROOT}/skills/map/select.mjs"`, and `node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/map/select.mjs"` (the standalone install copies `select.mjs` beside this `SKILL.md`). Pass JSON on stdin (never interpolate user text into shell code). Supply "invocation" (the literal `/oh-my-claudecode:map` plus raw arguments, preserving quotes and escapes), "intent" ("help" by default, "work" only for an explicit work request), and "owner" only if the user specified a required owner. On error stop and explain; if unavailable, do not dispatch. A null selection means ordinary map routing without a recipe. For a selection, read "resource" relative to the plugin root, or `playbooks/<id>.md` relative to this skill directory in a standalone install. A null "dispatch" means explain only. Otherwise use the Skill tool once with the returned "dispatch.skill" and "dispatch.args", subject to the permission checks below.
+
 For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
 
 Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
@@ -68,14 +70,17 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
 | Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
 | Docs may disagree with the code | `docs-audit`; run `/oh-my-claudecode:docs-audit` manually |
+| A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
+| Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
@@ -100,6 +105,9 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
+| The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |

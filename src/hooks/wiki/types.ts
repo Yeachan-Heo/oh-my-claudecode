@@ -55,6 +55,14 @@ export interface WikiPageFrontmatter {
   lifecycle_at?: string;
   /** Why the page was superseded or withdrawn */
   lifecycle_reason?: string;
+  /** Set by the memory write guard when a write conflicts with this page */
+  conflicted?: boolean;
+  /** Ids of the memory items this page conflicts with (wiki:<slug>, note:<timestamp>, directive:<timestamp>) */
+  conflict_with?: string[];
+  /** Owner approval: the recall hook (OMC_MEMORY_RECALL) may inject recall_summary for this page */
+  recall?: boolean;
+  /** The approved text the recall hook injects for this page */
+  recall_summary?: string;
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }
@@ -137,6 +145,8 @@ export interface WikiIngestInput {
   category: WikiCategory;
   /** Source identifier (e.g., session ID) */
   sources?: string[];
+  /** Sources taken off the page, as stored (e.g. file:src/gone.ts). Only this takes a source off a page. */
+  removeSources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
   /** Other names of the page's entity; merged into the existing aliases on a later ingest */
@@ -160,6 +170,12 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** File sources stored without a hash (missing, outside the project or not a regular file); they are not checked on read */
+  unhashed: string[];
+  /** Sources taken off the page by removeSources */
+  removed: string[];
+  /** Kept file sources whose file is not a project file now */
+  missing: string[];
   /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
   rejectedRelations?: WikiRejectedRelation[];
   /** Set when relations were given but ignored, e.g. "graph mode off" */
@@ -212,7 +228,11 @@ export type WikiLintIssueType =
   | 'alias-shared'
   | 'relation-vocab-drift'
   | 'superseded-link'
-  | 'validity-expired';
+  | 'validity-expired'
+  | 'claim-contradiction'
+  | 'claim-health'
+  | 'privacy-review'
+  | 'low-utility';
 
 /** A single lint issue. */
 export interface WikiLintIssue {
@@ -239,6 +259,8 @@ export interface WikiLintReport {
     lowConfidenceCount: number;
     oversizedCount: number;
     contradictionCount: number;
+    /** Claim checks (OMC_WIKI_CLAIMS=1); counted apart from the structural contradictions */
+    claimContradictionCount: number;
   };
 }
 

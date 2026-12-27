@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 
 const SAVED_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_PLUGIN_ROOT', 'OMC_DEV'] as const;
 const ORIG_ENV: Record<(typeof SAVED_ENV_KEYS)[number], string | undefined> = {
@@ -203,5 +204,64 @@ describe('install() bundled skill destination collisions', () => {
     expect(readFileSync(join(libDir, 'state-root.mjs'), 'utf8')).toBe(
       readFileSync(join(getRuntimePackageRoot(), 'scripts', 'lib', 'state-root.mjs'), 'utf8'),
     );
+  });
+
+  it('provisions every module that the copied skill scripts import', async () => {
+    const { result } = await installBundledSkills();
+    expect(result.success).toBe(true);
+
+    const relativeImport = /(?:^\s*(?:(?:import|export)\b[^'"]*?\bfrom|import|\}\s*from)\s*|\bimport\(\s*)['"](\.{1,2}\/[^'"]+)['"]/gm;
+    const skillsDir = join(configDir, 'skills');
+    const pending = readdirSync(skillsDir, { recursive: true, encoding: 'utf8' })
+      .filter((file) => /\.(?:mjs|cjs|js)$/.test(file))
+      .map((file) => join(skillsDir, file));
+    const seen = new Set(pending);
+    const missing: string[] = [];
+    for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+      for (const [, specifier] of readFileSync(file, 'utf8').matchAll(relativeImport)) {
+        const target = join(dirname(file), specifier);
+        if (!existsSync(target)) {
+          missing.push(`${relative(configDir, file)} -> ${specifier}`);
+        } else if (!seen.has(target)) {
+          seen.add(target);
+          pending.push(target);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+
+    const draft = join(configDir, 'draft.md');
+    writeFileSync(draft, '## Summary\n');
+    const lint = spawnSync(process.execPath, [join(skillsDir, 'issue-create', 'scripts', 'diag.mjs'), '--lint-draft', draft], {
+      encoding: 'utf8',
+    });
+    expect(lint.stderr).toBe('');
+    expect(lint.stdout).toContain('missing: ');
+  });
+
+  it('records the installed package root beside the standalone script helpers', async () => {
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+
+    expect(result.success).toBe(true);
+    const record = join(configDir, 'scripts', 'lib', 'omc-package-root.json');
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ packageRoot: getRuntimePackageRoot() });
+  });
+
+  it('replaces a symlinked package root record without modifying its target', async () => {
+    const libDir = join(configDir, 'scripts', 'lib');
+    const record = join(libDir, 'omc-package-root.json');
+    const external = join(configDir, 'external-package-root.json');
+    mkdirSync(libDir, { recursive: true });
+    writeFileSync(external, 'user-owned record target\n');
+    symlinkSync(external, record);
+
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(record).isSymbolicLink()).toBe(false);
+    expect(readFileSync(external, 'utf8')).toBe('user-owned record target\n');
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ packageRoot: getRuntimePackageRoot() });
   });
 });

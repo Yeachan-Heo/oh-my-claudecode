@@ -1,0 +1,26 @@
+// Preset for the MiniMax endpoint (Anthropic Messages API), for scripts/provider. Copy to
+// ~/.config/claude-omc/providers.jsonc (or point OMC_PROVIDER_PROFILES_FILE at it),
+// then replace the key source with your own. Only the values shown here are
+// preset values; every other field takes the neutral default (docs/PROVIDER-WORKERS.md).
+{
+  "defaultProfile": "minimax",
+  "profiles": {
+    "minimax": {
+      "baseUrl": "https://api.minimax.io/anthropic",
+      // One key source: file, env or command. The file must contain only the key.
+      "apiKey": { "file": "~/.config/claude-omc/keys/minimax.key" },
+      "models": {
+        "opus": { "id": "MiniMax-M3" },
+        "sonnet": { "id": "MiniMax-M3" },
+        "haiku": { "id": "MiniMax-M3" },
+        "default": "sonnet"
+      },
+      "modelIdPrefixes": ["MiniMax-"],
+      "roles": ["executor"],
+      "limits": {
+        // Equal to the number of concurrent sessions in the provider plan.
+        "maxSessions": 4
+      }
+    }
+  }
+}

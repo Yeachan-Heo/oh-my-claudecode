@@ -8,6 +8,8 @@ const QUOTED_PERF_GLOB = `"${PERF_GLOB}"`;
 const PERF_TARGET = "tests/perf/subagent-lock.bench.ts";
 const PERF_SCRIPT = "test:perf:subagent-lock";
 const PERF_COMMAND = `npm exec vitest -- run ${PERF_TARGET} --fileParallelism=false --maxWorkers=1`;
+const FUNCTIONAL_RUN = "npm test -- --run";
+const SHARD_FUNCTIONAL_RUN = "npm test -- --run --shard=${{ matrix.shard }}/2";
 const FUNCTIONAL_SCRIPTS = {
   test: ["vitest"],
   "test:run": ["vitest", "run"],
@@ -60,6 +62,7 @@ function extractSteps(job: string): WorkflowStep[] {
 function assertWorkflowCommands(
   workflow: string,
   jobName: string,
+  functionalRun: string,
   release = false,
 ): void {
   const job = extractJob(workflow, jobName);
@@ -67,7 +70,7 @@ function assertWorkflowCommands(
 
   const steps = extractSteps(job);
   const functional = steps.filter((step) =>
-    step.run?.includes("npm test -- --run"),
+    step.run?.includes(functionalRun),
   );
   const perf = steps.filter((step) => step.run?.includes(PERF_TARGET));
 
@@ -76,7 +79,7 @@ function assertWorkflowCommands(
     `${jobName} must have one functional package step`,
   ).toHaveLength(1);
   expect(perf, `${jobName} must have one serialized perf step`).toHaveLength(1);
-  expect(functional[0].run).toBe("npm test -- --run");
+  expect(functional[0].run).toBe(functionalRun);
   expect(perf[0].run).toBe(PERF_COMMAND);
   expect(functional[0]).not.toBe(perf[0]);
   expect(steps.indexOf(functional[0])).toBeLessThan(steps.indexOf(perf[0]));
@@ -165,10 +168,23 @@ describe("subagent-lock test contract", () => {
   it("keeps CI and release as ordered, blocking functional and serialized perf gates", () => {
     const ci = readRepoFile(".github/workflows/ci.yml");
 
-    assertWorkflowCommands(ci, "test");
-    assertWorkflowCommands(ci, "release", true);
+    assertWorkflowCommands(ci, "test-shard", SHARD_FUNCTIONAL_RUN);
+    const shardJob = extractJob(ci, "test-shard");
+    expect(shardJob).toMatch(/^        shard: \[1, 2\]$/m);
+    const shardPerf = extractSteps(shardJob).find(
+      (step) => step.run === PERF_COMMAND,
+    );
+    expect(shardPerf?.raw, "perf step must run only in shard 1").toMatch(
+      /^        if: matrix\.shard == 1$/m,
+    );
+    assertWorkflowCommands(ci, "release", FUNCTIONAL_RUN, true);
     expect(extractJob(ci, "build")).toMatch(
       /^    needs: \[[^\]]*\btest\b[^\]]*\]$/m,
     );
+    const required = extractJob(ci, "test");
+    expect(required).toMatch(/^    name: Test$/m);
+    expect(required).toMatch(/^    needs: test-shard$/m);
+    expect(required).toMatch(/^    if: always\(\)/m);
+    expect(required).toContain('"${{ needs.test-shard.result }}" = "success"');
   });
 });

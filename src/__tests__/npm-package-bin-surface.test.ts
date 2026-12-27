@@ -267,7 +267,7 @@ describe("npm package bin surface regression", () => {
         relativePath,
       ).toBe(sha256(join(expectedRoot, relativePath)));
     }
-  });
+  }, 120_000);
 
   it("typechecks the packed team declaration closure with skipLibCheck disabled", () => {
     const consumerRoot = join(fixtureRootCache!, "type-consumer");

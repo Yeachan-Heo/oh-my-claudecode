@@ -7,6 +7,10 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
+import { pairingPaths } from "../platforms/pairing.js";
+import { registerMessage } from "../session-registry.js";
+import { registerPlatform, type InboundDisposition, type InboundHandler } from "../platforms/registry.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
 const stateHome = await vi.hoisted(async () => {
@@ -51,6 +55,7 @@ import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
   processSlackSocketMessage,
+  startAdapterInbound,
   RateLimiter,
   recordDaemonStartIdentity,
   sendReplyInjectionSteps,
@@ -80,6 +85,7 @@ beforeEach(() => {
 afterAll(() => {
   rmSync(stateHome, { recursive: true, force: true });
   delete process.env.OMC_HOME;
+  fakeChatStarted.handler = undefined;
 });
 
 describe("Slack messages are injected only from authorized users", () => {
@@ -115,6 +121,25 @@ describe("Slack messages are injected only from authorized users", () => {
     );
     return result.injected;
   };
+
+  it("cuts a long Slack reply at maxMessageLength even when the sender types the separator", async () => {
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+    const text = `${"x".repeat(30)}\uE000tail`;
+
+    await processSlackSocketMessage(
+      slackMessage("U_OWNER", text),
+      connection,
+      "%5",
+      { ...slackConfig, maxMessageLength: 20 },
+      state,
+      new RateLimiter(10),
+    );
+
+    expect(mocks.sendToPane).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToPane).toHaveBeenCalledWith("%5", "x".repeat(20), true);
+  });
 
   it("an authorized user's reply is injected (control)", async () => {
     await expect(processSlack("U_OWNER", slackConfig)).resolves.toBe(true);
@@ -246,6 +271,161 @@ describe("the daemon records its own start identity", () => {
   });
 });
 
+const FAKE_ID = "fakechat";
+
+/** A message of the fake chat adapter, from sender 42 unless `overrides` says otherwise. */
+const fakeMessage = (overrides: Partial<InboundMessage>): InboundMessage => ({
+  platform: FAKE_ID,
+  chat: "room-1",
+  senderId: "42",
+  sender: "alice",
+  messageId: "m-1",
+  text: "hello",
+  ...overrides,
+});
+
+/** The environment of the fake chat adapter, its sender and the routes switch, for the tests of one describe. */
+function useFakeChatEnv(): void {
+  beforeEach(() => {
+    process.env.OMC_FAKECHAT = "1";
+    process.env.OMC_FAKECHAT_ALLOWED_USERS = "42";
+    process.env.OMC_REPLY_ROUTES = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_FAKECHAT;
+    delete process.env.OMC_FAKECHAT_ALLOWED_USERS;
+    delete process.env.OMC_REPLY_ROUTES;
+  });
+}
+
+/** The handler the daemon gave the fake chat adapter when its inbound loop started. */
+const fakeChatStarted: { handler?: InboundHandler } = {};
+
+/**
+ * Registers the fake chat adapter. The route parser accepts a platform only while its adapter is registered, so this runs
+ * before the routes of a describe are parsed. The registry has no removal: the adapter stays registered for this file, and
+ * it starts only while OMC_FAKECHAT=1, which every test of these describes unsets.
+ */
+function registerFakeChat(): void {
+  registerPlatform({
+    id: FAKE_ID,
+    send: () => Promise.reject(new Error("the fake adapter does not send")),
+    startInbound: async (onMessage) => {
+      fakeChatStarted.handler = onMessage;
+    },
+  });
+}
+
+/**
+ * Starts the daemon's inbound loop (startAdapterInbound with its default handler) over a fake chat adapter that takes
+ * input, and returns the function that delivers one message to that adapter.
+ */
+function startDaemonInbound(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+): (message: InboundMessage) => Promise<InboundDisposition> {
+  registerFakeChat();
+  fakeChatStarted.handler = undefined;
+  startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {});
+  const onMessage = fakeChatStarted.handler as InboundHandler | undefined;
+  if (onMessage === undefined) throw new Error("the fake adapter did not start its inbound loop");
+  return async (message) => (await onMessage(message)) as InboundDisposition;
+}
+
+describe("a routed message is accepted only when its conversation's activation injects it", () => {
+  useFakeChatEnv();
+  let config: ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  // parseReplyRoutes rejects a platform without a registered adapter, and describe bodies run before any test.
+  beforeAll(() => {
+    registerFakeChat();
+    config = {
+      routes: parseReplyRoutes([
+        { platform: FAKE_ID, chat: "room-1", target: { pane: "%61" }, allowFrom: ["42"], activation: "mention", mentionPatterns: ["@omc"] },
+      ]),
+    } as unknown as ReplyListenerDaemonConfig;
+  });
+
+  it("a message without a mention is kept as context and accepts nothing, so the chat gets no waiting entry", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ messageId: "route-1", text: "no mention here" }))).resolves.toEqual({ accepted: false });
+  });
+
+  it("a message with a mention is accepted into the route's pane", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ messageId: "route-2", text: "@omc run the tests" }))).resolves.toEqual({
+      accepted: true,
+      paneId: "%61",
+    });
+  });
+});
+
+describe("a message on a route whose session has no pane is accepted by no route", () => {
+  useFakeChatEnv();
+  let config: ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  // No registry entry names a pane for session s-route-no-pane: the route covers the message and has no pane.
+  beforeAll(() => {
+    registerFakeChat();
+    config = {
+      routes: parseReplyRoutes([
+        { platform: FAKE_ID, chat: "room-2", target: { session: "s-route-no-pane" }, allowFrom: ["42"], activation: "always" },
+      ]),
+    } as unknown as ReplyListenerDaemonConfig;
+  });
+
+  it("the adapter gets accepted: false, so no waiting entry is made for the message", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ chat: "room-2", messageId: "route-3", text: "no pane here" }))).resolves.toEqual({
+      accepted: false,
+    });
+  });
+});
+
+describe("a message is remembered once its action ends without a failure, and a failed one is tried again", () => {
+  useFakeChatEnv();
+  const config = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  beforeEach(() => {
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReturnValue(true);
+    registerMessage({
+      platform: FAKE_ID,
+      messageId: "bot-root",
+      sessionId: "s-fake",
+      tmuxPaneId: "%62",
+      tmuxSessionName: "",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+  });
+
+  it("a failed injection is released: its redelivery is injected, and a further delivery is a duplicate", async () => {
+    const deliver = startDaemonInbound(config, state);
+    const reply = fakeMessage({ messageId: "reply-1", replyTo: "bot-root", text: "run it" });
+    mocks.sendToPane.mockReturnValueOnce(false);
+
+    await expect(deliver(reply)).resolves.toEqual({ accepted: false });
+    await expect(deliver(reply)).resolves.toEqual({ accepted: true, sessionId: "s-fake" });
+    const injections = mocks.sendToPane.mock.calls.length;
+    await expect(deliver(reply)).resolves.toEqual({ accepted: false });
+    expect(mocks.sendToPane.mock.calls.length).toBe(injections);
+  });
+
+  it("two copies that arrive together are injected once", async () => {
+    const deliver = startDaemonInbound(config, state);
+    const reply = fakeMessage({ messageId: "reply-2", replyTo: "bot-root", text: "once" });
+    const before = mocks.sendToPane.mock.calls.length;
+
+    const results = await Promise.all([deliver(reply), deliver(reply)]);
+    expect(results.filter((result) => result.accepted)).toHaveLength(1);
+    expect(mocks.sendToPane.mock.calls.length - before).toBe(1);
+  });
+});
+
 describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_CURSORS is 1", () => {
   const PREVIOUS_STATE = {
     isRunning: false,
@@ -359,6 +539,72 @@ describe("literal reply text starts after -- in send-keys only when it begins wi
 
     expect(sendReplyInjectionSteps("%5", steps)).toBe(true);
     expect(mocks.tmuxExec).toHaveBeenCalledWith(["send-keys", "-t", "%5", "-l", "approved"], expect.anything());
+  });
+});
+
+describe("the daemon and pair approve share one notify state directory", () => {
+  const savedEnv = process.env;
+
+  afterEach(() => {
+    process.env = savedEnv;
+  });
+
+  /** The pending-file path that pair approve or the daemon resolves under the given environment. */
+  function pendingFileUnder(env: NodeJS.ProcessEnv): string {
+    process.env = env;
+    try {
+      return pairingPaths("ntfy").pendingFile;
+    } finally {
+      process.env = savedEnv;
+    }
+  }
+
+  /** The environment the daemon is started with when the user runs under `userEnv`. */
+  function daemonEnvUnder(userEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    process.env = userEnv;
+    try {
+      return createMinimalDaemonEnv();
+    } finally {
+      process.env = savedEnv;
+    }
+  }
+
+  it.each([
+    ["XDG_STATE_HOME", { HOME: "/home/tester", XDG_STATE_HOME: "/srv/xdg-state" }],
+    ["OMC_HOME", { HOME: "/home/tester", OMC_HOME: "/srv/omc-home" }],
+  ])("the daemon resolves the pending file that pair approve reads when %s is set", (_name, userEnv) => {
+    expect(pendingFileUnder(daemonEnvUnder(userEnv))).toBe(pendingFileUnder(userEnv));
+  });
+});
+
+describe("chat adapters that take input start with the daemon", () => {
+  afterEach(() => {
+    delete process.env.OMC_TEST_INBOUND;
+  });
+
+  it("starts the inbound loop of an active adapter and hands its message to the handler", () => {
+    const handlers: Array<(message: InboundMessage) => void> = [];
+    const startInbound = vi.fn(async (onMessage: (message: InboundMessage) => void) => {
+      handlers.push(onMessage);
+    });
+    const idleStartInbound = vi.fn(async () => {});
+    const unusedSend = vi.fn(async () => {
+      throw new Error("send is not used in this test");
+    });
+    registerPlatform({ id: "test-inbound", send: unusedSend, startInbound });
+    registerPlatform({ id: "test-idle", send: unusedSend, startInbound: idleStartInbound });
+    process.env.OMC_TEST_INBOUND = "1";
+    const handle = vi.fn(async (_message: InboundMessage, _config: unknown, _state: unknown, _limiter: unknown) => ({ accepted: false }));
+    const abort = new AbortController();
+
+    startAdapterInbound({} as ReplyListenerDaemonConfig, {} as ReplyListenerState, new RateLimiter(10), abort.signal, vi.fn(), handle);
+
+    expect(startInbound).toHaveBeenCalledTimes(1);
+    expect(idleStartInbound).not.toHaveBeenCalled();
+    handlers[0]({ chat: "c1", senderId: "u1", sender: "Ann", messageId: "m1", text: "hi" } as unknown as InboundMessage);
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(handle.mock.calls[0][0]).toMatchObject({ platform: "test-inbound", messageId: "m1", text: "hi" });
+    abort.abort();
   });
 });
 

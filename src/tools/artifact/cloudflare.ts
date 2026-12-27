@@ -384,6 +384,7 @@ async function publishCloudflare(cloudflare: Cloudflare, request: ArtifactPublis
   const path = request.entry === 'index.html' || jwt === undefined ? '' : request.entry.split('/').map(encodeURIComponent).join('/');
   const state: CloudflareState = { script, bindings };
   return {
+    status: 'published',
     url: `${origin}/${path}`,
     objects: request.files.map((file) => file.path),
     state,

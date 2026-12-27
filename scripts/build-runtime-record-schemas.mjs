@@ -64,7 +64,7 @@ await writeFile(
     '  team_name: string;',
     '  worker_name: string;',
     '  pane_id: string;',
-    "  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';",
+    "  provider: string;",
     '  created_at: string;',
     "  kind: 'worker_launch_binary_attestation_failed';",
     '  error: string;',

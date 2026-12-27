@@ -30,6 +30,7 @@ process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
   if (process.env.STUB_MARK) appendFileSync(process.env.STUB_MARK, 'called\\n');
   if (process.env.STUB_PROMPT) appendFileSync(process.env.STUB_PROMPT, input);
+  if (process.env.STUB_ARGS) appendFileSync(process.env.STUB_ARGS, JSON.stringify(process.argv.slice(2)) + '\\n');
   if (process.env.STUB_MODE === 'fail') process.exit(1);
   const answer = process.env.STUB_ANSWER || 'DENY: the test covers two behaviours';
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answer }) + '\\n');
@@ -56,6 +57,10 @@ interface HookRun {
   detail: string;
 }
 
+/**
+ * One run of a hook script. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * (a crashed hook would otherwise read as an allow).
+ */
 function runHookOn(script: string, payload: Record<string, unknown>, env: Record<string, string>): HookRun {
   const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', script)], {
     cwd: REPO,
@@ -65,11 +70,15 @@ function runHookOn(script: string, payload: Record<string, unknown>, env: Record
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
+  if (run.error) throw new Error(`${script} did not run: ${detail}`);
+  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
   } catch {
-    return { denied: false, reason: '', detail: `stdout is not one JSON object: ${run.stdout} ${detail}` };
+    output = null;
+  }
+  if (output === null || typeof output !== 'object') {
+    throw new Error(`${script} printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
@@ -81,6 +90,9 @@ const runHook = (payload: Record<string, unknown>, env: Record<string, string>):
 const MODEL_ON = { OMC_TDD_GUARD_MODEL: '1' };
 const SKILL_TDD = { tool_name: 'Skill', tool_input: { skill: 'tdd' } };
 const EDIT_SOURCE = { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } };
+const BASH_SOURCE = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+/** The number of model calls the stub recorded. */
+const modelCalls = (): number => (existsSync(mark) ? readFileSync(mark, 'utf8').split('\n').filter((line) => line !== '').length : 0);
 
 // The 20 s limit of the hook (MODEL_TIMEOUT_MS) is not run through the hook: a stub that hangs would take that long. The launcher
 // test below covers the kill of a hanging child with a short limit; the hook passes the same limit to the launcher.
@@ -116,6 +128,32 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(run.detail, 'the exit code is named').toContain('exited with code 1');
   });
 
+  it('a Bash command that writes a source file is refused by the model while the tdd skill is armed', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const run = runHook(BASH_SOURCE('echo x > src/a.ts'), MODEL_ON);
+    expect(run.denied, `refused by the model: ${run.detail}`).toBe(true);
+    expect(run.reason).toContain('the test covers two behaviours');
+  });
+
+  it('a Bash command with several guarded targets asks the model once, not once per target', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const run = runHook(BASH_SOURCE('sed -i s/a/b/ src/a.ts src/b.ts src/c.ts'), { ...MODEL_ON, STUB_ANSWER: 'ALLOW' });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(modelCalls(), 'one model call for the command').toBe(1);
+  });
+
+  it('a Bash command with the model check off does not ask the model', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    expect(runHook(BASH_SOURCE('echo x > src/a.ts'), {}).denied, 'model check off').toBe(false);
+    expect(modelCalls()).toBe(0);
+  });
+
+  it('a Bash command without the tdd skill armed does not ask the model, and the write passes', () => {
+    const run = runHook(BASH_SOURCE('echo x > src/a.ts'), MODEL_ON);
+    expect(run.denied, `no skill, no refusal: ${run.detail}`).toBe(false);
+    expect(modelCalls(), 'the model is not asked').toBe(0);
+  });
+
   it('asks the model once for a patch that writes two source files, and names both', () => {
     runHook(SKILL_TDD, MODEL_ON);
     const promptFile = join(dir, 'patch-prompt.txt');
@@ -126,6 +164,14 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
     expect(readFileSync(mark, 'utf8').match(/called/g), 'one call for the whole patch').toHaveLength(1);
     expect(readFileSync(promptFile, 'utf8')).toContain('Files: src/a.ts, src/b.ts');
+  });
+
+  it('the default rule of the model check reaches the system prompt when instructions.md is absent', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const argsFile = join(dir, 'claude-args.txt');
+    const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_ARGS: argsFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(readFileSync(argsFile, 'utf8'), 'the default rule is in --system-prompt').toContain('A source change must follow a red run of the failing test for this change');
   });
 
   it('describes the test state as not red when a green run is newer than the red run', () => {

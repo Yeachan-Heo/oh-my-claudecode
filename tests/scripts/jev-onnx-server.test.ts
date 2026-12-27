@@ -26,7 +26,21 @@ import {
 import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, MAX_QUESTIONS, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
 import { JEV_POINTS, JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 import { serializeQuestions } from '../../scripts/jev-resolve.mjs';
-import { BATCH, blockQuestion, scoreQuestion } from '../../hooks/jev-compaction.mjs';
+// The batch size of the batch test: the server answers up to MAX_QUESTIONS questions per request.
+const BATCH = 40;
+
+// A score question named in the endpoint's documented shape (`name` is the result's key).
+function namedScoreQuestion(name: string) {
+  return {
+    type: 'score',
+    instructions: {
+      question: 'How much will the tool result results.' + name + ' still be needed for further work (task)?',
+      compare: ['results.' + name, 'task'],
+      focus: 'Judge whether further work will use it.',
+    },
+    criteria: ['Not needed', 'Probably not needed', 'May be useful', 'Needed'].map((what) => ({ what })),
+  };
+}
 import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
@@ -127,18 +141,16 @@ describe('answers of the local decision server', () => {
     expect(await answer({ task: 'fix typo' }, 1000, true)).toMatchObject({ type: 'choice', truncated: true });
   });
 
-  it('gives a truncated score no compaction score in the hook, and the same answer unmarked a score', async () => {
-    const { scoreOfAnswer } = await import('../../hooks/jev-compaction.mjs') as {
-      scoreOfAnswer: (answer: unknown) => number | undefined;
-    };
+  it('gives a truncated score no score, and the same answer unmarked a score', () => {
     const score = { type: 'score', score: 2, confidence: 0.5 };
-    expect(scoreOfAnswer(score)).toBeDefined();
-    expect(scoreOfAnswer({ ...score, truncated: true })).toBeUndefined();
+    // scoreOf needs the score range; 0..3 is the four-level scale.
+    expect(scoreOf(score, 0, 3)).toBeDefined();
+    expect(scoreOf({ ...score, truncated: true }, 0, 3)).toBeUndefined();
   });
 });
 
 describe('the question shapes the senders really send', () => {
-  /** Every question set the registry defines, with the path it belongs to, and the compaction hook's own questions. */
+  /** Every question set the registry defines, with the path it belongs to. */
   function sentSets(): { path: string; set: Record<string, unknown> }[] {
     const sets: { path: string; set: Record<string, unknown> }[] = [];
     for (const point of JEV_POINT_NAMES) {
@@ -147,20 +159,10 @@ describe('the question shapes the senders really send', () => {
         for (const set of variant.questionSets ?? []) sets.push({ path: `${point}/${path}`, set });
       }
     }
-    const hook = JEV_POINTS.compaction.variants.hook as { pastes: Record<string, unknown>; blocks: { levels: string[] } };
-    sets.push(
-      { path: 'compaction/hook main', set: { r1: scoreQuestion('r1', false) } },
-      { path: 'compaction/hook main, named', set: { r1: scoreQuestion('r1', true) } },
-      { path: 'compaction/hook block, full', set: { b1: blockQuestion('b1', 'full') } },
-      { path: 'compaction/hook block, shared', set: { b1: blockQuestion('b1', 'shared') } },
-      { path: 'compaction/hook pastes', set: hook.pastes },
-      // The item question of F2, built inline in the hook: the block levels as its {what} criteria.
-      { path: 'compaction/F2 item', set: { i1: { type: 'score', instructions: 'Rate the item.', criteria: hook.blocks.levels.map((what) => ({ what })) } } },
-    );
     return sets;
   }
 
-  it('answers every question set the registry and the compaction hook send, as they go out on the wire', async () => {
+  it('answers every question set the registry sends, as it goes out on the wire', async () => {
     const sets = sentSets();
     expect(sets.length).toBeGreaterThanOrEqual(15);
     const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
@@ -267,10 +269,10 @@ describe('the local decision server over HTTP', () => {
     expect(await failed.text()).not.toContain('/secret/path');
   });
 
-  it('answers a compaction batch of BATCH named questions with 200, and refuses one more with 422', async () => {
+  it('answers a batch of BATCH named questions with 200, and refuses one more with 422', async () => {
     expect(MAX_QUESTIONS).toBeGreaterThanOrEqual(BATCH);
     const batchOf = (count: number) => serializeQuestions(
-      Object.fromEntries(Array.from({ length: count }, (_, index) => [`r${index + 1}`, scoreQuestion(`r${index + 1}`, true)])),
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`r${index + 1}`, namedScoreQuestion(`r${index + 1}`)])),
     );
     const url = await serve(async (_input, labels) => whole(labels.map(() => 1 / labels.length)));
     const batch = await post(url, JSON.stringify({ state: { task: 'fix typo' }, questions: batchOf(BATCH) }));

@@ -1066,6 +1066,13 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       }
     });
 
+    test('the CLAUDE.md fix pins its source and requires a reviewed diff before overwriting', () => {
+      const fix = section('fix-missing-claude-md');
+      expect(fix).toContain("The source is pinned to the active plugin's own bundled `docs/CLAUDE.md` from the installed release, never a moving branch or unverified URL");
+      expect(fix).toContain('show the user the proposed content from that file and a diff against the existing CLAUDE.md');
+      expect(fix).toContain('obtain explicit user confirmation; without that confirmation, write nothing');
+    });
+
     test('the legacy section names the rule once: a destination that does not exist yet, never a fixed .bak name', () => {
       const text = section('fix-legacy-curl-content');
       expect(text).toContain('a reversible move (`mv`) to a sibling backup that does not exist yet, `<name>.bak-<UTC time>-<pid>`, made by `K` below, which stops when that name exists');

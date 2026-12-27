@@ -14,13 +14,15 @@ import {
   graceLease,
   hasLiveLease,
   inhibitorCommand,
+  keepAwakePlatform,
   releaseLease,
   touchLease,
 } from '../../scripts/lib/keep-awake.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-const LINUX = process.platform === 'linux';
+// Not on WSL: the holder there runs the real powershell.exe (keep-awake-wsl.test.ts covers WSL with a fake).
+const LINUX = process.platform === 'linux' && keepAwakePlatform() === 'linux';
 const ORIGINAL_PATH = process.env.PATH ?? '';
 const ORIGINAL_ENV = { ...process.env };
 

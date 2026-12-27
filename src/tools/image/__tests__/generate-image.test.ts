@@ -91,7 +91,7 @@ describe('generate_image: registration', () => {
   it('is registered only when the image group is named in OMC_ENABLE_TOOLS', () => {
     expect(buildOptInTools({}).map((t) => t.name)).not.toContain('generate_image');
     const tools = buildOptInTools({ OMC_ENABLE_TOOLS: 'image' });
-    expect(tools.map((t) => t.name)).toEqual(['generate_image']);
+    expect(tools.map((t) => t.name)).toEqual(['generate_image', 'make_gif', 'gif_frames']);
     expect(tools[0].annotations).toEqual({ openWorldHint: true });
   });
 });

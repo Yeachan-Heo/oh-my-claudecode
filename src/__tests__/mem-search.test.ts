@@ -1,0 +1,306 @@
+/**
+ * The memory index (src/features/mem-search): the transcripts of a project are indexed incrementally into the `mem-v2` FTS
+ * store, searched by a short row id, walked in time order and read in full. Only rows whose cwd lies inside the project are
+ * indexed, and a project never reads the rows of another one. Secrets are masked before they are stored. The tool tests call
+ * the mem handlers of an in-process server bound to a directory, the way a session gets them.
+ */
+
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
+import {
+  getMem,
+  indexMemSources,
+  openMemStore,
+  searchMem,
+  timelineMem,
+} from '../features/mem-search/index.js';
+import { createMemTools } from '../tools/mem-tools.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
+
+const TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type ToolHandler = (args: unknown, extra: unknown) => Promise<ToolResult>;
+
+let createServer: typeof import('../mcp/omc-tools-server.js').createOmcToolsServer;
+
+let tempRoot: string;
+let savedClaudeConfigDir: string | undefined;
+let savedStateDir: string | undefined;
+let projectRoot: string;
+let transcriptDir: string;
+const createdDirs: string[] = [];
+
+beforeAll(async () => {
+  // The mem tools register when the module loads, so the group is named before the import.
+  vi.stubEnv('OMC_ENABLE_TOOLS', 'mem');
+  vi.resetModules();
+  ({ createOmcToolsServer: createServer } = await import('../mcp/omc-tools-server.js'));
+}, 60_000);
+
+afterAll(() => {
+  vi.unstubAllEnvs();
+});
+
+function line(sessionId: string, timestamp: string, role: 'user' | 'assistant', text: string): string {
+  return JSON.stringify({ type: role, sessionId, timestamp, cwd: projectRoot, message: { role, content: text } });
+}
+
+/** One user row whose working directory is `cwd`. */
+function rowIn(cwd: string, text: string, timestamp = '2026-12-07T08:00:00.000Z'): string {
+  return JSON.stringify({ type: 'user', sessionId: 'sess-x', timestamp, cwd, message: { role: 'user', content: text } });
+}
+
+function writeTranscripts(): void {
+  writeFileSync(join(transcriptDir, 'a-session.jsonl'), [
+    line('sess-a', '2026-12-01T10:00:00.000Z', 'user', 'start the local dev server'),
+    line('sess-a', '2026-12-01T10:00:01.000Z', 'assistant',
+      'The server failed: ECONNREFUSED 5432 while opening the pool. Check that postgres runs and retry with a longer timeout.'),
+    line('sess-a', '2026-12-01T10:00:02.000Z', 'user', 'ok, what next'),
+  ].join('\n') + '\n');
+  writeFileSync(join(transcriptDir, 'b-session.jsonl'), [
+    line('sess-b', '2026-12-02T09:00:00.000Z', 'user', 'unrelated work on the parser'),
+    line('sess-b', '2026-12-02T09:00:01.000Z', 'assistant', 'parser tests are green'),
+  ].join('\n') + '\n');
+  writeFileSync(join(transcriptDir, 'c-session.jsonl'), [
+    line('sess-c', '2026-12-03T08:00:00.000Z', 'user', 'deploy finished'),
+    line('sess-c', '2026-12-03T08:00:01.000Z', 'user', `I pasted the token ${TOKEN} by mistake`),
+  ].join('\n') + '\n');
+}
+
+/** Writes the transcript file of a project into the Claude config directory of the test. */
+function writeProjectTranscript(root: string, file: string, rows: string[]): void {
+  const dir = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', encodeProjectPath(root));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), rows.join('\n') + '\n');
+}
+
+function tempDirUnderHome(prefix: string): string {
+  const dir = mkdtempSync(join(homedir(), prefix));
+  createdDirs.push(dir);
+  return dir;
+}
+
+/** The mem tools of an in-process server bound to a directory, as a session receives them. */
+function memTools(workingDirectory: string): Record<string, { handler: ToolHandler }> {
+  const server = createServer({ workingDirectory });
+  return (server.instance as unknown as { _registeredTools: Record<string, { handler: ToolHandler }> })._registeredTools;
+}
+
+/** The row ids at the start of the lines of a mem_search or mem_timeline answer. */
+function idsOf(text: string): string[] {
+  return text.split('\n').filter((row) => /^[0-9a-f]{10} /.test(row)).map((row) => row.slice(0, 10));
+}
+
+function storedFileBytes(): Buffer {
+  const parts: Buffer[] = [];
+  const walk = (dirPath: string): void => {
+    for (const name of readdirSync(dirPath)) {
+      const path = join(dirPath, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else parts.push(readFileSync(path));
+    }
+  };
+  walk(process.env.OMC_STATE_DIR!);
+  return Buffer.concat(parts);
+}
+
+beforeEach(() => {
+  tempRoot = mkdtempSync(join(tmpdir(), 'omc-mem-search-'));
+  savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  savedStateDir = process.env.OMC_STATE_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(tempRoot, 'claude');
+  process.env.OMC_STATE_DIR = join(tempRoot, 'omc-state');
+  projectRoot = join(tempRoot, 'project');
+  mkdirSync(projectRoot, { recursive: true });
+  transcriptDir = join(process.env.CLAUDE_CONFIG_DIR, 'projects', encodeProjectPath(projectRoot));
+  mkdirSync(transcriptDir, { recursive: true });
+  writeTranscripts();
+});
+
+afterEach(() => {
+  if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+  if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = savedStateDir;
+  rmSync(tempRoot, { recursive: true, force: true });
+  for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('mem-search: indexing and the three layers', () => {
+  it('finds the one transcript line with ECONNREFUSED and returns its whole message by id', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    const hits = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+    expect(hits).toHaveLength(1);
+    expect(hits[0].id).toMatch(/^[0-9a-f]{10}$/);
+    expect(hits[0].kind).toMatch(/^transcript-[0-9a-f]{12}$/);
+    expect(hits[0].title.startsWith('The server failed')).toBe(true);
+    expect(hits[0].title.length).toBeLessThanOrEqual(80);
+
+    const entry = getMem(store, projectRoot, hits[0].id);
+    expect(entry?.text).toBe(
+      'The server failed: ECONNREFUSED 5432 while opening the pool. Check that postgres runs and retry with a longer timeout.',
+    );
+    closeStore(store);
+  });
+
+  it('walks the entries around an id in time order', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    const [hit] = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+    const walk = timelineMem(store, projectRoot, hit.id, { before: 1, after: 1 });
+    expect(walk?.map((entry) => entry.text.slice(0, 12))).toEqual(['start the lo', 'The server f', 'ok, what nex']);
+    expect(walk!.map((entry) => entry.created)).toEqual([...walk!.map((entry) => entry.created)].sort((a, b) => a - b));
+    expect(timelineMem(store, projectRoot, 'ffffffffff', { before: 1, after: 1 })).toBeNull();
+    closeStore(store);
+  });
+
+  it('searches transcript rows only', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    upsert(store, 'observation', 'obs-ref', [
+      { key: 'obsrow0001', pos: 1, text: 'ECONNREFUSED was observed twice', created: Date.now() },
+    ]);
+    const hits = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+    expect(hits).toHaveLength(1);
+    expect(hits[0].kind).toMatch(/^transcript-[0-9a-f]{12}$/);
+    closeStore(store);
+  });
+
+  it('filters by time with since', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED', since: Date.parse('2030-01-01T00:00:00Z') })).toEqual([]);
+    expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED', since: Date.parse('2026-01-01T00:00:00Z') })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('keeps the token out of the index files', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    expect(searchMem(store, projectRoot, { query: 'deploy' })).toHaveLength(1);
+    closeStore(store);
+    expect(storedFileBytes().includes(Buffer.from(TOKEN))).toBe(false);
+  });
+
+  it('indexes incrementally: a second pass over unchanged files adds nothing, an appended line adds one row', () => {
+    const store = openMemStore(projectRoot)!;
+    expect(indexMemSources(store, projectRoot)).toBe(7);
+    expect(indexMemSources(store, projectRoot)).toBe(0);
+    appendFileSync(join(transcriptDir, 'b-session.jsonl'), line('sess-b', '2026-12-02T09:00:02.000Z', 'user', 'one more note') + '\n');
+    expect(indexMemSources(store, projectRoot)).toBe(1);
+    expect(searchMem(store, projectRoot, { query: 'more note' })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('indexes only rows whose cwd lies in the project, in the project folder and in the legacy transcripts folder', () => {
+    const foreign = join(tempRoot, 'other-project');
+    writeFileSync(join(transcriptDir, 'd-session.jsonl'), JSON.stringify({
+      type: 'user', sessionId: 'sess-d', timestamp: '2026-12-04T08:00:00.000Z', cwd: foreign,
+      message: { role: 'user', content: 'FOREIGNWORD in the project folder' },
+    }) + '\n');
+    const legacyDir = join(process.env.CLAUDE_CONFIG_DIR!, 'transcripts');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, 'legacy.jsonl'), [
+      JSON.stringify({
+        type: 'user', sessionId: 'sess-e', timestamp: '2026-12-04T09:00:00.000Z', cwd: foreign,
+        message: { role: 'user', content: 'FOREIGNWORD in the legacy folder' },
+      }),
+      JSON.stringify({
+        type: 'user', sessionId: 'sess-f', timestamp: '2026-12-04T09:00:01.000Z', cwd: projectRoot,
+        message: { role: 'user', content: 'OWNWORD in the legacy folder' },
+      }),
+    ].join('\n') + '\n');
+    const store = openMemStore(projectRoot)!;
+    expect(indexMemSources(store, projectRoot)).toBe(8);
+    expect(searchMem(store, projectRoot, { query: 'FOREIGNWORD' })).toEqual([]);
+    expect(searchMem(store, projectRoot, { query: 'OWNWORD' })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('drops the index of an earlier version at the first open', () => {
+    const stateRoot = getOmcRoot(projectRoot);
+    const earlier = openStore('mem', { stateRoot, retentionDays: null })!;
+    upsert(earlier, 'transcript', 'old-ref', [
+      { key: 'staleold01', pos: 1, text: 'STALEWORD from an earlier version', created: Date.parse('2026-12-05T08:00:00.000Z') },
+    ]);
+    closeStore(earlier);
+    closeStore(openMemStore(projectRoot)!);
+    const reopened = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(reopened, 'STALEWORD')).toEqual([]);
+    closeStore(reopened);
+  });
+});
+
+describe('mem tools through the server bound to a directory', () => {
+  it('takes no project or kind argument: the index is the project of the session', () => {
+    const searchTool = createMemTools().find((tool) => tool.name === 'mem_search')!;
+    expect(Object.keys(searchTool.schema)).not.toContain('project');
+    expect(Object.keys(searchTool.schema)).not.toContain('kind');
+  });
+
+  it('reads the transcripts of the session directory when bound to it, not those of the host', async () => {
+    const sessionDir = tempDirUnderHome('omc-mem-session-');
+    execFileSync('git', ['init', '-q', sessionDir]);
+    const root = resolveToWorktreeRoot(sessionDir);
+    writeProjectTranscript(root, 'session.jsonl', [rowIn(root, 'SESSIONWORD from the bound session')]);
+    const result = await memTools(sessionDir).mem_search.handler({ query: 'SESSIONWORD' }, {});
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('SESSIONWORD from the bound session');
+  });
+
+  it('never returns a row of another project from a shared index, by search, timeline or get', async () => {
+    const alpha = tempDirUnderHome('omc-mem-alpha-');
+    const beta = tempDirUnderHome('omc-mem-beta-');
+    writeProjectTranscript(alpha, 'alpha.jsonl', [rowIn(alpha, 'ALPHAWORD in alpha')]);
+    writeProjectTranscript(beta, 'beta.jsonl', [rowIn(beta, 'BETAWORD in beta')]);
+
+    const found = await memTools(alpha).mem_search.handler({ query: 'ALPHAWORD' }, {});
+    expect(found.content[0].text).toContain('ALPHAWORD in alpha');
+    const [id] = idsOf(found.content[0].text);
+
+    const betaTools = memTools(beta);
+    expect((await betaTools.mem_search.handler({ query: 'ALPHAWORD' }, {})).content[0].text).toContain('no rows match');
+    expect((await betaTools.mem_get.handler({ ids: [id] }, {})).content[0].text).toContain('not found in the current project');
+    expect((await betaTools.mem_timeline.handler({ id }, {})).isError).toBe(true);
+    expect((await betaTools.mem_search.handler({ query: 'BETAWORD' }, {})).content[0].text).toContain('BETAWORD in beta');
+  });
+
+  it('takes a directory outside git as that directory, not as the project of the host', async () => {
+    const host = resolveToWorktreeRoot(process.cwd());
+    writeProjectTranscript(host, 'host.jsonl', [rowIn(host, 'HOSTWORD in the host project')]);
+    const plain = tempDirUnderHome('omc-mem-plain-');
+    writeProjectTranscript(plain, 'plain.jsonl', [rowIn(plain, 'PLAINWORD in the plain directory')]);
+
+    const tools = memTools(plain);
+    expect((await tools.mem_search.handler({ query: 'HOSTWORD' }, {})).content[0].text).toContain('no rows match');
+    expect((await tools.mem_search.handler({ query: 'PLAINWORD' }, {})).content[0].text).toContain('PLAINWORD in the plain directory');
+  });
+
+  it('lets a linked worktree search the history of its main repository', async () => {
+    const main = tempDirUnderHome('omc-mem-main-');
+    execFileSync('git', ['init', '-q', main]);
+    execFileSync('git', ['-C', main, '-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = tempDirUnderHome('omc-mem-linked-');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', worktree, '-b', 'omc-mem-linked']);
+    const mainRoot = resolveToWorktreeRoot(main);
+    writeProjectTranscript(mainRoot, 'main.jsonl', [rowIn(mainRoot, 'MAINWORD from the main repository')]);
+
+    const found = await memTools(resolveToWorktreeRoot(worktree)).mem_search.handler({ query: 'MAINWORD' }, {});
+    expect(found.content[0].text).toContain('MAINWORD from the main repository');
+  });
+
+  it('returns distinct rows when one long row holds most of the matching chunks', async () => {
+    const long = rowIn(projectRoot, 'needle '.repeat(40_000));
+    const shorts = [1, 2, 3, 4].map((i) => rowIn(projectRoot, `needle short ${i}`, `2026-12-08T0${i}:00:00.000Z`));
+    writeFileSync(join(transcriptDir, 'long.jsonl'), [long, ...shorts].join('\n') + '\n');
+    const found = await memTools(projectRoot).mem_search.handler({ query: 'needle', limit: 3 }, {});
+    expect(idsOf(found.content[0].text)).toHaveLength(3);
+  });
+});

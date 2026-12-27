@@ -12,6 +12,7 @@ import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { teamCreateTask, teamReadConfig, teamReadManifest, withTaskClaimLock } from '../team-ops.js';
 import { buildTeamInstancePendingConfig, createTeamInstanceBinding, reserveTeamInstance, withTeamInstanceLifecycleLock } from '../team-instance.js';
 import { buildResolvedRoutingSnapshot } from '../stage-router.js';
+import { CANONICAL_TEAM_ROLES } from '../../shared/types.js';
 
 let cwd: string;
 let previousHome: string | undefined;
@@ -100,7 +101,7 @@ describe('team config revision transaction', () => {
 
   it.each([
     ['launch_attempt_id', ''],
-    ['provider', 'unknown-provider'],
+    ['provider', 'Unknown Provider'],
     ['launch_descriptor', { schema_version: 1, provider: 'codex', model: null, binary: '', args: [] }],
   ] as const)('rejects malformed scale-down worker %s evidence', (field, value) => {
     const worker = {
@@ -324,6 +325,21 @@ describe('team config revision transaction', () => {
     }));
 
     await expect(readTeamManifest(teamName, cwd)).rejects.toThrow('tmux_server_identity_invalid');
+  });
+
+  it('accepts a stored route that names a custom provider without loading the registry', () => {
+    const route = {
+      primary: { provider: 'mycli', model: 'mycli-model', agent: 'executor' },
+      fallback: { provider: 'claude', model: 'claude-model', agent: 'executor' },
+    };
+    const config = {
+      ...initialConfig(),
+      active_recovery: undefined,
+      instance_id: instanceA,
+      resolved_routing: Object.fromEntries(CANONICAL_TEAM_ROLES.map((role) => [role, route])),
+    };
+
+    expect(validateRevisionedTeamConfig(config, teamName)).toBe(config);
   });
 
   it('rejects malformed tmux server identity in authoritative config', () => {

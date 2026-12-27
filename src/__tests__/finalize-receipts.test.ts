@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { commandProblems, FINALIZE_LANES, isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 import { VALIDATION_LANES } from '../ultragoal/validation-policy.js';
 
@@ -111,7 +110,9 @@ describe('finalize receipts: limits, lanes, run text, signals and the config', (
     const repo = makeRepo('bom');
     mkdirSync(join(repo, '.claude'), { recursive: true });
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), `\uFEFF${JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] } })}`);
-    expect(readProjectFinalizeSection(repo).commands).toEqual([{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const section = readProjectFinalizeSection(repo);
+    expect(section).not.toBeNull();
+    expect(section?.commands).toEqual([{ name: 'unit', run: 'true', lane: 'unit' }]);
   });
 
   it('a config with an unknown lane is refused, and its message carries no control characters', () => {

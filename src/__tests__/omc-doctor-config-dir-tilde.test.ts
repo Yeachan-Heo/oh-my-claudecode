@@ -88,7 +88,8 @@ describe('omc-doctor: every command computes the config directory with one expre
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
     expect(runtime).toContain(configDirCode.trimEnd());
-    expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
+    // CLAUDE_CONFIG_DIR is read once; OMC_CLAUDE_CONFIG_DIR, the fallback of the same expression, contains the name and is not a second read.
+    expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split(/(?<!OMC_)CLAUDE_CONFIG_DIR/)).toHaveLength(2);
   });
 });
 

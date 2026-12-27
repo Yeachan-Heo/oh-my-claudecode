@@ -27,8 +27,10 @@ cat > "$settings" <<'JSON'
 }
 JSON
 
-# The owner's config directory and state directory are hidden like the real HOME: the session reads the temporary HOME only.
-unset OMC_PROVIDER_MODEL_CATALOG CLAUDE_CONFIG_DIR OMC_PROVIDER_STATE_DIR
+unset OMC_PROVIDER_MODEL_CATALOG
+# The launcher hands the config dir and the state dirs to the session: none of them is taken from the owner's environment, so the sessions read
+# and write the sandbox only.
+unset CLAUDE_CONFIG_DIR OMC_PROVIDER_STATE_DIR OMC_PROVIDER_PROXY_DIR OMC_STATE_DIR
 
 failed=0
 for level in m-small m-big; do

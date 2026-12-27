@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 # Eval Integrity
 
-Audit an evaluation you did not design. The question is whether its result can be trusted, not whether the system is good. This skill reads and reports. It does not edit files: a request to fix something runs in a separate turn.
+Audit an evaluation you did not design. The question is whether its result can be trusted, not whether the system is good. This skill reads and reports. It does not edit files, notebooks included: a request to fix something runs in a separate turn.
 
 The first line of the report is exactly one verdict. Write it once and do not repeat it later.
 

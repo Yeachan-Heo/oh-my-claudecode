@@ -313,6 +313,92 @@ describe('omc cron run', () => {
     expect(process.env.OMC_TELEGRAM).toBeUndefined();
   });
 
+  it('narrows the notification to the job platforms, so an enabled adapter is not named', async () => {
+    process.env.OMC_NTFY = '1';
+    try {
+      registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram'] });
+
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect(platforms.has('ntfy')).toBe(false);
+    } finally {
+      delete process.env.OMC_NTFY;
+    }
+  });
+
+  it('delivers a discord job through its Discord bot, which shares the OMC_DISCORD switch, and passes only that bot', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['discord'] });
+    process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN = 'bot-token';
+    process.env.OMC_DISCORD_NOTIFIER_CHANNEL = 'channel-1';
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'discord-bot', success: true }],
+      anySuccess: true,
+    });
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect([...platforms]).toEqual(['discord-bot']);
+    } finally {
+      delete process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
+      delete process.env.OMC_DISCORD_NOTIFIER_CHANNEL;
+    }
+  });
+
+  it('delivers a slack job through its Slack bot, which shares the OMC_SLACK switch, and passes only that bot', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['slack'] });
+    process.env.OMC_SLACK_BOT_TOKEN = 'xoxb-test';
+    process.env.OMC_SLACK_BOT_CHANNEL = 'C0123';
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'slack-bot', success: true }],
+      anySuccess: true,
+    });
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect([...platforms]).toEqual(['slack-bot']);
+    } finally {
+      delete process.env.OMC_SLACK_BOT_TOKEN;
+      delete process.env.OMC_SLACK_BOT_CHANNEL;
+    }
+  });
+
+  it('a run is delivered only when every platform of the job confirms it; the failing one is named and the output saved', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [
+        { platform: 'telegram', success: true },
+        { platform: 'webhook', success: false },
+      ],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
+      expect(errors.mock.calls.join('\n')).not.toContain('telegram');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('a run exits 0 when every platform of the job confirms it', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [
+        { platform: 'telegram', success: true },
+        { platform: 'webhook', success: true },
+      ],
+      anySuccess: true,
+    });
+
+    expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+  });
+
   it('refuses to register deliver notify without a platform, so no run ends in a delivery failure', () => {
     const host = fakeHost('');
     writeScript('.omc/cron-scripts/disk.sh', "printf 'disk 91%%\\n'\n");

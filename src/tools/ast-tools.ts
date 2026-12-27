@@ -20,6 +20,9 @@ import {
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
+import { AST_GREP_INSTALL_COMMAND } from "../features/enclosing-symbol/index.js";
+export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -32,7 +35,6 @@ import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-
 let sgModule: typeof import("@ast-grep/napi") | null = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
-const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
 export const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";

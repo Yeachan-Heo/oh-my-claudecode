@@ -5,6 +5,10 @@
  * `node -e "<js>"` one-liner, so behavior does not depend on the host shell.
  */
 
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { CommandNodeExecutor } from "../../../runtime/executors/command.js";
@@ -55,6 +59,20 @@ function contextFor(
 }
 
 describe("CommandNodeExecutor", () => {
+  it("runs the command in the working directory it was given", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "graph-command-cwd-"));
+    writeFileSync(join(dir, "marker.txt"), "here");
+    const executor = new CommandNodeExecutor(dir);
+    const node = commandNode({
+      command:
+        "node -e \"process.exit(require('fs').existsSync('marker.txt') ? 0 : 3)\"",
+    });
+
+    const output = await executor.execute(contextFor(node));
+
+    expect(output.outcome).toBe("succeeded");
+  });
+
   it("reports succeeded for an exiting-zero command with evidence", async () => {
     const executor = new CommandNodeExecutor();
     const node = commandNode({ command: "node -e \"process.exit(0)\"" });

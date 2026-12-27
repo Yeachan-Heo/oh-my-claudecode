@@ -56,6 +56,7 @@ import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POI
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
+import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, jevSelectionUsable, selectJevProfile } from "./lib/jev-profile.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -88,9 +89,7 @@ export function pointExcerptChars(point, env = process.env) {
  * loop-continuation judges whether the task is complete from the last
  * assistant message, which persistent-mode.mjs already bounds to 2000
  * characters (boundLastAssistantMessage); a 200-character cut keeps only its
- * opening. compaction judges tool results by their start and end and the
- * user's last messages (the hooks module bounds them itself, at most 4000
- * characters). task-size, skill-trigger and intent judge the user's prompt and
+ * opening. task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
  * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
@@ -219,7 +218,7 @@ export function serializeQuestions(questions) {
 
 /**
  * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points (`compaction`), or are asked outside the
+ * bounded excerpts of the other points, or are asked outside the
  * hooks' own judgment path (`delegation` of a coordinator session,
  * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
  * Read from the judgment-point registry (lib/jev-points.mjs).
@@ -474,7 +473,7 @@ function fnv(text, seed = 0x811c9dc5) {
   return hash.toString(16).padStart(8, "0");
 }
 
-/** Hash of the questions exactly as they go out (serializeQuestions); the same two-seed FNV as the compaction log. */
+/** Hash of the questions exactly as they go out (serializeQuestions), a two-seed FNV. */
 export function questionsVersion(questions) {
   const text = JSON.stringify(serializeQuestions(questions ?? {}));
   return fnv(text) + fnv(text, 0x050c5d1f);
@@ -550,16 +549,16 @@ export function resolveJevEndpoint(env = process.env) {
  * OMC_JEV_SESSION_STRICT=1 turns on the stricter reading of OMC_JEV in every channel (the switch of the session launcher): the suffix rule,
  * the last entry of a name deciding, and a case-insensitive `off` for the whole variable. By default the released reading runs.
  */
-export function jevSessionStrict(env = process.env) {
-  return String(env.OMC_JEV_SESSION_STRICT ?? "").trim() === "1";
-}
+import { jevSessionStrict } from "./lib/jev-session-strict.mjs";
+export { jevSessionStrict };
 
 /**
- * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none. Mirror of
- * isJevEnabled in src/hooks/jev/config.ts (the master switch is read by parseJevEnv).
+ * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none, of the endpoint profile
+ * when one is named (jevSelectionMayAsk), else of the environment. Mirror of isJevEnabled in src/hooks/jev/config.ts (the master
+ * switch is read by parseJevEnv).
  */
 export function jevMayAsk(env = process.env) {
-  return Boolean(env.TYPESAFE_API_KEY) || isLoopbackJevEndpoint(resolveJevEndpoint(env));
+  return jevSelectionMayAsk(env);
 }
 
 /** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
@@ -691,6 +690,21 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
 }
 
 /**
+ * The environment with the Jev endpoint profile of OMC_JEV_ENDPOINT_PROFILE applied. The fallback profile of
+ * OMC_JEV_FALLBACK_PROFILE is taken while the shared breaker of the primary endpoint is open. Without either variable the
+ * environment is returned as it is.
+ */
+async function withEndpointProfile(env) {
+  const hasPrimary = String(env.OMC_JEV_ENDPOINT_PROFILE ?? "").trim() !== "";
+  const hasFallback = String(env.OMC_JEV_FALLBACK_PROFILE ?? "").trim() !== "";
+  if (!hasPrimary && !hasFallback) return { env, unusable: false };
+  const chosen = selectJevProfile(env, jevRegistryText(env));
+  // The selection of the actual breaker state is the request's. One that cannot be used (a named profile refused, or the default
+  // address with no key) makes the request off, whatever the mode asks for (a spawn mode included).
+  return { env: jevEnvWithProfile(env, chosen), unusable: !jevSelectionUsable(chosen) };
+}
+
+/**
  * One judgment request: config gates, bounded fetch, validated response,
  * shadow-log line. Never throws - every failure degrades to mode:"degraded".
  * fetchFn is a test hook.
@@ -701,7 +715,9 @@ export async function resolveRequest(
   fetchFn = fetch,
 ) {
   const startedAt = Date.now();
-  const mode = request.spawnMode ?? parseJevEnv(request.point, env, request.permissionMode);
+  const profiled = await withEndpointProfile(env);
+  env = profiled.env;
+  const mode = profiled.unusable ? "off" : request.spawnMode ?? parseJevEnv(request.point, env, request.permissionMode);
   if (mode === "off") {
     return { mode, answer: null, answers: null, confidence: undefined, durationMs: 0 };
   }

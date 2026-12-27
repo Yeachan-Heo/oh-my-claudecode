@@ -297,6 +297,22 @@ All state is persisted to `.omc/state/autopilot-state.json` and includes:
 
 ---
 
+## Egress Tunnel over SSH
+
+An opt-in way for a remote host to reach HTTPS through this machine when its own route is unreliable. `omc egress-tunnel` runs a proxy that listens on `127.0.0.1` only, and keeps an SSH reverse forward from the remote host to that proxy. Off unless `OMC_EGRESS_TUNNEL=1` is set.
+
+```bash
+OMC_EGRESS_TUNNEL=1 omc egress-tunnel --ssh-host runtime-host --local-port 18080 --remote-port 18080
+```
+
+The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote host, which then sends its HTTPS requests to its own loopback port. The ssh alias is a config alias; an alias that starts with a dash is refused before ssh runs.
+
+The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
+
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. The proxy has no authentication. Any process on the remote host that can reach the forwarded port can send traffic out through this machine, so use the tunnel only with a remote account you trust.
+
+`--cleanup-stale-listener` runs after an exit and ends an `sshd` or `sshd-session` process of the same user that still holds the remote port. It checks the port with `ss` (or `nc`), finds the holder with `lsof` as the remote account, and retries that lookup with `sudo -n` when the account cannot see it. It never ends another user's process. The remote host needs `lsof`; without it the cleanup exits with code 68. When the port is busy and the holder cannot be found, the log reads `busy-pid-unknown` with a hint, not `none`; end that sshd-session by hand (`sudo ss -tlnp` on the remote host shows it).
+
 ## See Also
 
 - [CHANGELOG.md](../CHANGELOG.md) - Version history
@@ -364,6 +380,19 @@ if (report.summary.verdict === 'review-recommended') {
 - Design follows the retired risk-assess classifier's lessons (#3164): mechanically checkable signals only, word- and path-anchored patterns, evidence on every finding, prefer misses over alarm fatigue
 - CLI: `omc lookout scan [--brief <text|@file>] [--json] [--strict]` (see REFERENCE.md)
 
+## Chat Observer (`omc observe`)
+
+Off unless `OMC_OBSERVER=1`. It reads chat messages and writes what they decided into the wiki of the project, one page per chat project named `<source>-<chat-slug>-<8 hex>`.
+
+- Windows: a window is handed over after `OMC_OBSERVER_QUIET_MS` of quiet (default 10 minutes), at `OMC_OBSERVER_MAX_MSGS` lines (default 50) or `OMC_OBSERVER_MAX_AGE_MS` after its first line (default 1 hour). A silence of 4 hours starts a new conversation. At most 20 windows wait for the model: a live window that finds the queue full is refused, and one that waits more than 10 minutes is skipped; both are logged. A history read (the Slack backfill) is never refused or skipped for the queue, and a live window is written before the history reads still waiting; the windows of one chat are written in the order they were queued. For Slack, a live window the queue refused or skipped is written only after the next start, which reads it again from the last stored message.
+- Names: `<omcRoot>/observer/contacts.json` maps addresses to names. A phone number without a name is written as `Phone ending 0001`.
+- Chats: one-to-one chats are skipped unless `--include-direct`; `--chat <id>` (repeatable) keeps only the named chats. A chat without a known name is not written.
+- Model: one `claude -p` child per window (`scripts/provider/lib/claude-child.cjs`). Secrets are masked before the model sees the text.
+- Replay: `omc observe --replay <file.jsonl> --dry-run` prints the windows with no model call and no wiki write.
+- iMessage (Photon): `omc observe setup imessage` checks the SDK `@photon-ai/advanced-imessage` (installed under `~/.omc/observer/imessage/`) and the credentials, then saves `~/.omc/observer/imessage/config.json` (mode 0600). Secrets come from `PHOTON_PROJECT_SECRET` or `PHOTON_IMESSAGE_TOKEN`, never from the command line; `PHOTON_PROJECT_ID` and `PHOTON_IMESSAGE_ADDRESS` may also be passed as `--project-id` and `--address`. `omc observe --source imessage` listens to the saved line.
+- Slack: `omc observe slack add --name <source> --channel <id>... --dry-run` checks the bot token (`OMC_OBSERVER_SLACK_TOKEN`, `xoxb-`, read scopes only) and the channels, then prints the notice to post in each channel. Saving needs `--members-notified`; the file keeps the SHA-256 of the notice, not its text. `--backfill-days` (0 to 365, default 30) sets how far back messages and threads are read: a thread that started before that day is not read, even when it gets replies later. Private channels, direct messages and external channels are refused. `omc observe --source slack --slack-source <name>` reads the threads; the token is checked again before it starts, and each channel is checked again on every poll: one that becomes private, shared with another organisation or archived, or that the app is not in (also after the app was removed from it), is stopped until the source is restarted. The history read ends once every channel was read without an error or failed three polls in a row; a poll that delivers new messages does not count as a failure. A channel that comes back after that has its backlog read as history, which the queue limits do not apply to. When every channel is stopped, `omc observe` ends with exit code 0. The read progress is kept in `<omcRoot>/observer/slack-progress.json`; a message counts as read only once the wiki has stored its window, so a restart does not write the same notes twice. A window whose every write try failed is dropped, and its messages are read again after a restart: the notes of later windows may then be written twice, but no message is skipped. The SHA-256 saved by `slack add` covers the notice text, so a source saved before a change of that text must be added again with `--members-notified`.
+- The project of a chat is kept in `<omcRoot>/observer/chats.json` from its first window, so renaming the group does not move its notes.
+
 ## Watch-PR Verdict Policy
 
 Pure PR-readiness classification for the `babysit` skill: one function turns
@@ -393,6 +422,36 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Session Pull Request Binding (`omc pr`, `OMC_SESSION_PR`)
+
+Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.
+
+- A binding is identified by repository (`host/owner/repo`, lower-cased, from the URL gh returns) and number. The same number in two repositories is two bindings.
+- Every bind calls gh. An already bound pull request returns `already-bound` and the file does not change. A failed gh call writes nothing.
+- `omc pr unbind <number|#N|url>` removes a binding. A bare number bound in more than one repository is refused; pass the URL.
+- `omc pr list [--session id] [--pr n]` lists bindings. `omc session search <query> --pr <number>` keeps sessions bound to that number in any bound repository.
+- API (`src/features/session-pr/`): `bindPullRequest`, `unbindPullRequest`, `listPullRequestBindings`, `repositoryOf(url)`.
+- A `pr.json` written before the `repository` field existed is malformed: delete it and bind again.
+
+## PR Watch (`omc pr-watch`, `OMC_PR_WATCH`)
+
+Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` watches a pull request for the current directory; `list` prints the records as JSON; `rm <pr>` stops watching; `daemon start|stop|status` runs the detached watcher. Records live under `pr-watch/` in the global OMC state root, one file per pull request.
+
+- Each cycle (`OMC_PR_WATCH_CYCLE_MS`, default 60000) reads every open watched PR, at most `OMC_PR_WATCH_LIMIT` (default 30) of them. Issue and review comments are read on every page; the cursor moves only after all of them are read.
+- One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself (recorded from gh output) are skipped.
+- Pending events reach the session through the PostToolUse hook (all of them) and the Stop-hook wake `scripts/pr-watch-wake.mjs`. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered. A wake waits at most `OMC_PR_WATCH_WAKE_MAX_MS` (default 55 minutes).
+
+## Decision trail
+
+Import `defaultDecisionTrailPath`, `appendDecisionTrail` and `readDecisionTrail`
+from `src/features/decision-trail/index.ts`. Resolve a lowercase kebab-case task slug with
+`defaultDecisionTrailPath(slug, worktreeRoot)` to share the same
+`state/decision-trail-{slug}.tsv` as `show-me-your-work` and `recall`.
+Sessions using the same state root and slug share a log. Both operations
+take the path and return promises. Append a `DecisionTrailEntry` as the
+second argument; for corrections, set `supersedes` to the earlier row's
+physical `line` number. Notes are not verification receipts.
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at
@@ -411,6 +470,95 @@ await appendLedgerEntry(path, {
 const entries = await readLedger(path);
 ```
 
+### Receipts and assessment
+
+A receipt is declared execution evidence, not authenticated execution or authorship.
+Import these APIs directly from the feature entry point
+`src/features/verification-ledger/index.ts` (built as
+`dist/features/verification-ledger/index.js`); they are not re-exported from the package
+root. `appendVerificationReceipt` validates a receipt against a current context and
+appends it only when fresh; `readVerificationReceipts` reads history under the writer's
+lock, includes stale receipts, and rejects malformed or conflicting receipt rows;
+`assessVerificationReceipt` checks a receipt against a caller-owned policy.
+
+```ts
+import {
+  appendVerificationReceipt, assessVerificationReceipt, defaultLedgerPath,
+  readVerificationReceipts,
+  type TrustedVerificationRequirements, type VerificationReceipt,
+  type VerificationReceiptContext,
+} from './features/verification-ledger/index.js';
+
+const ledgerPath = defaultLedgerPath();
+const verifiedAt = new Date().toISOString();
+const startedAt = new Date(Date.parse(verifiedAt) - 5 * 60_000).toISOString();
+const finishedAt = new Date(Date.parse(verifiedAt) - 60_000).toISOString();
+const receipt: VerificationReceipt = {
+  schemaVersion: 1,
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  verifiedAt,
+  verdict: 'unit-test-verified',
+  checks: [{
+    command: 'npm test', executed: true, exitCode: 0,
+    startedAt, finishedAt,
+    evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+  }],
+};
+const context: VerificationReceiptContext = {
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  now: verifiedAt,
+  maxAgeMs: 3_600_000,
+};
+const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
+
+await appendVerificationReceipt(ledgerPath, receipt, context);
+const persisted = (await readVerificationReceipts(ledgerPath)).find(
+  (candidate) => candidate.verifiedAt === receipt.verifiedAt && candidate.headSha === receipt.headSha,
+);
+if (!persisted) throw new Error('appended receipt was not found');
+const assessment = assessVerificationReceipt(persisted, context, requirements);
+// assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
+```
+
+- `VerificationReceipt` is caller-supplied data, not proof. Construction is strict:
+  `schemaVersion` is `1`; `source` is `committed-head`; `baseSha` and `headSha` are
+  40- or 64-character lowercase hex strings of equal length; `repositoryId`, `verifierId`,
+  and artifact names are nonblank single ledger cells; `authorIds` is non-empty and
+  unique; `verifiedAt` is an ISO timestamp with offset; `verdict` excludes
+  `verifier-blocked` and `verifier-failed`; and `checks` contains at least one
+  successful (`executed: true`, `exitCode: 0`) check whose `startedAt`/`finishedAt`
+  bound precedes `verifiedAt` and whose evidence names an artifact plus a 64-character
+  lowercase hex `sha256`. `self` verification requires `verifierId` to be in
+  `authorIds`; `non-author` requires it to be absent.
+- `VerificationReceiptContext` supplies the current repository, SHAs, authors, mode, and
+  verifier, plus `now` and non-negative `maxAgeMs` for freshness. A receipt is fresh only
+  when all context binding fields match, `verifiedAt` is not after `now`, and every
+  check finished within `maxAgeMs` of `now`.
+- `TrustedVerificationRequirements` is supplied by the caller and never taken from the
+  receipt. `requiredCommands` is non-empty, exact, nonblank, and unique; command matching
+  is exact. When present, `liveCommands` is non-empty and unique, must all be declared,
+  and requires the receipt verdict to be `live-ui-verified`. On rejection,
+  `missingCommands` lists the unmatched required (or live) commands and is empty for
+  non-coverage failures.
+- Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
+  `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
+  `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
+  `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
+- Acceptance means the declared checks satisfy the policy. It does not authenticate the
+  verifier, prove a command ran, inspect an artifact, or grant a merge.
+
 ### Verdicts
 
 `live-ui-verified` | `unit-test-verified` | `type-check-only` |
@@ -422,6 +570,110 @@ const entries = await readLedger(path);
 - The verdict records what was actually exercised — never stronger than the evidence
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
+
+## Local Voice Conversation
+
+Read assistant replies aloud, speak requests into a tmux pane, and start a turn with a wake word. Everything is off by default. `OMC_VOICE=1` turns on the voice feature.
+
+### Commands
+
+- `omc voice status`: switch, engine, chosen voice.
+- `omc voice list [limit]`: up to 50 voices, 12 by default.
+- `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
+- `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
+- `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
+- Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE` | off | `1` turns the voice feature on. It reads the reply of a Stop aloud, except the Stops that the guards before the speech step end (context limit, critical context, user abort, auth error, scheduled wakeup, pending background work); those replies are not spoken. Read in `scripts/lib/voice-speak.mjs`. Only the plugin hook speaks: the standalone `persistent-mode.mjs` copy that the installer puts in `templates/hooks` has no voice code and stays silent. `omc voice status` also prints the switch. It also adds a spoken-request note to prompts within 60 seconds of a spoken request, read by `scripts/keyword-detector.mjs`. The marker and the speech record are shared by all sessions of the state directory: the first prompt, in any session, that reaches the hook within 60 seconds takes the note and stops the speech, so with several Claude sessions open the note can land in another session than the one that heard the request. |
+| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template that speaks a reply, with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
+| `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints one line per detection. The line must contain a trigger as a substring (after lower-casing and space normalization): a line with `hey_omc` or with no trigger does not start a turn, and a banner that repeats a trigger starts one. Print the matched trigger text. |
+
+The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+Speech stops when a spoken request arrives, or on the stop phrase.
+
+### Implementation
+
+- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
+- Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`, and the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. They add no hook entry and load the compiled `dist/voice` modules only while `OMC_VOICE=1`.
+- Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
+- The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
+
+## Telegram Voice Messages
+
+A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The reply text is turned into speech text before it is read. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_LANG` | `en` | Language of the voice note text (`en` or `pl`), and the `language` sent to `OMC_VOICE_STT_URL` when no language is passed. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages and audio files that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. `OMC_VOICE_REWRITE` applies to that reply text too. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+
+The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+
+### Implementation
+
+- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
+- The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
+- Needs `ffmpeg` and a built `dist/`.
+
+## Meetings
+
+Off by default. A meeting keeps a transcript of spoken lines and running notes, and can be joined from the terminal or from Discord. Everything needs `OMC_MEETINGS=1`.
+
+### Switches
+
+- `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset. The channel runs only inside the reply listener daemon, so it needs replies enabled (`OMC_REPLY_ENABLED=true`, or `enabled` in the notification config file) and tmux or Herdr; without them nothing starts. A daemon that is already running does not read new switches, so restart it after you change them. Speech recognition needs `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` (see [Speech recognition](#speech-recognition)): without one, each utterance is lost. Errors of the channel go to the daemon log (`reply-listener.log`). Each voice connection gets its own meeting id, which `/vc join` and `/vc status` report and the daemon log records; `omc meet transcript list` lists the meetings, and `omc meet transcript status <id>` shows the lines of one.
+- `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
+- `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
+- `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
+
+The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error. `@discordjs/voice` needs Node 22.12 or newer: install it with `npm install @discordjs/voice@0.19.2` in the OMC package directory.
+
+### Speech recognition
+
+The Discord voice channel turns each utterance into text with a recognizer you configure. When both are set, `OMC_VOICE_STT_CMD` is used.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. Run without a shell, without `OMC_*` and credential variables. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_LANG` | `en` | Language sent to the `OMC_VOICE_STT_URL` endpoint. |
+
+### Commands
+
+- `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
+- `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
+- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended. A Discord voice meeting is ended when its connection leaves or is dropped, after the lines queued before that are written. Stopping the daemon ends it at once instead and drops the lines not yet recognised; the log counts them.
+- `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
+- `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
+- `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
+- `omc meet slack-huddle <url>`: joins a Slack huddle in the browser profile of a dedicated account, with the microphone muted.
+- In Discord, `/vc join`, `/vc leave` and `/vc status` act on the voice channel of the server. Only the users in the Discord allow-list of the notification config may run them.
+
+### Where the data is
+
+Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
 ## Jev Task-Size Configuration
 

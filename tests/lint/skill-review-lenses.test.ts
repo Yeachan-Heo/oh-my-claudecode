@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 const SKILLS_DIR = join(import.meta.dirname, '../../skills');
 
@@ -12,6 +13,17 @@ function frontmatterOf(source: string): string {
   const match = /^---\n([\s\S]*?)\n---\n/.exec(source);
   if (!match) throw new Error('SKILL.md has no frontmatter');
   return match[1];
+}
+
+// Tool names in `allowed-tools`, in inline (`Read, Write(src/**)`) or block (`- Edit`) form.
+function allowedToolNames(frontmatter: string): string[] {
+  const value = ((parse(frontmatter) ?? {}) as Record<string, unknown>)['allowed-tools'];
+  const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+  return items.map((item) => String(item).trim().split('(')[0]);
+}
+
+function editToolsIn(frontmatter: string): string[] {
+  return allowedToolNames(frontmatter).filter((name) => name === 'Edit' || name === 'Write');
 }
 
 function level2Headings(source: string): string[] {
@@ -44,11 +56,19 @@ describe('api-design skill', () => {
 
   it('is manual-only and declares no Edit or Write tools', () => {
     expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
-    expect(frontmatter).not.toMatch(/allowed-tools[^\n]*\b(Edit|Write)\b/);
+    expect(editToolsIn(frontmatter)).toEqual([]);
   });
 
   it('credits the cline source file in metadata', () => {
     expect(frontmatter).toContain('api-design.md');
+  });
+});
+
+describe('allowed-tools lookup', () => {
+  it('finds Edit or Write in a block list and in an inline list', () => {
+    expect(editToolsIn('allowed-tools:\n  - Read\n  - Edit\n')).toEqual(['Edit']);
+    expect(editToolsIn('allowed-tools: Read, Write(src/**)')).toEqual(['Write']);
+    expect(editToolsIn('allowed-tools: [Read, Glob]')).toEqual([]);
   });
 });
 

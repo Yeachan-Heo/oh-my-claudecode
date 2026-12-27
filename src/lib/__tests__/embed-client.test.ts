@@ -22,6 +22,11 @@ describe('readEmbedConfig credentials in the URL', () => {
     expect(read('https://user@api.example.com/v1')).toThrow(/username or password/);
   });
 
+  it('refuses a URL with a query or fragment, which would end up in the request path', () => {
+    expect(read('https://api.example.com/v1?api-version=1')).toThrow(/query or fragment/);
+    expect(read('https://api.example.com/v1#main')).toThrow(/query or fragment/);
+  });
+
   it('still accepts a URL without credentials', () => {
     expect(read('https://api.example.com/v1/')()?.baseUrl).toBe('https://api.example.com/v1');
   });

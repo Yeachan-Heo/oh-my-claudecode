@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   validateMention,
   parseMentionAllowedMentions,
@@ -7,6 +10,47 @@ import {
   validateSlackChannel,
   validateSlackUsername,
 } from "../config.js";
+
+describe("getNotificationConfig with a legacy stopHookCallbacks file", () => {
+  let configDir: string;
+
+  beforeEach(() => {
+    configDir = mkdtempSync(join(tmpdir(), "omc-config-legacy-"));
+    writeFileSync(
+      join(configDir, ".omc-config.json"),
+      JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: "123:legacy", chatId: "42" } } }),
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TELEGRAM_BOT_TOKEN", "");
+    vi.stubEnv("OMC_TELEGRAM_NOTIFIER_BOT_TOKEN", "");
+    vi.stubEnv("OMC_TELEGRAM_CHAT_ID", "");
+    vi.stubEnv("OMC_TELEGRAM_NOTIFIER_CHAT_ID", "");
+    vi.stubEnv("OMC_TELEGRAM_NOTIFIER_UID", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
+  it("keeps the migrated telegram block when only a chat adapter switch is set", async () => {
+    vi.stubEnv("OMC_NTFY", "1");
+    // CONFIG_FILE is read at module load, so the config directory must be set before the import.
+    vi.resetModules();
+    const { getNotificationConfig } = await import("../config.js");
+
+    expect(getNotificationConfig()?.telegram?.enabled).toBe(true);
+  });
+
+  it("prefers the environment's telegram block over the legacy file", async () => {
+    vi.stubEnv("OMC_TELEGRAM_BOT_TOKEN", "999:env");
+    vi.stubEnv("OMC_TELEGRAM_CHAT_ID", "7");
+    vi.resetModules();
+    const { getNotificationConfig } = await import("../config.js");
+
+    expect(getNotificationConfig()?.telegram).toMatchObject({ botToken: "999:env", chatId: "7" });
+  });
+});
 
 describe("validateMention", () => {
   it("accepts valid user mention", () => {
@@ -321,6 +365,20 @@ describe("buildConfigFromEnv", () => {
   });
 
   it("returns null when no env vars set", () => {
+    expect(buildConfigFromEnv()).toBeNull();
+  });
+
+  it("builds a config from a chat adapter switch alone, as it does for telegram", () => {
+    vi.stubEnv("OMC_NTFY", "1");
+    vi.stubEnv("OMC_NTFY_TOPIC", "omc-test-topic");
+    const config = buildConfigFromEnv();
+    expect(config).not.toBeNull();
+    expect(config!.enabled).toBe(true);
+  });
+
+  it("returns null when the adapter switch is not set to 1", () => {
+    vi.stubEnv("OMC_NTFY", "0");
+    vi.stubEnv("OMC_NTFY_TOPIC", "omc-test-topic");
     expect(buildConfigFromEnv()).toBeNull();
   });
 

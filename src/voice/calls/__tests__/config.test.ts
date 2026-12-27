@@ -1,0 +1,62 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCallsConfig, voiceCallEnabled } from '../config.js';
+
+describe('calls.json', () => {
+  let root: string;
+  let file: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-calls-config-'));
+    file = join(root, 'calls.json');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const write = (value: unknown) => writeFileSync(file, JSON.stringify(value));
+
+  it('defaults to the mock provider, no calls placed, when the file is absent', () => {
+    const config = readCallsConfig(file);
+    expect(config.provider).toBe('mock');
+    expect(config.defaultPolicy).toBe('none');
+    expect(config.staleCallReaperSeconds).toBe(600);
+    expect(config.realtimeModel).toBe('gpt-live-1.2');
+  });
+
+  it('requires a public https base for a real provider and drops a trailing slash', () => {
+    write({ provider: 'twilio', accountId: 'AC1', from: '+48500000000' });
+    expect(() => readCallsConfig(file)).toThrow(/publicBaseUrl is required/);
+    write({ provider: 'twilio', publicBaseUrl: 'http://example.com', from: '+48500000000' });
+    expect(() => readCallsConfig(file)).toThrow(/must be https/);
+    write({ provider: 'twilio', publicBaseUrl: 'https://voice.example.com/', from: '+48500000000' });
+    expect(readCallsConfig(file).publicBaseUrl).toBe('https://voice.example.com');
+  });
+
+  it('accepts loopback http for a receiver tested on the same machine', () => {
+    write({ provider: 'plivo', publicBaseUrl: 'http://127.0.0.1:9000' });
+    expect(readCallsConfig(file).publicBaseUrl).toBe('http://127.0.0.1:9000');
+  });
+
+  it('refuses unknown values by name', () => {
+    write({ provider: 'skype' });
+    expect(() => readCallsConfig(file)).toThrow(/provider must be one of/);
+    write({ defaultPolicy: 'everything' });
+    expect(() => readCallsConfig(file)).toThrow(/defaultPolicy must be one of/);
+    write({ from: '0048500000000' });
+    expect(() => readCallsConfig(file)).toThrow(/E\.164/);
+    write({ port: 70000 });
+    expect(() => readCallsConfig(file)).toThrow(/port/);
+    write({ staleCallReaperSeconds: 0 });
+    expect(() => readCallsConfig(file)).toThrow(/staleCallReaperSeconds/);
+  });
+
+  it('turns voice calls on only with OMC_VOICE_CALL=1', () => {
+    expect(voiceCallEnabled({ OMC_VOICE_CALL: '1' })).toBe(true);
+    expect(voiceCallEnabled({ OMC_VOICE_CALL: 'true' })).toBe(false);
+    expect(voiceCallEnabled({})).toBe(false);
+  });
+});

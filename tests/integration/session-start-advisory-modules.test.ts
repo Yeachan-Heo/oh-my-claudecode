@@ -134,11 +134,6 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       }
     `);
 
-    writeFileSync(join(scripts, 'lib', 'jev-compaction-state.mjs'), `
-      export function afterSessionStart() {
-        return { context: 'Jev compaction context' };
-      }
-    `);
     const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
       cwd: dir,
       input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'outside', cwd: dir }),
@@ -151,7 +146,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         CLAUDE_CONFIG_DIR: join(home, '.claude'),
         XDG_CONFIG_HOME: join(home, '.config'),
         OMC_STATE_DIR: join(dir, 'omc-state'),
-        OMC_JEV: source === 'compact' ? 'compaction' : '',
+        OMC_JEV: '',
         OMC_DISABLE_MULTIREPO: '1',
         OMC_NOTIFY: '0',
         OMC_HOOK_BACKGROUND_CHILD: '1',
@@ -163,7 +158,6 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     const output = JSON.parse(result.stdout.trim());
     const context = output.hookSpecificOutput.additionalContext;
     expect(context).toContain('[STALE RUN] outside-repository advisory');
-    if (source === 'compact') expect(context).toMatch(/^Jev compaction context/);
     expect(context.length).toBeLessThanOrEqual(6000);
   }, 15_000);
 

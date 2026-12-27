@@ -60,11 +60,15 @@ function listRuns(): number {
 
 function revokeRuns(name: string): number {
   if (invalidGrantName(name)) return 1;
-  const stopped = revokeGrant(name);
+  const { stopped, unstopped } = revokeGrant(name);
   console.log(
     `stopped ${stopped} run${stopped === 1 ? '' : 's'} of grant ${name}; remove its line from authorized_keys to stop new runs`,
   );
-  return 0;
+  for (const run of unstopped) {
+    console.log(`not stopped: pid ${run.pid} (run ${run.id}): ${run.reason}`);
+  }
+  // A run that is still alive after revoke is not a success.
+  return unstopped.length > 0 ? 1 : 0;
 }
 
 /** Runs a command and maps a thrown error to a message and exit code 1. Sets the exit code only when it is not 0. */

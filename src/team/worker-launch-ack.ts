@@ -8,6 +8,7 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
+import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
@@ -346,6 +347,8 @@ export interface MaterializedWorkerLaunchTransport {
   wrapperPath: string;
   bootstrapDescriptorPath: string;
   wrapperRelativePath: string;
+  /** Digest of the descriptor as the host wrote it; the pane command carries it, out of reach of the state root. */
+  authorityDigest: string;
 }
 
 type JsonReadResult = { kind: 'absent' } | { kind: 'malformed' } | { kind: 'value'; value: unknown };
@@ -450,9 +453,9 @@ function isUuid(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
+/** Shape check only, so the bootstrap process accepts a custom provider without loading its config. */
 function isProvider(value: unknown): value is CliAgentType {
-  return value === 'claude' || value === 'codex' || value === 'gemini'
-    || value === 'cursor' || value === 'grok' || value === 'antigravity';
+  return isProviderName(value);
 }
 
 function identityMatches(value: unknown, expected: WorkerLaunchIdentity): boolean {
@@ -1058,6 +1061,7 @@ export async function materializeWorkerLaunchTransport(input: {
     wrapperPath: attempt.wrapperPath,
     bootstrapDescriptorPath: attempt.bootstrapDescriptorPath,
     wrapperRelativePath,
+    authorityDigest: spec.authority_digest,
   };
 }
 

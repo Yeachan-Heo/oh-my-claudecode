@@ -20,8 +20,30 @@ const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/channel-mcp.cjs',
+  'bridge/session-coordinator-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
+]);
+// Runtime modules that hook scripts load only when the build produced them. A clean source checkout has no new dist/
+// file until `npm run build`; when present, the closure inventories them.
+const OPTIONAL_GENERATED_PAYLOADS = new Set([
+  'dist/features/enclosing-symbol/index.js',
+  'dist/features/pr-watch/daemon.js',
+  'dist/features/pr-watch/store.js',
+  'dist/features/session-archive/hook.js',
+  'dist/features/tuner/schedule.js',
+  'dist/features/tuner/state.js',
+  'dist/hooks/beads-context/core.js',
+  'dist/hooks/memory-capture/capture.js',
+  'dist/hooks/memory-recall-bridge.cjs',
+  'dist/hooks/memory-utility-bridge.cjs',
+  'dist/hooks/wiki/wiki-evidence.js',
+  'dist/lib/code-index/pointers.js',
+  'dist/lib/presence.js',
+  'dist/openclaw/hook-wake.js',
+  'dist/policy/session-drift.js',
+  'dist/tools/wiki-root.js',
+  'dist/voice/reply.js',
 ]);
 
 function fail(message) {
@@ -82,7 +104,7 @@ function readJson(root, repoPath, label = repoPath) {
 }
 
 function git(root, args, { allowFailure = false } = {}) {
-  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (result.error) fail(`git ${args.join(' ')} could not start: ${result.error.message}`);
   if (result.status !== 0 && !allowFailure) {
     const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`;
@@ -336,6 +358,8 @@ function generatedJoinPath(node, bindings) {
   }
   const rootIndex = parts.findIndex(part => part === 'dist' || part === 'bridge');
   if (rootIndex < 0) return null;
+  // The dist folder of an installed package is not a generated file of this repository.
+  if (parts.slice(0, rootIndex).includes('node_modules')) return null;
   if (parts.slice(rootIndex).some(part => part === null)) return null;
   const generatedPath = parts.slice(rootIndex).join('/');
   if (!extname(generatedPath)) return null;
@@ -452,6 +476,7 @@ function collectRuntimeClosure(root, initialPaths, standaloneBundles) {
     if (isModulePath(repoPath) || isDeclarationPath(repoPath)) {
       const references = moduleReferences(source, repoPath);
       for (const generatedPath of references.generated) {
+        if (OPTIONAL_GENERATED_PAYLOADS.has(generatedPath) && !existsSync(join(root, generatedPath))) continue;
         if (!requiredPaths.has(generatedPath)) queue.push(generatedPath);
       }
       if (!standaloneBundles.has(repoPath)) {

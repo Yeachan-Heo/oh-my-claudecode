@@ -7,6 +7,10 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
 import {
   processHook,
   resetSkipHooksCache,
@@ -86,6 +90,21 @@ describe("AskUserQuestion notification lifecycle (issue #597)", () => {
       expect.any(String),
       askUserInput.toolInput,
     );
+  });
+
+  it("pre-tool-use should dispatch no ask-user-question notification in an off-record session", async () => {
+    const logDir = mkdtempSync(join(tmpdir(), "omc-ask-off-record-"));
+    try {
+      process.env.OMC_OFF_RECORD = "1";
+      process.env.OMC_JEV_LOG_DIR = logDir;
+      expect(setOffRecord({ sessionId: askUserInput.sessionId, offRecord: true })).toBe(true);
+
+      const result = await processHook("pre-tool-use", askUserInput);
+      expect(result.continue).toBe(true);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+    } finally {
+      rmSync(logDir, { recursive: true, force: true });
+    }
   });
 
   // ---- PostToolUse: notification MUST NOT fire ----

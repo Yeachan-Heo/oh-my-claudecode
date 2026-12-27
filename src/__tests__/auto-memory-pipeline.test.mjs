@@ -1,0 +1,528 @@
+// Autonomous project memory pipeline (scripts/auto-memory.mjs) with a fake claude binary (OMC_CLAUDE_CHILD_BIN): the real
+// claude is never started. The fake records its arguments and environment and answers with the text given in the environment.
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { URL, fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { condense } from '../../scripts/auto-memory.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+
+const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
+
+describe('auto memory transcript and private tags', () => {
+  it('leaves a private block out of the condensed transcript only with OMC_PRIVATE_TAGS=1', () => {
+    const entries = [{ kind: 'user', text: 'Deploy <private>secret plan</private> now.' }];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      delete process.env.OMC_PRIVATE_TAGS;
+      expect(condense(entries)).toContain('secret plan');
+      process.env.OMC_PRIVATE_TAGS = '1';
+      expect(condense(entries)).not.toContain('secret plan');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('keeps the text after a private block whose closing tag lies beyond the clip limit', () => {
+    const entries = [
+      { kind: 'user', text: `<private>${'x'.repeat(2500)}</private> visible after the block` },
+      { kind: 'user', text: 'later line' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('xxxxxxxxxx');
+      expect(condensed).toContain('visible after the block');
+      expect(condensed).toContain('later line');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('removes a block that crosses the cut of a transcript longer than the condensed limit', () => {
+    const filler = Array.from({ length: 80 }, () => ({ kind: 'text', text: 'filler '.repeat(120) }));
+    const entries = [
+      { kind: 'user', text: '<private>' },
+      ...filler,
+      { kind: 'user', text: 'SECRET-BODY</private> visible-tail' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('SECRET-BODY');
+      expect(condensed).toContain('visible-tail');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('hides the rest of the transcript after an unclosed private tag, and strips private tool results', () => {
+    const entries = [
+      { kind: 'user', text: 'before <private>hidden' },
+      { kind: 'user', text: 'after-line' },
+      { kind: 'tool_result', text: '<private>token-value</private> out' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).toContain('before');
+      expect(condensed).not.toContain('hidden');
+      expect(condensed).not.toContain('after-line');
+      expect(condensed).not.toContain('token-value');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+});
+const HOUR = 60 * 60 * 1000;
+
+const FAKE = `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+let stdin = '';
+try { stdin = fs.readFileSync(0, 'utf8'); } catch { stdin = ''; }
+const phase = stdin.startsWith('[OMC AUTO MEMORY SUMMARY]') ? 'summary' : 'extract';
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({
+  phase,
+  argv: process.argv.slice(2),
+  disableOmc: process.env.DISABLE_OMC ?? null,
+  anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
+  prompt: stdin,
+}) + '\\n');
+if (process.env.FAKE_FAIL_ON && stdin.includes(process.env.FAKE_FAIL_ON)) process.exit(1);
+if (process.env.FAKE_STEAL_LEASE) fs.writeFileSync(process.env.FAKE_STEAL_LEASE, JSON.stringify({ owner: 'other', expiresAt: Date.now() + 3600000 }));
+if (process.env.FAKE_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP_MS));
+const result = phase === 'summary'
+  ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
+  : (process.env.FAKE_EXTRACT ?? 'Decision: keep tabs. Key sk-ant-abc123def456');
+process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, total_cost_usd: 0.25 }) + '\\n');
+if (process.env.FAKE_SWITCH_SID && phase === 'extract') {
+  // The user switches another session off-record while this run is going on: its trace and its marker are written.
+  for (const name of ['off-record-seen', 'off-record']) {
+    fs.mkdirSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name), { recursive: true });
+    fs.writeFileSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name, process.env.FAKE_SWITCH_SID), '');
+  }
+}
+if (process.env.FAKE_DONE) fs.writeFileSync(process.env.FAKE_DONE, 'done');
+`;
+
+const boxes = [];
+
+// A sandbox: HOME, the Claude config directory, a fake binary, a project without git, and the call log.
+function sandbox() {
+  const root = mkdtempSync(join(tmpdir(), 'auto-memory-pipeline-'));
+  boxes.push(root);
+  const bin = join(root, 'claude-fake.cjs');
+  writeFileSync(bin, FAKE);
+  chmodSync(bin, 0o755);
+  const project = join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  return { root, home: join(root, 'home'), cfg: join(root, 'claude'), project, bin, log: join(root, 'calls.jsonl') };
+}
+
+afterAll(() => {
+  for (const root of boxes) rmSync(root, { recursive: true, force: true });
+});
+
+// The Claude Code transcript directory of a project: the real path with every non-alphanumeric character as "-".
+function transcriptDir(box, project) {
+  return join(box.cfg, 'projects', realpathSync(project).replace(/[^A-Za-z0-9]/g, '-'));
+}
+
+function writeSession(box, project, sid, { idleMs, firstUser = 'Fix the build.' }) {
+  const dir = transcriptDir(box, project);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${sid}.jsonl`);
+  const stamp = new Date().toISOString();
+  writeFileSync(file, [
+    JSON.stringify({ type: 'user', timestamp: stamp, message: { role: 'user', content: firstUser } }),
+    JSON.stringify({ type: 'assistant', timestamp: stamp, message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+  ].join('\n') + '\n');
+  const at = new Date(Date.now() - idleMs);
+  utimesSync(file, at, at);
+  return file;
+}
+
+// The store of a project without git: <home>/.omc/auto-memory/<name>-<sha256(realpath) first 16 hex>/.
+function storeOf(box, project) {
+  const hash = createHash('sha256').update(realpathSync(project)).digest('hex').slice(0, 16);
+  return join(box.home, '.omc', 'auto-memory', `${basename(project)}-${hash}`);
+}
+
+function run(box, args, extraEnv = {}) {
+  const env = {
+    ...process.env,
+    HOME: box.home,
+    CLAUDE_CONFIG_DIR: box.cfg,
+    OMC_AUTO_MEMORY: '1',
+    OMC_CLAUDE_CHILD_BIN: box.bin,
+    FAKE_LOG: box.log,
+    CLAUDE_PLUGIN_ROOT: '',
+    OMC_STATE_DIR: '',
+    OMC_HOOK_BACKGROUND_CHILD: '',
+    ...extraEnv,
+  };
+  return spawnSync(process.execPath, [PIPELINE, ...args], { cwd: box.project, encoding: 'utf8', env, timeout: 120000 });
+}
+
+const rebuild = (box, project, extra = [], env = {}) => run(box, ['--rebuild', '--project', project, ...extra], env);
+
+function calls(box) {
+  if (!existsSync(box.log)) return [];
+  return readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+describe('auto memory pipeline: switch and selection', () => {
+  it('does nothing without OMC_AUTO_MEMORY=1: exit 2, no model call, no store', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
+    expect(result.status).toBe(2);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(box.home, '.omc'))).toBe(false);
+  });
+
+  it('reads only sessions idle 12 hours to 30 days, never the excluded one, and skips extraction prompts', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'current', { idleMs: 0 });
+    writeSession(box, box.project, 'young', { idleMs: 2 * HOUR });
+    // Idle long enough to be read, but it is the session that starts the rebuild: it must stay out.
+    writeSession(box, box.project, 'live', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'ancient', { idleMs: 31 * 24 * HOUR });
+    writeSession(box, box.project, 'extract', { idleMs: 20 * HOUR, firstUser: '[OMC AUTO MEMORY EXTRACTION]\nSummarize.' });
+    const first = rebuild(box, box.project, ['--exclude-session', 'live']);
+    expect(first.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw'))).toBe(false);
+
+    writeSession(box, box.project, 'young', { idleMs: 15 * HOUR });
+    const second = rebuild(box, box.project, ['--exclude-session', 'live']);
+    expect(second.status).toBe(0);
+    expect(readdirSync(join(storeOf(box, box.project), 'raw'))).toEqual(['young.md']);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+  }, 120000);
+
+  it('does not read a top-level agent-*.jsonl as a session: a subagent transcript belongs to its session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'agent-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw'))).toBe(false);
+  });
+
+  it('retries the summary on a later rebuild when the summary call failed, and reports the failure', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const first = rebuild(box, box.project, [], { FAKE_SUMMARY: '' });
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout.trim()).summaryFailed).toBe(true);
+    expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(false);
+
+    // No new session: the summary is still missing, so the second rebuild asks for it again.
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'summary')).toHaveLength(2);
+    expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(true);
+  }, 120000);
+
+  it('stops at a session whose call fails: three failed runs, then the next run reads the older session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'bad-session', { idleMs: 13 * HOUR, firstUser: 'POISON: the build breaks.' });
+    writeSession(box, box.project, 'old-session', { idleMs: 72 * HOUR });
+    const env = { FAKE_FAIL_ON: 'POISON' };
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect(rebuild(box, box.project, [], env).status).toBe(0);
+      expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(attempt);
+      expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(false);
+    }
+    expect(rebuild(box, box.project, [], env).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(4);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(true);
+    const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+    expect(jobs['bad-session']).toMatchObject({ state: 'failed', attempts: 3 });
+  }, 120000);
+
+  it.skipIf(process.getuid?.() === 0)('records a transcript that cannot be read as failed, so the same file time is not read again', () => {
+    const box = sandbox();
+    const file = writeSession(box, box.project, 'locked', { idleMs: 20 * HOUR });
+    chmodSync(file, 0o000);
+    try {
+      expect(rebuild(box, box.project).status).toBe(0);
+      const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+      expect(jobs.locked.state).toBe('failed');
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
+
+  it('does not start while another process holds the lease', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const dir = storeOf(box, box.project);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'lease.json'), JSON.stringify({ owner: 'other', expiresAt: Date.now() + HOUR }));
+    const result = rebuild(box, box.project);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim()).status).toBe('busy');
+    expect(calls(box)).toHaveLength(0);
+  });
+
+  it('stops the run when another process takes the lease during a model call: no further call and no summary', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old-1', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'old-2', { idleMs: 30 * HOUR });
+    const lease = join(storeOf(box, box.project), 'lease.json');
+    expect(rebuild(box, box.project, [], { FAKE_STEAL_LEASE: lease }).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(calls(box).filter((c) => c.phase === 'summary')).toHaveLength(0);
+  }, 120000);
+
+  it('leaves a subagent transcript over the size limit out of the extract, and reads the rest of the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const subagents = join(transcriptDir(box, box.project), 'old', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    const big = join(subagents, 'agent-big.jsonl');
+    writeFileSync(big, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'SUBAGENT-MARKER: the large one.' } }) + '\n');
+    truncateSync(big, 64 * 1024 * 1024 + 1);
+    expect(rebuild(box, box.project).status).toBe(0);
+    const prompts = calls(box).filter((c) => c.phase === 'extract').map((c) => c.prompt);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).not.toContain('SUBAGENT-MARKER');
+  }, 120000);
+});
+
+describe('auto memory pipeline: model call and files', () => {
+  it('calls the model without --bare and without session persistence, one turn, without the provider address; masks the extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, box.project, [], { ANTHROPIC_BASE_URL: 'https://provider.example/v1' });
+    expect(result.status).toBe(0);
+    const made = calls(box);
+    expect(made.map((c) => c.phase)).toEqual(['extract', 'summary']);
+    for (const call of made) {
+      expect(call.argv).toContain('--no-session-persistence');
+      expect(call.argv).not.toContain('--bare');
+      expect(call.argv).toEqual(expect.arrayContaining(['--model', 'haiku', '--max-turns', '1']));
+      expect(call.disableOmc).toBe('1');
+      expect(call.anthropicBaseUrl).toBeNull();
+    }
+    const extract = readFileSync(join(storeOf(box, box.project), 'raw', 'old.md'), 'utf8');
+    expect(extract).toContain('sk-ant-[REDACTED]');
+    expect(extract).not.toContain('abc123def456');
+  });
+
+  it('writes memory_summary.md and MEMORY.md for two extracts, and cuts the summary to 1500 characters on a line boundary', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'second', { idleMs: 25 * HOUR });
+    const lines = Array.from({ length: 40 }, (_, i) => `L${String(i).padStart(2, '0')} ${'word '.repeat(10).trimEnd()}`);
+    const result = rebuild(box, box.project, [], { FAKE_SUMMARY: lines.join('\n') });
+    expect(result.status).toBe(0);
+    const dir = storeOf(box, box.project);
+    const summary = readFileSync(join(dir, 'memory_summary.md'), 'utf8');
+    expect(summary.length).toBeLessThanOrEqual(1500);
+    expect(summary.length).toBeGreaterThan(1000);
+    expect(summary.trimEnd().split('\n').every((line) => line.length === 53)).toBe(true);
+    const index = readFileSync(join(dir, 'MEMORY.md'), 'utf8');
+    expect(index).toContain('first');
+    expect(index).toContain('second');
+  });
+
+  it('a failed model answer writes no extract and the session is not read again for the same file time', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'broken', { idleMs: 20 * HOUR });
+    const first = rebuild(box, box.project, [], { FAKE_EXTRACT: '' });
+    expect(first.status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'broken.md'))).toBe(false);
+    const second = rebuild(box, box.project);
+    expect(second.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+  });
+  it('stops at a call that could not start, records no failure, and the next rebuild reads the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'waiting', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], { OMC_CLAUDE_CHILD_BIN: join(box.root, 'no-such-claude') }).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'jobs.json'))).toBe(false);
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'waiting.md'))).toBe(true);
+  });
+});
+
+describe('auto memory pipeline: off-record sessions', () => {
+  // The marker of a session the switch wrote: <OMC_JEV_LOG_DIR>/off-record/<session id>.
+  function markOffRecord(logDir, sid) {
+    mkdirSync(join(logDir, 'off-record'), { recursive: true });
+    writeFileSync(join(logDir, 'off-record', sid), '');
+  }
+
+  it('does not read the transcript of a session switched off-record: no model call, no extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    markOffRecord(logDir, 'secret');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched off, used, and switched back on: the trace keeps it out of the memory', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    expect(existsSync(join(logDir, 'off-record', 'secret'))).toBe(false);
+    const result = rebuild(box, box.project, [], env);
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched on again, also in a run without the switch', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    // The trace outlives the switch: a run with OMC_OFF_RECORD unset still skips the session.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('skips a session switched off-record during the run, before its transcript is sent to the model', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first', { idleMs: 19 * HOUR });
+    writeSession(box, box.project, 'second', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    // The model call for 'first' (the newer session, read first) switches 'second' off-record.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir, FAKE_SWITCH_SID: 'second' });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'first.md'))).toBe(true);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'second.md'))).toBe(false);
+  });
+
+  it('control: the same session is read when it has no marker and the switch is on', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    mkdirSync(logDir, { recursive: true });
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(true);
+  });
+
+  it('does not read a session whose marker cannot be read', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    // The state directory is a file, so the marker cannot be read: the session counts as off-record.
+    const logFile = join(box.root, 'jev-is-a-file');
+    writeFileSync(logFile, '');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+  });
+});
+
+describe('auto memory pipeline: skill drafts and CLI commands', () => {
+  it('gives a promoted skill draft the triggers the learner needs to load it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]).status).toBe(0);
+    const promoted = readFileSync(join(box.project, '.omc', 'skills', 'release-checklist.md'), 'utf8');
+    expect(promoted).toMatch(/^triggers:\n {2}- 'release-checklist'\n {2}- 'release'\n {2}- 'checklist'$/m);
+  });
+
+  it('writes skill drafts to skills/ outside .omc/skills, lists them, promotes one once, and masks the drafts', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging, key sk-ant-abc123def456.\n';
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
+
+    const dir = storeOf(box, box.project);
+    const draft = readFileSync(join(dir, 'skills', 'release-checklist.md'), 'utf8');
+    expect(draft).toContain('name: release-checklist');
+    expect(draft).toContain('sk-ant-[REDACTED]');
+    expect(readFileSync(join(dir, 'memory_summary.md'), 'utf8')).not.toContain('SKILLS');
+    expect(existsSync(join(box.project, '.omc', 'skills'))).toBe(false);
+
+    const list = run(box, ['skills', 'list', '--project', box.project]);
+    expect(list.status).toBe(0);
+    expect(list.stdout).toContain('release-checklist');
+
+    const promoted = run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]);
+    expect(promoted.status).toBe(0);
+    expect(existsSync(join(box.project, '.omc', 'skills', 'release-checklist.md'))).toBe(true);
+    expect(existsSync(join(dir, 'skills', 'release-checklist.md'))).toBe(false);
+
+    const again = run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]);
+    expect(again.status).not.toBe(0);
+  });
+
+  it('keeps the script off the multi-repo path gate whitelist: its skill promotion builds no raw .omc path', () => {
+    const gate = readFileSync(fileURLToPath(new URL('../../scripts/ci/check-multirepo-paths.mjs', import.meta.url)), 'utf8');
+    expect(gate).not.toContain("'scripts/auto-memory.mjs'");
+    expect(readFileSync(PIPELINE, 'utf8')).not.toContain("'.omc'");
+  });
+
+  it('view prints the summary; clear removes only the store of the project it is run for', () => {
+    const box = sandbox();
+    const other = join(box.root, 'other');
+    mkdirSync(other, { recursive: true });
+    writeSession(box, box.project, 'a', { idleMs: 20 * HOUR });
+    writeSession(box, other, 'b', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: 'Project A summary.' }).status).toBe(0);
+    expect(rebuild(box, other, [], { FAKE_SUMMARY: 'Project B summary.' }).status).toBe(0);
+    expect(existsSync(storeOf(box, box.project))).toBe(true);
+    expect(existsSync(storeOf(box, other))).toBe(true);
+
+    const view = run(box, ['view', '--project', box.project]);
+    expect(view.stdout).toContain('Project A summary.');
+
+    const cleared = run(box, ['clear', '--project', box.project]);
+    expect(cleared.status).toBe(0);
+    expect(existsSync(storeOf(box, box.project))).toBe(false);
+    expect(existsSync(storeOf(box, other))).toBe(true);
+    expect(run(box, ['view', '--project', other]).stdout).toContain('Project B summary.');
+  }, 120000);
+});
+
+describe('condense masks a secret before it cuts the text', () => {
+  const token = 'AKIAIOSFODNN7EXAMPLE';
+
+  it('a secret across the 2000-character cut of one user line is masked, not kept as a fragment', () => {
+    // The token starts at 1989: the cut at 2000 keeps its first eleven characters, which the mask cannot match alone.
+    const out = condense([{ kind: 'user', text: `${'ok '.repeat(663)}${token}` }]);
+    expect(out).not.toContain('IOSFOD');
+  });
+
+  it('a secret across the start of the newest 60000-character window is masked, not kept as a fragment', () => {
+    // The token starts at 1005 of the joined text, which is 61009 characters long, so the window starts at 1009: the fifth
+    // character of the token.
+    const entries = [{ kind: 'user', text: `${'ok '.repeat(333)}${token}` }];
+    for (let index = 0; index < 59; index += 1) entries.push({ kind: 'user', text: `${'ok '.repeat(333)}o` });
+    entries.push({ kind: 'user', text: 'ok '.repeat(188) });
+    const out = condense(entries);
+    expect(out.length).toBeLessThanOrEqual(60000);
+    expect(out).not.toContain('IOSFOD');
+  });
+});

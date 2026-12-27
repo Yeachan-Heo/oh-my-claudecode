@@ -1,47 +1,54 @@
 /**
- * document_read: reads the text of a docx, xlsx or pptx file without unpacking it to disk. The tool is in the opt-in
- * group `document`.
+ * document_read: reads the text of a document file without unpacking it to disk, one page at a time. The tool is in the
+ * opt-in group `document`. The read runs in the tool worker, with a time limit: a conversion by LibreOffice has its own
+ * limit inside it.
  */
 
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
-import { openZip } from './archive-reader.js';
-import { readOoxml, withoutControls, type OoxmlKind } from './document/ooxml.js';
+import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
+import { withoutControls } from './document/units.js';
+import { runInWorker } from './run-in-worker.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
-/** The most text one call returns, before the frame. */
-const MAX_OUTPUT_BYTES = 32 * 1024;
+/** The time one read may take in the worker: the parts are inflated and parsed, and a legacy file is converted first. */
+const DOCUMENT_TIMEOUT_MS = 180_000;
 /** The most of an error message that is returned. A message can carry text of the document, such as a sheet name. */
 const MAX_ERROR_BYTES = 1024;
 
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
+  offset: z.ZodOptional<z.ZodNumber>;
+  limit: z.ZodOptional<z.ZodNumber>;
 }> = {
   name: 'document_read',
   description:
-    'Reads the text of a docx, xlsx or pptx file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes. Dates and times in sheets are written as ISO 8601. Output is capped at 32 KB; a read that reaches the cap ends with a note.',
+    'Reads docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls or ppt files as Markdown; the last three need soffice on PATH. 40 KB pages: offset, limit, next_offset.',
   annotations: { readOnlyHint: true },
   schema: {
-    path: z.string().describe('Document file path (.docx, .xlsx or .pptx)'),
+    path: z.string().describe('Document file path'),
+    offset: z.number().int().min(0).optional().describe('First unit (0-based)'),
+    limit: z.number().int().min(1).optional().describe('Most units to read'),
   },
   handler: async (args) => {
     try {
-      const kind = kindOf(args.path);
+      const kind = documentKindOf(args.path);
       if (!kind) {
-        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: .docx, .xlsx, .pptx`);
+        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
       }
-      const archive = await openZip(resolveToolFile(args.path, { insideProject: false }));
-      try {
-        const text = await readOoxml(archive, kind, MAX_OUTPUT_BYTES);
-        const framed = frameUntrusted(capToolText(text, MAX_OUTPUT_BYTES), {
-          tool: 'document_read',
-          source: args.path,
-        });
-        return { content: [{ type: 'text' as const, text: framed }] };
-      } finally {
-        await archive.close();
-      }
+      const text = (await runInWorker(
+        'document',
+        {
+          path: resolveToolFile(args.path, { insideProject: false }),
+          kind,
+          offset: args.offset ?? 0,
+          limit: args.limit,
+        },
+        DOCUMENT_TIMEOUT_MS,
+      )) as string;
+      const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
+      return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {
       // The message can carry text of the document, so it is cut and framed like the text of a read.
       const message = withoutControls(error instanceof Error ? error.message : String(error));
@@ -53,13 +60,5 @@ export const documentReadTool: ToolDefinition<{
     }
   },
 };
-
-function kindOf(path: string): OoxmlKind | undefined {
-  const lower = path.toLowerCase();
-  if (lower.endsWith('.docx')) return 'docx';
-  if (lower.endsWith('.xlsx')) return 'xlsx';
-  if (lower.endsWith('.pptx')) return 'pptx';
-  return undefined;
-}
 
 export const documentTools = [documentReadTool];

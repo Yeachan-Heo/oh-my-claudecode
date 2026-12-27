@@ -72,8 +72,8 @@ function darwinProcessStartFromKinfo(raw: Buffer, nowSeconds = Math.floor(Date.n
 }
 
 /**
- * `timeoutMs` bounds the Windows PowerShell probe only when a caller passes it;
- * without it the probe runs unbounded.
+ * `timeoutMs` bounds every exec-based probe (PowerShell, sysctl, ps) when a caller passes it; without it each probe runs
+ * unbounded. The Linux /proc read is a synchronous file read and is not bounded.
  */
 export function processStartIdentityForPlatform(
   pid: number,
@@ -123,6 +123,7 @@ function probeProcessStartIdentityForPlatform(
   timeoutMs?: number,
 ): ProcessStartIdentityProbe {
   if (!Number.isSafeInteger(pid) || pid < 1) return { identity: null, precise: false };
+  const bound = timeoutMs === undefined ? {} : { timeout: timeoutMs };
   try {
     if (platform === 'linux') {
       const stat = read(`/proc/${pid}/stat`, 'utf8');
@@ -148,7 +149,7 @@ function probeProcessStartIdentityForPlatform(
       const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
       // A bounded probe that does not answer in time is an unknown identity, not a hang of the hook.
       const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-        { encoding: 'utf8', windowsHide: true, ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }) }).trim();
+        { encoding: 'utf8', windowsHide: true, ...bound }).trim();
       return /^[1-9]\d*$/.test(ticks)
         ? { identity: `win32:${ticks}`, precise: true }
         : { identity: null, precise: false };
@@ -160,15 +161,18 @@ function probeProcessStartIdentityForPlatform(
       }
       try {
         const raw = exec('/usr/sbin/sysctl', ['-b', `kern.proc.pid.${pid}`], {
-          encoding: null, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: null, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], ...bound,
         });
         const birth = darwinProcessStartFromKinfo(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
         if (birth) return { identity: `darwin:${birth}`, precise: true };
-      } catch {
-        // Fall through to the historical portable process listing.
+      } catch (error: unknown) {
+        // A sysctl cut short by the caller's bound is unknown. The portable listing would answer with a coarser token
+        // that the marker and hand-over comparisons do not match, so it is not consulted.
+        if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') return { identity: null, precise: false };
+        // Any other sysctl failure falls through to the historical portable process listing.
       }
       const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], {
-        encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+        encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' }, ...bound,
       }).trim();
       const startedAtMs = Date.parse(started);
       return started && Number.isFinite(startedAtMs)
@@ -176,7 +180,7 @@ function probeProcessStartIdentityForPlatform(
         : { identity: null, precise: false };
     }
     if (strict) return { identity: null, precise: false };
-    const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', ...bound }).trim();
     return started
       ? { identity: `${platform}:${started}`, precise: false }
       : { identity: null, precise: false };
@@ -233,7 +237,7 @@ export function isValidStrictProcessStartIdentity(
   return false;
 }
 
-/** Hook callers pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
+/** Hook callers and the hand-over lock pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
 export const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
 
 export function currentProcessStartIdentity(pid: number = process.pid, timeoutMs?: number): string | null {
@@ -276,14 +280,14 @@ function processStartIdentitiesMayMatch(recorded: string, observed: string): boo
 }
 
 
-export function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>): boolean {
+export function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>, timeoutMs?: number): boolean {
   if (!Number.isSafeInteger(record.pid) || record.pid < 1 || !isValidProcessStartIdentity(record.process_started_at)) return false;
   try {
     process.kill(record.pid, 0);
   } catch (error: unknown) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
-  const { identity, terminal } = probeProcessStartIdentityForPlatform(record.pid, process.platform, execFileSync, readFileSync, false);
+  const { identity, terminal } = probeProcessStartIdentityForPlatform(record.pid, process.platform, execFileSync, readFileSync, false, timeoutMs);
   // Unknown or malformed identity is never positive proof of death.
   return isValidProcessStartIdentity(identity) && (terminal === true || !processStartIdentitiesMayMatch(record.process_started_at, identity));
 }

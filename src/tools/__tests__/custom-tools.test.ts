@@ -426,6 +426,9 @@ describe('custom tools: built-in names', () => {
     'acp_run',
     'agent_result',
     'agent_yield',
+    'ext_search',
+    'ext_enable',
+    'ext_disable',
     'report_metric',
     'repo_map',
     'task_list',
@@ -455,6 +458,12 @@ describe('custom tools: built-in names', () => {
       if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
     }
+  });
+
+  it('reserves the media tool names when no media provider is configured', () => {
+    const reserved = builtinToolNames();
+    expect(reserved.has('video_generate')).toBe(true);
+    expect(reserved.has('music_generate')).toBe(true);
   });
 
   it('reserves every name the registry builds with all groups and switches on', () => {

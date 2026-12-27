@@ -131,6 +131,121 @@ describe('team leader hand-over through the plugin hooks', () => {
   });
 });
 
+// The hand-over runs from SessionStart before the workspace check, so a /clear or /resume outside git reaches it too. Each
+// SessionStart script runs from a copy in a temporary root with a stub dist/hooks/session-end/index.js. The stub records its
+// arguments, or throws, so the test shows what the script passes to the hand-over, with no build.
+const SESSION_START_SCRIPTS = ['scripts', 'template'] as const;
+const OUTSIDE_GIT_SESSION = '55555555-5555-4555-8555-555555555551';
+// The limit the SessionStart hook runs under (SESSION_START_HOOK_TIMEOUT_MS in scripts/session-start.mjs).
+const SESSION_START_LIMIT_MS = 5_000;
+
+interface HandOverCall { directory: string; sessionId: string; source: string }
+
+interface SessionStartOutsideGit {
+  status: number | null;
+  elapsedMs: number;
+  stdout: string;
+  stderr: string;
+  call: HandOverCall | null;
+  project: string;
+}
+
+function runSessionStartOutsideGit(
+  variant: (typeof SESSION_START_SCRIPTS)[number],
+  source: string,
+  stubThrows: boolean,
+  stubHangs = false,
+): SessionStartOutsideGit {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-root-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-home-'));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-project-'));
+  const callPath = path.join(root, 'handover-call.json');
+  try {
+    const hookPath = variant === 'scripts'
+      ? path.join(root, 'scripts', 'session-start.mjs')
+      : path.join(root, 'hooks', 'session-start.mjs');
+    if (variant === 'scripts') {
+      fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(root, 'scripts'), { recursive: true });
+    } else {
+      fs.mkdirSync(path.join(root, 'hooks', 'lib'), { recursive: true });
+      fs.cpSync(path.join(REPO_ROOT, 'scripts', 'lib'), path.join(root, 'hooks', 'lib'), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, 'templates', 'hooks', 'session-start.mjs'), hookPath);
+    }
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+    fs.mkdirSync(path.join(root, 'dist', 'hooks', 'session-end'), { recursive: true });
+    // A hand-over that is still running holds a timer, so the hook has to exit by itself once the hand-over limit passes.
+    const stubBody = stubHangs
+      ? '  setInterval(() => {}, 1_000);\n  await new Promise(() => {});'
+      : stubThrows
+        ? "  throw new Error('stub hand-over failed');"
+        : `  writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ directory, sessionId, source }));`;
+    fs.writeFileSync(
+      path.join(root, 'dist', 'hooks', 'session-end', 'index.js'),
+      `import { writeFileSync } from 'node:fs';\nexport async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {\n${stubBody}\n}\n`,
+    );
+
+    const started = Date.now();
+    const run = spawnSync(process.execPath, [hookPath], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: OUTSIDE_GIT_SESSION, cwd: project, source }),
+      cwd: project,
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: path.join(home, 'claude'),
+        CLAUDE_PLUGIN_ROOT: root,
+        OMC_HOME: path.join(home, 'omc'),
+        OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+      },
+    });
+    if (run.error) throw new Error(`session-start did not start: ${run.error.message}`);
+    return {
+      status: run.status,
+      elapsedMs: Date.now() - started,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      call: fs.existsSync(callPath) ? JSON.parse(fs.readFileSync(callPath, 'utf8')) as HandOverCall : null,
+      project,
+    };
+  } finally {
+    for (const dirPath of [root, home, project]) {
+      fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+    }
+  }
+}
+
+describe.each(SESSION_START_SCRIPTS)('session start hands a /clear or /resume over outside git (%s)', (variant) => {
+  it.each(['clear', 'resume'])('passes the directory, the session id and the source to the hand-over on %s', (source) => {
+    const result = runSessionStartOutsideGit(variant, source, false);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.call).toEqual({ directory: result.project, sessionId: OUTSIDE_GIT_SESSION, source });
+  }, 120_000);
+
+  it('makes no hand-over call on startup', () => {
+    const result = runSessionStartOutsideGit(variant, 'startup', false);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.call).toBeNull();
+  }, 120_000);
+
+  it('stops waiting for a hand-over that does not finish, prints it on stderr and exits 0', () => {
+    const result = runSessionStartOutsideGit(variant, 'clear', false, true);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.elapsedMs).toBeLessThan(SESSION_START_LIMIT_MS);
+    expect(result.stderr).toContain('[OMC] session-start: team leader hand-over not run: not finished in 2000 ms');
+    expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
+  }, 120_000);
+
+  it('prints a failed hand-over on stderr, exits 0 and still gives the normal output', () => {
+    const result = runSessionStartOutsideGit(variant, 'clear', true);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain('[OMC] session-start: team leader hand-over not run: stub hand-over failed');
+    expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
+  }, 120_000);
+});
+
 describe('team leader transition', () => {
   it('a /clear from a subdirectory of the worktree hands the team over', async () => {
     const subdirectory = path.join(dir, 'packages', 'app');

@@ -12,7 +12,7 @@ import { createHash } from 'crypto';
 
 import { join } from 'path';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   getWikiDir,
@@ -29,6 +29,10 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
 import type { WikiConfig } from './types.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
+import { openConflicts } from '../../lib/memory-guard/open-conflicts.js';
+import { recallMode } from '../memory-recall/gate.js';
+import { capLabelIndex } from '../memory-recall/format.js';
 
 export interface WikiSessionEndCaptureIntent {
   kind: 'wiki-session-end-capture';
@@ -112,7 +116,7 @@ export function buildWikiSessionEndCaptureIntent(
   data: { cwd?: string; session_id?: string },
 ): WikiSessionEndCaptureIntent | null {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     if (!loadWikiConfig(root).autoCapture || !existsSync(getWikiDir(root))) return null;
 
     const sessionId = data.session_id || `session-${Date.now()}`;
@@ -211,11 +215,15 @@ export function commitWikiSessionEndCaptureIntent(
  */
 export function onSessionStart(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     const wikiDir = getWikiDir(root);
 
+    // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
+    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
+    const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
     if (!existsSync(wikiDir)) {
-      return {}; // No wiki yet, nothing to inject
+      // No wiki yet, nothing to inject, but the conflict notice still applies.
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
     }
 
     // Lazy index rebuild
@@ -233,14 +241,18 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
 
     // Build context summary
     const index = readIndex(root);
-    if (!index || pages.length === 0) return {};
+    if (!index || pages.length === 0) {
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
+    }
 
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
+      ...conflictNotice,
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
       '',
-      index.split('\n').slice(0, 30).join('\n'), // First 30 lines of index
+      // First 30 lines of index; with the recall hook on, also at most 4000 characters
+      recallMode() === 'off' ? index.split('\n').slice(0, 30).join('\n') : capLabelIndex(index.split('\n').slice(0, 30).join('\n')),
     ].join('\n');
 
     return { additionalContext: summary };
@@ -263,7 +275,7 @@ export function onSessionEnd(_data: { cwd?: string; session_id?: string }): { co
  */
 export function onPreCompact(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = data.cwd || process.cwd();
+    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
     const pages = listPages(root);
 
     if (pages.length === 0) return {};
@@ -289,7 +301,7 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  */
 function feedProjectMemory(root: string): void {
   try {
-    const pmPath = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
+    const pmPath = getWorktreeProjectMemoryPath(resolveAnchoredProjectMemoryRoot(root));
     if (!existsSync(pmPath)) return;
 
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));
