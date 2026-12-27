@@ -1,10 +1,10 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { stateClearTool } from '../tools/state-tools.js';
+import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { withStateFileMutationLock } from '../lib/mode-state-io.js';
 
@@ -413,19 +413,6 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
-  it('clears the requirements once the run is no longer active, even without a cancel', () => {
-    const sb = sandbox(ENABLED);
-    submit(sb);
-    const state = stateOf(sb);
-    expect(state).toBeDefined();
-    const ralph = join(dirname(state as string), 'ralph-state.json');
-    expect(existsSync(ralph)).toBe(true);
-    writeFileSync(ralph, JSON.stringify({ active: false, session_id: SESSION }));
-    const out = preTool(sb, 'Edit', EDIT, OFF);
-    expect(denied(out)).toBe(false);
-    expect(stateOf(sb)).toBeUndefined();
-  });
-
   it('an ordinary prompt keeps the state, and a new run without requirements replaces it', () => {
     const sb = sandbox(ENABLED);
     submit(sb);
@@ -480,18 +467,6 @@ describe('prompt prerequisites on the plugin hooks', () => {
     const sb = sandbox(ENABLED);
     submit(sb, ULTRAGOAL_PROMPT);
     expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
-    expect(stateOf(sb)).toBeUndefined();
-  });
-
-  it('ends the requirements of an ultragoal run once its state is no longer active', () => {
-    const sb = sandbox({ promptPrerequisites: { enabled: true, executionKeywords: ['ultragoal'] } });
-    submit(sb, ULTRAGOAL_PROMPT);
-    const run = stateFileNamed(sb, 'ultragoal-state.json');
-    expect(run).toBeDefined();
-    expect(stateOf(sb)).toBeDefined();
-    writeFileSync(run as string, JSON.stringify({ active: false, session_id: SESSION }));
-    const out = preTool(sb, 'Edit', EDIT, OFF);
-    expect(denied(out)).toBe(false);
     expect(stateOf(sb)).toBeUndefined();
   });
 
@@ -614,5 +589,153 @@ describe('state_clear on prompt prerequisites', () => {
     expect(result.isError).toBeFalsy();
     expect(lstatSync(path as string).isSymbolicLink()).toBe(true);
     expect(existsSync(target)).toBe(true);
+  });
+});
+
+// The run modes end their requirements through the real tools: state_write and state_clear run as the model calls them, and the next
+// PreToolUse sees the run is over. No test writes a state file by hand.
+describe('run requirements end with their run, through the real tools', () => {
+  const RALPLAN_SETTINGS = { promptPrerequisites: { enabled: true, executionKeywords: ['ralplan'] } };
+  const ULTRAGOAL_SETTINGS = { promptPrerequisites: { enabled: true, executionKeywords: ['ultragoal'] } };
+  const RALPLAN_PROMPT = 'use ralplan to fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
+
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+  });
+
+  function enter(sb: Sandbox): void {
+    process.env.HOME = sb.home;
+    process.env.USERPROFILE = sb.home;
+    process.chdir(sb.project);
+    clearWorktreeCache();
+  }
+
+  // The Stop hook reads the plan's goals.json in the state root when the state names no plan (the legacy layout).
+  function writePlanGoals(sb: Sandbox, complete: boolean): string {
+    const dir = join(sb.project, '.omc', 'ultragoal');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'goals.json');
+    writeFileSync(file, JSON.stringify({ goals: [{ status: complete ? 'complete' : 'in_progress' }] }));
+    return file;
+  }
+
+  it.each([
+    ['a ralplan keyword', RALPLAN_PROMPT],
+    ['the /ralplan slash command', '/ralplan fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+    ['the /oh-my-claudecode:ralplan slash command', '/oh-my-claudecode:ralplan fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+  ])('saves the requirements of a ralplan run started by %s', (_label, text) => {
+    const sb = sandbox(RALPLAN_SETTINGS);
+    submit(sb, text);
+    expect(stateFileNamed(sb, 'ralplan-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+  });
+
+  it('starts no requirements for ralplan under the default executionKeywords', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb, RALPLAN_PROMPT);
+    expect(stateFileNamed(sb, 'ralplan-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // The hook starts no run for /oh-my-claudecode:ultragoal (a bare /ultragoal and the "use ultragoal" form do), so there is no run to save
+  // requirements for; the control is the form that starts one.
+  it('starts no requirements for /oh-my-claudecode:ultragoal, which the hook starts no run for', () => {
+    const control = sandbox(ULTRAGOAL_SETTINGS);
+    submit(control, ULTRAGOAL_PROMPT);
+    expect(stateOf(control)).toBeDefined();
+
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    submit(sb, '/oh-my-claudecode:ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeUndefined();
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('ends the requirements of a ralph run once state_write marks it inactive, without a cancel', async () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    expect(stateOf(sb)).toBeDefined();
+    enter(sb);
+    const written = await stateWriteTool.handler({ mode: 'ralph', active: false, session_id: SESSION, workingDirectory: sb.project });
+    expect(written.isError).toBeFalsy();
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('ends the requirements of a ralplan run once state_write marks it inactive', async () => {
+    const sb = sandbox(RALPLAN_SETTINGS);
+    submit(sb, RALPLAN_PROMPT);
+    expect(stateOf(sb)).toBeDefined();
+    enter(sb);
+    const written = await stateWriteTool.handler({ mode: 'ralplan', active: false, session_id: SESSION, workingDirectory: sb.project });
+    expect(written.isError).toBeFalsy();
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('ends the requirements of an ultragoal run once state_clear removes it', async () => {
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+    enter(sb);
+    const cleared = await stateClearTool.handler({ mode: 'ultragoal', session_id: SESSION, workingDirectory: sb.project });
+    expect(cleared.isError).toBeFalsy();
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeUndefined();
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('ends the requirements of an ultragoal run whose plan finished after the run started', () => {
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateOf(sb)).toBeDefined();
+    writePlanGoals(sb, true);
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // A goals.json finished by an earlier run is older than this run's start: it must not end the new run or its requirements.
+  it('keeps the requirements of a new ultragoal run when the plan was finished before the run started', () => {
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    const file = writePlanGoals(sb, true);
+    const earlier = new Date('2020-01-01T00:00:00Z');
+    utimesSync(file, earlier, earlier);
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateOf(sb)).toBeDefined();
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateOf(sb)).toBeDefined();
+  });
+
+  it('clears the requirements of every session with ralplan state when state_clear names ralplan without a session', async () => {
+    const sb = sandbox(RALPLAN_SETTINGS);
+    submit(sb, RALPLAN_PROMPT, 'session-a');
+    submit(sb, RALPLAN_PROMPT, 'session-b');
+    expect(stateOf(sb, 'session-a')).toBeDefined();
+    expect(stateOf(sb, 'session-b')).toBeDefined();
+    enter(sb);
+    const cleared = await stateClearTool.handler({ mode: 'ralplan', workingDirectory: sb.project });
+    expect(cleared.isError).toBeFalsy();
+    expect(stateOf(sb, 'session-a')).toBeUndefined();
+    expect(stateOf(sb, 'session-b')).toBeUndefined();
   });
 });

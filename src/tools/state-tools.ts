@@ -1776,12 +1776,15 @@ function recoverAutopilotEmergencyTransactions(root: string, sessionId?: string)
 }
 
 // Prompt prerequisites are per session. state_clear ends them for the session it names. Without a session it ends them for every session of
-// the root, and only for ralph and autopilot, the modes whose runs the prerequisites belong to; another mode leaves every session alone.
-// A session with no state file is not touched: nothing is created, locked or removed there, and a symlink is never removed.
+// the root, but only for the run modes below, the ones whose runs the prerequisites belong to; another mode leaves every session alone.
+// The list is the one the keyword hook writes run state for (stateModes in scripts/keyword-detector.mjs); the default executionKeywords
+// are a part of it. A session with no state file is not touched: nothing is created, locked or removed there, and a symlink is never removed.
+const PROMPT_RUN_MODES: readonly string[] = ['ralph', 'autopilot', 'ultragoal', 'ralplan'];
+
 function clearPromptPrerequisitesForStateClear(root: string, mode: StateToolMode, sessionId: string | undefined): void {
   const sessionIds = sessionId
     ? [sessionId]
-    : mode === 'ralph' || mode === 'autopilot'
+    : PROMPT_RUN_MODES.includes(mode)
       ? [...new Set([...getConvergedOmcRoots(root), getOmcRoot(root)].flatMap((omcRoot) => listSessionIdsUnderOmcRoot(omcRoot)))]
       : [];
   for (const sid of sessionIds) {

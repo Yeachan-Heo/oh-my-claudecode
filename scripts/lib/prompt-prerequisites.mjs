@@ -1,14 +1,16 @@
-// Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a run (ralph and autopilot by default,
-// see executionKeywords) saves the files and tool calls it names. The requirements last as long as the run's mode is active in the session. The PreToolUse hook advises before a blocking tool. It refuses only when the hook dispatcher is rolled back
-// for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per session. Without the key
-// nothing is written, and the hook loads the built package only when the session has a state file. A missing or unreadable file never
-// blocks. Every read and write of the state runs under the state file's mutation lock.
+// Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a run (a mode in executionKeywords;
+// by default ralph and autopilot) saves the files and tool calls it names, once the hook has written the run's state. The requirements last
+// as long as the run's mode is active in the session. The PreToolUse hook advises before a blocking tool. It refuses only when the hook
+// dispatcher is rolled back for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per
+// session. Without the key nothing is written, and the hook loads the built package only when the session has a state file. A missing or
+// unreadable file never blocks. Every read and write of the state runs under the state file's mutation lock.
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripJsonc } from './finalize-config.mjs';
-import { projectRootOf } from './state-root.mjs';
+import { projectRootOf, resolveOmcStateRoot } from './state-root.mjs';
+import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './ultragoal-plan.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const STATE_MODE = 'prompt-prerequisites';
@@ -154,9 +156,13 @@ export async function activatePromptPrerequisites({ directory, sessionId, prompt
   const settings = explicitSettings(directory);
   if (!settings) return;
   const dist = await loadPrerequisites();
-  if (!dist) return;
+  const modeState = dist ? await loadModeState() : null;
+  if (!dist || !modeState) return;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
-  const started = keywords.filter((keyword) => EXECUTION_MODES.includes(keyword) && config.executionKeywords.includes(keyword));
+  // A mode the hook did not start (a named run it kept, a follow-up it hands to a skill) has no active state here, so it starts nothing.
+  const omcRoot = await resolveOmcStateRoot(directory);
+  const started = keywords.filter((keyword) => EXECUTION_MODES.includes(keyword) && config.executionKeywords.includes(keyword))
+    .filter((mode) => modeRunActive(modeState, mode, directory, sessionId, omcRoot));
   if (started.length === 0) return;
   const parsed = dist.parsePromptPrerequisiteSections(typeof prompt === 'string' ? prompt : '', config);
   // Saved as absolute paths. A file that neither the session directory nor the project root has is dropped now.
@@ -187,6 +193,37 @@ function requiredFileOf(directory, path) {
   return null;
 }
 
+// The goals.json of an ultragoal plan, or null when it is missing or unreadable.
+function readPlanGoals(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// An ultragoal run is finished when the Stop hook judges its plan finished (persistent-mode.mjs: the plan-aware rule when the state names a
+// plan or OMC_JEV_STOP_PROGRESS=1, else the legacy one) AND the plan was written after this run started. A goals.json left by an earlier run,
+// finished before this run started, does not end this one.
+function ultragoalRunFinished(run, omcRoot) {
+  const planAware = hasPlanId(run.plan_id) || String(process.env.OMC_JEV_STOP_PROGRESS ?? '').trim() === '1';
+  const file = join(ultragoalPlanDir(omcRoot, run.plan_id), 'goals.json');
+  if (!ultragoalPlanTerminal(readPlanGoals(file), planAware)) return false;
+  const started = Date.parse(run.started_at);
+  try {
+    return Number.isFinite(started) && statSync(file).mtimeMs >= started;
+  } catch {
+    return false;
+  }
+}
+
+// Whether a mode's run is active in the session: its state says so, and an ultragoal run whose plan is finished is not.
+function modeRunActive(modeState, mode, directory, sessionId, omcRoot) {
+  const run = modeState.readModeState(mode, directory, sessionId);
+  if (run?.active !== true) return false;
+  return mode !== 'ultragoal' || !ultragoalRunFinished(run, omcRoot);
+}
+
 // Drops the required files that are gone or unreadable now and saves that change. A state with nothing left to require is removed.
 // Runs under the state file's lock, so the removal and the progress of the same call cannot overwrite each other.
 function withoutMissingFiles({ dist, modeState, directory, sessionId, state }) {
@@ -214,13 +251,13 @@ function absoluteReadInput(toolInput, directory) {
 
 // The decision and the progress of one call, run under the lock. The progress is recorded after the decision, so a blocking call is never
 // the one that satisfies the requirement it is judged by.
-function decideAndRecord({ dist, modeState, config, directory, sessionId, toolName, toolInput, loosen }) {
+function decideAndRecord({ dist, modeState, config, directory, sessionId, omcRoot, toolName, toolInput, loosen }) {
   let state = dist.readPromptPrerequisiteState(directory, sessionId);
   if (!state?.active) return null;
   // The requirements belong to the run that set them. When none of its modes is active in this session any more, the run is over, and so are
   // they. The hook writes the run's state before it saves the requirements, so the first call after the start already sees the run.
   const modes = Array.isArray(state.execution_keywords) ? state.execution_keywords : [];
-  if (!modes.some((mode) => modeState.readModeState(mode, directory, sessionId)?.active === true)) {
+  if (!modes.some((mode) => modeRunActive(modeState, mode, directory, sessionId, omcRoot))) {
     dist.clearPromptPrerequisiteState(directory, sessionId);
     return null;
   }
@@ -266,7 +303,7 @@ export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, 
   const loosen = cutover ? cutover.shouldLoosenOrdinaryEnforcement('PreToolUse') : true;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
   const locked = modeState.withStateFileMutationLock(file, () => decideAndRecord({
-    dist, modeState, config, directory, sessionId, toolName, toolInput, loosen,
+    dist, modeState, config, directory, sessionId, omcRoot, toolName, toolInput, loosen,
   }));
   return locked.acquired ? locked.value ?? null : null;
 }

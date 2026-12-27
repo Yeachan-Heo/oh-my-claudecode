@@ -749,12 +749,12 @@
     },
     "promptPrerequisites": {
       "type": "object",
-      "description": "Prompt prerequisite gating for execution modes.",
+      "description": "Prompt prerequisite gating for execution modes. Off unless a raw config file the user wrote sets enabled to true. The section of the session directory's .claude/omc.jsonc, then the project root's, then the user's config merge key by key, the nearest value winning; sectionNames joins the lists of all of them.",
       "properties": {
-        "enabled": { "type": "boolean", "description": "Default: true." },
+        "enabled": { "type": "boolean", "description": "Turns the feature on when true. Default: off (no effect)." },
         "sectionNames": {
           "type": "object",
-          "description": "Extensible heading aliases grouped by section kind.",
+          "description": "Extensible heading aliases grouped by section kind. The lists of all the merged files are joined.",
           "properties": {
             "memory": { "type": "array", "items": { "type": "string" } },
             "skills": { "type": "array", "items": { "type": "string" } },
@@ -771,7 +771,7 @@
         "executionKeywords": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Execution keywords that activate the gate."
+          "description": "Modes whose run starts prompt requirements: ralph, autopilot, ultragoal or ralplan. Default: ralph and autopilot. Other values are ignored."
         }
       },
       "additionalProperties": false
