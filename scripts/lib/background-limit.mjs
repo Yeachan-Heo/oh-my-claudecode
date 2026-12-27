@@ -9,8 +9,9 @@
 //    A response without an id records nothing: the call passes uncounted.
 //  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call.
 // The ends: SubagentStop drops the record of its own agent_id. Stop (and SubagentStop, when it carries background_tasks) keeps a running
-// record only while the host lists its id as running; the record is refreshed then. Without a task list from the host a record expires after
-// SLOT_TTL_MS. A reservation expires after RESERVATION_TTL_MS whatever the host says.
+// record only while the host lists its id as running; a record the host confirms is marked confirmed and then has no time limit. TaskStop, and
+// a TaskOutput that reports the task finished, drop its record by id (releaseTaskRecord). A record the host never confirms expires after
+// SLOT_TTL_MS, and a reservation after RESERVATION_TTL_MS, whatever the host says. Which calls count is decided by background-call.mjs.
 // One file per session: <omcRoot>/state/sessions/<session>/background-tasks.json, a JSON array of reservations and running records.
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -73,22 +74,15 @@ export function backgroundTaskLimit(cwd, env = process.env) {
 }
 
 /**
- * Whether a call is one the limit counts: a Bash or PowerShell call with run_in_background true, or an Agent or Task call that is not
- * run_in_background false (the host runs a subagent in the background by default). The hooks repeat this rule as a cheap pre-check before
- * they import this module; keep the two in step.
+ * The reason of a refusal: the count, the key that sets the limit, and the true ends of a slot. A reservation is a call still starting; a
+ * running record ends when the host stops listing it (a Stop, or its agent's SubagentStop), when TaskStop or a finished TaskOutput names it,
+ * or after 30 minutes when the host sends no task list.
  */
-export function isBackgroundCandidate(toolName, toolInput) {
-  if (!toolInput || typeof toolInput !== 'object') return false;
-  if (toolName === 'Bash' || toolName === 'PowerShell') return toolInput.run_in_background === true;
-  if (toolName === 'Agent' || toolName === 'Task') return toolInput.run_in_background !== false;
-  return false;
-}
-
-/** The reason of the refusal of a call when the slots are full: the count, the key that sets the limit and the true ends of a slot. */
 export function backgroundLimitReason({ count, limit, key }) {
-  return `Background task limit reached (${count}/${limit}, set by ${key}). A background call holds a slot while the host lists it as running: `
-    + `a subagent frees its slot at its SubagentStop, a Bash command at a Stop whose task list omits it. With no task list from the host, a slot is freed after 30 minutes. `
-    + 'Wait for a running task, or raise the limit.';
+  return `Background task limit reached (${count}/${limit}, set by ${key}). The count holds running background tasks and calls still starting `
+    + '(a starting call is released within 60 seconds). A subagent frees its slot at its SubagentStop. A Bash command frees its slot at a Stop that '
+    + 'does not list it, at TaskStop, or when its output is read as finished; without a task list from the host it frees after 30 minutes. '
+    + 'If no background task is still running, the slot only waits for the next Stop, which comes when this turn ends: end the turn, or run the command in the foreground.';
 }
 
 // The state file of a session, or undefined when the session id is not safe for a directory name.
@@ -99,7 +93,7 @@ function stateFile(omcRoot, sessionId) {
 function isEntry(entry) {
   if (entry === null || typeof entry !== 'object' || typeof entry.at !== 'number' || !Number.isFinite(entry.at)) return false;
   if (entry.state === 'reserved') return typeof entry.toolUseId === 'string';
-  return entry.state === 'running' && typeof entry.id === 'string' && (entry.kind === 'agent' || entry.kind === 'bash');
+  return entry.state === 'running' && typeof entry.id === 'string' && (entry.kind === 'agent' || entry.kind === 'bash') && (entry.confirmed === undefined || typeof entry.confirmed === 'boolean');
 }
 
 // A file that cannot be read or parsed holds no entries, so the call passes.
@@ -116,7 +110,10 @@ function writeEntries(file, entries) {
   atomicWriteFileSync(file, JSON.stringify(entries, null, 2));
 }
 
+// A running record the host has confirmed is live until the host stops listing it or its agent stops: no time limit. A record the host has
+// never confirmed expires after its TTL, which is the only end for a host that sends no task list.
 function isLive(entry, now) {
+  if (entry.state === 'running' && entry.confirmed === true) return true;
   const ttl = entry.state === 'reserved' ? BACKGROUND_RESERVATION_TTL_MS : BACKGROUND_SLOT_TTL_MS;
   return now - entry.at < ttl;
 }
@@ -164,8 +161,7 @@ export function launchOf(toolName, response) {
  * { taken: true, toolUseId } (the id the reservation is keyed by, generated when the call carries none), { taken: false, count, limit, key } when the slots are full, or null when nothing was decided (not a background call, an
  * unsafe session id or a busy lock): the call then passes.
  */
-export function reserveBackgroundSlot({ omcRoot, sessionId, setting, toolName, toolInput, toolUseId }, now = Date.now()) {
-  if (!isBackgroundCandidate(toolName, toolInput)) return null;
+export function reserveBackgroundSlot({ omcRoot, sessionId, setting, toolUseId }, now = Date.now()) {
   const file = stateFile(omcRoot, sessionId);
   if (file === undefined) return null;
   mkdirSync(dirname(file), { recursive: true });
@@ -183,8 +179,7 @@ export function reserveBackgroundSlot({ omcRoot, sessionId, setting, toolName, t
  * At PostToolUse: the reservation of the call becomes a running record when the response names the task, and is dropped otherwise (the call
  * ran in the foreground, or its response has no id). A response with no id records nothing. Writes nothing when nothing changes.
  */
-export function settleBackgroundLaunch({ omcRoot, sessionId, toolName, toolInput, toolUseId, response }, now = Date.now()) {
-  if (!isBackgroundCandidate(toolName, toolInput)) return;
+export function settleBackgroundLaunch({ omcRoot, sessionId, toolName, toolUseId, response }, now = Date.now()) {
   const file = stateFile(omcRoot, sessionId);
   if (file === undefined) return;
   const launch = launchOf(toolName, response);
@@ -235,9 +230,24 @@ export function reconcileWithHost(omcRoot, sessionId, hostTasks, now = Date.now(
     : null;
   withStateFileLockSync(file, () => {
     const next = readEntries(file).flatMap((entry) => {
-      if (entry.state === 'reserved' || running === null) return isLive(entry, now) ? [entry] : [];
-      return running.some((task) => task.id === entry.id) ? [{ ...entry, at: now }] : [];
+      if (entry.state === 'reserved') return isLive(entry, now) ? [entry] : [];
+      if (running === null) return isLive(entry, now) ? [entry] : [];
+      return running.some((task) => task.id === entry.id) ? [{ ...entry, at: now, confirmed: true }] : [];
     });
     writeEntries(file, next);
+  });
+}
+
+/**
+ * At TaskStop, and at a TaskOutput whose result is finished: drops the running record of the task the call names, whatever its kind. The
+ * caller decides that the task is over; this only removes the record. Writes nothing when no record matches.
+ */
+export function releaseTaskRecord({ omcRoot, sessionId, taskId }) {
+  const file = stateFile(omcRoot, sessionId);
+  if (file === undefined || !existsSync(file) || typeof taskId !== 'string') return;
+  withStateFileLockSync(file, () => {
+    const entries = readEntries(file);
+    const kept = entries.filter((entry) => !(entry.state === 'running' && entry.id === taskId));
+    if (kept.length !== entries.length) writeEntries(file, kept);
   });
 }

@@ -33,6 +33,7 @@ import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { isBackgroundCall } from './lib/background-call.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
 import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -3336,9 +3337,8 @@ let backgroundLimitCall = null;
 async function prepareBackgroundLimit(data, directory, omcRoot) {
   const toolName = data.tool_name || data.toolName || '';
   const toolInput = data.tool_input || data.toolInput || {};
-  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
   const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
-  if (!candidate || !sessionId) return;
+  if (!sessionId || !isBackgroundCall(toolName, toolInput, data)) return;
   try {
     const lib = await import('./lib/background-limit.mjs');
     const setting = lib.backgroundTaskLimit(directory, process.env);
@@ -3491,9 +3491,7 @@ function withCheckpointNotice(output) {
 function emitPreToolUseOutput(output, input, space = 0) {
   // The background limit goes first: a call it refuses never reaches the agent pool, so the pool reserves nothing for it.
   output = settleBackgroundLimit(output);
-  const afterPool = settlePoolReservation(output, input);
-  if (outputDeniesCall(afterPool)) releaseBackgroundLimitReservation();
-  output = afterPool;
+  output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
   output = withCheckpointNotice(output);
@@ -3512,6 +3510,8 @@ function emitPreToolUseOutput(output, input, space = 0) {
   // the switch off the output is written as it is.
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
   output = withSecretCommand(output, input, secretCommandRules);
+  // The last step that can refuse the call: a reserved background slot is released here when the output denies it, so a refused call holds none.
+  if (outputDeniesCall(output)) releaseBackgroundLimitReservation();
   flushJevRouting(output);
   // OpenClaw wake for pre-tool-use: allowed tools only, AskUserQuestion has its own event (non-blocking; OMC_OPENCLAW=1 only).
   {

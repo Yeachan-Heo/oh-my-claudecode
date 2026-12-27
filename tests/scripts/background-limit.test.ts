@@ -2,10 +2,11 @@
  * Background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS). Each hook runs through `scripts/run.cjs` with its payload on stdin,
  * in a sandbox HOME and a project `ws`:
  *  - PreToolUse (pre-tool-enforcer.mjs) reserves a slot for a background call when its decision is not a deny;
- *  - PostToolUse (post-tool-verifier.mjs) records the running task the host's response names, and drops the reservation otherwise;
+ *  - PostToolUse (post-tool-verifier.mjs) records the running task the host's response names, drops the reservation otherwise, and ends the
+ *    record of a task that TaskStop names or a TaskOutput reports finished;
  *  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call;
- *  - SubagentStop (subagent-tracker.mjs stop) drops the record of its own agent;
- *  - Stop (persistent-mode.mjs) keeps a running record only while the host lists it as running.
+ *  - SubagentStop (subagent-tracker.mjs stop) drops the record of its own agent and settles the list the host sends;
+ *  - Stop (persistent-mode.mjs) settles the running records against the host's task list.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
@@ -40,7 +41,9 @@ interface HookRun {
   output: { continue?: boolean; decision?: string; hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | undefined;
 }
 
-type Entry = { state: 'reserved'; toolUseId: string; at: number } | { state: 'running'; id: string; kind: 'bash' | 'agent'; toolUseId?: string; at: number };
+type Entry =
+  | { state: 'reserved'; toolUseId: string; at: number }
+  | { state: 'running'; id: string; kind: 'bash' | 'agent'; toolUseId?: string; at: number; confirmed?: boolean };
 
 function hookArgs(script: string, payload: Record<string, unknown>, env: Record<string, string>, action?: 'stop') {
   return {
@@ -86,6 +89,10 @@ const LIMIT = (n: number) => ({ OMC_MAX_BACKGROUND_TASKS: String(n) });
 // The hooks' payloads, as Claude Code sends them.
 const pre = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}) => runHook('pre-tool-enforcer.mjs', {
   session_id: SID, hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
+}, env);
+/** A PreToolUse of a call made from inside a subagent: the payload names the subagent. */
+const preInside = (agentId: string, toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}) => runHook('pre-tool-enforcer.mjs', {
+  session_id: SID, hook_event_name: 'PreToolUse', agent_id: agentId, tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
 }, env);
 const preAsync = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string>) => runHookAsync('pre-tool-enforcer.mjs', {
   session_id: SID, hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
@@ -159,15 +166,18 @@ function writeProjectConfig(json: string): void {
   writeFileSync(join(ws, '.claude', 'omc.jsonc'), json);
 }
 
+/** A TaskStop of a background task: the call names the task by its id. */
+const taskStop = (toolUseId: string, taskId: string, env: Record<string, string> = {}) => post(toolUseId, 'TaskStop', { task_id: taskId }, 'Stopped', env);
+
 describe('background limit without the key', () => {
   it('writes no state file and denies nothing across the five hooks', () => {
-    const bash = pre('tu-n1', 'Bash', bashInput('echo n1'));
-    expect(isDenied(bash)).toBe(false);
+    expect(isDenied(pre('tu-n1', 'Bash', bashInput('echo n1')))).toBe(false);
     expect(post('tu-n1', 'Bash', bashInput('echo n1'), launchText('bg-n1')).status).toBe(0);
     expect(pre('tu-n2', 'Agent', agentInput('n2')).output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
     expect(failed('tu-n2', 'Agent', agentInput('n2')).status).toBe(0);
     expect(subagentStop('ag-n2').status).toBe(0);
     expect(stop([]).status).toBe(0);
+    expect(taskStop('tu-n3', 'bg-n1').status).toBe(0);
     expect(findFiles(dir, STATE_FILE)).toEqual([]);
   });
 
@@ -210,6 +220,23 @@ describe('H2: an Agent call with no run_in_background counts as background', () 
     post('tu-fg', 'Agent', { ...agentInput('fg'), run_in_background: false }, 'Agent finished: done', env);
     expect(entries()).toEqual([]);
   });
+
+  it('S3: with CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 an Agent call with no flag is not counted', () => {
+    const env = { ...LIMIT(1), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' };
+    expect(isDenied(pre('tu-d1', 'Agent', agentInput('d1'), env))).toBe(false);
+    expect(isDenied(pre('tu-d2', 'Agent', agentInput('d2'), env))).toBe(false);
+    expect(entries()).toEqual([]);
+  });
+
+  it('S3: an Agent call with no flag made from inside a subagent is not counted, and an explicit one is', () => {
+    const env = LIMIT(1);
+    expect(isDenied(preInside('ag-outer', 'tu-in1', 'Agent', agentInput('in1'), env))).toBe(false);
+    expect(isDenied(preInside('ag-outer', 'tu-in2', 'Agent', agentInput('in2'), env))).toBe(false);
+    expect(entries()).toEqual([]);
+
+    expect(isDenied(preInside('ag-outer', 'tu-in3', 'Agent', { ...agentInput('in3'), run_in_background: true }, env))).toBe(false);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'reserved', toolUseId: 'tu-in3' })]);
+  });
 });
 
 describe('H3: a SubagentStop frees only its own record', () => {
@@ -225,6 +252,16 @@ describe('H3: a SubagentStop frees only its own record', () => {
     subagentStop('ag-a', env);
     expect(entries()).toEqual([]);
     expect(isDenied(pre('tu-c2', 'Agent', agentInput('c2'), env))).toBe(false);
+  });
+
+  it('S4: a SubagentStop that carries background_tasks drops the bash record the host no longer lists', () => {
+    const env = LIMIT(3);
+    writeEntries([
+      { state: 'running', id: 'bg-s1', kind: 'bash', at: Date.now() },
+      { state: 'running', id: 'bg-s2', kind: 'bash', at: Date.now() },
+    ]);
+    subagentStop('ag-x', env, [{ id: 'bg-s2', type: 'shell', status: 'running', command: 'npm test' }]);
+    expect(entries().map((entry) => ('id' in entry ? entry.id : entry.toolUseId))).toEqual(['bg-s2']);
   });
 });
 
@@ -277,6 +314,28 @@ describe('M2: a Bash task is matched by its id, not by its command text', () => 
     expect(entries()).toEqual([]);
     expect(isDenied(pre('tu-noid2', 'Bash', bashInput('echo noid2'), env))).toBe(false);
   });
+
+  it('S4: a Bash response object with backgroundTaskId counts, and a stdout that carries the sentence does not', () => {
+    const env = LIMIT(1);
+    pre('tu-obj', 'Bash', bashInput('npm run build'), env);
+    post('tu-obj', 'Bash', bashInput('npm run build'), { stdout: '', stderr: '', backgroundTaskId: 'bg-obj' }, env);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'running', id: 'bg-obj', kind: 'bash' })]);
+    expect(isDenied(pre('tu-obj2', 'Bash', bashInput('echo obj2'), env))).toBe(true);
+
+    writeEntries([]);
+    pre('tu-out', 'Bash', bashInput('echo out'), env);
+    post('tu-out', 'Bash', bashInput('echo out'), { stdout: launchText('bg-stdout'), stderr: '' }, env);
+    expect(entries()).toEqual([]);
+  });
+
+  it('S4: a PowerShell call with run_in_background counts with its backgroundTaskId', () => {
+    const env = LIMIT(1);
+    const ps = { command: 'Start-Sleep 5', run_in_background: true };
+    expect(isDenied(pre('tu-ps', 'PowerShell', ps, env))).toBe(false);
+    post('tu-ps', 'PowerShell', ps, { stdout: '', backgroundTaskId: 'bg-ps' }, env);
+    expect(entries()).toEqual([expect.objectContaining({ state: 'running', id: 'bg-ps' })]);
+    expect(isDenied(pre('tu-ps2', 'PowerShell', { command: 'Start-Sleep 1', run_in_background: true }, env))).toBe(true);
+  });
 });
 
 describe('M3: a running record expires only without a host task list', () => {
@@ -302,16 +361,62 @@ describe('M3: a running record expires only without a host task list', () => {
   });
 });
 
-describe('L3: the refusal tells the truth about how a slot ends', () => {
-  it('names the 30-minute end and not a Stop that never comes', () => {
+describe('S1: a record the host confirmed has no time limit', () => {
+  it('holds the slot past 30 minutes, and only the host dropping it or its agent ending frees it', () => {
+    const env = LIMIT(1);
+    writeEntries([{ state: 'running', id: 'bg-keep', kind: 'bash', confirmed: true, at: Date.now() - 31 * MINUTE }]);
+    expect(isDenied(pre('tu-k1', 'Bash', bashInput('echo k1'), env))).toBe(true);
+
+    stop(undefined, env);
+    expect(entries()).toEqual([expect.objectContaining({ id: 'bg-keep' })]);
+    expect(isDenied(pre('tu-k2', 'Bash', bashInput('echo k2'), env))).toBe(true);
+
+    stop([], env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-k3', 'Bash', bashInput('echo k3'), env))).toBe(false);
+  });
+});
+
+describe('S2: TaskStop and a finished TaskOutput end the record of their task', () => {
+  it('TaskStop ends the record of the task it names', () => {
+    const env = LIMIT(1);
+    pre('tu-t1', 'Bash', bashInput('npm run dev'), env);
+    post('tu-t1', 'Bash', bashInput('npm run dev'), launchText('bg-dev2'), env);
+    expect(isDenied(pre('tu-t2', 'Bash', bashInput('echo t2'), env))).toBe(true);
+
+    taskStop('tu-stop', 'bg-dev2', env);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-t3', 'Bash', bashInput('echo t3'), env))).toBe(false);
+  });
+
+  it('a TaskOutput reporting the task finished ends its record; a running poll and a poll with no status keep it', () => {
+    const env = LIMIT(1);
+    pre('tu-o0', 'Bash', bashInput('npm test'), env);
+    post('tu-o0', 'Bash', bashInput('npm test'), launchText('bg-poll'), env);
+
+    post('tu-o1', 'TaskOutput', { task_id: 'bg-poll' }, '<task_id>bg-poll</task_id>\n<status>running</status>\n<result>...</result>', env);
+    expect(entries()).toEqual([expect.objectContaining({ id: 'bg-poll' })]);
+    post('tu-o2', 'TaskOutput', { task_id: 'bg-poll' }, 'partial output with no status', env);
+    expect(entries()).toEqual([expect.objectContaining({ id: 'bg-poll' })]);
+
+    post('tu-o3', 'TaskOutput', { task_id: 'bg-poll' }, '<task_id>bg-poll</task_id>\n<status>completed</status>\n<result>ok</result>', env);
+    expect(entries()).toEqual([]);
+  });
+});
+
+describe('N2: the refusal tells the truth about the slots', () => {
+  it('names the 60-second reservation, the Stop and the 30-minute end, and offers the way out', () => {
     const env = LIMIT(1);
     pre('tu-l1', 'Bash', bashInput('echo l1'), env);
     post('tu-l1', 'Bash', bashInput('echo l1'), launchText('bg-l1'), env);
     stop(undefined, env);
     const refused = pre('tu-l2', 'Bash', bashInput('echo l2'), env);
     expect(isDenied(refused)).toBe(true);
-    expect(denialReason(refused)).toContain('after 30 minutes');
-    expect(denialReason(refused)).not.toContain('at the next Stop');
+    expect(denialReason(refused)).toContain('60 seconds');
+    expect(denialReason(refused)).toContain('30 minutes');
+    expect(denialReason(refused)).toContain('TaskStop');
+    expect(denialReason(refused)).toContain('foreground');
+    expect(denialReason(refused)).not.toContain('Wait for a running task');
   });
 });
 

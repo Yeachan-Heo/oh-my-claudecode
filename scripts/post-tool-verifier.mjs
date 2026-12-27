@@ -20,6 +20,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { isBackgroundCall } from './lib/background-call.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveAutoCompactAnchor, resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1978,27 +1979,40 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
   }
 }
 
-// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). The reservation of a
-// background call becomes a running record when the host's response names its task, and is dropped otherwise. The rule for a background call is
-// the one of isBackgroundCandidate, checked before the import. A response with no id records nothing. Fail-open.
-async function settleBackgroundLimitLaunch(payload) {
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). A background call's
+// reservation becomes a running record when the host's response names its task, and is dropped otherwise. TaskStop, and a TaskOutput whose
+// result is finished, drop the record of the task they name. Which calls count is decided by background-call.mjs. Fail-open.
+async function settleBackgroundLimitPost(payload) {
   const toolName = payload.tool_name || payload.toolName || '';
   const toolInput = payload.tool_input || payload.toolInput || {};
-  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
-  if (!candidate || typeof payload.session_id !== 'string') return;
+  const response = payload.tool_response ?? payload.toolOutput;
+  const launch = isBackgroundCall(toolName, toolInput, payload);
+  const stops = /^taskstop$/i.test(toolName);
+  const reads = /^taskoutput$/i.test(toolName);
+  if ((!launch && !stops && !reads) || typeof payload.session_id !== 'string') return;
   try {
     const lib = await import(pathToFileURL(join(__dirname, 'lib', 'background-limit.mjs')).href);
     const directory = payload.cwd || payload.directory || process.cwd();
     if (lib.backgroundTaskLimit(directory, process.env) === null) return;
-    lib.settleBackgroundLaunch({
-      omcRoot: await resolveOmcStateRoot(directory),
-      sessionId: payload.session_id,
-      toolName,
-      toolInput,
-      toolUseId: typeof payload.tool_use_id === 'string' ? payload.tool_use_id : undefined,
-      response: payload.tool_response ?? payload.toolOutput,
-    });
-  } catch { /* fail-open: the call stays uncounted */ }
+    const omcRoot = await resolveOmcStateRoot(directory);
+    if (launch) {
+      lib.settleBackgroundLaunch({
+        omcRoot,
+        sessionId: payload.session_id,
+        toolName,
+        toolUseId: typeof payload.tool_use_id === 'string' ? payload.tool_use_id : undefined,
+        response,
+      });
+      return;
+    }
+    // The id a TaskStop or TaskOutput names: the same rule as the TaskOutput of the TDD guard. A TaskOutput poll counts as finished only with a
+    // terminal status; a TaskStop always does.
+    const taskId = tddTaskOutputTaskId(toolInput, response);
+    const status = tddTaskOutputStatus(response);
+    if (taskId && (stops || (status !== null && tddTaskOutputTerminal(status)))) {
+      lib.releaseTaskRecord({ omcRoot, sessionId: payload.session_id, taskId });
+    }
+  } catch { /* fail-open: the record ends at the next Stop or its expiry */ }
 }
 
 async function main() {
@@ -2018,7 +2032,7 @@ async function main() {
     // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
     const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
-    await settleBackgroundLimitLaunch(parsed);
+    await settleBackgroundLimitPost(parsed);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});
