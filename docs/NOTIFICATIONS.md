@@ -3,8 +3,10 @@
 Chat platforms are adapters under `src/notifications/platforms/`. Each one is off unless its switch is set to `1`:
 `OMC_<ID>=1`, with dashes in the id read as underscores (`google-chat` uses `OMC_GOOGLE_CHAT`).
 
-The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simplex`, `sms`, `line`, `google-chat`,
-`raft`, `buzz`, `dingtalk`, `wecom` and `weixin`. Each section below lists the variables the code reads.
+The 26 built-in adapters (`src/notifications/platforms/builtin.ts`) are `relay`, `ntfy`, `irc`, `mattermost`, `matrix`, `signal`,
+`simplex`, `sms`, `line`, `google-chat`, `raft`, `buzz`, `dingtalk`, `wecom`, `weixin`, `nextcloud-talk`, `synology-chat`, `zalo-bot`,
+`teams`, `clickclack`, `twitch`, `nostr`, `qqbot`, `whatsapp`, `zalo-personal` and `tlon`. Each section below lists the variables the
+code reads; the adapters without a section are listed under Other adapters.
 
 ## Setup
 
@@ -338,6 +340,22 @@ Switch: `OMC_WEIXIN=1`.
   Set one first, because the pairing code of an unknown sender cannot reach the owner until a recipient exists.
 
 Inbound is a long-poll loop.
+
+## Other adapters
+
+Each one is off unless its switch is `1`. The table lists the variables the source file of each one reads; it does not describe their effects.
+
+| Adapter | Switch | Variables |
+|---------|--------|-----------|
+| `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `OMC_NEXTCLOUD_TALK_HOST`, `OMC_NEXTCLOUD_TALK_PORT`, `OMC_NEXTCLOUD_TALK_ROOM`, `OMC_NEXTCLOUD_TALK_SECRET` |
+| `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `OMC_SYNOLOGY_CHAT_PORT`, `OMC_SYNOLOGY_CHAT_TOKEN`, `OMC_SYNOLOGY_CHAT_WEBHOOK_URL` |
+| `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `OMC_ZALO_BOT_HOST`, `OMC_ZALO_BOT_PORT`, `OMC_ZALO_BOT_SECRET`, `OMC_ZALO_BOT_TOKEN` |
+| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `OMC_ZALO_PERSONAL_HOME_CHANNEL`, `OMC_ZALO_PERSONAL_HOME_TYPE` |
+| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `OMC_TEAMS_APP_PASSWORD`, `OMC_TEAMS_HOME_CHANNEL`, `OMC_TEAMS_HOST`, `OMC_TEAMS_PORT`, `OMC_TEAMS_TENANT_ID` |
+| `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `OMC_CLICKCLACK_HOME_CHANNEL`, `OMC_CLICKCLACK_TOKEN`, `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_WORKSPACE` |
+| `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `OMC_TWITCH_HOST`, `OMC_TWITCH_NICK`, `OMC_TWITCH_PORT`, `OMC_TWITCH_TOKEN` |
+| `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `OMC_QQBOT_APP_ID`, `OMC_QQBOT_CLIENT_SECRET`, `OMC_QQBOT_HOME_CHANNEL`, `OMC_QQBOT_TOKEN_URL` |
+| `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `OMC_TLON_SHIP`, `OMC_TLON_TARGET`, `OMC_TLON_URL` |
 
 ## Limits
 
