@@ -2317,8 +2317,8 @@ function loadCustomMagicKeywords(directory) {
 }
 
 /**
- * Whole-word pattern for custom words. Each side follows its own edge character: an ASCII edge keeps \b, so a word next to
- * Hangul, Chinese or Japanese text still matches as the built-in words do; a non-ASCII edge, such as the "ź" of "znajdź", uses
+ * Whole-word pattern for custom words. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; any other edge (a non-ASCII letter such as the "ź" of "znajdź", or ASCII punctuation such as the "#" of "#deep" or the "+" of "c++") uses
  * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
  * @param {string[]} words lowercased custom words
  * @returns {RegExp | null}
@@ -2326,8 +2326,8 @@ function loadCustomMagicKeywords(directory) {
 function customMagicKeywordPattern(words) {
   if (words.length === 0) return null;
   const alternatives = words.map((word) => {
-    const start = /^[\x00-\x7f]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
-    const end = /[\x00-\x7f]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    const start = /^[A-Za-z0-9_]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
     return `${start}${escapeRegExp(word)}${end}`;
   }).join('|');
   return new RegExp(`(?:${alternatives})`, 'iu');
