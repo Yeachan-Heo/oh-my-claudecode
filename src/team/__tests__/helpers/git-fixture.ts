@@ -85,6 +85,7 @@ export interface CreateGitFixtureOpts {
   leaderBranchName?: string;
   teamName?: string;
   keepLeaderBranchCheckedOut?: boolean;
+  objectFormat?: 'sha1' | 'sha256';
 }
 
 export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitFixture> {
@@ -107,7 +108,7 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
   mkdirSync(repoRoot, { recursive: true });
 
   // Init repo
-  git(repoRoot, ['init', '-b', leaderBranchName]);
+  git(repoRoot, ['init', '-b', leaderBranchName, ...(opts.objectFormat ? [`--object-format=${opts.objectFormat}`] : [])]);
   git(repoRoot, ['config', 'user.email', 'test@example.com']);
   git(repoRoot, ['config', 'user.name', 'Test User']);
   git(repoRoot, ['config', 'commit.gpgsign', 'false']);

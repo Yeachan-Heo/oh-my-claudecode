@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
@@ -207,5 +207,100 @@ describe('auto-merge leader rollback', () => {
       reason: expect.stringContaining('Could not record the leader checkout state before merging'),
     }));
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('does not delete through a symlink ancestor created by a rejecting hook', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(worker.worktreePath, 'generated'), { recursive: true });
+    writeFileSync(join(worker.worktreePath, 'generated', 'new.txt'), 'candidate\n');
+    git(worker.worktreePath, 'add', 'generated/new.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add generated file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const external = join(repoRoot, '..', 'external');
+    mkdirSync(external);
+    writeFileSync(join(external, 'new.txt'), 'candidate\n');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    rejectLeaderFastForward(`    rm -rf generated && ln -s ${JSON.stringify(external)} generated`);
+
+    await handle.pollOnce();
+
+    expect(existsSync(join(external, 'new.txt'))).toBe(true);
+    expect(readFileSync(join(external, 'new.txt'), 'utf8')).toBe('candidate\n');
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'leader_blocked', reason: expect.stringContaining('generated/new.txt'),
+    }));
+  });
+
+  it('keeps a hook edit removed by a clean filter', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const filterScript = join(repoRoot, '..', 'strip-filter.sh');
+    writeFileSync(filterScript, "#!/bin/sh\nsed '/^# local:/d'\n", { mode: 0o755 });
+    git(repoRoot, 'config', 'filter.strip.clean', `sh ${filterScript}`);
+    git(repoRoot, 'config', 'filter.strip.smudge', 'cat');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=strip\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, 'data.txt'), 'candidate\n');
+    git(worker.worktreePath, 'add', 'data.txt');
+    git(worker.worktreePath, 'commit', '-m', 'candidate data');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    rejectLeaderFastForward("    printf '# local: hook\\n' >> data.txt");
+
+    await handle.pollOnce();
+
+    expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'leader_blocked', reason: expect.stringContaining('data.txt'),
+    }));
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves an unchanged submodule alone on rollback', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const subrepo = join(repoRoot, '..', 'subrepo');
+    mkdirSync(subrepo);
+    git(subrepo, 'init', '-b', 'main');
+    git(subrepo, 'config', 'user.email', 'test@example.com');
+    git(subrepo, 'config', 'user.name', 'Test User');
+    git(subrepo, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(subrepo, 'file.txt'), 'one\n');
+    git(subrepo, 'add', 'file.txt');
+    git(subrepo, 'commit', '-m', 'one');
+    const first = git(subrepo, 'rev-parse', 'HEAD');
+    writeFileSync(join(subrepo, 'file.txt'), 'two\n');
+    git(subrepo, 'commit', '-am', 'two');
+    const second = git(subrepo, 'rev-parse', 'HEAD');
+    git(subrepo, 'reset', '--hard', first);
+    git(repoRoot, '-c', 'protocol.file.allow=always', 'submodule', 'add', subrepo, 'sub');
+    git(repoRoot, 'commit', '-m', 'add submodule');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const env = { ...process.env, GIT_INDEX_FILE: join(repoRoot, '.git', 'sub-test-index') };
+    execFileSync('git', ['read-tree', base], { cwd: repoRoot, env, stdio: 'pipe' });
+    execFileSync('git', ['update-index', '--cacheinfo', `160000,${second},sub`], { cwd: repoRoot, env, stdio: 'pipe' });
+    const tree = execFileSync('git', ['write-tree'], { cwd: repoRoot, env, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    const commit = execFileSync('git', ['commit-tree', tree, '-p', base, '-m', 'bump submodule'], {
+      cwd: repoRoot, env, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git(repoRoot, 'update-ref', `refs/heads/${worker.branch}`, commit);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    rejectLeaderFastForward("    printf 'keep\\n' > sub/local.txt");
+
+    await handle.pollOnce();
+
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(repoRoot, 'ls-files', '--stage', '--', 'sub')).toMatch(new RegExp(`^160000 ${first} 0\\tsub$`));
+    expect(readFileSync(join(repoRoot, 'sub', 'local.txt'), 'utf8')).toBe('keep\n');
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).not.toContain('Could not restore');
   });
 });

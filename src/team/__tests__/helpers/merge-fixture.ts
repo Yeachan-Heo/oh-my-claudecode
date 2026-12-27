@@ -10,7 +10,7 @@ export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
 }
 
-export function useMergeFixture() {
+export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256' } = {}) {
   let fixture: GitFixture;
   let config: OrchestratorConfig;
   let active: OrchestratorHandle | undefined;
@@ -67,6 +67,7 @@ export function useMergeFixture() {
       workerCount: 2,
       teamName: `restart-${randomUUID()}`,
       keepLeaderBranchCheckedOut: true,
+      ...options,
     });
     const { teamName, leaderBranch } = fixture;
     const repoRoot = realpathSync(fixture.repoRoot);

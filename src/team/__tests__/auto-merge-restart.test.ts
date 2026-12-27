@@ -684,6 +684,50 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(senderSha, receiver.branch)).toBe(0);
   });
 
+  it('keeps a pending receiver base when a newer publication supersedes it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    git(repoRoot, 'checkout', '--detach');
+    const base = fixture.getBranchSha(leaderBranch);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const tree = git(repoRoot, 'merge-tree', '--write-tree', base, senderSha).split('\n')[0];
+    const candidate = execFileSync('git', ['commit-tree', tree, '-p', base, '-p', senderSha, '-m', 'merge sender'], {
+      cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git(repoRoot, 'update-ref', `refs/heads/${leaderBranch}`, candidate, base);
+    const senderSha2 = await fixture.commitFile(sender.name, 'sender2.txt', 'sender work 2\n');
+    writeFileSync(join(receiver.worktreePath, '.hook-paused'), '');
+    atomicWriteJson(persistedPath, {
+      lastShas: { [receiver.name]: fixture.getBranchSha(receiver.branch), [sender.name]: senderSha2 },
+      pendingFanOut: {
+        instanceId: config.instanceId,
+        leaderBranch,
+        workers: {
+          [sender.name]: {
+            workerSha: senderSha,
+            leaderSha: base,
+            candidate,
+            receiverBases: { [receiver.name]: base },
+            checkoutRequired: false,
+          },
+        },
+      },
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(sender.name, base);
+    await restarted.registerWorker(receiver.name);
+    await restarted.pollOnce();
+    rmSync(join(receiver.worktreePath, '.hook-paused'), { force: true });
+    await restarted.pollOnce();
+    await restarted.pollOnce();
+
+    expect(ancestryStatus(senderSha2)).toBe(0);
+    expect(ancestryStatus(senderSha, receiver.branch)).toBe(0);
+    expect(ancestryStatus(senderSha2, receiver.branch)).toBe(0);
+  });
+
   it('keeps a merge reversed by a post-merge hook pending through poll and drain', async () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);

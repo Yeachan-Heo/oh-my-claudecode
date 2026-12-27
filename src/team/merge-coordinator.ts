@@ -21,6 +21,7 @@ import { listTeamWorktrees } from './git-worktree.js';
 import { shellQuote } from './tmux-session.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
+const GIT_MERGE_OUTPUT_LIMIT = 256 * 1024 * 1024;
 
 // Git hooks forwarded by the temporary wrapper directory. The wrapper resolves
 // each hook from the checkout Git runs it in, so a relative or versioned
@@ -449,6 +450,7 @@ export function mergeWorkerBranch(
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
+      maxBuffer: GIT_MERGE_OUTPUT_LIMIT,
       env: target ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch } : process.env,
     });
 
