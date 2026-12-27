@@ -242,6 +242,25 @@ describe('message-ref hook script', () => {
     expect(ctx).toContain("Left out, over the limit for one prompt: #ddddddd.");
   });
 
+  it('shares the 9500-character budget with top-of-mind and names the references it left out', () => {
+    const ids = ['a', 'b', 'c', 'd'].map(letter => `${letter.repeat(7)}1-0000-4000-8000-000000000001`);
+    const file = writeTranscript([
+      ...ids.map((id, index) => reply(id, String(index).repeat(6000))),
+      { type: 'system', subtype: 'compact_boundary' },
+      reply(LAST.replace('ccccccc3', 'eeeeeee3'), 'Last reply body'),
+    ]);
+    const ctx = run(`#aaaaaaa #bbbbbbb #ccccccc #ddddddd #eeeeeee`, file, {
+      OMC_TOP_OF_MIND_TEXT: `TOP-OF-MIND-RULE ${'T'.repeat(5000)}`,
+      OMC_TOP_OF_MIND_MAX_CHARS: '4000',
+    }).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx.length).toBeLessThanOrEqual(9500);
+    expect(ctx.startsWith('<top-of-mind>\nTOP-OF-MIND-RULE ')).toBe(true);
+    expect(ctx.indexOf('[message-ref]')).toBeGreaterThan(ctx.indexOf('</top-of-mind>'));
+    expect(ctx).toContain('[cut at 4000 characters]');
+    expect(ctx).toContain('#eeeeeee is your last reply');
+    expect(ctx).toContain('Left out, over the limit for one prompt: #ccccccc, #ddddddd.');
+  });
+
   it.each([
     ['OMC_MESSAGE_REF is not set', { OMC_MESSAGE_REF: '' }],
     ['OMC_SKIP_HOOKS has message-ref', { OMC_SKIP_HOOKS: 'other,message-ref' }],

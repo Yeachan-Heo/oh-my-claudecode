@@ -134,11 +134,12 @@ async function replyTag($, e, next) {
 }
 
 async function replyMenu($, e, next) {
+  const menu = await next(e);
   const row = e.props.row;
   const id = row?.component === 'AssistantMessage' ? await shortId($, row.requestId) : undefined;
-  if (id === undefined) return next(e);
-  const { Button } = $.ui.resolve(e);
-  return h(Button, { key: 'reply', onPress: () => $.prompt.fill({ text: `#${id} `, mode: 'insert' }) }, `Reply to this (#${id})`);
+  if (id === undefined) return menu;
+  const { Box, Button } = $.ui.resolve(e);
+  return h(Box, { flexDirection: 'column' }, menu, h(Button, { key: 'reply', onPress: () => $.prompt.fill({ text: `#${id} `, mode: 'insert' }) }, `Reply to this (#${id})`));
 }
 
 export function register(on) {

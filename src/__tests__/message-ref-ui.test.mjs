@@ -77,9 +77,13 @@ describe('message-ref UI module', () => {
     expect(calls.commands).toEqual(['msg-id']);
   });
 
-  it('puts the id in the prompt from the right-click menu and from /msg-id', async () => {
+  it('keeps the existing menu and puts the id in the prompt from the reply action and from /msg-id', async () => {
     const { $, calls } = fakeDollar();
-    const button = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_A-t1' } } }, async () => 'NONE');
+    let nextCalls = 0;
+    const menu = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_A-t1' } } }, async () => { nextCalls += 1; return 'EXISTING MENU'; });
+    expect(nextCalls).toBe(1);
+    expect(menu.children[0]).toBe('EXISTING MENU');
+    const button = menu.children[1];
     expect(button.children[0]).toBe('Reply to this (#a3f9c21)');
     await button.props.onPress();
     await hooks['command.run:msg-id']($, {}, async () => ({}));
