@@ -526,6 +526,104 @@ describe('auto-merge post-merge hooks', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded', worker: worker.name }));
   });
 
+  it('blocks publication when a reference-transaction hook refuses the post-merge-created leader fast-forward', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hooksDir = join(repoRoot, '.githooks');
+    const leaderWt = join(repoRoot, '..', 'leader-refused');
+    const refLog = join(repoRoot, '..', 'ref-transaction.log');
+    const postLog = join(repoRoot, '..', 'post-merge.log');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(join(hooksDir, 'post-merge'), [
+      '#!/bin/sh',
+      `echo call >> "${postLog}"`,
+      `git worktree add -q "${leaderWt}" ${leaderBranch}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'add', '.githooks');
+    const base = commit(repoRoot, 'leader.txt', 'leader\n');
+    git(repoRoot, 'config', 'core.hooksPath', '.githooks');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.githooks', 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'while read old new ref; do',
+      `  if [ "$ref" = "refs/heads/${leaderBranch}" ] && [ "$old" != "$new" ]; then`,
+      `    echo "refused $ref" >> "${refLog}"`,
+      '    echo "leader ref validation refused the update" >&2',
+      '    exit 1',
+      '  fi',
+      'done',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '.githooks/reference-transaction');
+    git(worker.worktreePath, 'commit', '-m', 'add rejecting reference hook');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    git(repoRoot, 'checkout', '--detach');
+    const oldTree = git(repoRoot, 'rev-parse', `${base}^{tree}`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(git(leaderWt, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(leaderWt, 'write-tree')).toBe(oldTree);
+    expect(git(leaderWt, 'status', '--porcelain')).toBe('');
+    expect(existsSync(join(leaderWt, 'result.txt'))).toBe(false);
+    expect(existsSync(join(leaderWt, '.githooks', 'reference-transaction'))).toBe(false);
+    expect(readFileSync(join(leaderWt, 'leader.txt'), 'utf8')).toBe('leader\n');
+    expect(readFileSync(postLog, 'utf8')).toBe('call\n');
+    expect(readFileSync(refLog, 'utf8')).toBe(`refused refs/heads/${leaderBranch}\n`);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs reference validation and still runs post-merge once on the post-merge-created leader fast-forward', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hooksDir = join(repoRoot, '.githooks');
+    const leaderWt = join(repoRoot, '..', 'leader-accepted');
+    const refLog = join(repoRoot, '..', 'ref-transaction-accepted.log');
+    const postLog = join(repoRoot, '..', 'post-merge-accepted.log');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(join(hooksDir, 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'while read old new ref; do',
+      `  if [ "$ref" = "refs/heads/${leaderBranch}" ] && [ "$old" != "$new" ]; then`,
+      `    echo "$old $new $ref" >> "${refLog}"`,
+      '  fi',
+      'done',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(hooksDir, 'post-merge'), [
+      '#!/bin/sh',
+      `echo call >> "${postLog}"`,
+      `git worktree add -q "${leaderWt}" ${leaderBranch}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'add', '.githooks');
+    const base = commit(repoRoot, 'leader.txt', 'leader\n');
+    git(repoRoot, 'config', 'core.hooksPath', '.githooks');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+    const newTip = git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(newTip).not.toBe(base);
+    expect(git(leaderWt, 'rev-parse', 'HEAD')).toBe(newTip);
+    expect(readFileSync(join(leaderWt, 'result.txt'), 'utf8')).toBe('worker');
+    expect(git(leaderWt, 'status', '--porcelain')).toBe('');
+    expect(readFileSync(postLog, 'utf8')).toBe('call\n');
+    expect(readFileSync(refLog, 'utf8')).toBe(`${base} ${newTip} refs/heads/${leaderBranch}\n`);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('publishes an amended hook merge after a lock clears and the leader gains a checkout', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');

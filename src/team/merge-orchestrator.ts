@@ -57,7 +57,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, createPostMergeSuppressedHookDir, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -631,8 +631,9 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
  * Fast-forward an existing leader checkout from `leaderSha` to `mergeCommit`.
  * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
  * `mergeCommit`; the leader branch is also blocked while it is being rebased or several worktrees hold it.
- * On success it refreshes the checkout's files and index. With `suppressHooks`, Git runs no hooks during
- * the fast-forward (used when post-merge already ran against the candidate in the scratch tree).
+ * On success it refreshes the checkout's files and index. With `suppressHooks`, only `post-merge` is
+ * suppressed during the fast-forward (used when post-merge already ran against the candidate in the
+ * scratch tree); every other configured hook still runs and can refuse the leader update.
  */
 function fastForwardLeaderWorktree(
   leaderWt: string,
@@ -641,10 +642,15 @@ function fastForwardLeaderWorktree(
   mergeCommit: string,
   suppressHooks = false,
 ): LeaderAdvance {
+  let suppressedHooks: string | undefined;
   try {
     const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
-    const hookArgs = suppressHooks ? ['-c', 'core.hooksPath='] : [];
+    const hookArgs: string[] = [];
+    if (suppressHooks) {
+      suppressedHooks = createPostMergeSuppressedHookDir();
+      hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
+    }
     gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
     // Git can write the candidate before locking the ref. Undo only that exact
@@ -676,6 +682,8 @@ function fastForwardLeaderWorktree(
         ? `Commit or set aside your tracked changes.\n${detail}`
         : detail,
     };
+  } finally {
+    if (suppressedHooks) rmSync(suppressedHooks, { recursive: true, force: true });
   }
   return { status: 'advanced' };
 }
