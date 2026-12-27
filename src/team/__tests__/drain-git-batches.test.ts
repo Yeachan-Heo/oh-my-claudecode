@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, type PathLike, type StatSyncOptions } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -864,6 +865,122 @@ describe('Team drain Git batch recovery', () => {
       await closed;
     }
   }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('drops a batch-intent pin when the lock is replaced after ownership proof', () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'intent-proof-race-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-RACE1');
+    mkdirSync(scratch);
+    const ref = 'refs/heads/intent-proof-race';
+    const lock = join(common, ref + '.lock');
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    writeFileSync(lock, `${sha}\n`);
+    // Persisted evidence proves ownership of the current lock inode.
+    mkdirSync(join(scratch, 'open', 'refs/heads'), { recursive: true });
+    linkSync(lock, join(scratch, 'open', ref + '.lock'));
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, `update ${ref} ${sha}\n`);
+    writeFileSync(intent + '.prefix', '');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', '0');
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    writeFileSync(intent + '.owner', `${process.pid} ${start}`);
+    let replacementInode: bigint | undefined;
+    let replaced = false;
+    const originalLstat = fs.lstatSync;
+    const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(((path: PathLike, options?: StatSyncOptions) => {
+      const result = originalLstat(path, options as never);
+      if (!replaced && path === lock) {
+        replaced = true;
+        unlinkSync(lock);
+        writeFileSync(lock, `${sha}\n`);
+        replacementInode = statSync(lock, { bigint: true }).ino;
+      }
+      return result;
+    }) as typeof fs.lstatSync);
+    syncBuiltinESMExports();
+    try {
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, false);
+
+      expect(replaced).toBe(true);
+      expect(replacementInode).toBeDefined();
+      expect(existsSync(join(scratch, ref + '.lock'))).toBe(false);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(replacementInode);
+      releaseRefPins(scratch, Date.now() + 5000);
+      releaseRefPins(scratch, Date.now() + 5000, common, 'open');
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(replacementInode);
+    } finally {
+      lstat.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drops a batch-intent pin whose hardlink catches a replacement lock', () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'intent-link-race-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const scratch = join(dir, 'omc-drain-RACE2');
+    mkdirSync(scratch);
+    const ref = 'refs/heads/intent-link-race';
+    const lock = join(common, ref + '.lock');
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    writeFileSync(lock, `${sha}\n`);
+    // A writable descriptor proves ownership of the current lock inode.
+    const owned = openSync(lock, 'r+');
+    const intent = join(scratch, 'transaction-1.input');
+    writeFileSync(intent, `update ${ref} ${sha}\n`);
+    writeFileSync(intent + '.prefix', '');
+    writeFileSync(intent + '.format', 'text');
+    writeFileSync(intent + '.start', '0');
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    writeFileSync(intent + '.owner', `${process.pid} ${start}`);
+    let replacementInode: bigint | undefined;
+    let replaced = false;
+    const originalLink = fs.linkSync;
+    const link = vi.spyOn(fs, 'linkSync').mockImplementation(((source: PathLike, target: PathLike) => {
+      if (!replaced && source === lock) {
+        replaced = true;
+        unlinkSync(lock);
+        writeFileSync(lock, `${sha}\n`);
+        replacementInode = statSync(lock, { bigint: true }).ino;
+      }
+      return originalLink(source, target);
+    }) as typeof fs.linkSync);
+    syncBuiltinESMExports();
+    try {
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, false);
+
+      expect(replaced).toBe(true);
+      expect(replacementInode).toBeDefined();
+      expect(existsSync(join(scratch, ref + '.lock'))).toBe(false);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(replacementInode);
+      releaseRefPins(scratch, Date.now() + 5000);
+      expect(existsSync(lock)).toBe(true);
+      expect(statSync(lock, { bigint: true }).ino).toBe(replacementInode);
+    } finally {
+      link.mockRestore();
+      syncBuiltinESMExports();
+      closeSync(owned);
+    }
+  });
 
   it.skipIf(process.platform !== 'linux')('persists the leader ref so recovery releases the original leader pin', async () => {
     const { repoRoot, leaderBranch } = config;

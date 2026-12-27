@@ -10,6 +10,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { addSubtreeCandidates } from '../drain-subtree.js';
 import { installDrainHooks } from '../drain-hook-proxy.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { releaseNestedIndex } from '../drain-nested-index.js';
@@ -125,6 +126,109 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(readFileSync(join(merger, 'subdir/z-last.bin'), 'utf8')).toBe('last\n');
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
+
+  it.skipIf(process.platform === 'win32').each(['single', 'multi-value'])('recovers shifted checkout paths for pull.twohead %s and permits retry', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'subdir'));
+    git(repoRoot, 'mv', 'README.md', 'subdir/README.md');
+    git(repoRoot, 'commit', '-qm', 'Move tree under subdir');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'false');
+    if (mode === 'multi-value') {
+      git(repoRoot, 'config', '--add', 'pull.twohead', 'recursive');
+      git(repoRoot, 'config', '--add', 'pull.twohead', 'subtree');
+    } else {
+      git(repoRoot, 'config', 'pull.twohead', 'subtree');
+    }
+    await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
+    const sha = await fixture.commitFile(worker.name, 'z-last.bin', 'last\n');
+    const merger = join(repoRoot, '..', 'twohead-subtree-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const base = git(merger, 'rev-parse', 'HEAD');
+    writeFileSync(join(merger, '.gitattributes'), 'z-last.bin filter=slow\n');
+    writeFileSync(join(merger, 'subdir/unrelated.txt'), 'keep before\n');
+    git(merger, 'config', 'filter.slow.smudge',
+      'cat; cp subdir/a-first.txt observed && echo keep-during > unrelated-during.txt && sleep 5');
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      await runner.prepareCheckout(base, sha, sha);
+      await expect(runner.git(merger, 'merge', '--no-ff', '--no-edit', sha)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
+    expect(existsSync(join(merger, 'subdir/a-first.txt'))).toBe(false);
+    expect(readFileSync(join(merger, 'subdir/unrelated.txt'), 'utf8')).toBe('keep before\n');
+    expect(readFileSync(join(merger, 'unrelated-during.txt'), 'utf8')).toBe('keep-during\n');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(base);
+
+    git(merger, 'config', 'filter.slow.smudge', 'cat');
+    const retry = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await retry.git(merger, 'read-tree', 'HEAD');
+      await retry.prepareCheckout(base, sha, sha);
+      await retry.git(merger, 'merge', '--no-ff', '--no-edit', sha);
+    } finally {
+      await retry.dispose();
+    }
+    expect(readFileSync(join(merger, 'subdir/a-first.txt'), 'utf8')).toBe('first\n');
+    expect(readFileSync(join(merger, 'subdir/z-last.bin'), 'utf8')).toBe('last\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 15000);
+
+  it.skipIf(process.platform === 'win32')('resolves pull.twohead and mergeOptions precedence like Git merge', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'subdir'));
+    git(repoRoot, 'mv', 'README.md', 'subdir/README.md');
+    git(repoRoot, 'commit', '-qm', 'Move tree under subdir');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'false');
+    const leaderSha = git(repoRoot, 'rev-parse', 'HEAD');
+    const workerSha = await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const run = async (cwd: string, args: string[]) => {
+      const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+      if (result.status !== 0) throw new Error(result.stderr || `git ${args[0]} exited ${result.status}`);
+      return result.stdout;
+    };
+    const candidatesFor = async () => {
+      const candidates = new Set(['a-first.txt']);
+      await addSubtreeCandidates(run, repoRoot, leaderRef, leaderSha, workerSha, candidates, Date.now() + 5000);
+      return candidates;
+    };
+    const resetConfig = () => {
+      for (const key of [`branch.${leaderBranch}.mergeOptions`, 'pull.twohead']) {
+        try { git(repoRoot, 'config', '--unset-all', key); } catch { /* Absent configuration. */ }
+      }
+    };
+
+    resetConfig();
+    git(repoRoot, 'config', 'pull.twohead', 'subtree');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(true);
+
+    resetConfig();
+    git(repoRoot, 'config', '--add', 'pull.twohead', 'recursive');
+    git(repoRoot, 'config', '--add', 'pull.twohead', 'subtree');
+    expect(git(repoRoot, 'config', '--get', 'pull.twohead')).toBe('subtree');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(true);
+
+    resetConfig();
+    git(repoRoot, 'config', '--add', 'pull.twohead', 'subtree');
+    git(repoRoot, 'config', '--add', 'pull.twohead', 'recursive');
+    expect(git(repoRoot, 'config', '--get', 'pull.twohead')).toBe('recursive');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(false);
+
+    resetConfig();
+    git(repoRoot, 'config', 'pull.twohead', 'subtree');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-s recursive');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(false);
+
+    resetConfig();
+    git(repoRoot, 'config', 'pull.twohead', 'recursive');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-s subtree');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(true);
+  });
 
   it.runIf(process.platform === 'linux').each(['--only', '--all', '--all -s', '--all --amend', '-a', '--include', '-i', '-aqm', '-qim', '-oqm', '-qm', 'pre-commit', 'post-index-change'])('recovers main checkout commit %s indexes after nested cancellation', async (scenario) => {
     const early = scenario === 'pre-commit' || scenario === 'post-index-change';

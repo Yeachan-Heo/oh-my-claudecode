@@ -311,10 +311,19 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
   const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dir;
   const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
   const evidenceFor = (source: string) => join(scratch, 'open', relative(common, source));
-  const capture = (source: string, target: string) => {
+  type FileIdentity = { dev: bigint; ino: bigint };
+  const fileIdentity = (path: string): FileIdentity | undefined => {
+    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat?.isFile() && stat.ino !== 0n ? { dev: stat.dev, ino: stat.ino } : undefined;
+  };
+  const capture = (source: string, target: string, proven?: FileIdentity) => {
     checkBudget();
     const sourceStat = lstatSync(source, { bigint: true, throwIfNoEntry: false });
     if (!sourceStat?.isFile()) return;
+    // A proven lock or this capture's own snapshot must still be the inode at
+    // the path. A replacement belongs to another writer and must stay live.
+    const expected = proven ?? { dev: sourceStat.dev, ino: sourceStat.ino };
+    if (sourceStat.dev !== expected.dev || sourceStat.ino !== expected.ino) return;
     if (sameFile(source, target)) return;
     const evidence = evidenceFor(source);
     mkdirSync(dirname(target), { recursive: true });
@@ -330,21 +339,25 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     if (existsSync(target)) return; // Never capture a replacement for an owned pin.
     try {
       linkSync(source, target);
-      budget.pins++;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw error;
     }
+    const pinned = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!pinned?.isFile() || pinned.dev !== expected.dev || pinned.ino !== expected.ino) {
+      // The hardlink caught a replacement lock; drop only our own link.
+      try { unlinkSync(target); } catch { /* Another capture may consume it. */ }
+      return;
+    }
+    budget.pins++;
   };
   let format = 'text';
   try { format = readFileSync(intent + '.format', 'utf8').trim() || 'text'; } catch { /* Default text protocol. */ }
   let openLocks: Set<string> | undefined;
-  const ownsOpen = (lock: string): boolean => {
+  const ownsOpenIdentity = (identity: FileIdentity): boolean => {
     if (process.platform !== 'linux') return false;
-    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-    if (!stat?.isFile()) return false;
     openLocks ??= openLockIdentities(pids);
-    return openLocks.has(`${stat.dev}:${stat.ino}`);
+    return openLocks.has(`${identity.dev}:${identity.ino}`);
   };
   const gitPids: number[] = [];
   const hasChild = new Set<number>();
@@ -366,25 +379,25 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
   };
   // Direct per-ref evidence: a writable descriptor in the writer tree or a
   // persisted hardlink of the same inode from an earlier open-lock scan.
-  const provenLock = (lock: string): boolean => {
-    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.ino === 0n) return false;
-    if (ownsOpen(lock)) return true;
+  const provenLock = (lock: string): FileIdentity | undefined => {
+    const identity = fileIdentity(lock);
+    if (!identity) return undefined;
+    if (ownsOpenIdentity(identity)) return identity;
     const evidence = lstatSync(evidenceFor(lock), { bigint: true, throwIfNoEntry: false });
-    return !!evidence?.isFile() && evidence.ino === stat.ino && evidence.dev === stat.dev;
+    return evidence?.isFile() && evidence.ino === identity.ino && evidence.dev === identity.dev ? identity : undefined;
   };
   // Git reaches a hook only after every transaction ref is locked. A writer
   // that is merely reading input or waiting on a lock has no such evidence.
   const reachedHook = gitPids.some(pid => hasChild.has(pid));
   let hasDelete = false;
-  type Entry = { name: string; newOid: string; lock: string | undefined; target: string; proven: boolean };
+  type Entry = { name: string; newOid: string; lock: string | undefined; target: string; proven: FileIdentity | undefined };
   const entries: Entry[] = [];
   for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'), format)) {
     checkBudget();
     const deletion = newOid === '' || /^0+$/.test(newOid);
     if (operationRefs.includes(name)) {
       const lock = checkoutFile(writer, name + '.lock');
-      entries.push({ name, newOid, lock, target: join(scratch, pseudoPrefix + name + '-pin'), proven: !!lock && provenLock(lock) });
+      entries.push({ name, newOid, lock, target: join(scratch, pseudoPrefix + name + '-pin'), proven: lock ? provenLock(lock) : undefined });
       continue;
     }
     if (!name.startsWith('refs/')) continue;
@@ -392,7 +405,7 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
     const root = privateRef ? writer : common;
     const lock = checkoutFile(root, name + '.lock');
-    entries.push({ name, newOid, lock, target: join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'), proven: !!lock && provenLock(lock) });
+    entries.push({ name, newOid, lock, target: join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'), proven: lock ? provenLock(lock) : undefined });
   }
   let frontier = -1;
   for (let index = 0; index < entries.length; index++) {
@@ -407,16 +420,18 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     // from matching OID, contents or timestamps for locks after the frontier.
     if (!entry.proven && !reachedHook && !(index < frontier && lockMatches(entry.lock, entry.newOid))) continue;
     if (!entry.proven && reachedHook && !lockMatches(entry.lock, entry.newOid)) continue;
-    capture(entry.lock, entry.target);
+    capture(entry.lock, entry.target, entry.proven);
     if (entry.name === leader && existsSync(join(writer, 'HEAD.lock')) &&
         (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
       const headLock = join(writer, 'HEAD.lock');
-      if (ownsOpen(headLock)) capture(headLock, join(scratch, pseudoPrefix + 'HEAD-pin'));
+      const headIdentity = fileIdentity(headLock);
+      if (headIdentity && ownsOpenIdentity(headIdentity)) capture(headLock, join(scratch, pseudoPrefix + 'HEAD-pin'), headIdentity);
     }
   }
   if (hasDelete) {
     const packedLock = join(common, 'packed-refs.lock');
-    if (ownsOpen(packedLock)) capture(packedLock, join(scratch, 'packed-refs.lock'));
+    const packedIdentity = fileIdentity(packedLock);
+    if (packedIdentity && ownsOpenIdentity(packedIdentity)) capture(packedLock, join(scratch, 'packed-refs.lock'), packedIdentity);
   }
   checkBudget();
   if (removeCompleted) removeIntentMetadata(intent);

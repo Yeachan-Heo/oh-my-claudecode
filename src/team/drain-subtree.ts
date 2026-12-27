@@ -62,11 +62,23 @@ export async function addSubtreeCandidates(
   };
   checkDeadline();
   const branch = leaderRef.replace(/^refs\/heads\//, '');
-  const options = await run(cwd, ['config', '--default', '', '--get', `branch.${branch}.mergeOptions`]);
+  const rawOptions = await run(cwd, ['config', '--default', '', '--get', `branch.${branch}.mergeOptions`]);
   checkDeadline();
+  const options = rawOptions.replace(/['"]/g, '');
+  // Git parses branch.<name>.mergeOptions as merge arguments, so any explicit
+  // strategy there overrides pull.twohead. Otherwise pull.twohead supplies the
+  // default strategy (its last configured value wins, as in git config --get).
+  const strategies = [...options.matchAll(/(?:^|\s)(?:-s\s*|--strategy(?:=|\s+))([^\s]+)/g)].map(match => match[1]);
+  if (strategies.length === 0) {
+    const twohead = await run(cwd, ['config', '--default', '', '--get', 'pull.twohead']);
+    checkDeadline();
+    strategies.push(twohead.replace(/['"]/g, '').trim());
+  }
   // Git accepts subtree as either a strategy or a strategy option, with an
   // optional explicit prefix for the latter, including quoted arguments.
-  if (!/(?:^|\s)(?:(?:-s\s*|--strategy(?:=|\s+))subtree|(?:-X\s*|--strategy-option(?:=|\s+))subtree(?:=\S+)?)(?:\s|$)/.test(options.replace(/['"]/g, ''))) return;
+  const subtree = strategies.includes('subtree') ||
+    /(?:^|\s)(?:-X\s*|--strategy-option(?:=|\s+))subtree(?:=\S+)?(?:\s|$)/.test(options);
+  if (!subtree) return;
 
   // Subtree's alignment heuristic can push the incoming tree under a leader
   // directory, or strip an incoming directory. Enumerate committed prefixes,
