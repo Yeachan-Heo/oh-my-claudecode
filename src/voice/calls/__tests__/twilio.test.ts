@@ -125,7 +125,7 @@ describe('Twilio classic voice', () => {
     expect(result.contentType).toBe('text/xml');
     expect(result.body).toContain('<Say>Witam</Say>');
     expect(result.body).toContain('input="speech"');
-    expect(result.body).toContain('action="https://voice.example.com/voice/twilio?callId=call-1"');
+    expect(result.body).toMatch(/action="https:\/\/voice\.example\.com\/voice\/twilio\?callId=call-1&amp;delivery=[^"]+"/);
     expect(manager.get('call-1').state).toBe('answered');
   });
 
@@ -135,6 +135,46 @@ describe('Twilio classic voice', () => {
     expect(manager.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
       'callee:Dzień dobry',
       'agent:Witam',
+    ]);
+  });
+
+  it('gives every copy of a request the first response, during the turn and after it', async () => {
+    let lines = 0;
+    const calls = new CallManager({
+      provider: new MockProvider('twilio'),
+      store: new CallStore(join(root, 'copies.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return `Linia ${(lines += 1)}`;
+      },
+      newId: () => 'call-1',
+    });
+    await calls.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const send = (target: string, params: Record<string, string>) =>
+      handleTwilioWebhook(
+        { manager: calls, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' },
+        { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, params) } },
+        params,
+      );
+    const actionOf = (body: string | undefined) => (/action="([^"]+)"/.exec(body ?? '')?.[1] ?? '').replace(/&amp;/g, '&').slice(PUBLIC.length);
+    const copies = async (target: string, params: Record<string, string>) => {
+      const [first, second] = await Promise.all([send(target, params), send(target, params)]);
+      expect(second).toEqual(first);
+      expect(await send(target, params)).toEqual(first);
+      return first.body;
+    };
+
+    const opening = await copies('/voice/twilio?callId=call-1', { CallSid: 'CA1', CallStatus: 'in-progress' });
+    expect(opening).toContain('<Say>Linia 1</Say>');
+    const said = { CallSid: 'CA1', CallStatus: 'in-progress', SpeechResult: 'tak' };
+    const second = await copies(actionOf(opening), said);
+    expect(second).toContain('<Say>Linia 2</Say>');
+    // The same words in the next Gather are a new turn.
+    expect(await copies(actionOf(second), said)).toContain('<Say>Linia 3</Say>');
+    expect(calls.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
+      'agent:Linia 1', 'callee:tak', 'agent:Linia 2', 'callee:tak', 'agent:Linia 3',
     ]);
   });
 
