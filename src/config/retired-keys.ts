@@ -41,9 +41,9 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
   },
   {
     names: ["routing.enabled", "OMC_ROUTING_ENABLED"],
-    replacement: "agents.<name>.model for one agent (plugin only, and not while routing.forceInherit is on)",
+    replacement: "agents.<name>.model for one agent (not in standalone installs)",
     notReplaced:
-      "No single switch turns routing off: routing.enabled is not read. routing.forceInherit does not give agents the session model in the plugin: the hook sets no model, refuses some Agent calls that pass a model parameter, and Claude Code then uses each agent's own model field. The hook reads it from OMC_ROUTING_FORCE_INHERIT or .omc-config.json, not omc.jsonc. omc serve and ACP agents do use the session model.",
+      "No single switch turns routing off: routing.enabled is not read. forceInherit is described in docs/GETTING-STARTED.md, Model routing configuration.",
   },
   {
     names: [
@@ -57,7 +57,7 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
       "OMC_ESCALATION_ENABLED",
     ],
     replacement: "agents.<name>.model",
-    notReplaced: "No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not.",
+    notReplaced: "No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model.",
   },
   {
     names: [
@@ -69,7 +69,7 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
     ],
     replacement: "/team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude",
     notReplaced:
-      "Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Only the plugin applies agents.<name>.model.",
+      "Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Standalone installs do not apply agents.<name>.model.",
   },
   {
     names: ["externalModels.rolePreferences", "externalModels.taskPreferences"],

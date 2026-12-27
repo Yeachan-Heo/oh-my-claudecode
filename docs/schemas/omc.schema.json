@@ -170,32 +170,32 @@
         "enabled": {
           "type": "boolean",
           "deprecated": true,
-          "description": "Deprecated: no effect. No single switch turns routing off, because routing.enabled is not read. To set one agent's model, use agents.<name>.model (plugin only, and not while routing.forceInherit is on)."
+          "description": "Deprecated: no effect. No single switch turns routing off: this key is not read. To set one agent's model, use agents.<name>.model (not in standalone installs). forceInherit: see docs/GETTING-STARTED.md, Model routing configuration."
         },
         "defaultTier": {
           "enum": ["LOW", "MEDIUM", "HIGH"],
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model."
         },
         "forceInherit": {
           "type": "boolean",
-          "description": "omc serve and ACP: agents use the session model (CLAUDE_MODEL or ANTHROPIC_MODEL, else the OMC tier model variables) and agents.<name>.model is ignored there. Plugin: the hook sets no model. It refuses some Agent calls that pass a model parameter, and each agent keeps the model in its definition. The hook reads this key from OMC_ROUTING_FORCE_INHERIT=true or .omc-config.json, not from omc.jsonc."
+          "description": "omc serve and ACP: agents use the session model where CLAUDE_MODEL, ANTHROPIC_MODEL or a tier model variable is set; without one, nothing changes. The plugin hook reads this key only from OMC_ROUTING_FORCE_INHERIT or .omc-config.json. Details: docs/GETTING-STARTED.md, Model routing configuration."
         },
         "escalationEnabled": {
           "type": "boolean",
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model."
         },
         "maxEscalations": {
           "type": "number",
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model."
         },
         "tierModels": { "$ref": "#/definitions/tierModels" },
         "agentOverrides": {
           "type": "object",
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not.",
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model.",
           "additionalProperties": {
             "type": "object",
             "properties": {
@@ -220,13 +220,13 @@
           "type": "array",
           "items": { "type": "string" },
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model."
         },
         "simplificationKeywords": {
           "type": "array",
           "items": { "type": "string" },
           "deprecated": true,
-          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Standalone installs do not apply agents.<name>.model."
         }
       },
       "additionalProperties": false

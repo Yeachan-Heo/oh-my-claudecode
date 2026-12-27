@@ -87,9 +87,8 @@ profiles.
   project file, then from the user file. Environment overrides such as
   `OMC_TEAM_ROLE_OVERRIDES` still win over the profile.
 - Profile values sit above the base `agents` and `routing` values of both files.
-  Under `routing.forceInherit`, omc serve and ACP agents use the session model
-  and profile agent models are not used there. In the plugin the hook sets no
-  model, so agents keep the model in their definition.
+  Under `routing.forceInherit` (see GETTING-STARTED.md, Model routing
+  configuration), profile agent models are not used where it applies.
 - An unknown name in `OMC_MODEL_PROFILE` warns and runs without a profile. An
   unknown `activeModelProfile` in a config file fails config validation and
   lists the defined names.
@@ -152,6 +151,6 @@ out before the run starts.
 - `delegationRouting` is retired and has no effect (the retired-settings notice
   names it). Codex/Gemini routes already fell back to Claude Task. Move Codex/Gemini
   CLI workers to `team.roleRouting` (`/team` only). For a route to Claude, set
-  `agents.<name>.model` instead; only the plugin applies it, and not while
-  `routing.forceInherit` is on. This skill does not
+  `agents.<name>.model` instead; standalone installs do not apply it. For
+  forceInherit, see GETTING-STARTED.md, Model routing configuration. This skill does not
   change Task delegation.

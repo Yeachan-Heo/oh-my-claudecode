@@ -140,18 +140,17 @@ export interface PluginConfig {
   routing?: {
     /** Retired: not read (src/config/retired-keys.ts). */
     enabled?: boolean;
-    /** Default tier when no rules match */
+    /** Retired: not read (src/config/retired-keys.ts). */
     defaultTier?: "LOW" | "MEDIUM" | "HIGH";
     /**
-     * omc serve and ACP: agents use the session model, and agents.<name>.model is ignored there.
-     * Plugin: the PreToolUse hook sets no model and refuses some Task/Agent calls that pass a `model` parameter;
-     * it reads the switch from the variable or .omc-config.json, not from omc.jsonc.
-     * Env: OMC_ROUTING_FORCE_INHERIT=true
+     * omc serve and ACP: agents use the session model where CLAUDE_MODEL, ANTHROPIC_MODEL or a tier model variable is set.
+     * The plugin hook reads it only from OMC_ROUTING_FORCE_INHERIT or .omc-config.json.
+     * See docs/GETTING-STARTED.md, Model routing configuration.
      */
     forceInherit?: boolean;
-    /** Enable automatic escalation on failure */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationEnabled?: boolean;
-    /** Maximum escalation attempts */
+    /** Retired: not read (src/config/retired-keys.ts). */
     maxEscalations?: number;
     /** Model mapping per tier */
     tierModels?: {
@@ -159,7 +158,7 @@ export interface PluginConfig {
       MEDIUM?: string;
       HIGH?: string;
     };
-    /** Agent-specific tier overrides */
+    /** Retired: not read (src/config/retired-keys.ts). */
     agentOverrides?: Record<
       string,
       {
@@ -182,9 +181,9 @@ export interface PluginConfig {
      * Env: OMC_MODEL_ALIAS_HAIKU, OMC_MODEL_ALIAS_SONNET, OMC_MODEL_ALIAS_OPUS, OMC_MODEL_ALIAS_FABLE
      */
     modelAliases?: Partial<Record<"haiku" | "sonnet" | "opus" | "fable", ModelType>>;
-    /** Keywords that force escalation to higher tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationKeywords?: string[];
-    /** Keywords that suggest lower tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     simplificationKeywords?: string[];
   };
 
