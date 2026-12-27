@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -1165,6 +1166,57 @@ it('rejects an acknowledgement from the wrong service attempt', async () => {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it('terminates the owner process group and its git hook before returning a startup failure', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-group-timeout-'));
+  try {
+    seedV2Team(cwd);
+    const { config } = (await readRevisionedTeamConfig('recovery-team', cwd))!;
+    config.service_descriptor = {
+      schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+      workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+    };
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd });
+    writeFileSync(join(cwd, 'base.txt'), 'base\n');
+    execFileSync('git', ['add', 'base.txt'], { cwd });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd });
+    execFileSync('git', ['checkout', '-qb', 'feature'], { cwd });
+    const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    const hookStarted = join(cwd, 'hook-started');
+    const hookFinished = join(cwd, 'hook-finished');
+    writeFileSync(join(cwd, '.git', 'hooks', 'pre-commit'), [
+      '#!/bin/sh',
+      `printf 'started\\n' > '${hookStarted}'`,
+      'sleep 1.5',
+      `printf 'finished\\n' > '${hookFinished}'`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const child = join(cwd, 'hooked-owner.cjs');
+    writeFileSync(child, `
+      process.once('message', () => {
+        const git = require('node:child_process').spawn('git', ['commit', '--allow-empty', '-m', 'blocked'], {
+          cwd: process.cwd(), stdio: 'ignore',
+          env: { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+            GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid' },
+        });
+        git.on('error', () => {});
+      });
+      setInterval(() => {}, 1000);
+    `);
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    const pending = startServiceOwner(config, cwd, {}, undefined, { startupTimeoutMs: 1_500 });
+    await vi.waitFor(() => expect(existsSync(hookStarted)).toBe(true), { timeout: 1_200, interval: 20 });
+    await expect(pending).rejects.toThrow('service_owner_timeout');
+    await new Promise(resolve => setTimeout(resolve, 1_800));
+    expect(existsSync(hookFinished)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()).toBe(initialHead);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15_000);
 
 it('keeps a registered service owner when a post-handshake fence read is malformed before retrying', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-fence-retry-'));

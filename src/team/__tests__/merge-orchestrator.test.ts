@@ -1326,6 +1326,66 @@ describe('worker registration', () => {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
+
+  it('fails drainAndStop instead of skipping a worker when ownership becomes inconclusive mid-drain', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 0 };
+      cfg.checkServiceOwnership = () => 'owned';
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      on(
+        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
+        () => `${leaderHeadSha}\n`,
+      );
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      let reads = 0;
+      cfg.checkServiceOwnership = () => (reads++ === 0 ? 'owned' : 'unknown');
+      await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails drainAndStop instead of dropping a worker reason or skipping the audit when ownership becomes inconclusive', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 0 };
+      cfg.checkServiceOwnership = () => 'owned';
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      on(
+        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
+        () => `${leaderHeadSha}\n`,
+      );
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      let reads = 0;
+      cfg.checkServiceOwnership = () => (reads++ < 2 ? 'owned' : 'unknown');
+      await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails worker processing with an inconclusive ownership read instead of dropping its reason', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      cfg.checkServiceOwnership = () => 'owned';
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      on(
+        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
+        () => `${leaderHeadSha}\n`,
+      );
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      let reads = 0;
+      cfg.checkServiceOwnership = () => (reads++ < 2 ? 'owned' : 'unknown');
+      await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

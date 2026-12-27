@@ -164,7 +164,7 @@ interface WorkerTips {
   leaderSha: string;
 }
 
-type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout';
+type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout' | 'ownership-unknown';
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -558,6 +558,11 @@ export async function startMergeOrchestrator(
     }
   };
   const ownsService = (): boolean => serviceOwnership() === 'owned';
+  const requireKnownOwnership = (): Exclude<ServiceOwnershipStatus, 'unknown'> => {
+    const ownership = serviceOwnership();
+    if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
+    return ownership;
+  };
 
   const workers = new Map<string, WorkerEntry>();
   // Keep unregistered workers' bases through the successor's incremental registration.
@@ -619,8 +624,16 @@ export async function startMergeOrchestrator(
     return ownsService() && workers.get(entry.workerName) === entry;
   }
 
+  function processGate(entry: WorkerEntry, deadline?: number): { run: true } | { run: false; reason?: PendingReason } {
+    const ownership = serviceOwnership();
+    if (ownership === 'unknown') return { run: false, reason: 'ownership-unknown' };
+    if (ownership === 'lost' || workers.get(entry.workerName) !== entry) return { run: false };
+    if (deadline === undefined ? stopped : Date.now() >= deadline) return { run: false, reason: 'drain-timeout' };
+    return { run: true };
+  }
+
   function canProcess(entry: WorkerEntry, deadline?: number): boolean {
-    return isCurrentWorker(entry) && (deadline === undefined ? !stopped : Date.now() < deadline);
+    return processGate(entry, deadline).run;
   }
 
   /**
@@ -883,7 +896,8 @@ export async function startMergeOrchestrator(
 
   async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
-      if (!canProcess(entry, deadline)) return 'drain-timeout';
+      const initialGate = processGate(entry, deadline);
+      if (!initialGate.run) return initialGate.reason;
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
       const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
       if (foreign) {
@@ -917,7 +931,8 @@ export async function startMergeOrchestrator(
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
-          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          const gate = processGate(entry, deadline);
+          if (!gate.run) return gate.reason;
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
         }
 
@@ -929,7 +944,8 @@ export async function startMergeOrchestrator(
         }
         if (wasPaused) {
           await handleRebaseResolution(entry, workerSha, deadline);
-          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          const gate = processGate(entry, deadline);
+          if (!gate.run) return gate.reason;
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
           if (isHookPaused(wtPath) || rebaseStateDir(wtPath)) return 'rebase-in-progress';
         }
@@ -944,7 +960,8 @@ export async function startMergeOrchestrator(
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
         }
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
+        const previewGate = processGate(entry, deadline);
+        if (!previewGate.run) return previewGate.reason;
 
         // The conflict preview reads attributes from the merger worktree.
         if (status === 'eligible') {
@@ -969,7 +986,8 @@ export async function startMergeOrchestrator(
         fetchLeaderBranch(mergerPath, leaderBranchName);
         if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !tipsMatch(entry, tips)) return 'worker-base-unknown';
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
+        const mergeGate = processGate(entry, deadline);
+        if (!mergeGate.run) return mergeGate.reason;
 
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
@@ -989,7 +1007,8 @@ export async function startMergeOrchestrator(
           },
         });
         if (!result) {
-          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          const afterMergeGate = processGate(entry, deadline);
+          if (!afterMergeGate.run) return afterMergeGate.reason;
           return rebaseStateDir(wtPath) ? 'rebase-in-progress' : 'worker-base-unknown';
         }
         if (!result.success) {
@@ -1044,7 +1063,8 @@ export async function startMergeOrchestrator(
           data: { mergeCommit: result.mergeCommit, targetSha: workerSha },
         });
 
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
+        const landedGate = processGate(entry, deadline);
+        if (!landedGate.run) return landedGate.reason;
         if (draining) {
           const current = readTips(entry);
           observeTip(entry, current.workerSha);
@@ -1203,39 +1223,42 @@ export async function startMergeOrchestrator(
       stopped = true;
       clearInterval(interval);
       // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
-      const ownership = serviceOwnership();
-      if (ownership === 'lost') return { unmerged: [] };
-      if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
+      if (requireKnownOwnership() === 'lost') return { unmerged: [] };
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
-      for (const entry of workers.values()) {
-        if (!isCurrentWorker(entry)) continue;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          unmerged.push({ workerName: entry.workerName, reason: 'drain-timeout' });
-          continue;
+      try {
+        for (const entry of workers.values()) {
+          if (requireKnownOwnership() === 'lost') break;
+          if (workers.get(entry.workerName) !== entry) continue;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            unmerged.push({ workerName: entry.workerName, reason: 'drain-timeout' });
+            continue;
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const reason = await Promise.race([
+              processWorker(entry, deadline),
+              new Promise<'drain-timeout'>((resolve) => {
+                timer = setTimeout(() => resolve('drain-timeout'), remaining);
+                timer.unref?.();
+              }),
+            ]);
+            if (reason === 'ownership-unknown') throw new Error('auto_merge_service_ownership_unknown');
+            if (requireKnownOwnership() === 'lost') break;
+            if (reason && workers.get(entry.workerName) === entry) unmerged.push({ workerName: entry.workerName, reason });
+          } finally {
+            clearTimeout(timer);
+          }
         }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const reason = await Promise.race([
-            processWorker(entry, deadline),
-            new Promise<'drain-timeout'>((resolve) => {
-              timer = setTimeout(() => resolve('drain-timeout'), remaining);
-              timer.unref?.();
-            }),
-          ]);
-          if (reason && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
-        } finally {
-          clearTimeout(timer);
-        }
+      } finally {
+        // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
+        removeHarnessMergeAttributes(config.repoRoot, harnessLease);
       }
 
-      // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
-      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
-
       // Audit any unmerged drain residue.
-      if (unmerged.length > 0 && ownsService() && !options.handOff) {
+      if (unmerged.length > 0 && requireKnownOwnership() === 'owned' && !options.handOff) {
         try {
           process.stderr.write(
             `[team/merge-orchestrator] WARNING: auto-merge left worker commits unmerged at shutdown: ${unmerged.map((u) => `${u.workerName}:${u.reason}`).join(', ')}\n`,
@@ -1246,7 +1269,7 @@ export async function startMergeOrchestrator(
         const auditPath = teardownAuditPath(config.repoRoot, config.teamName);
         await mkdir(dirname(auditPath), { recursive: true }).catch(() => undefined);
         for (const u of unmerged) {
-          if (!ownsService()) break;
+          if (requireKnownOwnership() === 'lost') break;
           const row = JSON.stringify({
             type: 'unmerged_at_shutdown',
             ts: new Date().toISOString(),
@@ -1261,12 +1284,13 @@ export async function startMergeOrchestrator(
           }
         }
         const message = `## Teardown audit: unmerged worker branches at shutdown\n\n${unmerged.map((u) => `- ${u.workerName}: ${u.reason}`).join('\n')}`;
-        if (ownsService()) {
+        if (requireKnownOwnership() === 'owned') {
           await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
         }
       }
 
-      if (service && ownsService()) liveServiceOwners.delete(config.teamName);
+      const finalOwnership = requireKnownOwnership();
+      if (service && finalOwnership === 'owned') liveServiceOwners.delete(config.teamName);
       return { unmerged };
     },
 

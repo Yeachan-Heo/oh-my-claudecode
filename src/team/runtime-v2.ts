@@ -9937,24 +9937,32 @@ export async function startTeamV2(
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
-        await orchestratorByTeam.get(sanitized)?.handle.drainAndStop().catch(() => undefined);
-        unregisterTeamOrchestrator(sanitized);
-        await rollbackAfterConfig({
-          teamName: sanitized,
-          cwd: leaderCwd,
-          cause: orchErr,
-          sessionName,
-          ...(session.tmuxServerIdentity
-            ? { tmuxServerIdentity: session.tmuxServerIdentity }
-            : {}),
-          leaderPaneId,
-          workerPaneIds,
-          sessionMode: session.sessionMode,
-          launchedWorkers,
+        await orchestratorByTeam.get(sanitized)?.handle.drainAndStop().catch((err) => {
+          process.stderr.write(`[team/runtime-v2] orchestrator drainAndStop during startup rollback failed: ${err}\n`);
         });
+        unregisterTeamOrchestrator(sanitized);
+        const ownerGroupAlive =
+          (orchErr as { code?: string } | null | undefined)?.code === "service_owner_process_group_alive";
+        if (!ownerGroupAlive) {
+          await rollbackAfterConfig({
+            teamName: sanitized,
+            cwd: leaderCwd,
+            cause: orchErr,
+            sessionName,
+            ...(session.tmuxServerIdentity
+              ? { tmuxServerIdentity: session.tmuxServerIdentity }
+              : {}),
+            leaderPaneId,
+            workerPaneIds,
+            sessionMode: session.sessionMode,
+            launchedWorkers,
+          });
+        }
         const reason =
           orchErr instanceof Error ? orchErr.message : String(orchErr);
-        throw new Error(`auto-merge startup failed: ${reason}`);
+        throw new Error(ownerGroupAlive
+          ? `auto-merge startup failed; rollback skipped because the service owner process group is not confirmed gone: ${reason}`
+          : `auto-merge startup failed: ${reason}`);
       }
     }
 

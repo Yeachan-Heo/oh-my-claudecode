@@ -504,9 +504,14 @@ export interface StartupOwnerInput {
   bases: Record<string, string>;
 }
 
+export interface StartServiceOwnerOptions {
+  startupTimeoutMs?: number;
+}
+
 /** The launcher holds the instance lock until the child acknowledges registration. */
 export async function startServiceOwner(
   config: TeamConfig, cwd: string, bases: Record<string, string>, sessionMode: TeamSessionMode = 'detached-session',
+  options: StartServiceOwnerOptions = {},
 ): Promise<void> {
   const service = config.service_descriptor!;
   const input: StartupOwnerInput = {
@@ -535,28 +540,51 @@ export async function startServiceOwner(
   // An early exit can race the config write.
   void ready.catch(() => undefined);
   let timer: NodeJS.Timeout | undefined;
+  let publishedOwner: ReturnType<typeof publishOwnerEpoch> | undefined;
+  let childProcessStartedAt: string | undefined;
   try {
     if (!child.pid) throw new Error('service_owner_spawn_failed');
-    const owner = publishOwnerEpoch(cwd, config.name, 1, {
-      pid: child.pid, serviceOwnerStartedAt: currentStrictProcessStartIdentity(child.pid) ?? undefined,
+    childProcessStartedAt = currentProcessStartIdentity(child.pid) ?? undefined;
+    publishedOwner = publishOwnerEpoch(cwd, config.name, 1, {
+      pid: child.pid, processStartedAt: childProcessStartedAt,
+      serviceOwnerStartedAt: currentStrictProcessStartIdentity(child.pid) ?? undefined,
     });
-    requireOwnerProcessIdentity(owner, child.pid);
-    config.runtime_owner_epoch = owner;
+    requireOwnerProcessIdentity(publishedOwner, child.pid);
+    config.runtime_owner_epoch = publishedOwner;
     await saveTeamConfig(config, cwd, config.state_revision);
     child.send(input);
     await Promise.race([ready, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('service_owner_timeout')), 15_000);
+      timer = setTimeout(() => reject(new Error('service_owner_timeout')), options.startupTimeoutMs ?? 15_000);
     })]);
     for (let retry = 0; ; retry += 1) {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error('service_owner_fence_lost');
-      const fence = checkOwnerFence(cwd, config.name, owner);
+      const fence = checkOwnerFence(cwd, config.name, publishedOwner);
       if (fence.ok) break;
       // A malformed epoch read is inconclusive; retry briefly before killing the registered owner.
       if (fence.reason !== 'malformed' || retry >= 20) throw new Error('service_owner_fence_lost');
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   } catch (error) {
-    child.kill('SIGKILL');
+    const pid = child.pid;
+    if (pid) {
+      const startedAt = publishedOwner?.process_started_at ?? childProcessStartedAt;
+      let termination: ServiceOwnerGroupTermination | 'identity-unavailable' = 'unknown';
+      try {
+        termination = startedAt
+          ? await terminateServiceOwnerProcessGroup(pid, startedAt)
+          : 'identity-unavailable';
+      } catch {
+        termination = 'unknown';
+      }
+      if (termination !== 'terminated' && termination !== 'already-dead') {
+        const failure = new Error(
+          `service_owner_process_group_alive: owner process group ${pid} was not confirmed gone (${termination}): ${error instanceof Error ? error.message : String(error)}`,
+        ) as Error & { code?: string; cause?: unknown };
+        failure.code = 'service_owner_process_group_alive';
+        failure.cause = error;
+        throw failure;
+      }
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -948,6 +976,57 @@ function ownerGroupStopped(groupId: number): boolean {
   return false;
 }
 
+type ServiceOwnerGroupTermination = 'terminated' | 'already-dead' | 'identity-mismatch' | 'unknown' | 'deadline-exceeded';
+
+/** Signal the detached owner's process group (Git and hooks inherit it) and wait until it is gone. */
+async function terminateServiceOwnerProcessGroup(
+  pid: number,
+  processStartedAt: string,
+  deadlineMs = 2_000,
+): Promise<ServiceOwnerGroupTermination> {
+  const deadline = Date.now() + deadlineMs;
+  const owner = { pid, process_started_at: processStartedAt };
+  let result: ServiceOwnerGroupTermination = 'terminated';
+  if (process.platform === 'linux') {
+    if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
+    const terminated = await terminateOwnedProcessGroup({
+      pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
+      deadlineAt: new Date(deadline).toISOString(), force: true,
+    });
+    if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
+    result = terminated;
+    if (terminated === 'already-dead' && !ownerGroupStopped(pid)) {
+      // The leader is gone but Git or hook children can still live in its group.
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
+      }
+    }
+  } else if (process.platform === 'darwin') {
+    // A synchronous Git or hook child inherited the detached owner's process group.
+    const group = ownerProcessGroupId(pid);
+    if (group !== undefined && group !== pid) return 'identity-mismatch';
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
+    }
+  } else {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
+    }
+  }
+  const checkGroup = process.platform === 'linux' || process.platform === 'darwin';
+  while (!isProcessIdentityDead(owner) || (checkGroup && !ownerGroupStopped(pid))) {
+    if (Date.now() >= deadline) return 'deadline-exceeded';
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return result;
+}
+
 async function retireStalledServiceOwner(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, path: string, id: string, allowDrain: boolean,
 ): Promise<boolean | 'recovering'> {
@@ -977,30 +1056,9 @@ async function retireStalledServiceOwner(
     if (observeProcessIdentity({ pid: owner.pid, process_started_at: fence.record.service_owner_started_at }) !== 'matching') {
       throw new Error('runtime_owner_fence_lost');
     }
-    const deadline = Date.now() + 2_000;
-    if (process.platform === 'linux') {
-      // The detached service owner leads the group inherited by Git and its hooks.
-      const result = await terminateOwnedProcessGroup({
-        pid: owner.pid, processGroupId: owner.pid, expectedStartIdentity: owner.process_started_at.slice('linux:'.length),
-        deadlineAt: new Date(deadline).toISOString(), force: true,
-      });
-      if (result !== 'terminated' && result !== 'already-dead') throw new Error('runtime_owner_fence_lost');
-    } else if (process.platform === 'darwin') {
-      // A synchronous Git or hook child inherited the detached owner's process group.
-      const group = ownerProcessGroupId(owner.pid);
-      if (group !== undefined && group !== owner.pid) throw new Error('runtime_owner_fence_lost');
-      try {
-        process.kill(-owner.pid, 'SIGKILL');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('runtime_owner_fence_lost');
-      }
-    } else {
-      process.kill(owner.pid, 'SIGKILL');
-    }
-    const checkGroup = process.platform === 'linux' || process.platform === 'darwin';
-    while (!isProcessIdentityDead(owner) || (checkGroup && !ownerGroupStopped(owner.pid))) {
-      if (Date.now() >= deadline) throw new Error('runtime_owner_unavailable');
-      await new Promise(resolve => setTimeout(resolve, 50));
+    const result = await terminateServiceOwnerProcessGroup(owner.pid, owner.process_started_at);
+    if (result !== 'terminated' && result !== 'already-dead') {
+      throw new Error(result === 'deadline-exceeded' ? 'runtime_owner_unavailable' : 'runtime_owner_fence_lost');
     }
     return true;
   });
