@@ -1183,10 +1183,11 @@ describe('worker registration', () => {
     }
   });
 
-  it('is idempotent — registering twice is a no-op', async () => {
+  it('reports lost ownership and registers idempotently on retry', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
+      cfg.ownsService = vi.fn(() => true).mockReturnValueOnce(false);
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       on(
@@ -1195,6 +1196,7 @@ describe('worker registration', () => {
       );
 
       const handle = await startMergeOrchestrator(cfg);
+      await expect(handle.registerWorker('alice')).rejects.toThrow('auto_merge_service_not_owned');
       await handle.registerWorker('alice');
       await handle.registerWorker('alice');
       expect(handle.getState().workers.length).toBe(1);

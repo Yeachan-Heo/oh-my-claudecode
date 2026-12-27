@@ -843,7 +843,9 @@ export async function startMergeOrchestrator(
   // ----- Public handle -----
   return {
     async registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void> {
-      if (stopped || !ownsService() || workers.has(workerName)) return;
+      // Reconciliation caches the worker only when this promise resolves.
+      if (stopped || !ownsService()) throw new Error('auto_merge_service_not_owned');
+      if (workers.has(workerName)) return;
       const workerBranch = getBranchName(config.teamName, workerName);
       validateBranchName(workerBranch);
       const workerWorktreePath = getWorktreePath(config.repoRoot, config.teamName, workerName);
