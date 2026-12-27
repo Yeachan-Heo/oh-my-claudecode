@@ -123,8 +123,8 @@ export interface FetchResult {
 }
 
 /**
- * The text that says why the index is off, or null. Null when openStore works. Only a missing better-sqlite3 binding or a
- * build without FTS5 turns it on.
+ * The text that says why the index is off, or null. Null when openStore works. It is off only when no SQLite engine (better-sqlite3,
+ * or node:sqlite where built in) has FTS5; the text names the better-sqlite3 fix.
  */
 export function ftsStoreUnavailableReason(): string | null;
 

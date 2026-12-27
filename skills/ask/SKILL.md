@@ -1,6 +1,6 @@
 ---
 name: ask
-description: Process-first advisor routing for Claude, Codex, Gemini, Antigravity, Grok, Cursor, or Muse via `omc ask`, with artifact capture and no raw CLI assembly
+description: "Process-first advisor routing: ask Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity."
 ---
 
 # Ask

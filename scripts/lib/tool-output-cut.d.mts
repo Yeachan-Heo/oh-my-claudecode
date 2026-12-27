@@ -28,6 +28,9 @@ export function compressedMarker(input: {
   kind: string;
   path: string;
   sha12?: string | null;
+  removedLines?: number | null;
 }): string;
+
+export function isErrorOrSummary(line: string): boolean;
 
 export function isCompressedOutput(text: string): boolean;

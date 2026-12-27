@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  PAIRING_MAX_PENDING,
   approvePairing,
   issuePairingCode,
   PAIRING_CODE_LENGTH,
@@ -174,5 +175,19 @@ describe("pairing", () => {
     expect(message).not.toContain("y".repeat(65));
     const { code } = issuePairingCode("fake-chat", longId, paths, T0)!;
     expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code].senderId).toBe(longId);
+  });
+
+  it("refuses a code older than one hour and writes no allow file", () => {
+    const issued = issuePairingCode("fake-chat", "alice", paths, 0)!;
+
+    expect(approvePairing("fake-chat", issued.code, paths, 60 * 60 * 1000 + 1).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("keeps at most PAIRING_MAX_PENDING pending codes", () => {
+    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);
   });
 });

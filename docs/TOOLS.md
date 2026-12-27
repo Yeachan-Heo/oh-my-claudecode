@@ -27,7 +27,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [Wish List](#wish-list) — Notes for a person, recorded with `OMC_WISHLIST=1`
+- [Wish List](#wish-list) — Notes for a person and questions the agents ask (`ask_later`), recorded with `OMC_WISHLIST=1`
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
@@ -39,7 +39,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
-- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Document](#document) — Reads the text of docx, xlsx, pptx, odt, ods, odp, epub and rtf files (on by default; `OMC_DISABLE_TOOLS=document` turns it off)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Vision](#vision) — Describe images with the profile's vision model (opt-in with `OMC_ENABLE_TOOLS=vision`)
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
@@ -96,6 +96,8 @@ Returns an empty response if no state file exists.
 #### `state_write`
 
 Saves the state for a given mode.
+
+A write merges into the active run of the same `session_id`: fields the call does not name are kept. When the current state is finished (not active), or the write carries no `session_id` and the state has an owner, the state is replaced and the new run starts from zero. A write with a `session_id` to state owned by another session is rejected with an error in every mode. The replace rule does not apply to `autopilot` (it always merges) or `team` (its own write path). An active write records `started_at` and, when `session_id` is given, the owning session, if they are missing. A field set to `null` is cleared to `null`; `state_clear` removes the whole state.
 
 ```
 state_write(mode="ralph", state={
@@ -227,6 +229,8 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
+Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+
 Manually saves a note at a specific location.
 
 ```
@@ -316,17 +320,7 @@ project_memory_write(content={
 })
 ```
 
-> **Warning:** This completely replaces existing content. For partial updates, use `project_memory_add_note` or `project_memory_add_directive` instead.
-
-#### `project_memory_add_note`
-
-Adds a note about the project.
-
-```
-project_memory_add_note(note="src/utils/ should contain pure functions only")
-```
-
-Use for project structure, patterns, and learned knowledge.
+> **Warning:** This completely replaces existing content. For partial updates, use `project_memory_add_directive` instead.
 
 #### `project_memory_add_directive`
 
@@ -356,7 +350,7 @@ project_memory_remove_directive(id="dir-1a2b3c4d")
 
 ### Notes vs Directives
 
-| | Notes | Directives |
+| | Notes (added by automatic learning; no manual tool) | Directives |
 |---|---|---|
 | Nature | Information, observations, learned knowledge | Rules, constraints, requirements |
 | Example | "This project uses a monorepo structure" | "No PRs without tests" |
@@ -380,18 +374,13 @@ project_memory_add_directive("This repo uses conventional commits")
 project_memory_add_directive("Files under src/generated/ must not be edited manually")
 ```
 
-**Record codebase structure:**
+**Expire a rule:**
 
 ```
-project_memory_add_note("API layer: src/api/ → src/services/ → src/repositories/")
-project_memory_add_note("Auth: JWT + passport.js, implemented in src/auth/")
+project_memory_add_directive("Freeze src/legacy/", ttl="2h")
 ```
 
-**Record learned knowledge:**
-
-```
-project_memory_add_note("tsconfig paths settings need to be kept in sync with jest.config")
-```
+Codebase structure and learned knowledge belong in CLAUDE.md or Claude Code auto memory, not in project memory.
 
 ---
 
@@ -560,6 +549,8 @@ ast_grep_search(pattern="const [$STATE, $SETTER] = useState($INIT)", lang="tsx")
 ast_grep_search(pattern="try { $$$ } catch($ERR) { $$$ }", lang="typescript")
 ```
 
+A directory search has a 20-second time budget. When it is reached, the output says `... (time limit reached; results may be incomplete)` and tells you to narrow `path`, so a `No matches found` line is not mistaken for a complete search. A result cut by `maxResults` says `Showing the first N match(es) (result limit reached; ...)`.
+
 #### `ast_grep_replace`
 
 Replaces code using structural AST patterns.
@@ -575,7 +566,11 @@ ast_grep_replace(
 
 > **Always run with `dryRun=true` first to review changes before applying.**
 
+The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete.
+
 When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
+
+Files that are not searched are listed as `Skipped <file>: <reason>` and are not counted in `Searched`. A file that git ignores is skipped (`ignored by git`). So is a file in a nested checkout below the searched directory (`inside a nested checkout`: a submodule or another worktree with its own `.git`), when that directory is inside git; a directory outside git is searched as a workspace, so the repositories below it are rewritten. A file named as the path is always searched. A file that is not valid UTF-8 is never written: when the pattern matches it, it is listed as `Left unchanged`. If `git check-ignore` fails, the call returns an error and writes nothing.
 
 **Examples:**
 
@@ -690,7 +685,7 @@ Searches session history and returns matching excerpts.
 session_search(query="authentication refactor")
 ```
 
-Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON.
+Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON, wrapped as untrusted data. Excerpts are masked for known credential shapes before they are cut; sessions switched off-record are left out, and `excludeSessionId` leaves out one session and its subagents; without it, the reply carries a `note` saying the current session was not excluded.
 
 ### Related CLI: `omc session friction report`
 
@@ -780,7 +775,7 @@ Persistent project knowledge pages, stored in the project's `.omc/wiki/` directo
 
 #### `wiki_ingest`
 
-Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references. A `file:<path>` source (path from the project root, e.g. `file:src/a.ts`) is hashed; each later read of the page adds a `**Check:**` line when that file changed or is gone. The result lists the file sources it could not hash, the sources taken off by `removeSources` (the only way a source leaves a page), and the kept file sources whose file is not found.
 
 ```
 wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")
@@ -883,7 +878,7 @@ If `better-sqlite3` or FTS5 is not available, the index is skipped with one warn
 
 ### Write guard (`OMC_MEMORY_GUARD=1`)
 
-Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
+Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
 
 `OMC_MEMORY_CONFLICT_POLICY` decides what a conflict does. `manual_review` (default) keeps both writes and sets `conflicted: true` and `conflict_with` on both sides. `newest_wins` keeps the new write and replaces the older side: a wiki page is superseded (it needs `OMC_WIKI_HISTORY=1`), a note or directive is removed. `append_only` and `auto_reinforce` keep both writes with no flags. Notepad sections cannot carry flags, so a notepad write only reports its verdict. An unknown value is an error.
 
@@ -1184,6 +1179,20 @@ wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", ev
 
 `omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
 
+#### `ask_later`
+
+Records a question for the user with the working assumption the work goes on with: `question` and `assumption`, up to 300 characters each. The call returns at once with an `ask_id`; the work does not wait. The answer reaches the asking session or agent through the hooks: the next tool call of the asking agent (PostToolUse), or the next prompt of the asking session (UserPromptSubmit). An agent that has ended gets its answer through its parent session, marked as such. A session that has ended gets its answer in the next main conversation of the project, marked with the session that asked. Before an irreversible action, the agent uses the ordinary question tool and waits; a subagent cannot use it and ends with its NEED line. At most 100 asks may be open; an ask older than 14 days does not count. The reply status is `accepted` or `ask_list_full`.
+
+```
+ask_later(question="Keep the old API?", assumption="Keep it; the change is additive")
+```
+
+Questions and answers are stored under the state root of the repository's primary worktree, so every worktree shares them. The secrets of the known patterns are masked when stored (the existing redaction of tool output). The owner of an ask (its session and agent) is written by the PostToolUse hook of the `ask_later` call, not by the tool: the model cannot name another session. Without that hook the ask is listed while it is open, and its answer goes to the next main conversation of the project, marked as having no recorded asker.
+
+`omc answer` lists the open questions with their ids, and the files it cannot read. `omc answer <ask_id> <text>` stores the answer of the user, once, up to 1000 characters. Text that starts with `-` goes after `--`; `-` reads the answer from stdin. The line it prints says who the answer goes to. Writing needs the user's terminal, and a command that an agent runs (the host sets `CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in its Bash) is refused. A script the user runs passes `--from-script` and skips both checks. `omc answer --drop <ask_id>` rejects an open question: no answer is handed over for it.
+
+A hook confirms an answer after it wrote its output. An answer that is not confirmed within 60 seconds goes back to the pool, and its repeat says that it may have been handed over before. The hook output quotes the question as the asker's data, with angle brackets and control marks removed, and labels the answer as the answer of the user of this computer. The Stop of the asking session names its open questions once, in a system message; a Stop never blocks for them. With `OMC_WISHLIST=1`, `omc attention` lists them in a `questions` section that does not change the queue.
+
 ---
 
 ## Stuck Report
@@ -1210,6 +1219,8 @@ Internal skill management tools used by the runtime to load and list available s
 
 #### `load_omc_skills_local`
 
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
+
 Loads skills from the local project directory (`.omc/skills/`).
 
 ```
@@ -1217,6 +1228,8 @@ load_omc_skills_local()
 ```
 
 #### `load_omc_skills_global`
+
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
 
 Loads skills from the global user directory (`~/.claude/skills/`).
 
@@ -1659,6 +1672,8 @@ Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It rea
 
 #### `github_view`
 
+Deprecated: use `gh` (`gh issue view`, `gh pr view --comments`, `gh pr diff`). It still runs and is removed in the next major.
+
 Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
@@ -1706,7 +1721,7 @@ Shows the profile, its kind, its gh configuration directory and the repository o
 
 ## Document
 
-Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
+Group `document` is on by default; `OMC_DISABLE_TOOLS=document` turns it off. The binary formats doc, xls and ppt are read only with `OMC_ENABLE_LEGACY_OFFICE=1`.
 
 ### Tool
 
@@ -1719,6 +1734,8 @@ document_read(path="reports/q4.docx")
 ```
 
 ---
+
+`document_read` refuses a file that a Read deny or ask rule of the Claude Code settings may cover, and names the rule. The rules it reads are those of the project settings (the session directory and its parents, and CLAUDE_PROJECT_DIR), `settings.local.json`, the user settings and the managed settings. Rules given with `--disallowedTools` or `--settings` are not read, so they do not refuse a file. A rule `*.ext`, such as `Read(**/*.pem)`, covers only a file or a directory whose name ends with `.ext`; any other pattern is judged by its text, and a pattern that cannot be judged refuses. A rule on a link does not cover the file the link points to, because the reader opens the file by its own path; whether the host Read tool follows the link is not checked. An organization policy on the host refuses every file, because its Read rules are not read here.
 
 ## Artifacts
 
@@ -1896,6 +1913,10 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 
 Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
 
+A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
+
+The files go to the provider of the profile. Before that, secrets in them are replaced by `[REDACTED]`, and the rules depend on the file name. In a code file (`.js`, `.ts`, `.py`, `.sh`, `.vue`, `.ps1`, `.md` and similar) the masked parts are private key blocks, common token and API key formats, an `Authorization: Bearer` header whose value has 20 or more token characters (`A-Za-z0-9._~+/=-`), a quoted value after `password`, `secret` or an API key name, and a `NAME=value` line whose value looks like a credential (token characters with a digit). An unquoted `password: value` in code is sent as it is, and so is the prose `bearer authentication`. Any other file (`.env*`, `.npmrc`, `.yml`, `.yaml`, `.ini`, `.properties`, `.toml`, `.cfg`, `.conf`, or a name that is unknown or has no extension) has the whole value masked on a line whose key contains `password`, `passwd`, `secret`, `token`, `_auth`, `api_key` or `apikey`, or ends with `key`, or has `KEY` as a word of its name (`PRIVATE_KEY_B64`, `R2_ACCESS_KEY_ID`; any case), whatever the value looks like. The `Authorization: Bearer` rule applies to these files too, with a quote or a `]` allowed around the name and the value, so `Bearer ${TOKEN}` and `Bearer <token>` stay. Values under other keys are sent as they are, and a multi-line YAML value is masked on its first line only. `generate` refuses a file where a mask applied, so that the marker is not written into a target. The `Read` deny rules of Claude Code do not apply to this tool.
+
 ```
 offload_task(task="sum", text="What does the build script do?", files=["scripts/build.sh"])
 ```
@@ -1949,7 +1970,7 @@ Changes GitLab, or a worktree of a merge request. `op` selects the operation:
 | `mr_checkout` | makes a git worktree of the merge request under `.omc/state/gitlab-worktrees/<host>/<project>/<iid>`. An existing worktree is fetched and moved to the head of the merge request by fast forward when that is possible; otherwise it is left as it is and the answer says so. A branch of the source name is created only for a source branch of the same project; a fork's branch is checked out detached. The head is fetched into `refs/omc/mr/<iid>` and that commit is used, never `FETCH_HEAD` | `iid` |
 | `mr_push` | pushes HEAD of that worktree to the source branch, only when origin's push remote is the source project of the merge request on the same host; never forced | `iid` |
 
-Text (`body`) goes to glab or to the API on stdin, never into an argument list. The git calls of `mr_checkout` and `mr_push` use `GIT_SSH_COMMAND` when it is set, else `core.sshCommand`, with `-o BatchMode=yes` added, and never wait for a terminal prompt. The result is framed as untrusted data; a failure is framed too, and cut to 2 KB.
+Text (`body`) goes to glab or to the API on stdin, never into an argument list. The git calls of `mr_checkout` and `mr_push` use `GIT_SSH_COMMAND` when it is set, else `core.sshCommand`, with `-o BatchMode=yes` added, and never wait for a terminal prompt. The worktree add, merge and push calls run with `core.hooksPath=/dev/null` only when the repository's `core.hooksPath` is a relative path, since that path names a directory of each worktree and so can hold the hooks of the merge request's commits. An absolute or unset `core.hooksPath` keeps the user's own hooks (for example a `pre-push` in `.git/hooks`, or a `git lfs` or secret scanner hook), and they run. The result is framed as untrusted data; a failure is framed too, and cut to 2 KB.
 
 ---
 
@@ -2050,7 +2071,7 @@ Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret prox
 
 ### Masking
 
-While the group is on, the value of every stored secret (a 1Password item's value is read again for this, see 1Password items) and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. The same values are masked in the prompt that memory recall sends (judge, reranker, external memory search) and in the candidates that memory capture writes, where a candidate that holds a stored value is not kept. While the store cannot be read, memory recall sends nothing for the turn and memory capture writes nothing. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text. When a value that the command used cannot be read to mask it (a 1Password read that fails, or a store that cannot be read), the whole output of that command is replaced by a notice that names the item or the store and the reason, and no value is shown. The 1Password reads of one command share one budget: 4 s in PostToolUse and 1.5 s in PostToolUseFailure, whose hook timeout in `hooks/hooks.json` is 3 s; an item whose read starts after the budget is spent counts as unread. A 1Password value is masked only in the output of the command that names its item (`omc secret get NAME --nonce` or a `{{omc-secret:NAME}}` marker); a later tool result, such as a file that command wrote or the output of a background task, is not masked with it.
+While the group is on, the value of every stored secret (a 1Password item's value is read again for this, see 1Password items) and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. The credential patterns are off by default; `OMC_REDACT_TOOL_OUTPUT=1` turns them on. The same values are masked in the prompt that memory recall sends (judge, reranker, external memory search) and in the candidates that memory capture writes, where a candidate that holds a stored value is not kept. While the store cannot be read, memory recall sends nothing for the turn and memory capture writes nothing. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text. When a value that the command used cannot be read to mask it (a 1Password read that fails, or a store that cannot be read), the whole output of that command is replaced by a notice that names the item or the store and the reason, and no value is shown. The 1Password reads of one command share one budget: 4 s in PostToolUse and 1.5 s in PostToolUseFailure, whose hook timeout in `hooks/hooks.json` is 3 s; an item whose read starts after the budget is spent counts as unread. A 1Password value is masked only in the output of the command that names its item (`omc secret get NAME --nonce` or a `{{omc-secret:NAME}}` marker); a later tool result, such as a file that command wrote or the output of a background task, is not masked with it.
 
 ### Owner probe
 
@@ -2304,7 +2325,7 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches. Without `OMC_STATE_DIR`, a git repository whose root is the home directory itself (a dotfiles repository, for example) keeps its state in `~/.omc`, the folder that the folders outside git share, so the same rule applies there.
 
 A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
@@ -2563,9 +2584,9 @@ Sends `text` to a room through the notification chat of its platform. The room m
 
 ## Voice calls
 
-#### `voice_call`
-
 Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+#### `voice_call`
 
 Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`; the pane gets the report once, however the call ended, and a report the pane did not get is retried by the next `end_call`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600. For a long call, `get_status` keeps the first line (the state) and the end of the transcript; the start that does not fit is cut and marked as cut.
 
@@ -2605,11 +2626,13 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `channels` | `room_events`, `room_send` (opt-in group, rooms need `OMC_ROOM_EVENTS=1`) |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (opt-in group) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
-| `document` | `document_read` (opt-in group) |
+| `document` | `document_read` (on by default) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
-| `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
+| `wish` | `wish_capture`, `ask_later` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
 | `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
@@ -2658,6 +2681,8 @@ A stdio server (`command`, `args`, `env`) or a streamable HTTP server (`type: "h
 An HTTP server that answers 401 starts an OAuth 2.0 authorization. The first call returns the authorization address; the browser then returns the code to a listener on `127.0.0.1` on the port of the registration (a random port when that one is taken), and the next call works. A running server that answers 401 with no usable token gives the authorization address the same way. The tokens and the client registration are stored in a file with mode 0600 under `mcp-oauth/` in the OMC config root. A second session on another port uses the stored tokens; it registers a client of its own only for a new authorization, and that authorization's tokens replace the stored ones when it completes. The listener is open while the MCP server runs.
 
 ## Custom Tools
+
+> Deprecated: the `custom` tool group, the `custom_tools_reload` tool and these directories are removed in the next major; see [MIGRATION.md](MIGRATION.md).
 
 A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
 

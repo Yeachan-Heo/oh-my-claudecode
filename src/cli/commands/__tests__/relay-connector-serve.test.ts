@@ -90,3 +90,12 @@ describe("connector serve enrollment token", () => {
     expect(existsSync(stateDir)).toBe(false);
   });
 });
+
+describe("connector serve without a secret or a token variable", () => {
+  it("refuses to start, since no agent could enroll", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const code = await connectorServeCommand({ config: platformsFile(0o600), stateDir: join(dir, "state"), port: 0 }, {});
+    expect(code).toBe(1);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining("--enroll-token-env"));
+  });
+});

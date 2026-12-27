@@ -18,7 +18,7 @@ Systematic exploratory QA of a web application. Navigate, interact, capture evid
 
 ## Requirements
 
-- A browser tool that can navigate, click, fill forms, read the page and console, and take screenshots: the `browser` skill (`omc-browser`) or Chrome Claude Code. If none is available, stop and say which tool is missing.
+- A browser tool that can navigate, click, fill forms, read the page and console, and take screenshots: one that the session already has, for example Chrome Claude Code. If none is available, stop and say which tool is missing.
 - A target URL and a scope. A deployed or staging URL is preferred. To start a local app, use `/run` when the project defines it.
 
 ## Inputs

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 interface HookCommand {
   type: string;
@@ -31,6 +31,8 @@ interface RunnerExports {
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   observationsPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   prWatchWakePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  codeSimplifierPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
@@ -40,6 +42,9 @@ const runner: RunnerExports = require('../../scripts/run.cjs');
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PLUGIN_ROOT_VAR = '${CLAUDE_PLUGIN_ROOT}';
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
+// Fresh OMC_HOME without config.json: the prechecks read no host global config.
+const EMPTY_OMC_HOME = mkdtempSync(join(tmpdir(), 'omc-budget-home-'));
+afterAll(() => rmSync(EMPTY_OMC_HOME, { recursive: true, force: true }));
 
 // Node processes started by one hook entry, counted over every entry of an event whatever its matcher.
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
@@ -61,12 +66,13 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
 // pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
 // budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
-// set, but the process still starts for every tool call.
+// set, but the process still starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the
+// Bash and PowerShell matchers, so each registration is 1 process.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   UserPromptExpansion: 1,
-  SessionStart: 10,
-  PreToolUse: 9,
+  SessionStart: 6,
+  PreToolUse: 10,
   PermissionRequest: 3,
   Notification: 2,
   PostToolUse: 13, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
@@ -76,7 +82,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 20, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
+  Stop: 19, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3,
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
@@ -85,8 +91,8 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   UserPromptExpansion: 1,
-  SessionStart: 15,
-  PreToolUse: 10,
+  SessionStart: 9,
+  PreToolUse: 11,
   PermissionRequest: 4,
   Notification: 3,
   PostToolUse: 17, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
@@ -96,7 +102,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 28, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
+  Stop: 26, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 4,
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
@@ -120,6 +126,10 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
   // With the pr-watch switch off (no OMC_PR_WATCH=1) run.cjs exits before the pr-watch-wake child starts.
   if (runner.prWatchWakePreCheck(targetPath, {}) === 0) return 1;
+  // With no config.json in OMC_HOME, codeSimplifier stays disabled and the hook exits in run.cjs before its child starts.
+  if (runner.codeSimplifierPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  // The budget guard exits in run.cjs only for OMC_BUDGET_ENFORCE=off; unset, it runs as before.
+  if (runner.budgetGuardPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -274,21 +284,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
-  it('the delivery check exits in run.cjs while its switch is unset, and only there', () => {
-    const hook = join(REPO_ROOT, 'scripts', 'delivery-check-hook.mjs');
-    expect(runner.deliveryCheckPreCheck(hook, {})).toBe(0);
-    expect(runner.deliveryCheckPreCheck(hook, { OMC_DELIVERY_CHECK_COMMAND: '/x/check.cjs' })).toBeNull();
-    expect(runner.deliveryCheckPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
-  });
-
-  it('registers only the memory recall script on PostCompact, which run.cjs stops while its switch is unset', () => {
-    const targets = (HOOKS.hooks.PostCompact ?? [])
-      .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
-
-    expect(targets).toEqual(['scripts/memory-recall.mjs']);
-  });
-
   it('starts no memory recall, capture or utility child unless its switch is on', () => {
     const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
     const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');
@@ -302,6 +297,21 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.memoryHookPreCheck(utility, {})).toBe(0);
     expect(runner.memoryHookPreCheck(utility, { OMC_MEMORY_UTILITY: '1' })).toBeNull();
     expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('the delivery check exits in run.cjs while its switch is unset, and only there', () => {
+    const hook = join(REPO_ROOT, 'scripts', 'delivery-check-hook.mjs');
+    expect(runner.deliveryCheckPreCheck(hook, {})).toBe(0);
+    expect(runner.deliveryCheckPreCheck(hook, { OMC_DELIVERY_CHECK_COMMAND: '/x/check.cjs' })).toBeNull();
+    expect(runner.deliveryCheckPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('registers only the memory recall script on PostCompact, which run.cjs stops while its switch is unset', () => {
+    const targets = (HOOKS.hooks.PostCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/memory-recall.mjs']);
   });
 
   it('run.cjs starts a memory hook child only when its switch is on', () => {

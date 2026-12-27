@@ -1,6 +1,6 @@
 import { InvalidArgumentError } from 'commander';
 import { bindPullRequest, type GhRunner, unbindPullRequest } from '../../features/session-pr/bind.js';
-import { parsePrNumber, parsePrReference } from '../../features/session-pr/refs.js';
+import { parsePrNumber, parsePrReference, repositoryOf } from '../../features/session-pr/refs.js';
 import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import {
   listPullRequestBindings,
@@ -83,17 +83,22 @@ export function prListCommand(options: PrListOptions = {}): number {
   }
 }
 
-/** `omc pr unbind <number> [--session id]`. */
+/** `omc pr unbind <number|#N|url> [--session id]`. A number bound in two repositories needs the URL. */
 export function prUnbindCommand(reference: string, options: PrCommandOptions = {}): number {
   try {
     requireSessionPrSwitch();
     const sessionId = requireSession(options.session);
-    const number = parsePrNumber(reference);
-    const removed = unbindPullRequest({ directory: options.cwd ?? resolveToWorktreeRoot(process.cwd()), sessionId, number });
+    const parsed = parsePrReference(reference);
+    const removed = unbindPullRequest({
+      directory: options.cwd ?? resolveToWorktreeRoot(process.cwd()),
+      sessionId,
+      number: parsed.number,
+      repository: parsed.target.startsWith('https://') ? repositoryOf(parsed.target) : undefined,
+    });
     if (!removed) {
-      throw new Error(`Pull request #${number} is not bound to session ${sessionId}`);
+      throw new Error(`Pull request #${parsed.number} is not bound to session ${sessionId}`);
     }
-    console.log(`Unbound pull request #${number} from session ${sessionId}`);
+    console.log(`Unbound pull request #${parsed.number} from session ${sessionId}`);
     return 0;
   } catch (error) {
     return fail(error);

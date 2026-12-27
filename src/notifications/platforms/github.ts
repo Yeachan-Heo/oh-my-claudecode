@@ -17,6 +17,8 @@ import { runHeadlessTurn } from "../headless-runner.js";
 
 const ADAPTER = "github";
 const GH_TIMEOUT_MS = 60_000;
+/** A full page of 100 comments with their diff hunks is larger than the 1 MiB default of spawnSync. */
+const GH_MAX_BUFFER = 32 * 1024 * 1024;
 const SEEN_LIMIT = 5000;
 const ATTEMPTS = 3;
 const PAGE_SIZE = 100;
@@ -189,6 +191,7 @@ function gh(options: GithubChannelOptions, args: string[], input?: string): stri
     encoding: "utf8",
     input,
     timeout: GH_TIMEOUT_MS,
+    maxBuffer: GH_MAX_BUFFER,
     windowsHide: true,
   });
   if (result.error !== undefined || result.status !== 0) {
@@ -411,9 +414,11 @@ async function answer(
   request: Request,
 ): Promise<ChannelDecision> {
   const base = { routeKey: request.routeKey, key: request.key };
-  // A reply or an error comment already on record: an earlier poll posted it and stopped before it saved the key.
+  // A reply or an error comment whose send was started: an earlier poll posted it and stopped before it saved the key.
   // A second run would post a different answer beside the first, so the request is closed without a run.
-  if (claimStatus(claims, `${request.key}:reply:0`) !== undefined || claimStatus(claims, `${request.key}:error`) !== undefined) {
+  // A claim with no send started posted nothing, so that request is run again.
+  const sendStarted = (key: string): boolean => (claimStatus(claims, key) ?? "claimed") !== "claimed";
+  if (sendStarted(`${request.key}:reply:0`) || sendStarted(`${request.key}:error`)) {
     return { ...base, outcome: "already_answered" };
   }
 

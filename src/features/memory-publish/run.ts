@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
@@ -12,11 +13,13 @@ import { allowedSinks, publishOffRecord } from './guard.js';
 import { notionSinkFromEnv } from './notion.js';
 import { createObsidianSink } from './obsidian.js';
 import { enabledSinks, listPublishQueue, publishEnabled } from './queue.js';
-import { getLegacyOmcPath } from '../../utils/paths.js';
 
-/** The random id of this computer: it keeps the pages of two computers apart in one vault or database. It is not a secret. */
+/**
+ * The random id of this computer, kept in the global OMC state root: it keeps the pages of two computers apart in one vault or database.
+ * It is not a secret.
+ */
 export function publishSourceIdPath(): string {
-  return getLegacyOmcPath('memory-publish-source-id');
+  return getGlobalOmcStatePath('memory-publish-source-id');
 }
 
 export function loadOrCreatePublishSourceId(path: string): string {

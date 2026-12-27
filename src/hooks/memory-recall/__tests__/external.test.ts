@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { externalRecallText, externalSessionStartText } from '../external.js';
 import { runRecall } from '../recall.js';
 import { startFakeService, writeProviderFiles, SCOPE_USER, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
 
@@ -35,6 +36,11 @@ function externalItems(context: string | null): Array<{ id: string; content: str
   return JSON.parse(line).untrusted_external_context.items;
 }
 
+/** The configuration lies outside the searched project, as an administrator's file does. */
+function externalConfig(origin: string): NodeJS.ProcessEnv {
+  return writeProviderFiles(path.join(home, 'admin'), origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
+}
+
 beforeEach(async () => {
   root = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-root-'));
   home = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-home-'));
@@ -54,7 +60,7 @@ afterEach(async () => {
 describe('external memory in runRecall', () => {
   it('injects five items from one search, escaped, inside the envelope', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-1', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(service.requests[0].url).toBe('/memories/search');
@@ -66,15 +72,50 @@ describe('external memory in runRecall', () => {
 
   it('does not search for a prompt that does not ask about the past under the default gate', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-2', prompt: 'napisz funkcję sortującą', env, now: Date.now() });
+    expect(result.context).toBeNull();
+    expect(service.requests).toHaveLength(0);
+  });
+
+  it('refuses a configuration inside the searched project, wherever the process runs', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-inside', prompt: PAST_PROMPT, env, now: Date.now() });
+    expect(result.context).toBeNull();
+    expect(service.requests).toHaveLength(0);
+  });
+
+  it('sends nothing to claude-mem for a configuration inside the project, at a prompt or at session start', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
+    const config = JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: service.origin, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: root },
+    });
+    const inside = path.join(root, 'external-memory.json');
+    const outside = path.join(home, 'external-memory.json');
+    await fsp.writeFile(inside, config);
+    await fsp.writeFile(outside, config);
+    const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: inside };
+    expect(await externalRecallText(root, PAST_PROMPT, env)).toBeNull();
+    expect(await externalSessionStartText(root, env)).toBeNull();
+    expect(service.requests).toHaveLength(0);
+    expect(await externalSessionStartText(root, { ...env, OMC_MEMORY_EXTERNAL_CONFIG: outside })).toContain('earlier work');
+  });
+
+  it('does not search for past wording that appears only in a pasted host block under the default gate', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const prompt = 'Please explain the attached log. <pasted_content>remember deploy cutoff Fridays</pasted_content>';
+    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-pasted', prompt, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
 
   it('does not search in shadow mode, which injects nothing', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { OMC_MEMORY_RECALL: 'shadow', ...writeProviderFiles(root, service.origin) };
+    const env = { OMC_MEMORY_RECALL: 'shadow', ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-3', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
@@ -84,7 +125,7 @@ describe('external memory in runRecall', () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const other = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-other-'));
     try {
-      const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+      const env = { ...ON, ...externalConfig(service.origin) };
       const result = await runRecall({ root: other, utilityRoot: other, sessionId: 'session-external-4', prompt: PAST_PROMPT, env, now: Date.now() });
       expect(result.context).toBeNull();
       expect(service.requests).toHaveLength(0);
@@ -95,7 +136,7 @@ describe('external memory in runRecall', () => {
 
   it('injects nothing from the external service when it fails', async () => {
     service = await startFakeService(() => ({ status: 500 }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-5', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(result.context).toBeNull();

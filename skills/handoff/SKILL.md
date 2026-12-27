@@ -34,7 +34,7 @@ If the user passed focus instructions, they go into **User emphasis** verbatim a
 
 Once the file is written, tell the user there are two ways to continue:
 
-- In this session: run `/clear`. With `OMC_HANDOFF=1` set, the next session start in this same process loads `HANDOFF.md` once.
+- In this session: run `/clear`. Unless `OMC_HANDOFF=0` is set, the next session start in this same process loads `HANDOFF.md` once.
 - In a new session: run `jev-session --brief HANDOFF.md` from the project root.
 
 Claude Code does not run `/clear` on its own, so the user (or the launcher) starts the next session. The handoff is loaded once;

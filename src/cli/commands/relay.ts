@@ -136,7 +136,12 @@ export async function connectorServeCommand(options: ConnectorServeOptions, env:
   const stateDir = options.stateDir ?? getGlobalOmcStatePath("relay-connector");
   // The one-time token is needed only until the connector holds its secret; a restart after enrollment does not carry it.
   let enrollToken: string | undefined;
-  if (options.enrollTokenEnv && readRelaySecret(connectorSecretFile(stateDir)) === undefined) {
+  if (readRelaySecret(connectorSecretFile(stateDir)) === undefined) {
+    // Without a secret or a token every route refuses, and only a restart could change that.
+    if (!options.enrollTokenEnv) {
+      console.error("relay connector serve: no secret is stored yet; pass --enroll-token-env so that an agent can enroll");
+      return 1;
+    }
     enrollToken = env[options.enrollTokenEnv];
     if (enrollToken === undefined || enrollToken.trim() === "") {
       console.error(`relay connector serve: ${options.enrollTokenEnv} is unset or blank; put the one-time enrollment token in it`);

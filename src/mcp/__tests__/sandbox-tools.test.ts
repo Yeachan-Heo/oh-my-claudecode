@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../../features/sandbox/local-worktree.js';
 import { buildAllTools } from '../tool-registry.js';
 
 // The sandbox group has the worktree tools; the sandbox-run group has the run tools and store_add.

@@ -9,6 +9,13 @@
  * A job either returns (the mail is handled or refused) or throws (the mail may pass on a later attempt). A thrown job is
  * retried up to MAX_MAIL_ATTEMPTS times, then given up with a log line. The cursor moves past a UID only when its job ends,
  * so a retry never skips the mail behind it.
+ *
+ * Mail that waits for its delivery is kept in `pending/<account>.json`: a polled mail that the channel gate refused, and a
+ * pushed mail from its acceptance (written before the 202 answer) until it is delivered or dropped. A poll queues the waiting
+ * mail before the fresh mail. Waiting mail is judged at the time it was accepted, is dropped once that is older than
+ * maxAgeMinutes, and a polled one is dropped when the mailbox was renumbered. A job ends with a verdict that keeps the mail
+ * waiting or takes it off the list. When the attempts are used up, the mail stays waiting, unless a piece of its reply already
+ * reached an owner platform: then it leaves the list as handled.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,12 +42,17 @@ import {
   handledFile,
   leaseFile,
   markSeen,
+  pendingFile,
+  type PendingMail,
+  type PendingPush,
   planPoll,
   readCursor,
   readHandled,
+  readPending,
   startCursor,
   writeCursor,
   writeJsonFile,
+  writePending,
 } from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
@@ -186,6 +198,10 @@ interface AdmittedMail {
   /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
   eventKey: string;
   label: string;
+  /** The handled key of the mail: recorded when it is delivered, or when a piece of its reply reached an owner platform. */
+  recorded: string;
+  /** When admission judged the mail. A waiting mail keeps the time it was accepted. */
+  acceptedMs: number;
 }
 
 /** The state of one job across its attempts. */
@@ -197,15 +213,26 @@ interface JobState {
   sent: Record<NotifyPlatform, number>;
 }
 
+/**
+ * How one attempt of a job ended. `done` takes the mail off the pending list and records `recorded` as handled. `refused` keeps
+ * the mail waiting, with `entry` as its entry in the list.
+ */
+type JobEnd = { kind: 'done'; recorded?: string } | { kind: 'refused'; entry: PendingMail };
+
 interface MailJob {
   /** `uid:<n>` for a poll, the dedupe key for a push. A second job with the same id waits for nothing: it is not queued. */
   id: string;
   /** Set for a poll job. The cursor moves to it when the job ends, unless the queue was reset meanwhile. */
   uid: number | undefined;
+  /**
+   * A poll job listed from the pending list. The cursor is already past its UID by design, so the check that skips a UID the
+   * cursor has passed does not apply to it.
+   */
+  fromPending: boolean;
   /** The queue epoch when the job was queued. A cursor reset bumps the epoch. */
   epoch: number;
-  /** One attempt. Resolves to the key to record as handled, or undefined. Throws when the mail may pass on a later attempt. */
-  run: (state: JobState) => Promise<string | undefined>;
+  /** One attempt. Resolves how the mail ended. Throws when the mail may pass on a later attempt. */
+  run: (state: JobState) => Promise<JobEnd>;
   /** Runs when the attempts are used up before the mail was admitted: the poll job then hands the mail to the normal path. */
   giveUp?: () => Promise<void>;
 }
@@ -246,8 +273,8 @@ function enqueue(queue: MailQueue, job: Omit<MailJob, 'epoch'>): void {
 /**
  * One poll of the mailbox. The stored cursor is the account's cursor, shared with the normal path, so a mail that the normal
  * path already handled is not handled again, and a mail that waited while no session ran is not lost. The cursor moves only
- * on a renumbering; each UID above it is queued. The poll returns before any mail runs, so a claude run never holds the tick
- * or the account lock.
+ * on a renumbering; the waiting mail of the pending list is queued first, then each UID above the cursor. The poll returns
+ * before any mail runs, so a claude run never holds the tick or the account lock.
  */
 export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<void> {
   assertSafeAccount(trigger.account);
@@ -272,27 +299,78 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
       queue.jobs = queue.jobs.filter((job, index) => index === 0 || job.uid === undefined);
     }
     if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
+    // The waiting mail goes first, in the order it was kept. Its entries are checked here and kept or dropped with a log line.
+    const pendingPath = pendingFile(trigger.stateDir, trigger.account);
+    const storedEntries = readPending(pendingPath);
+    const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
+    const maxAgeMinutes = trigger.config.admit.maxAgeMinutes;
+    const waiting: PendingMail[] = [];
+    for (const entry of storedEntries) {
+      if (plan.renumbered && entry.poll !== undefined) {
+        trigger.log(`${entry.id} dropped: the mailbox was renumbered`);
+      } else if (Date.now() - entry.acceptedMs > maxAgeMinutes * 60_000) {
+        trigger.log(`${entry.id} dropped: waiting longer than ${maxAgeMinutes} minutes`);
+      } else if (entry.push !== undefined && handled.includes(entry.id)) {
+        trigger.log(`${entry.id} dropped: already handled`);
+      } else {
+        waiting.push(entry);
+      }
+    }
+    if (waiting.length !== storedEntries.length) writePending(pendingPath, waiting);
+    for (const entry of waiting) {
+      if (entry.push !== undefined) {
+        enqueue(queue, pushJob(trigger, entry.push, entry.acceptedMs, entry.id));
+      } else if (entry.poll !== undefined) {
+        const { uid, hasAttachment } = entry.poll;
+        // The listing shows only the mail above the cursor. A waiting mail is read by its UID, with the attachment flag it was kept with.
+        const envelope = envelopes.find((item) => item.id === uid) ?? { id: uid, from: undefined, subject: '', hasAttachment };
+        enqueue(queue, pollJob(trigger, run, envelope, entry.acceptedMs, true));
+      }
+    }
     for (const uid of plan.fresh) {
       const envelope = envelopes.find((item) => item.id === uid);
-      if (envelope !== undefined) {
-        enqueue(queue, {
-          id: `uid:${uid}`,
-          uid,
-          run: (state) => pollMail(trigger, run, envelope, state),
-          giveUp: () => {
-            trigger.log(`mail ${uid} handed to the normal path`);
-            return trigger.passThrough(envelope);
-          },
-        });
-      }
+      if (envelope !== undefined) enqueue(queue, pollJob(trigger, run, envelope, undefined, false));
     }
   });
   kick(trigger, queue);
 }
 
-async function pollMail(trigger: MailTrigger, run: RunHimalaya, envelope: EmailEnvelope, state: JobState): Promise<string | undefined> {
-  const raw = await run(['message', 'read', String(envelope.id), '--raw']);
-  return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${envelope.id}`, label: `mail ${envelope.id}`, envelope }, state);
+/**
+ * A poll job for one mailbox UID. Each attempt reads the mail again. `acceptedMs` is set for a mail that waits in the list, and
+ * `fromPending` tells whether it was listed from there. A job given up hands the mail to the normal path of the source.
+ */
+function pollJob(
+  trigger: MailTrigger,
+  run: RunHimalaya,
+  envelope: EmailEnvelope,
+  acceptedMs: number | undefined,
+  fromPending: boolean,
+): Omit<MailJob, 'epoch'> {
+  const uid = envelope.id;
+  return {
+    id: `uid:${uid}`,
+    uid,
+    fromPending,
+    run: async (state) => {
+      const raw = await run(['message', 'read', String(uid), '--raw']);
+      return handleRaw(
+        trigger,
+        {
+          raw,
+          eventKey: `mail:${trigger.account}:uid:${uid}`,
+          label: `mail ${uid}`,
+          envelope,
+          pending: { id: `uid:${uid}`, poll: { uid, hasAttachment: envelope.hasAttachment } },
+          acceptedMs,
+        },
+        state,
+      );
+    },
+    giveUp: () => {
+      trigger.log(`mail ${uid} handed to the normal path`);
+      return trigger.passThrough(envelope);
+    },
+  };
 }
 
 interface RawMail {
@@ -302,36 +380,42 @@ interface RawMail {
   label: string;
   /** Set for a mail of the mailbox. A pushed mail has none. */
   envelope?: EmailEnvelope;
+  /** The entry the mail waits as when the channel gate refuses it. Its acceptance time is set by admission. */
+  pending: Omit<PendingMail, 'acceptedMs'>;
+  /** When the mail was accepted. Admission is judged at this time. Absent: the time of the attempt. */
+  acceptedMs?: number;
 }
 
 /**
  * Handles one raw mail. A mail already handled, a mail that the trigger does not take, and a mail that admission or the
- * sender gate refuses all return normally and are logged: that is a refusal, and the cursor moves past it. A refusal on
+ * sender gate refuses all end as `done`, and are logged: that is a refusal, and the mail leaves the pending list. A refusal on
  * sender, level or age goes to the normal path first. Only a mail that was delivered is recorded as handled, so a refused
- * copy does not hide a later genuine one with the same Message-ID. Only a failure that may pass on a later attempt throws.
+ * copy does not hide a later genuine one with the same Message-ID. A mail that the channel gate refuses ends as `refused`.
+ * Only a failure that may pass on a later attempt throws.
  */
-async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string | undefined> {
+async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<JobEnd> {
   const message = parseMessage(mail.raw);
   const messageId = messageIdOf(headerValue(message.headers, 'message-id'));
   const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
   if (state.admitted === undefined) {
     if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
       trigger.log(`${mail.label} dropped: already handled`);
-      return recorded;
+      return { kind: 'done', recorded };
     }
     const reason = dropReason(message.headers, trigger.account);
     if (reason !== undefined) {
       trigger.log(`${mail.label} dropped: ${reason}`);
-      return undefined;
+      return { kind: 'done' };
     }
-    const decision = await admitMail(mail.raw, trigger.config.admit, Date.now());
+    const acceptedMs = mail.acceptedMs ?? Date.now();
+    const decision = await admitMail(mail.raw, trigger.config.admit, acceptedMs);
     if (!decision.admitted) {
       trigger.log(`${mail.label} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
       if (mail.envelope !== undefined && TO_NORMAL_PATH.has(decision.reason)) {
         trigger.log(`${mail.label} handed to the normal path`);
         await trigger.passThrough(mail.envelope);
       }
-      return undefined;
+      return { kind: 'done' };
     }
     state.admitted = {
       sender: decision.sender,
@@ -342,16 +426,20 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
       envelopeId: mail.envelope?.id,
       hasAttachment: mail.envelope?.hasAttachment ?? false,
       eventKey: mail.eventKey,
+      recorded,
       label: mail.label,
+      acceptedMs,
     };
   }
-  return (await deliver(trigger, state.admitted, state)) ? recorded : undefined;
+  if (await deliver(trigger, state.admitted, state)) return { kind: 'done', recorded };
+  return { kind: 'refused', entry: { ...mail.pending, acceptedMs: state.admitted.acceptedMs } };
 }
 
 /**
  * Hands one admitted mail to the configured delivery. Inject goes through the source's session path with the sender of the
- * admission; a `false` from the channel gate is a refusal, logged with the entry to add. Isolated keeps the reply of its run
- * in `state`, so a failed notification retries without a second claude run. Resolves to true when the mail was delivered.
+ * admission; a `false` from the channel gate is a refusal: the mail waits in the pending list, and the log names the sender to
+ * add. Isolated keeps the reply of its run in `state`, so a failed notification retries without a second claude run. Resolves
+ * to true when the mail was delivered.
  */
 async function deliver(trigger: MailTrigger, mail: AdmittedMail, state: JobState): Promise<boolean> {
   if (trigger.config.delivery === 'inject') {
@@ -465,17 +553,12 @@ export function mailWebhookRoute(trigger: MailTrigger): IngressRoute {
   return { method: 'POST', path: '/hook/mail', handle: (body) => acceptPush(trigger, body) };
 }
 
-interface PushMessage {
-  id: string;
-  from: string;
-  subject: string | undefined;
-  body: string | undefined;
-  raw: string | undefined;
-}
+type PushMessage = PendingPush;
 
 /**
- * Takes the mail of one push. A mail already handled, or already queued, answers 200 and runs nothing. New mail is queued
- * and answers 202; it is admitted and delivered in the queue, and only then recorded as handled.
+ * Takes the mail of one push. A mail already handled, or already queued, answers 200 and runs nothing. New mail, and mail that
+ * waits in the pending list but is not queued, is written to the list and queued, and answers 202. It is admitted and delivered
+ * in the queue, and only then recorded as handled.
  */
 export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<IngressResult> {
   let messages: PushMessage[];
@@ -486,32 +569,60 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     return { status: 400 };
   }
   assertSafeAccount(trigger.account);
-  // Only the holder of the account lease takes mail. Another session answers 503 and the relay posts again; the holder's poll
-  // lists the mail in any case.
-  if (!holdsAccount(trigger)) {
-    trigger.log('push not taken: this session does not hold the mail lease');
-    return { status: 503 };
-  }
   const queue = queueOf(trigger);
-  const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
-  let accepted = false;
-  for (const message of messages) {
-    // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-    const raw = message.raw ?? syntheticMail(message, Date.now());
-    const eventKey = `mail:${trigger.account}:push:${message.id}`;
-    const messageId = messageIdOf(headerValue(parseMessage(raw).headers, 'message-id'));
-    const id = messageId === undefined ? eventKey : `mid:${messageId}`;
-    if (handled.includes(id) || queue.jobs.some((job) => job.id === id)) continue;
-    enqueue(queue, {
-      id,
-      uid: undefined,
-      run: (state) => handleRaw(trigger, { raw, eventKey, label: `push ${message.id}` }, state),
-    });
-    accepted = true;
-  }
-  if (!accepted) return { status: 200 };
-  kick(trigger, queue);
-  return { status: 202 };
+  const status = await withAccountLock(trigger.account, async (): Promise<number> => {
+    // Only the holder of the account lease takes mail. Another session answers 503 and the relay posts again; the holder's poll
+    // lists the mail in any case.
+    if (!holdsAccount(trigger)) {
+      trigger.log('push not taken: this session does not hold the mail lease');
+      return 503;
+    }
+    const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
+    const file = pendingFile(trigger.stateDir, trigger.account);
+    const waiting = readPending(file);
+    const nowMs = Date.now();
+    const jobs: Array<Omit<MailJob, 'epoch'>> = [];
+    let changed = false;
+    let accepted = false;
+    for (const message of messages) {
+      // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
+      const raw = message.raw ?? syntheticMail(message, nowMs);
+      const eventKey = `mail:${trigger.account}:push:${message.id}`;
+      const messageId = messageIdOf(headerValue(parseMessage(raw).headers, 'message-id'));
+      const id = messageId === undefined ? eventKey : `mid:${messageId}`;
+      if (handled.includes(id) || queue.jobs.some((job) => job.id === id) || jobs.some((job) => job.id === id)) continue;
+      // A push that already waits is queued again under the time it was first accepted.
+      const known = waiting.find((entry) => entry.id === id);
+      if (known === undefined) {
+        waiting.push({ id, acceptedMs: nowMs, push: message });
+        changed = true;
+      }
+      jobs.push(pushJob(trigger, message, known?.acceptedMs ?? nowMs, id));
+      accepted = true;
+    }
+    // The entries are written before their jobs are queued, so a queued push always has its entry in the list.
+    if (changed) writePending(file, waiting);
+    for (const job of jobs) enqueue(queue, job);
+    return accepted ? 202 : 200;
+  });
+  if (status === 202) kick(trigger, queue);
+  return { status };
+}
+
+/** A pushed mail as one job: an attempt handles the mail the relay posted, or the mail built from its fields. */
+function pushJob(trigger: MailTrigger, message: PushMessage, acceptedMs: number, id: string): Omit<MailJob, 'epoch'> {
+  const raw = message.raw ?? syntheticMail(message, acceptedMs);
+  return {
+    id,
+    uid: undefined,
+    fromPending: false,
+    run: (state) =>
+      handleRaw(
+        trigger,
+        { raw, eventKey: `mail:${trigger.account}:push:${message.id}`, label: `push ${message.id}`, pending: { id, push: message }, acceptedMs },
+        state,
+      ),
+  };
 }
 
 function kick(trigger: MailTrigger, queue: MailQueue): void {
@@ -535,14 +646,23 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
         queue.jobs = kept;
         break;
       }
-      // The cursor is already past this UID (another holder moved it on): the mail is not run again.
-      if (job.uid !== undefined && job.uid <= (readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid ?? 0)) {
+      // A pushed mail, and a polled mail listed from the pending list, runs only while its entry is in the list. Another session
+      // that delivered or dropped the mail has taken the entry off, so the queued job is dropped here.
+      const listed = job.uid === undefined || job.fromPending;
+      if (listed && !readPending(pendingFile(trigger.stateDir, trigger.account)).some((entry) => entry.id === job.id)) {
+        trigger.log(`${job.id} dropped: no longer in the pending list`);
+        queue.jobs.shift();
+        continue;
+      }
+      // The cursor is already past this UID (another holder moved it on): a fresh mail is not run again. A waiting one is run:
+      // the cursor passed it when the channel gate refused it.
+      if (!job.fromPending && job.uid !== undefined && job.uid <= (readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid ?? 0)) {
         trigger.log(`mail ${job.uid} skipped: the cursor is already past it`);
         queue.jobs.shift();
         continue;
       }
-      const recorded = await attempt(trigger, job);
-      await commit(trigger, queue, job, recorded);
+      const end = await attempt(trigger, job);
+      await commit(trigger, queue, job, end);
       queue.jobs.shift();
     }
   } finally {
@@ -551,10 +671,12 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
 }
 
 /**
- * Runs one job until it returns or its attempts are used up. A job given up records nothing. A poll job given up before its
- * mail was admitted goes to the normal path of the source, so the mail is not lost.
+ * Runs one job until it ends or its attempts are used up. Resolves to how the mail ended. When the attempts are used up it
+ * resolves to undefined: the mail then stays in the pending list, if it is there, unless a piece of its reply already reached
+ * an owner platform, which ends it as `done`, recorded as handled. A poll job given up before its mail was admitted goes to the
+ * normal path of the source, so the mail is not lost; that ends it as `done`.
  */
-async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | undefined> {
+async function attempt(trigger: MailTrigger, job: MailJob): Promise<JobEnd | undefined> {
   const state: JobState = { sent: { telegram: 0, 'discord-bot': 0 } };
   for (let tries = 1; ; tries += 1) {
     try {
@@ -563,9 +685,16 @@ async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | und
       if (tries >= MAX_MAIL_ATTEMPTS) {
         trigger.log(`${job.id} given up after ${tries} failed attempts: ${errorMessage(error)}`);
         if (job.giveUp !== undefined && state.admitted === undefined) {
-          await job.giveUp().catch((handOverError: unknown) => {
+          try {
+            await job.giveUp();
+            return { kind: 'done' };
+          } catch (handOverError) {
             trigger.log(`${job.id} normal path failed: ${errorMessage(handOverError)}`);
-          });
+          }
+        }
+        // A piece of the reply that reached an owner platform is not sent again: the mail is taken off the list as handled.
+        if (state.admitted !== undefined && Object.values(state.sent).some((count) => count > 0)) {
+          return { kind: 'done', recorded: state.admitted.recorded };
         }
         return undefined;
       }
@@ -575,8 +704,13 @@ async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | und
   }
 }
 
-/** Moves the cursor past a poll job and records the handled key. A cursor reset since the job was queued skips the move. */
-async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, recorded: string | undefined): Promise<void> {
+/**
+ * Settles one job under the account lock. The pending list follows how the mail ended: a refused mail is kept there, and a
+ * mail that is delivered or dropped leaves it. A poll job of an older numbering leaves the list alone, since its UID names other
+ * mail now. The handled key is recorded for a delivered mail, and a poll job moves the cursor past its UID, unless the queue
+ * was reset since the job was queued.
+ */
+async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, end: JobEnd | undefined): Promise<void> {
   try {
     await withAccountLock(trigger.account, async () => {
       // A session that lost the lease neither moves the cursor nor records the key: the next holder runs the mail again.
@@ -584,9 +718,12 @@ async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, reco
         trigger.log(`${job.id} not saved: the mail lease is no longer held`);
         return;
       }
-      if (recorded !== undefined) {
+      const current = job.uid === undefined || job.epoch === queue.epoch;
+      if (current && end?.kind === 'refused') upsertPending(trigger, end.entry);
+      if (current && end?.kind === 'done') removePending(trigger, job.id);
+      if (end?.kind === 'done' && end.recorded !== undefined) {
         const file = handledFile(trigger.stateDir, trigger.account);
-        writeJsonFile(file, { seen: markSeen(readHandled(file), recorded) });
+        writeJsonFile(file, { seen: markSeen(readHandled(file), end.recorded) });
       }
       if (job.uid !== undefined && job.epoch === queue.epoch) {
         const file = cursorFile(trigger.stateDir, trigger.account);
@@ -596,6 +733,21 @@ async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, reco
   } catch (error) {
     trigger.log(`${job.id} state not saved: ${errorMessage(error)}`);
   }
+}
+
+/** Keeps a waiting mail in the pending list. An entry with the same id stays as it is, with its first acceptance time. */
+function upsertPending(trigger: MailTrigger, entry: PendingMail): void {
+  const file = pendingFile(trigger.stateDir, trigger.account);
+  const waiting = readPending(file);
+  if (!waiting.some((existing) => existing.id === entry.id)) writePending(file, [...waiting, entry]);
+}
+
+/** Takes a mail off the pending list once it is delivered or dropped. */
+function removePending(trigger: MailTrigger, id: string): void {
+  const file = pendingFile(trigger.stateDir, trigger.account);
+  const waiting = readPending(file);
+  const kept = waiting.filter((entry) => entry.id !== id);
+  if (kept.length !== waiting.length) writePending(file, kept);
 }
 
 function sleep(ms: number): Promise<void> {

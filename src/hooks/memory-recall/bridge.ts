@@ -15,7 +15,7 @@ import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
-import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -37,29 +37,37 @@ function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
 /** The text to inject for a prompt, or null. */
 export async function recallForPrompt(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
-  const root = resolveProjectMemoryRoot(target.cwd);
-  const result = await within(
-    runRecall({
-      root,
-      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
-      sessionId: target.sessionId,
-      prompt: target.prompt,
-      deadline,
-    }),
-    PROMPT_BUDGET_MS,
-    null,
-  );
-  return result?.context ?? null;
+  const root = resolveAnchoredProjectMemoryRoot(target.cwd);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROMPT_BUDGET_MS);
+  try {
+    const result = await within(
+      runRecall({
+        root,
+        utilityRoot: resolveMemoryUtilityRoot(root),
+        sessionId: target.sessionId,
+        prompt: target.prompt,
+        deadline,
+        signal: controller.signal,
+      }),
+      PROMPT_BUDGET_MS,
+      null,
+    );
+    return result?.context ?? null;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 
 /** The fast answer of the prompt hook: approved items only, the same result without a worker. Null when nothing is injected. */
 export async function recallDeterministic(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
-  const root = resolveProjectMemoryRoot(target.cwd);
+  const root = resolveAnchoredProjectMemoryRoot(target.cwd);
   const result = await within(
     runRecall({
       root,
-      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      utilityRoot: resolveMemoryUtilityRoot(root),
       sessionId: target.sessionId,
       prompt: target.prompt,
       deterministic: true,
@@ -87,7 +95,7 @@ export function recallWorkerGuard(env: NodeJS.ProcessEnv = process.env): boolean
 /** Starts the worker of a prompt and returns its run id. */
 export function recallAsyncStart(input: HookTarget & { prompt: string; workerScript: string; env: NodeJS.ProcessEnv }): string {
   return startRecallWorker({
-    root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, prompt: input.prompt,
+    root: resolveAnchoredProjectMemoryRoot(input.cwd), sessionId: input.sessionId, prompt: input.prompt,
     workerScript: input.workerScript, env: input.env,
   });
 }
@@ -95,14 +103,14 @@ export function recallAsyncStart(input: HookTarget & { prompt: string; workerScr
 /** Waits for the worker of a prompt for waitMs; `ready` once it has settled. Delivery is recallAsyncDeliver. */
 export function recallAsyncWait(input: HookTarget & { runId: string; waitMs: number }) {
   return waitForRecallWorker({
-    root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
+    root: resolveAnchoredProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
   });
 }
 
 /** Drops the worker and the items of the last prompt: for a prompt the recall does not serve. */
 export function recallAsyncCancel(target: HookTarget): void {
   try {
-    cancelRecallWorker(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    cancelRecallWorker(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     // Fail-open: a handle that cannot be removed is settled or superseded by the next prompt.
   }
@@ -116,7 +124,7 @@ export async function recallAsyncRun(input: HookTarget & {
 }): Promise<void> {
   try {
     await runRecallWorker({
-      root: resolveProjectMemoryRoot(input.cwd),
+      root: resolveAnchoredProjectMemoryRoot(input.cwd),
       sessionId: input.sessionId,
       prompt: input.prompt,
       runId: input.runId,
@@ -130,7 +138,7 @@ export async function recallAsyncRun(input: HookTarget & {
 /** The items of the session's worker that are due, unframed, delivered once. Called by the hook and at PostToolUse. */
 export function recallAsyncDeliver(target: HookTarget): string | null {
   try {
-    return deliverRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    return deliverRecallAnswer(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return null;
   }
@@ -147,7 +155,7 @@ export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessE
 export function recallPreCompact(target: HookTarget): string {
   if (recallMode() !== 'on') return '';
   try {
-    return preCompactText(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    return preCompactText(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return '';
   }
@@ -156,7 +164,7 @@ export function recallPreCompact(target: HookTarget): string {
 /** Clears the dedupe state after a compaction. */
 export function recallPostCompact(target: HookTarget): void {
   try {
-    postCompactClear(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    postCompactClear(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     // Fail-open: a state file that cannot be written leaves the dedupe as it was.
   }

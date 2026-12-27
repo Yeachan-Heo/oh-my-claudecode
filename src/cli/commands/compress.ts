@@ -271,7 +271,7 @@ export function compressSimulateCommand(file: string, options: CompressSimulateO
         `under ${COMPRESS_MIN_SAVED_BYTES} B and ${COMPRESS_MIN_SAVED_RATIO * 100}%, is left as it is`,
     );
   }
-  if (tool === DEFAULT_TOOL) lines.push('command filters (git, cargo, ...) are not simulated: only the generic cut is shown');
+  if (tool === DEFAULT_TOOL) lines.push('command filters (git, cargo, go test, ...) are not simulated: only the generic cut is shown');
   lines.push('nothing was written: this is a dry run', NOTE);
   console.log(lines.join('\n'));
   return 0;

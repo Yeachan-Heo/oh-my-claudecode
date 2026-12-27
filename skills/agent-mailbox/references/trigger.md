@@ -1,4 +1,4 @@
-## Trigger
+# Trigger
 
 With `OMC_MAIL_TRIGGER=1` the mail trigger takes the mailbox from the `email` source: every listed mail is admitted, then it either starts one `claude -p` run (`delivery` `isolated`) or goes to the session (`inject`). It runs only when `<claude config dir>/.omc/mail/trigger.json` exists. Fields:
 
@@ -11,4 +11,3 @@ With `OMC_MAIL_TRIGGER=1` the mail trigger takes the mailbox from the `email` so
 - `ingress` (optional): `port` and a `token` of at least 16 characters for the local `POST /hook/mail` receiver.
 
 A mail refused on sender, level or age goes to the normal path, which has its own gates. A refused mail is not recorded as handled. A mail whose run fails is tried up to 3 times, 30 s apart, then logged. A temporary DNS error in a DMARC or DKIM check is retried, not refused. `dmarc=pass` in the pinned `Authentication-Results` header counts only when its `header.from` names the domain of the From address.
-

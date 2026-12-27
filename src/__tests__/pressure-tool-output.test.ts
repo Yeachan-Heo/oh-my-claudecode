@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
-import { fitToBudget, pressureBudgetChars } from '../../scripts/lib/pressure-output.mjs';
+import { conservativeTokens, fitToBudget, pressureBudgetChars, pressureTextCost, readAcceptedTokens } from '../../scripts/lib/pressure-output.mjs';
 
 const SWITCHES = ['OMC_PRESSURE_OUTPUT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'OMC_COMPRESS_OUTPUT', 'OMC_REDACT_TOOL_OUTPUT', 'OMC_PRESSURE_STATIC_CHARS'] as const;
 const MARKER = 'Tool output truncated by OMC pressure budget';
@@ -62,10 +62,10 @@ const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
 // The anchor the hook passes in: the HUD's input tokens and the window the user set with OMC_PRESSURE_WINDOW_TOKENS.
 const anchor = (totalInputTokens: number) => ({ totalInputTokens, windowTokens: 200000 });
 
-const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>) =>
+const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>, command?: string) =>
   withEnv({ OMC_PRESSURE_OUTPUT: '1', ...env }, () =>
     composeToolOutput(
-      { tool_name: 'Bash', tool_response: bashResult(stdout), session_id: session },
+      { tool_name: 'Bash', tool_input: { command }, tool_response: bashResult(stdout), session_id: session },
       '',
       { stateRoot, pressure: anchor(total) },
     ),
@@ -83,6 +83,13 @@ describe('pressureBudgetChars', () => {
   it('subtracts the tokens already accepted in this session and never goes below zero', () => {
     expect(pressureBudgetChars({ totalInputTokens: 176000, windowTokens: 200000, autoCompactPct: 90, acceptedTokens: 1000 })).toBe(9600);
     expect(pressureBudgetChars({ totalInputTokens: 199000, windowTokens: 200000, autoCompactPct: 90, acceptedTokens: 0 })).toBe(0);
+  });
+
+  it('estimates ASCII at four characters a token and every non-ASCII code unit as a token', () => {
+    expect(pressureTextCost('abcd')).toBe(4);
+    expect(pressureTextCost('漢字')).toBe(8);
+    expect(conservativeTokens('abcd')).toBe(1);
+    expect(conservativeTokens('漢字')).toBe(2);
   });
 });
 
@@ -109,6 +116,23 @@ describe('fitToBudget', () => {
     expect(out.endsWith(path)).toBe(true);
     expect(fitToBudget('x'.repeat(60), 0, path)).toBe('x'.repeat(60));
   });
+
+  it('uses the pointer when the marker alone is longer than a budget of 400 or more', () => {
+    const path = `/${'d'.repeat(600)}/stored.txt`;
+    const text = distinctText(40000);
+    const out = fitToBudget(text, 400, path);
+    expect(out).toBe(`Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`);
+    expect(out.length).toBeLessThan(text.length);
+  });
+
+  it('keeps CJK output within a quarter of the budget in characters', () => {
+    const text = '漢'.repeat(10000);
+    const out = fitToBudget(text, 12800, '/stored/original.txt');
+    expect(out).toContain(`${MARKER}: kept `);
+    expect(out.startsWith('漢'.repeat(100))).toBe(true);
+    expect(conservativeTokens(out)).toBeLessThanOrEqual(3200);
+    expect(out.length).toBeLessThan(4000);
+  });
 });
 
 describe('pressure stage in composeToolOutput', () => {
@@ -130,6 +154,18 @@ describe('pressure stage in composeToolOutput', () => {
     const text = distinctText(40000, 'b');
     const composed = pressureCall('pressure-full-window', text, 176000, {});
     expect(composed.updatedToolOutput).toBeUndefined();
+  });
+
+  it('budgets and accounts CJK-heavy Bash stdout conservatively', () => {
+    const session = 'pressure-cjk';
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    // 4000 ideographs are below the 12800-character ASCII budget but cost 4000 tokens, over the 3200-token headroom.
+    const composed = pressureCall(session, '漢'.repeat(4000), 176000, env);
+    const out = composed.updatedToolOutput.stdout as string;
+    expect(out).toContain(MARKER);
+    expect(conservativeTokens(out)).toBeLessThanOrEqual(3200);
+    expect(out.length).toBeLessThan(4000);
+    expect(readAcceptedTokens(stateRoot, session, 176000)).toBe(conservativeTokens(out));
   });
 
   it('leaves the result alone without an anchor or with the switch off', () => {
@@ -180,6 +216,99 @@ describe('pressure stage in composeToolOutput', () => {
     expect(short.updatedToolOutput).toBeUndefined();
   });
 
+  it('keeps subagent Bash results out of the parent-context budget', () => {
+    const session = 'pressure-subagent-shared';
+    const env = { OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    for (const [key, agent] of [['agent_id', 'worker-1'], ['agentId', 'worker-2']] as const) {
+      const worker = withEnv(env, () => composeToolOutput(
+        { tool_name: 'Bash', tool_response: bashResult(distinctText(40000, key)), session_id: session, [key]: agent },
+        '',
+        { stateRoot, pressure: anchor(176000) },
+      ));
+      expect(worker.updatedToolOutput).toBeUndefined();
+    }
+    const parent = pressureCall(session, distinctText(40000, 'parent'), 176000, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' });
+    // The worker output spent none of the parent budget: the parent still gets the full 12800 characters.
+    expect(parent.updatedToolOutput.stdout.length).toBeGreaterThan(12000);
+    expect(parent.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+  });
+
+  it('leaves an image-valued Bash result out of the text pressure stage', () => {
+    const image = 'A'.repeat(40000);
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', tool_response: { stdout: image, stderr: '', interrupted: false, isImage: true }, session_id: 'pressure-image' },
+        '',
+        { stateRoot, pressure: anchor(176000) },
+      ),
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+  });
+
+  it('budgets and accounts the unchanged raw result when a masking-only change is not published', () => {
+    const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
+    // The masking, when on, and the default compression set each publish a masking change, so this case keeps both off.
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' };
+    // Under the budget: no replacement, so the raw result is what the accepted count must record.
+    const underSession = 'pressure-masked-under';
+    const under = Array.from({ length: 60 }, () => token).join(' ');
+    const underComposed = pressureCall(underSession, under, 176000, env);
+    expect(underComposed.updatedToolOutput).toBeUndefined();
+    expect(readAcceptedTokens(stateRoot, underSession, 176000)).toBe(Math.ceil(under.length / 4));
+    // Over the budget: masking shrinks it below the budget, and the replacement is what is delivered and counted.
+    const overSession = 'pressure-masked-over';
+    const over = Array.from({ length: 500 }, () => token).join(' ');
+    const overComposed = pressureCall(overSession, over, 176000, env);
+    expect(overComposed.updatedToolOutput).toBeDefined();
+    expect(overComposed.updatedToolOutput.stdout).not.toContain(token);
+    expect(overComposed.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+    expect(readAcceptedTokens(stateRoot, overSession, 176000)).toBe(Math.ceil(overComposed.updatedToolOutput.stdout.length / 4));
+  });
+
+  it('keeps the pressure ledger and lock of two valid session ids sharing their first 80 characters apart', () => {
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    const first = `${'p'.repeat(80)}-a`;
+    const second = `${'p'.repeat(80)}-b`;
+    const a = pressureCall(first, distinctText(40000, 'pa'), 176000, env);
+    const b = pressureCall(second, distinctText(40000, 'pb'), 176000, env);
+    expect(a.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+    // Session b gets its own full allowance: a shared ledger would leave it 2560 characters.
+    expect(b.updatedToolOutput.stdout.length).toBeGreaterThan(12000);
+    expect(b.updatedToolOutput.stdout.length).toBeLessThanOrEqual(12800);
+    expect(readAcceptedTokens(stateRoot, first, 176000)).toBe(Math.ceil(a.updatedToolOutput.stdout.length / 4));
+    expect(readAcceptedTokens(stateRoot, second, 176000)).toBe(Math.ceil(b.updatedToolOutput.stdout.length / 4));
+  });
+
+  it('skips the pressure stage when masking ran out of time', () => {
+    const session = 'pressure-unscanned';
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', tool_response: bashResult(distinctText(100000, 'u')), session_id: session },
+        '',
+        { stateRoot, pressure: anchor(176000), budgetMs: 0 },
+      ),
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
+    expect(readAcceptedTokens(stateRoot, session, 176000)).toBe(0);
+  });
+
+  it('skips the pressure cut and stores nothing when the secret store cannot be read', () => {
+    const session = 'pressure-secret-unreadable';
+    const text = distinctText(40000, 'su');
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', tool_response: bashResult(text), session_id: session },
+        '',
+        { stateRoot, pressure: anchor(176000), secretStoreUnreadable: true },
+      ),
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
+    expect(readAcceptedTokens(stateRoot, session, 176000)).toBe(0);
+    expect(existsSync(join(stateRoot, 'state', 'compress', session))).toBe(false);
+  });
+
   it('shares the budget across the results of one session through the stored accepted count', () => {
     const session = 'pressure-shared';
     const outputs: string[] = [];
@@ -218,9 +347,11 @@ describe('pressure stage: static limit, accepted count and compressed results', 
   });
 
   it('cuts a compressed result to the budget and names the masked text before compression as the original', () => {
-    const text = distinctText(40000, 'k');
+    // A vitest run: the filter drops the passing lines and keeps the program output lines.
+    const passed = Array.from({ length: 600 }, (_, i) => `✓ src/module-${i}.test.ts (3 tests) ${'x'.repeat(40)}`);
+    const text = [...passed, distinctText(2000, 'k')].join('\n');
     // 179900 input tokens: (180000 - 179900) / 1.25 x 4 = 320 characters, less than the compressed result.
-    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' });
+    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' }, 'npx vitest run');
     expect(composed.savings.some((row: { kind: string }) => row.kind !== 'pressure')).toBe(true);
     const out = composed.updatedToolOutput.stdout as string;
     expect(out).toContain('full output: ');
@@ -234,8 +365,12 @@ describe('pressure stage through the PostToolUse hook', () => {
   const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
 
   // Runs scripts/post-tool-verifier.mjs for real on a Bash result with the token at its head; the window comes from the HUD cache.
-  const runBashHook = (extraEnv: Record<string, string>) => {
-    const cacheDir = join(stateRoot, 'state', 'sessions', session);
+  const runBashHook = (
+    extraEnv: Record<string, string>,
+    stdoutText = `${token}\n${distinctText(40000, 'h')}`,
+    hookSession = session,
+  ) => {
+    const cacheDir = join(stateRoot, 'state', 'sessions', hookSession);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, 'hud-stdin-cache.json'), JSON.stringify({
       cwd: home,
@@ -246,12 +381,12 @@ describe('pressure stage through the PostToolUse hook', () => {
       },
     }));
     const payload = {
-      session_id: session,
+      session_id: hookSession,
       cwd: home,
       hook_event_name: 'PostToolUse',
       tool_name: 'Bash',
       tool_input: { command: 'cat big.log' },
-      tool_response: { stdout: `${token}\n${distinctText(40000, 'h')}`, stderr: 'warn: slow', interrupted: false, isImage: false },
+      tool_response: { stdout: stdoutText, stderr: 'warn: slow', interrupted: false, isImage: false },
     };
     const repoRoot = resolve(process.cwd());
     const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
@@ -289,16 +424,31 @@ describe('pressure stage through the PostToolUse hook', () => {
     expect(JSON.stringify(out)).not.toContain(token);
     expect(out.stderr).toBe('warn: slow');
   });
+
+  it('skips the pressure cut and stores nothing when the secret store cannot be read', () => {
+    const hookSession = 'pressure-hook-secrets-unreadable';
+    const secretHome = join(home, 'omc');
+    mkdirSync(join(secretHome, 'secrets'), { recursive: true });
+    writeFileSync(join(secretHome, 'secrets', 'store.json'), '{ not json');
+    const value = 'SEKRET-PRESSURE-5d1c0b7e';
+    const out = runBashHook(
+      { OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: secretHome },
+      `${value}\n${distinctText(40000, 's')}`,
+      hookSession,
+    );
+    expect(out).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'state', 'compress', hookSession))).toBe(false);
+  });
 });
 
 describe('a secret store that cannot be read', () => {
   it('leaves the result uncut, because the stored original would keep the stored values unmasked', () => {
-    const composeWith = (session: string, storeUnreadable: boolean) =>
+    const composeWith = (session: string, secretStoreUnreadable: boolean) =>
       withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
         composeToolOutput(
           { tool_name: 'Bash', tool_response: bashResult(distinctText(40000)), session_id: session },
           '',
-          { stateRoot, pressure: anchor(176000), storeUnreadable },
+          { stateRoot, pressure: anchor(176000), secretStoreUnreadable },
         ),
       );
 

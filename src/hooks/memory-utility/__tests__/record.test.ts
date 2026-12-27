@@ -6,18 +6,21 @@ import os from 'os';
 import path from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { wikiClaimTool, wikiClaimsTool, wikiEvidenceTool } from '../../../tools/wiki-claims-tools.js';
-import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { emptyState, writeState as writeRecallState } from '../../memory-recall/state.js';
 import { writePage } from '../../wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../wiki/types.js';
 import { recordFeedback, recordOwnerCorrection, recordPostTool, type PostToolEvent } from '../record.js';
+import { recordOwnerCorrectionEvent, recordPostToolEvent } from '../bridge.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { loadProjection, utilityEffects } from '../../../lib/memory-utility/projection.js';
 
 const SESSION = 'session-utility-1';
 const TEST_COMMAND = 'npm test';
 const WIKI_QUERY = 'mcp__plugin_oh-my-claudecode_t__wiki_query';
+const WIKI_READ = 'mcp__plugin_oh-my-claudecode_t__wiki_read';
 const WIKI_CLAIMS = 'mcp__plugin_oh-my-claudecode_t__wiki_claims';
 
 let root: string;
@@ -117,6 +120,59 @@ describe('post-tool observations', () => {
       label: 'helpful',
       evidence: 'deterministic_effect',
     });
+  });
+
+  it('attributes an indexed wiki_query result by its returned public id, including global and memory entries', async () => {
+    await saveProjectMemory(root, projectMemory());
+    const indexedEvent: PostToolEvent = {
+      sessionId: SESSION,
+      toolName: WIKI_QUERY,
+      toolInput: { query: 'deploy' },
+      responseText: [
+        '### 1. Global deploy (decision, high)',
+        '**File:** deploy.md | **Tags:** deploy | **Score:** 1',
+        '**Id:** global:deploy',
+        '**Preview:** Global deploy notes.',
+        '',
+        '### 2. Deploy directive (uncategorized, unknown)',
+        '**File:** project-memory.json | **Tags:** deploy | **Score:** 0.9',
+        '**Id:** directive:1700000000000',
+      ].join('\n'),
+      bashOutcome: 'inconclusive',
+    };
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, indexedEvent);
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([
+      ['directive:1700000000000', 'global:deploy'],
+    ]);
+  });
+
+  it('canonicalizes a wiki_read given by title to the public page id', async () => {
+    writePage(root, wikiPage('deploy-procedure.md', 'Deploy Procedure', 'Deploy notes.'));
+    await saveProjectMemory(root, projectMemory());
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, {
+      sessionId: SESSION,
+      toolName: WIKI_READ,
+      toolInput: { page: 'Deploy Procedure' },
+      responseText: 'Deploy notes.',
+      bashOutcome: 'inconclusive',
+    });
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy-procedure']]);
+  });
+
+  it('keeps event order when a failure and the following observation overlap asynchronously', async () => {
+    await saveProjectMemory(root, projectMemory());
+    const failure = recordPostTool(root, root, bashEvent(TEST_COMMAND, true));
+    await recordPostTool(root, root, queryEvent('deploy.md'));
+    await failure;
+    await recordPostTool(root, root, bashEvent(TEST_COMMAND, false));
+
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
   });
 
   it('records nothing when the command passes without an earlier failure, or no recall came in between', async () => {
@@ -249,6 +305,34 @@ describe('owner corrections', () => {
     expect(readObservations(root)).toEqual([]);
   });
 
+  it('ignores a correction and item name that appear only inside a pasted_content block', () => {
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'the deploy notes look fine. <pasted_content>wiki:deploy is wrong.</pasted_content>',
+    });
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'wiki:deploy <pasted_content>is wrong</pasted_content>',
+    });
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: 'this is wrong <pasted_content>wiki:deploy</pasted_content>',
+    });
+
+    expect(readObservations(root)).toEqual([]);
+  });
+
+  it('records a correction written beside a pasted_content block', () => {
+    recordOwnerCorrection(root, root, {
+      sessionId: SESSION,
+      prompt: '<pasted_content>deploy</pasted_content>\ndeploy jest nieaktualne',
+    });
+
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
+  });
+
   it('records nothing for a plain sentence or a question that only shares the page slug', () => {
     writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: { ...injected('wiki:test', 2), ...injected('wiki:deploy', 2) } });
     recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'the unit test is wrong, fix the expected value' });
@@ -321,5 +405,86 @@ describe('owner feedback', () => {
 
     expect(loadProjection(root)?.subjects).toHaveLength(1);
     expect(utilityEffects(root).get('wiki:deploy')?.attenuated).toBe(true);
+  });
+});
+
+describe('bridge roots for a hook cwd in a subdirectory', () => {
+  function repoWithSubdir(): string {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    const sub = path.join(root, 'src');
+    mkdirSync(sub);
+    return sub;
+  }
+
+  it('reads the watched tests command and recall state at the repository root', async () => {
+    const sub = repoWithSubdir();
+    await saveProjectMemory(root, projectMemory());
+    const saved = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY_UTILITY = '1';
+    try {
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, true) });
+      writeRecallState(root, SESSION, { ...emptyState(), turn: 1, injected: injected('wiki:deploy', 1) });
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, false) });
+
+      expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = saved;
+    }
+  });
+
+  it('reads the injected item ids at the repository root for an owner correction', () => {
+    const sub = repoWithSubdir();
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: injected('wiki:deploy', 2) });
+    const saved = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY_UTILITY = '1';
+    try {
+      recordOwnerCorrectionEvent({ cwd: sub, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+
+      expect(readObservations(root)).toEqual([
+        expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+      ]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = saved;
+    }
+  });
+
+  it('records no post-tool observations while the session is off-record', async () => {
+    const sub = repoWithSubdir();
+    await saveProjectMemory(root, projectMemory());
+    const savedUtility = process.env.OMC_MEMORY_UTILITY;
+    const savedOffRecord = process.env.OMC_OFF_RECORD;
+    process.env.OMC_MEMORY_UTILITY = '1';
+    process.env.OMC_OFF_RECORD = '1';
+    setOffRecord({ sessionId: SESSION, offRecord: true });
+    try {
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, true) });
+      writeRecallState(root, SESSION, { ...emptyState(), turn: 1, injected: injected('wiki:deploy', 1) });
+      await recordPostToolEvent({ cwd: sub, ...bashEvent(TEST_COMMAND, false) });
+
+      expect(readObservations(root)).toEqual([]);
+    } finally {
+      setOffRecord({ sessionId: SESSION, offRecord: false });
+      if (savedOffRecord === undefined) delete process.env.OMC_OFF_RECORD;
+      else process.env.OMC_OFF_RECORD = savedOffRecord;
+      if (savedUtility === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = savedUtility;
+    }
+  });
+});
+
+describe('session state paths', () => {
+  it('reads legacy utility state and writes the session-scoped file', async () => {
+    const legacy = path.join(getOmcRoot(root), 'state', 'memory-utility.json');
+    mkdirSync(path.dirname(legacy), { recursive: true });
+    writeFileSync(legacy, JSON.stringify({ turn: 4, recallTurn: 0, failing: [], recalled: [] }));
+
+    await recordPostTool(root, root, { sessionId: SESSION, toolName: 'Bash', toolInput: {}, responseText: '', bashOutcome: 'failed' });
+
+    const sessionState = path.join(getOmcRoot(root), 'state', 'sessions', SESSION, 'memory-utility.json');
+    expect(JSON.parse(await fsp.readFile(sessionState, 'utf-8')).turn).toBe(5);
+    expect(JSON.parse(await fsp.readFile(legacy, 'utf-8')).turn).toBe(4);
   });
 });

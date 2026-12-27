@@ -178,7 +178,7 @@ class RealtimeBridge {
     switch (event.type) {
       case 'session.started':
         this.ready = true;
-        this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
+        this.respond();
         return;
       case 'session.output_audio.delta': {
         if (typeof event.delta !== 'string' || this.streamSid === undefined) return;
@@ -224,7 +224,12 @@ class RealtimeBridge {
         item: { type: 'function_call_output', call_id: item.call_id, output },
       }),
     );
-    model.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
+    this.respond();
+  }
+
+  /** Asks the session for its next turn. */
+  private respond(): void {
+    this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
   }
 
   private fail(failure: string): void {

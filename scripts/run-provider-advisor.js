@@ -17,6 +17,7 @@ import {
   shouldPipePromptViaStdin,
 } from './lib/provider-args.mjs';
 import { CLAUDE_EMPTY_MCP_CONFIG, readOnlyRestriction, restrictedSurfaceEnabled } from './lib/restricted-surface.mjs';
+import { commandInvocation, findWindowsCommand } from './lib/windows-shim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -243,6 +244,21 @@ function killProcessGroup(pidFile) {
   }
 }
 
+// Antigravity (`agy`) is a real executable and starts as it is. On Windows another provider may be an npm .cmd shim, and cmd.exe reads
+// the prompt text it is handed, so the file is started by commandInvocation: a shim with a package bin script runs through node, and any
+// other .cmd runs through cmd.exe with each argument quoted. A prompt cmd.exe cannot carry unchanged (a double quote, a percent sign or
+// a bang) is refused before anything starts.
+function windowsInvocation(provider, binary, args) {
+  const file = SHOULD_USE_WINDOWS_SHELL && !NO_SHELL_PROVIDERS.has(provider) ? findWindowsCommand(binary) : null;
+  if (file === null) return { file: binary, args, windowsVerbatimArguments: false };
+  try {
+    return commandInvocation(file, args);
+  } catch (error) {
+    // The message names the characters only: the prompt itself is never printed.
+    throw new Error(`[ask-${provider}] ${error.message}. ${provider} starts through cmd.exe on Windows, so its prompt cannot hold these characters (see the omc ask section of docs/REFERENCE.md).`);
+  }
+}
+
 function ensureBinary(provider, binary) {
   const probeUsesShell = SHOULD_USE_WINDOWS_SHELL && !NO_SHELL_PROBE_PROVIDERS.has(provider);
   const probe = spawnSync(binary, ['--version'], {
@@ -405,7 +421,7 @@ async function main() {
   const binaryToRun = resolveNoShellBinary(provider, binary);
   ensureBinary(provider, binaryToRun);
   const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
-  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  // The model is an argv value. On Windows a .cmd provider without a package bin script starts through cmd.exe, which takes only plain model ids here.
   if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
     console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
     process.exit(1);
@@ -422,30 +438,22 @@ async function main() {
   }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
-  // The prompt travels in argv for these providers, so none of them goes through cmd.exe on Windows (NO_SHELL_PROVIDERS).
-  const useShell = SHOULD_USE_WINDOWS_SHELL && !NO_SHELL_PROVIDERS.has(provider);
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
   const pidDir = provider === 'blackbox' ? mkdtempSync(join(tmpdir(), 'omc-ask-pid-')) : null;
   // A shell spawn joins argv unquoted, so the Claude read-only configuration travels as a quoted file path there.
-  const mcpDir = readOnly && provider === 'claude' && useShell && restrictedSurfaceEnabled() ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
+  const mcpDir = readOnly && provider === 'claude' && SHOULD_USE_WINDOWS_SHELL && restrictedSurfaceEnabled() ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
   let run;
   try {
     let promptFile;
     if (promptDir) {
       promptFile = join(promptDir, 'prompt.md');
       writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
-      // A shell spawn joins argv with spaces unquoted, so quote the path in case
-      // the temp dir contains spaces (e.g. a Windows profile like "John Smith").
-      if (useShell) {
-        promptFile = `"${promptFile}"`;
-      }
     }
     const overrideWithEnvs = provider === 'openhands' && Boolean(process.env.LLM_MODEL);
     let mcpConfigFile;
     if (mcpDir) {
       mcpConfigFile = join(mcpDir, 'mcp-config.json');
       writeFileSync(mcpConfigFile, CLAUDE_EMPTY_MCP_CONFIG, { encoding: 'utf8', mode: 0o600 });
-      mcpConfigFile = `"${mcpConfigFile}"`;
     }
     const restriction = readOnly ? readOnlyRestriction(provider, { mcpConfigFile }) : { args: [], skipped: [] };
     for (const note of restriction.skipped) {
@@ -459,14 +467,15 @@ async function main() {
       overrideWithEnvs,
       restrictArgs: restriction.args,
     });
+    const invocation = windowsInvocation(provider, binaryToRun, providerArgs);
     const target = provider === 'blackbox'
       ? runUnderTerminal(binary, providerArgs, join(pidDir, 'pid'))
-      : { command: binaryToRun, args: providerArgs, env: buildProviderEnv(provider) };
+      : { command: invocation.file, args: invocation.args, env: buildProviderEnv(provider) };
     run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
       env: target.env,
-      shell: useShell,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       windowsHide: true,
       // Bound antigravity so an upstream non-TTY hang (#76) fails cleanly instead of
       // blocking forever; agy's own --print-timeout does not work. SIGKILL (not a

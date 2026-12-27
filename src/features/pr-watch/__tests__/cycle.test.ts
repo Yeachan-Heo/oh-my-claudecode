@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDaemonState, runPrWatchCycle, type PrWatchCycleContext } from '../daemon.js';
 import type { GhRunner } from '../gh.js';
-import { addWatch, claimPending, readRecord, recordPostedComments, type PrKey } from '../store.js';
+import { addWatch, claimPending, mutateRecord, readRecord, recordPostedComments, type PrKey } from '../store.js';
 
 const RATE_OK = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 4000 } } });
 const RATE_LOW = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 50 } } });
@@ -90,6 +90,24 @@ describe('runPrWatchCycle', () => {
       log: (entry) => { logged.push(entry); },
     };
   }
+
+  it('does not deliver a review again after more comments than the kept keys', async () => {
+    const script: Script = {
+      checks: '[]',
+      comments: [],
+      reviews: [{ id: 9, html_url: `${URL_12}#pullrequestreview-9`, user: { login: 'alice' }, body: 'change this', state: 'CHANGES_REQUESTED', submitted_at: stamp(1) }],
+      rate: RATE_OK,
+      head: 'abc123',
+    };
+    const gh = scriptedGh(script);
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    expect(readRecord(GITHUB_12, root)?.pending).toHaveLength(1);
+    script.comments = Array.from({ length: 2000 }, (_, i) => commentRow(100 + i, 'bob', `c${i}`, stamp(10 + i)));
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    mutateRecord(GITHUB_12, (record) => { record.pending = []; }, root);
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    expect(readRecord(GITHUB_12, root)?.pending).toEqual([]);
+  });
 
   it('turns a failing check into one pending ci_failure that mentions the PR number', async () => {
     const gh = scriptedGh({ checks: JSON.stringify([{ name: 'build', bucket: 'fail' }]), comments: [], rate: RATE_OK, head: 'abc123' });
@@ -228,5 +246,22 @@ describe('runPrWatchCycle', () => {
     expect(result.polled).toBe(2);
     expect(gh.calls).toContain('api --hostname ghe.example.com repos/acme/app/issues/7/comments?per_page=100&page=1');
     expect(gh.calls).toContain('api --hostname github.com repos/acme/app/issues/12/comments?per_page=100&page=1');
+  });
+
+  it('keeps the comment cursor between cycles so a comment is reported once', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'alice', 'first', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    const summaries: string[] = [];
+    const cursors: Array<string | undefined> = [];
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      if (cycle === 3) script.comments.push(commentRow(2, 'alice', 'second', stamp(2)));
+      await runPrWatchCycle(context(gh.run), state);
+      summaries.push(...claimPending('/w/app', 's1', root).map((event) => event.summary));
+      cursors.push(readRecord(GITHUB_12, root)?.commentCursors.issues);
+    }
+    expect(summaries.filter((summary) => summary.includes('first'))).toHaveLength(1);
+    expect(summaries.filter((summary) => summary.includes('second'))).toHaveLength(1);
+    expect(cursors).toEqual([stamp(-59), stamp(-59), stamp(-58), stamp(-58)]);
   });
 });

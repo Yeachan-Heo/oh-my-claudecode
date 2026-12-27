@@ -17,7 +17,7 @@ interface InterruptResponse {
   status: string;
 }
 
-const bridgeDir = new URL('../../../../bridge/', import.meta.url).pathname;
+const bridgeDir = new URL('../', import.meta.url).pathname;
 
 // Runs the real bridge: socket server, reader threads, signal handling and the executor loop.
 // User code cannot import modules (validate_user_code_ast), so this harness adds the time and

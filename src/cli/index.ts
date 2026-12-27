@@ -34,12 +34,14 @@ import {
   type OMCConfig,
 } from '../features/auto-update.js';
 import {
+  getPackageDir,
   install as installOmc,
   isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
   getInstallInfo
 } from '../installer/index.js';
+import { ensureContainedFsAddon } from '../installer/contained-fs-addon.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
@@ -63,6 +65,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
+import { doctorClaudeMdCommand } from './commands/doctor-claude-md.js';
 import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
@@ -70,6 +73,7 @@ import { deliveryCheckCommand } from './commands/delivery.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import { featuresCommand } from './commands/features.js';
 import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
@@ -115,9 +119,9 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
-import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
+import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
@@ -166,7 +170,9 @@ import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, fin
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
 import { OPERATE_DEFAULTS } from '../operate/state.js';
 import {
+  toolPolicyGuardSet,
   toolPolicyList,
+  toolPolicyMode,
   toolPolicyPackAdd,
   toolPolicyPackRemove,
   toolPolicyReview,
@@ -267,7 +273,7 @@ import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
-import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
+import { removedCommand } from './removed-command.js';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
 import { notifyCommand } from './commands/notify.js';
@@ -593,7 +599,8 @@ Examples:
     console.log(chalk.blue('Current configuration:\n'));
     const activeProfile = describeActiveModelProfile(config);
     if (activeProfile) console.log(chalk.gray(`${activeProfile}\n`));
-    console.log(JSON.stringify(config, null, 2));
+    // The Exa key may come from EXA_API_KEY, so apiKey values are masked before printing.
+    console.log(JSON.stringify(config, (key, value: unknown) => (key === 'apiKey' && typeof value === 'string' && value !== '' ? '***' : value), 2));
   });
 
 /**
@@ -1005,39 +1012,7 @@ Examples:
   });
 
 
-/**
- * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
- */
-program
-  .command('config-star-reminder <state>')
-  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
-  .addHelpText('after', `
-Examples:
-  $ omc config-star-reminder on
-  $ omc config-star-reminder off`)
-  .action((state: string) => {
-    if (state !== 'on' && state !== 'off') {
-      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
-      process.exit(1);
-    }
-    const config = loadConfigForUpdate();
-    config.starReminder = state === 'on';
-    try {
-      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
-    } catch (error) {
-      console.error(chalk.red('Failed to write configuration:'), error);
-      process.exit(1);
-    }
-    if (state === 'on') {
-      // The next session start checks GitHub again, not at the end of an older 30-day or retry window.
-      try {
-        resetStarReminderCheck();
-      } catch {
-        // Best effort: the check then waits for the window the state already holds.
-      }
-    }
-    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
-  });
+removedCommand(program, 'config-star-reminder', 'There is no replacement: the GitHub star request was removed.');
 
 /**
  * Model-profile subcommand - list, show, and activate named model profiles
@@ -1564,6 +1539,12 @@ Note:
     }
   });
 
+// Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
+// Commander runs a parent preAction hook for subcommands too, so this prints once for `teleport <ref>`, `list` and `remove`.
+teleportCmd.hook('preAction', () => {
+  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
+});
+
 teleportCmd
   .command('list')
   .description('List existing worktrees in ~/Workspace/omc-worktrees/')
@@ -2032,7 +2013,7 @@ memoryCmd
   .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
   .option('--tail [count]', 'Rows to show, the last 20 by default')
   .action((options: { tail?: string | boolean }) => {
-    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options));
   });
 
 memoryCmd
@@ -2092,7 +2073,7 @@ memoryInboxCmd
 
 memoryCmd
   .command('rebuild')
-  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs the switch: omc-setup or OMC_AUTO_MEMORY=1)')
   .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
   .action((options: { limit?: string }) => {
     const args = ['--rebuild'];
@@ -2382,6 +2363,20 @@ toolPolicyCmd
   .option('--scope <scope>', 'switch file: project, local or user', 'project')
   .action((name: string, options: { scope: string }) => {
     process.exitCode = toolPolicySetEnabled(name, options.scope, false, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('guard-set <action>')
+  .description('Enable or disable the guard set (curl or wget piped into an interpreter or shell, terraform destroy, kubectl and cloud deletes, .env reads) in ~/.omc/tool-policies.json; enable starts in observe mode')
+  .action((action: string) => {
+    process.exitCode = toolPolicyGuardSet(action, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('mode <mode>')
+  .description('Set the mode of ~/.omc/tool-policies.json: observe (log each hit, let the call through) or enforce (refuse or ask)')
+  .action((mode: string) => {
+    process.exitCode = toolPolicyMode(mode, { cwd: process.cwd() });
   });
 
 toolPolicyCmd
@@ -3072,6 +3067,18 @@ Examples:
   });
 
 doctorCmd
+  .command('claude-md')
+  .description('Check whether the OMC block in CLAUDE.md and CLAUDE-omc.md was edited by hand since OMC last wrote it (reads only)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor claude-md                        Show the state of the OMC block in each CLAUDE file
+  $ omc doctor claude-md --json                 Output the states as JSON`)
+  .action((_options, command) => {
+    process.exit(doctorClaudeMdCommand({ json: command.optsWithGlobals().json ?? false }));
+  });
+
+doctorCmd
   .command('cache')
   .description('Start context fingerprint: which sections change between runs, and the first-turn prompt cache read share')
   .option('--json', 'Output as JSON')
@@ -3317,7 +3324,7 @@ Examples:
   $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
   $ omc compress simulate page.html --tool WebFetch --json
 
-Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+Command filters (git, cargo, go test, ...) run before the generic cut in the hook; simulate does not run them.`)
   .action((file, options) => {
     process.exit(compressSimulateCommand(file, options));
   });
@@ -3478,6 +3485,9 @@ whatsNewCmd
     process.exit(result.exitCode);
   });
 
+// OMC features from the registry: list them, or switch one on or off in settings.json.
+program.addCommand(featuresCommand());
+
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
 
@@ -3580,6 +3590,8 @@ Examples:
       process.exit(1);
     }
 
+    ensureContainedFsAddon(getPackageDir(), (message) => console.log(chalk.yellow(message)));
+
     // Step 2: Show summary
     if (!options.quiet) {
       console.log('');
@@ -3680,6 +3692,23 @@ const attention = program
       json: options.json ?? false,
       all: options.all ?? false,
       refreshCache: options.refreshCache ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+program
+  .command('answer [askId] [text...]')
+  .description('List the open questions the agents asked, or answer one (opt-in: OMC_WISHLIST=1). Text that starts with "-" goes after "--"; "-" reads the answer from stdin')
+  .option('--drop <askId>', 'reject an open question: no answer will be handed over for it')
+  .option('--from-script', 'a script the user runs: skips the terminal and agent checks of a write (see TOOLS.md)')
+  .action(async (askId: string | undefined, words: string[], opts: { drop?: string; fromScript?: boolean }) => {
+    const { answerCommand } = await import('./commands/answer.js');
+    const result = await answerCommand({
+      askId,
+      text: words.length > 0 ? words.join(' ') : undefined,
+      drop: opts.drop,
+      fromScript: opts.fromScript,
     });
     console.log(result.stdout);
     process.exitCode = result.code;
@@ -3868,6 +3897,7 @@ program
   .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1), ado status|projects|push|pull|sync (opt-in: OMC_TASK_ADO=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
+  .option('--force', 'With export: overwrite a TODO.md that is not in OMC list format')
   .option('--json', 'Print the lists as JSON')
   .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
   .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
@@ -3888,6 +3918,7 @@ program
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
+      force: options.force,
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,

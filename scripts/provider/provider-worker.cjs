@@ -98,7 +98,9 @@ const realBinary = (profile) => {
 };
 const startDirect = () => {
   if (interrupted) process.exit(signalCode(interrupted));
-  const child = spawn(direct.binary, direct.args, { stdio: 'inherit', env: direct.env });
+  let invocation;
+  try { invocation = settingsLib.starterCommand(direct.binary, direct.args); } catch (e) { fail(127, e.message); }
+  const child = spawn(invocation.file, invocation.args, { stdio: 'inherit', env: direct.env });
   currentChild = child;
   child.on('error', (e) => fail(127, `cannot start claude: ${e.code || e.message}`));
   child.on('exit', (code, signal) => process.exit(interrupted ? signalCode(interrupted) : code ?? (signal ? signalCode(signal) : 0)));
@@ -811,7 +813,11 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // The child runs with spawn and is awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
   // A pool worker reads its failure rows every FAILURE_POLL_MS and once more when the child ends.
   const runChild = (args, childEnvironment) => new Promise((done) => {
-    const child = spawn(binary, args, { stdio: 'inherit', env: childEnvironment });
+    let child;
+    try {
+      const invocation = settingsLib.starterCommand(binary, args);
+      child = spawn(invocation.file, invocation.args, { stdio: 'inherit', env: childEnvironment });
+    } catch (e) { done({ error: e }); return; }
     currentChild = child;
     const poll = () => {
       if (!poolWorker) return;

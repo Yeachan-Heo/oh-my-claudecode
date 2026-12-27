@@ -15,8 +15,7 @@ vi.mock("../dispatcher.js", async (importOriginal) => ({
 
 const mockEventEnabled = vi.fn(() => true);
 const mockEventAllowed = vi.fn(() => true);
-vi.mock("../config.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../config.js")>()),
+vi.mock("../config.js", () => ({
   getNotificationConfig: () => ({ enabled: true }),
   isEventEnabled: () => mockEventEnabled(),
   getVerbosity: () => "session",
@@ -24,6 +23,7 @@ vi.mock("../config.js", async (importOriginal) => ({
   isEventAllowedByVerbosity: () => mockEventAllowed(),
   isCompactionEventSwitchedOn: () => false,
   getEnabledPlatforms: () => ["webhook"],
+  isEventWatchEvent: () => false,
   shouldIncludeTmuxTail: () => false,
 }));
 

@@ -5,12 +5,13 @@
  * The source runs only when OMC_CHANNEL_SOURCES names it, and it is a singleton: one session holds the port.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
 import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } from '../../integrations/msgraph/recording.js';
 import {
+  enqueueTranscriptNotification,
   handleTranscriptNotification,
   interruptedJobs,
   isTransient,
@@ -222,15 +223,25 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     };
     // Graph asks for a new expiry when a subscription needs reauthorization. The renewal runs after the lifecycle event is
     // taken and after Graph's 202, so the answer does not wait for it. A failed renewal is logged and reported to the session
-    // under its own event id. A transient failure forgets the lifecycle id, so Graph's next reminder is taken and renews again;
-    // a refused renewal keeps the id, and the subscription ends at its expiry.
-    const renewSubscription = async (subscriptionId: string, eventId: string): Promise<void> => {
+    // under its own event id. A transient failure forgets the Graph id, so Graph's next reminder is taken and renews again.
+    // That reminder is a new delivery: every accepted lifecycle delivery has its own event id, so it is not swallowed by the
+    // still pending entry of the first one. A refused renewal keeps the id, and the subscription ends at its expiry.
+    // The run id is new at each start of the source: a delivery pending from an earlier start keeps its old id and is
+    // redelivered, so a reminder of this start never matches it.
+    const run = randomUUID();
+    const lifecycleAttempts = new Map<string, number>();
+    const lifecycleEventId = (notificationId: string): string =>
+      `${notificationId}:${run}:${lifecycleAttempts.get(notificationId) ?? 1}`;
+    const renewSubscription = async (subscriptionId: string, notificationId: string, eventId: string): Promise<void> => {
       try {
         await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not renewed: ${reason}`);
-        if (isTransient(error)) receiver.forget(eventId);
+        if (isTransient(error)) {
+          receiver.forget(notificationId);
+          lifecycleAttempts.set(notificationId, (lifecycleAttempts.get(notificationId) ?? 1) + 1);
+        }
         await ctx
           .emit({
             eventId: `${eventId}:renewal-failed`,
@@ -244,19 +255,22 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
       config,
       onNotification: async (notification) => {
         if (notification.kind === 'lifecycle') {
+          const eventId = lifecycleEventId(notification.id);
           const delivered = await ctx.emit({
-            eventId: notification.id,
+            eventId,
             content: `Microsoft Graph lifecycle event ${notification.lifecycleEvent} for subscription ${notification.subscriptionId}`,
             meta: { lifecycle_event: notification.lifecycleEvent },
           });
           if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
           if (notification.lifecycleEvent === 'reauthorizationRequired') {
-            void renewSubscription(notification.subscriptionId, notification.id);
+            void renewSubscription(notification.subscriptionId, notification.id, eventId);
           }
           return;
         }
         if (parseTranscriptResource(notification.resource) || (sttTemplate !== undefined && parseRecordingResource(notification.resource))) {
-          // A job can wait minutes between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
+          // The pending transcript job is written before Graph gets 202, so a restart can resume it. A job can wait minutes
+          // between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
+          enqueueTranscriptNotification(notification, ctx.omcRoot);
           runJob(notification).catch((error: unknown) => {
             console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
           });

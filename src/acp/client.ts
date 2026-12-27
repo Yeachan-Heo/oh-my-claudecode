@@ -26,7 +26,7 @@ const BASE_ENV_PREFIXES = ['LC_', 'XDG_'];
  * gets them only from the secrets store, never through envAllow.
  */
 const PROVIDER_KEY_NAME =
-  /(?:_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN)|^AWS_(?:SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_BEDROCK))$/i;
+  /(?:_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN)|^AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_BEDROCK))$/i;
 
 /**
  * Environment for an adapter: the base names, the prefixes and the alias's envAllow names only. Windows env names are not case-sensitive

@@ -222,7 +222,7 @@ function normalizeSkillNameForRuntimeRendering(skillName: string): string {
 export function renderBundledSkillBody(skillName: string, body: string): string {
   const normalizedSkillName = normalizeSkillNameForRuntimeRendering(skillName);
   const rewrittenBody = rewriteOmcCliInvocations(body.trim());
-  return normalizedSkillName === 'deep-interview' || normalizedSkillName === 'deep-dive'
+  return normalizedSkillName === 'deep-interview'
     ? applyDeepInterviewRuntimeSettings(rewrittenBody)
     : rewrittenBody;
 }

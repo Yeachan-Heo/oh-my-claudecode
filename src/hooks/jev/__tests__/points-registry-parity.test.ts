@@ -25,7 +25,6 @@ import {
   NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS,
   POINT_DEFAULT_EXCERPT_CHARS as TS_POINT_EXCERPT_CHARS,
 } from '../config.js';
-import { getAllKeywords, KEYWORD_PRIORITY } from '../../keyword-detector/index.js';
 import { JUDGMENT_POINTS } from '../points.js';
 import {
   BREAKER_MAX_SECONDS,
@@ -47,7 +46,7 @@ import {
   POINT_PRIORITY as BREAKER_LIBRARY_POINT_PRIORITY,
   PRIORITY_SHARE as BREAKER_LIBRARY_PRIORITY_SHARE,
 } from '../../../../scripts/lib/jev-breaker.mjs';
-import type { JevPointVariant, JevQuestions } from '../../../../scripts/lib/jev-points.mjs';
+import type { JevPointVariant } from '../../../../scripts/lib/jev-points.mjs';
 import type { JudgmentPointName } from '../types.js';
 
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
@@ -180,13 +179,9 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
 
 const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
-// Triggers that TypeScript detects and acts on but that neither path asks Jev about:
-// the script path has no detector and no action for them (codex stays in the list as it was before).
-const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
-
 describe('registry shape', () => {
-  it('declares the 13 judgment points with a status of the three allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(13);
+  it('declares the 9 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(9);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);
@@ -215,16 +210,12 @@ describe('TypeScript runtime parity', () => {
     const points: JudgmentPointName[] = [
       'intent',
       'loop-continuation',
-      'skill-trigger',
       'model-routing',
       'context-pruning',
-      'ralph-verdict',
-      'task-size',
       'learner-extraction',
-      'slop-warning',
       'simplifier-trigger',
     ];
-    expect(points).toHaveLength(10);
+    expect(points).toHaveLength(6);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -232,43 +223,7 @@ describe('TypeScript runtime parity', () => {
       expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
       compared += sets.length;
     }
-    expect(compared).toBe(11); // loop-continuation declares two question sets, the other nine declare one
-  });
-
-  it('sends the same skill-trigger question from the TypeScript path and the script path, in the same order', () => {
-    const scriptSet = extractDeclarations('scripts/keyword-detector.mjs', ['SKILL_TRIGGER_QUESTIONS']).SKILL_TRIGGER_QUESTIONS as JevQuestions;
-    const tsSet = tsQuestionSets('skill-trigger')[0] as JevQuestions;
-    // The order goes on the wire and into questions_version, and toEqual ignores key order, so the order is pinned here.
-    const order = [
-      'cancel', 'ralph', 'autopilot', 'ralplan', 'tdd', 'code-review', 'security-review', 'ultrathink',
-      'deepsearch', 'analyze', 'deep-interview', 'codex', 'ultragoal', 'ai-slop-cleaner', 'wiki', 'none',
-    ];
-    expect(Object.keys(tsSet['skill-trigger'].criteria ?? {})).toEqual(order);
-    expect(Object.keys(scriptSet['skill-trigger'].criteria ?? {})).toEqual(order);
-    expect(tsSet).toEqual(scriptSet);
-  });
-
-  it('declares one skill-trigger question object for both paths, not a copy per path', () => {
-    expect(tsVariant('skill-trigger').questionSets[0]).toBe(scriptVariant('skill-trigger').questionSets[0]);
-  });
-
-  it('keeps the one skill-trigger criteria list in step with KEYWORD_PRIORITY', () => {
-    // The list omits `team` (never detected) and the triggers that neither path asks about (see the next test).
-    const expected = KEYWORD_PRIORITY.filter((type) => type !== 'team' && !SKILL_TRIGGER_NOT_ASKED.includes(type));
-    const criteria = tsQuestionSets('skill-trigger')[0] as JevQuestions;
-    expect(Object.keys(criteria['skill-trigger'].criteria ?? {}).sort()).toEqual([...expected, 'none'].sort());
-  });
-
-  it('does not ask Jev about gemini, cursor or antigravity in either path, while TypeScript detection still acts on them', () => {
-    const tsCriteria = (tsQuestionSets('skill-trigger')[0] as JevQuestions)['skill-trigger'].criteria;
-    const scriptCriteria = scriptVariant('skill-trigger').questionSets[0]['skill-trigger'].criteria;
-    for (const trigger of SKILL_TRIGGER_NOT_ASKED) {
-      expect(tsCriteria, trigger).not.toHaveProperty(trigger);
-      expect(scriptCriteria, trigger).not.toHaveProperty(trigger);
-    }
-    expect(getAllKeywords('use gemini for UI')).toContain('gemini');
-    expect(getAllKeywords('use cursor for edits')).toContain('cursor');
-    expect(getAllKeywords('use antigravity for UI')).toContain('antigravity');
+    expect(compared).toBe(7); // loop-continuation declares two question sets, the other five declare one
   });
 
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
@@ -279,10 +234,6 @@ describe('TypeScript runtime parity', () => {
 
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
   // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
-  const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-    'SKILL_TRIGGER_QUESTIONS',
-    'TASK_SIZE_QUESTIONS',
-  ]);
   const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', [
     'LOOP_CONTINUATION_NOUL_QUESTIONS',
     'LEARNER_EXTRACTION_QUESTIONS',
@@ -292,14 +243,9 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
   it('matches the question constants of every script sender', () => {
-    expect(scriptVariant('skill-trigger').questionSets[0]).toEqual(keywordDetector.SKILL_TRIGGER_QUESTIONS);
-    expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);
     expect(scriptVariant('loop-continuation').questionSets[0]).toEqual(persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS);
     expect(scriptVariant('learner-extraction').questionSets[0]).toEqual(persistentMode.LEARNER_EXTRACTION_QUESTIONS);
-    expect(scriptVariant('slop-warning').questionSets[0]).toEqual(
-      extractDeclarations('scripts/pre-tool-enforcer.mjs', ['SLOP_WARNING_QUESTIONS']).SLOP_WARNING_QUESTIONS,
-    );
     expect(scriptVariant('context-pruning').questionSets[0]).toEqual(postToolVerifier.CONTEXT_PRUNING_QUESTIONS);
     expect(scriptVariant('simplifier-trigger').questionSets[0]).toEqual(codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS);
     expect(scriptVariant('delegation').questionSets[0]).toEqual(jevDelegation.DELEGATION_QUESTIONS);

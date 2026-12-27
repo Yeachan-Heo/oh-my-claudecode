@@ -6,13 +6,13 @@
  * The hook script frames the returned text as untrusted data and writes it out.
  */
 
-import { basename } from 'path';
-import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
+import { basename, join } from 'path';
+import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/memory-index.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
-import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
+import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
-import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, redactSecrets, sanitizeQuery, type RecallMode } from './gate.js';
+import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -21,6 +21,8 @@ import {
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
 import { externalRecallText } from './external.js';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
@@ -41,6 +43,8 @@ export interface RecallInput {
    * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
    */
   deadline?: number;
+  /** Cancels requests that outlive the caller's budget, such as embedding calls. */
+  signal?: AbortSignal;
 }
 
 export interface RecallResult {
@@ -70,6 +74,8 @@ interface FreeHit {
   id: string;
   title: string;
   text: string;
+  /** The same window cut from the page after redactSecrets: the only text sent to the judge and the reranker. */
+  judgeText: string;
   /** Only a page with `recall: true` may have its text sent to the judge or the reranker or put in the context. */
   recall: boolean;
 }
@@ -111,16 +117,16 @@ function judgeBudget(deadline: number | undefined): number {
  * item gets its before and after. Nothing is updated here: the caller applies a reminder's record change only when
  * the reminder is shown, so an item that did not fit the block is reported on a later turn.
  */
-function reminders(state: RecallState, byId: Map<string, Candidate>): Reminder[] {
+function reminders(state: RecallState, byId: Map<string, Candidate>, mask: (text: string) => string): Reminder[] {
   const found: Reminder[] = [];
   for (const [id, record] of Object.entries(state.injected)) {
     const current = byId.get(id);
     if (!current) {
       found.push({ change: { id, removed: true }, apply: () => { delete state.injected[id]; } });
     } else if (current.sha256 !== record.sha256) {
-      const preview = cpSlice(current.text, PREVIEW_CHARS);
+      const preview = cpSlice(mask(current.text), PREVIEW_CHARS);
       found.push({
-        change: { id, before: record.preview, after: preview },
+        change: { id, before: mask(record.preview), after: preview },
         apply: () => { state.injected[id] = { ...record, sha256: current.sha256, preview }; },
       });
     }
@@ -142,13 +148,33 @@ function noteJudge(state: RecallState, reason: JudgeFailure | null, now: number)
   }
 }
 
+/** The preview starts at most this many characters before the hit, so the hit and the text after it stay in the preview. */
+const PREVIEW_BEFORE = 60;
+/**
+ * A window of masked content around the first query word, or around the original hit offset. The window and its two
+ * ellipses fit within PREVIEW_CHARS.
+ */
+function previewAround(content: string, query: string, hitOffset: number): string {
+  const lower = content.toLowerCase();
+  let hit = -1;
+  for (const word of wordsOf(query)) {
+    const at = lower.indexOf(word);
+    if (at !== -1 && (hit === -1 || at < hit)) hit = at;
+  }
+  if (hit === -1) hit = Math.min(Math.max(hitOffset, 0), content.length);
+  const start = Math.max(0, hit - PREVIEW_BEFORE);
+  const end = Math.min(content.length, start + PREVIEW_CHARS - 2);
+  const body = content.slice(start, end).replace(/\s+/g, ' ').trim();
+  return `${start > 0 ? '…' : ''}${body}${end < content.length ? '…' : ''}`;
+}
+
 /** Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. */
-async function freeHits(root: string, query: string, now: number): Promise<FreeHit[]> {
+async function freeHits(root: string, query: string, now: number, literals: readonly string[], signal?: AbortSignal): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
     // The search masks each preview before its window is cut, so a secret cut at the window start is still masked.
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], mask: redactSecrets });
+    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal, mask: redactSecrets });
   } catch {
     return [];
   }
@@ -160,10 +186,14 @@ async function freeHits(root: string, query: string, now: number): Promise<FreeH
     if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;
+    const maskedContent = maskMemoryText(page.content, literals);
+    // The judge and the reranker get a window cut from the whole page after redactSecrets, so a secret the cut would split is masked.
+    const redactedContent = redactSecrets(maskedContent);
     hits.push({
       id: match.doc.id,
-      title: match.doc.title,
-      text: cpSlice(match.preview.text, PREVIEW_CHARS),
+      title: maskMemoryText(match.doc.title, literals),
+      text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
+      judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
     });
   }
@@ -182,11 +212,12 @@ async function judgeFreeHits(
   hits: FreeHit[],
   now: number,
   timeoutMs: number,
+  mask: (text: string) => string,
 ): Promise<{ items: MemoryItem[]; verdicts: Array<{ id: string; verdict: string }>; summarized: FreeHit[] }> {
   if (judge && judgeOpen) {
-    const previews = hits.map(hit => hit.text);
+    const previews = hits.map(hit => hit.judgeText);
     if (judge.mode === 'summarize') {
-      const answer = await summarizeHits(judge, query, previews, timeoutMs);
+      const answer = await summarizeHits(judge, query, previews, timeoutMs, mask);
       noteJudge(state, answer.ok ? null : answer.reason, now);
       const text = answer.ok ? answer.text : null;
       return { items: text ? [{ id: SUMMARY_ID, text }] : [], verdicts: [], summarized: text ? hits : [] };
@@ -215,7 +246,12 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const env = input.env ?? process.env;
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
-  if (!isUserPrompt(input.prompt) || isNoRecallTurn(input.prompt, env)) return { mode, context: null };
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) return { mode, context: null };
+  const mask = (text: string): string => maskMemoryText(text, secrets.literals);
+  const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
+  const words = userPromptWords(prompt);
+  if (words === null || isNoRecallTurn(prompt, env)) return { mode, context: null };
   const deterministic = input.deterministic === true;
 
   const now = input.now ?? Date.now();
@@ -223,13 +259,17 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
   const attenuated = attenuatedIds(input.utilityRoot, env);
-  const allCandidates = await loadApprovedCandidates(input.root, now);
+  const allCandidates = (await loadApprovedCandidates(input.root, now)).map(candidate => ({
+    ...candidate,
+    title: mask(candidate.title),
+    text: mask(candidate.text),
+  }));
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
-  const reminding = reminders(state, byId);
-  const pastOK = recallGate(env) === 'always' || isPastQuestion(input.prompt);
-  const query = sanitizeQuery(input.prompt);
+  const reminding = reminders(state, byId, mask);
+  const pastOK = recallGate(env) === 'always' || isPastQuestion(words);
+  const query = sanitizeQuery(words);
   const queryWords = wordsOf(query);
   const scored = pastOK
     ? candidates
@@ -253,11 +293,11 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
   const externalSearch = mode === 'on' && pastOK && judgeBudget(input.deadline) > 0
-    ? externalRecallText(input.root, query, env).catch(() => null)
+    ? externalRecallText(input.root, query, env, mask).catch(() => null)
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const freeFound = (await freeHits(input.root, query, now))
+    const freeFound = (await freeHits(input.root, query, now, secrets.literals, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
@@ -266,14 +306,14 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
       const judgeable = freeFound.filter(hit => hit.recall);
       if (judge || !rerank) {
         if (judgeable.length > 0) {
-          const judged = await judgeFreeHits(state, judge, judgeOpen, query, judgeable, now, timeoutMs);
+          const judged = await judgeFreeHits(state, judge, judgeOpen, query, judgeable, now, timeoutMs, mask);
           freeItems = judged.items;
           verdicts = judged.verdicts;
           summarized = judged.summarized;
         }
-        if (!judge && approvedItems.length === 0) pointers = freeFound.map(hit => ({ id: hit.id, title: hit.title }));
+        if (!judge && approvedItems.length === 0) pointers = freeFound.map(hit => ({ id: mask(hit.id), title: hit.title }));
       } else if (judgeable.length > 0) {
-        const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.text), timeoutMs);
+        const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.judgeText), timeoutMs);
         if (scores.ok) {
           freeItems = judgeable
             .filter((_, index) => scores.scores[index] >= rerank.threshold)
@@ -342,7 +382,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
       const answer = await hintFor(judge, query, cpSlice(redactSecrets(fresh.text), 500), hintTimeout);
       noteJudge(state, answer.ok ? null : answer.reason, now);
       if (answer.ok && answer.changes && answer.sentence.trim() !== '') {
-        hint = hintBlock(answer.sentence);
+        hint = hintBlock(mask(answer.sentence));
         state.hintTimes.push(now);
       }
       writeState(input.root, input.sessionId, state);
@@ -356,9 +396,27 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
 
 /** The list of items injected in this session, for the summary before a compaction. Empty when none. */
 export function preCompactText(root: string, sessionId: string): string {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) return '';
   const state = readState(root, sessionId);
-  const entries = Object.entries({ ...state.freeInjected, ...state.injected }).sort((a, b) => a[1].turn - b[1].turn);
-  return precompactBlock(entries.map(([id, record]) => ({ id, preview: record.preview })));
+  const entries = Object.entries({ ...state.freeInjected, ...state.injected })
+    .filter(([id]) => pageStillServed(root, id))
+    .sort((a, b) => a[1].turn - b[1].turn);
+  return precompactBlock(entries.map(([id, record]) => ({ id, preview: maskMemoryText(record.preview, secrets.literals) })));
+}
+
+/** Whether a stored item is still served: a wiki or library page that was deleted, conflicted, withdrawn or expired is not. */
+function pageStillServed(root: string, id: string): boolean {
+  const read = (dir: string, slug: string): boolean => {
+    const filename = `${slug}.md`;
+    const page = readPageFile(join(dir, filename), filename);
+    if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) return false;
+    const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
+    return Number.isNaN(validUntil) || validUntil > Date.now();
+  };
+  if (id.startsWith('wiki:')) return read(getWikiDir(root), id.slice('wiki:'.length));
+  if (id.startsWith('global:')) return read(globalWikiDir(), id.slice('global:'.length));
+  return true;
 }
 
 /** After a compaction the injected text may be gone from the context: the next turn may inject it again. */

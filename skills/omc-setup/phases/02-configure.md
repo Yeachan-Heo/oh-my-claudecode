@@ -99,6 +99,18 @@ fi
 
 **Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
 
+## Step 2.4a: Contained-Filesystem Addon (macOS)
+
+A plugin installed from git on macOS has no `native/contained-fs-darwin-*.node`, and `omc graph run` refuses to start without it. On macOS run the package's postinstall script with `--repair`. It returns at once when the addon exists. A failed build prints the repair command and setup goes on:
+
+```bash
+if [ "$(node -p process.platform)" = "darwin" ]; then
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/postinstall-contained-fs.mjs" --repair
+fi
+```
+
+Show the script's output to the user. On other platforms this step does nothing and asks nothing.
+
 ## Step 2.5: OMC CLI Hint
 
 The OMC CLI (`omc` command) provides standalone helper commands such as `omc hud`, `omc teleport`, and `omc team ...`.
@@ -189,42 +201,41 @@ echo "Task tool set to: USER_CHOICE"
 
 **Note:** The beads context instructions will be injected automatically on the next session start.
 
-## Step 2.7: Star Request
+## Step 2.8: Guard Set
+
+The guard set is off by default and setup does not ask about it. It refuses a download piped into a shell or interpreter, `terraform destroy`, `kubectl` and cloud deletes, and it refuses reading and writing `.env` files. Its five rules start in observe mode: calls go through and are logged, and the rules you already have are not changed. Leave the switch files alone during setup. To turn the set on later, run `omc tool-policy guard-set enable` and report the file it wrote; `omc tool-policy guard-set disable` turns it off.
+
+## Step 2.8: Auto Lint and Test After Edits
+
+Off by default. Ask once per repository; nothing is enabled or saved without an explicit yes. Skip the whole step when the hook is not installed: an install without the plugin has no `auto-check.mjs` under `${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts`. Say in one sentence that the auto check comes with the plugin and is not installed here, then go on to the next step.
+
+1. From the project directory, run `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" detect`. It prints JSON with `repo` (the repository root), `preset` (`eslint`, `ruff`, `golangci-lint`, `rubocop`, or null) and `test` (an argv, or null).
+2. If both `preset` and `test` are null, skip this step.
+3. Show the user the repository root and the detected commands. The answer covers the main repository and all its git worktrees, including a checkout of another branch in one of them: its lint and test commands run that checkout's code. Then use AskUserQuestion, one question per detected field:
+   - Lint, offered first and marked recommended: "Run the `<preset>` lint after each edit in `<repo>`? A failure goes back to Claude as a fix report."
+   - Tests, offered second and not recommended: "Also run `<test>` when Claude stops after an edit in `<repo>`? A failure blocks the stop up to three times in a row."
+4. Save every detected field: a yes sends its value, a no sends `null` for that field, and a field left out keeps its saved value: `echo '<json>' | node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" save`, with `<json>` such as `{"preset":"eslint"}` or `{"preset":"eslint","test":["npm","test"]}`. The command writes `autoCheck.repos.<repo>` to the user config and keeps the other keys; an entry left without fields is removed. Nothing else is written, and the commands never run in other repositories.
+5. Tell the user that the hook now runs for this repository and its git worktrees, and that `OMC_AUTO_CHECK=0` in the environment turns it off everywhere.
+
+## Step 2.8: Autonomous Memory (background summaries)
 
 On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
 
+Preview first, read-only: run `omc memory gaps` in the project directory. It lists the sessions of the last 30 days (idle for 12 hours to 30 days) that have no memory extract yet. Tell the user how many it lists; the first run reads at most 8 of them.
+
 Use AskUserQuestion, once:
 
-**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install, from a later session start after a background check finds the repository unstarred (this needs a logged-in `gh`). You can change it later with `omc config-star-reminder on|off`."
+**Question:** "Read earlier sessions of this project in the background and keep a summary and skill drafts? Limits: at most 9 model calls per project per day (8 earlier sessions and 1 summary), and the content of the earlier sessions is sent to the model haiku. A git repository, its worktrees and its subdirectories are one project; one run per day, started only by a main session's start (not after /clear or compaction, not by subagents or workers). Skill drafts stay inactive until you promote them with `omc memory skills promote <name>`. Without the plugin (a `--no-plugin` install) this does not exist and does not run. Nothing runs without your yes."
 
 **Options:**
-1. **No (default)** - Show nothing.
-2. **Yes** - Show the request once per install at a session start.
+1. **No (default)** - Nothing runs.
+2. **Yes** - Enable the background summaries for this project only (the answer is saved for the project of the current directory).
 
-Store the answer as `STAR_CHOICE` (`off` or `on`) with the same `setup-json.mjs` pattern as Step 2.6, using the `star` action:
+Save the answer for this project with the `consent` command of `scripts/auto-memory.mjs`, run in the project directory. Set `AUTO_MEMORY_CHOICE` to `on` (Yes) or `off` (No):
 
 ```bash
-CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-case "$CONFIG_DIR" in
-  "~") CONFIG_DIR="$HOME" ;;
-  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
-  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
-esac
-CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
-mkdir -p "$(dirname "$CONFIG_FILE")"
-TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-trap 'rm -f "$TEMP_FILE"' EXIT
-if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" star "$CONFIG_FILE" "$TEMP_FILE" "STAR_CHOICE" \
-  && [ -s "$TEMP_FILE" ] \
-  && mv "$TEMP_FILE" "$CONFIG_FILE"; then
-  :
-else
-  echo "ERROR: Failed to update $CONFIG_FILE. Existing config was not modified."
-  rm -f "$TEMP_FILE"
-  exit 1
-fi
-trap - EXIT
-echo "Star request set to: STAR_CHOICE"
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-memory.mjs" consent "AUTO_MEMORY_CHOICE" --project "$PWD" || { echo "ERROR: Failed to save the autonomous memory answer."; exit 1; }
+echo "Autonomous memory for this project set to: AUTO_MEMORY_CHOICE"
 ```
 
 ## Save Progress

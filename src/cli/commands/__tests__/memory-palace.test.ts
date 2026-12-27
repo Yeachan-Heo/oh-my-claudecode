@@ -38,8 +38,6 @@ describe('omc memory palace', () => {
     if (savedSwitch === undefined) delete process.env.OMC_MEMORY_PALACE;
     else process.env.OMC_MEMORY_PALACE = savedSwitch;
     rmSync(tempDir, { recursive: true, force: true });
-    // buildProgram() is a module singleton; a fresh module keeps --out and other options from leaking into the next test.
-    vi.resetModules();
   });
 
   it('prints the hint and writes nothing without OMC_MEMORY_PALACE=1', async () => {
@@ -93,6 +91,8 @@ describe('omc memory palace', () => {
         ['-c', 'user.name=Palace Tester', '-c', 'user.email=palace@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'Start billing'],
         { cwd: tempDir },
       );
+      // commander 12 keeps the options of an earlier parseAsync on the shared program, so each case loads a fresh module.
+      vi.resetModules();
       const { buildProgram } = await import('../../index.js');
       await buildProgram().parseAsync(['node', 'omc', 'memory', 'palace', '--people', '--out', target]);
       expect(log).toHaveBeenCalledWith(`palace: ${target}`);
@@ -116,6 +116,8 @@ describe('omc memory palace', () => {
     vi.spyOn(process, 'cwd').mockReturnValue(sub);
     vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
+      // commander 12 keeps the options of an earlier parseAsync on the shared program, so each case loads a fresh module.
+      vi.resetModules();
       const { buildProgram } = await import('../../index.js');
       await buildProgram().parseAsync(['node', 'omc', 'memory', 'palace']);
     } finally {

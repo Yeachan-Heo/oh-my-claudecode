@@ -5,8 +5,9 @@
  */
 
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
-import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { recordOwnerCorrection, recordPostTool, type PostToolEvent } from './record.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
 export interface PostToolInput extends PostToolEvent {
   /** The payload's cwd: the observations and the recall state go to its memory utility root, as memory_feedback and the CLI read them. */
@@ -14,19 +15,19 @@ export interface PostToolInput extends PostToolEvent {
 }
 
 export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
-  if (!utilityEnabled()) return;
+  if (!utilityEnabled() || offRecordMarkedSync(input.sessionId)) return;
   try {
     const { cwd, ...event } = input;
-    await recordPostTool(resolveMemoryUtilityRoot(cwd), resolveProjectMemoryRoot(cwd), event);
+    await recordPostTool(resolveMemoryUtilityRoot(cwd), resolveAnchoredProjectMemoryRoot(cwd), event);
   } catch {
     // Fail-open: a failed observation never changes the tool result.
   }
 }
 
 export function recordOwnerCorrectionEvent(input: { cwd: string; sessionId: string; prompt: string }): void {
-  if (!utilityEnabled()) return;
+  if (!utilityEnabled() || offRecordMarkedSync(input.sessionId)) return;
   try {
-    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), resolveProjectMemoryRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
+    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), resolveAnchoredProjectMemoryRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
   } catch {
     // Fail-open: a failed observation never changes the prompt.
   }

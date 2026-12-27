@@ -7,7 +7,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
 } from '../../lib/memory-provider/__tests__/fake-memory-service.js';
@@ -60,6 +63,31 @@ describe('pre-approval in an SDK session', () => {
     expect(allowed).toContain('mcp__t__external_memory_get');
     expect(allowed).not.toContain('mcp__t__external_memory_forget');
     expect(allowed).not.toContain('mcp__t__memory_feedback');
+  });
+
+  it('lists the per-call confirmation flag on the in-process server as well as the standalone registry', async () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { ...FULL });
+    for (const [key, value] of Object.entries({ ...env, OMC_MEMORY_UTILITY: '1' })) {
+      if (value !== undefined) vi.stubEnv(key, value);
+    }
+    vi.resetModules();
+    const { omcToolsServer } = await import('../../mcp/omc-tools-server.js');
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([omcToolsServer.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const tools = (await client.listTools()).tools;
+      expect(tools.find(tool => tool.name === 'external_memory_forget')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'memory_feedback')?._meta).toEqual({
+        'anthropic/requiresUserInteraction': true,
+      });
+      expect(tools.find(tool => tool.name === 'external_memory_get')?._meta).toBeUndefined();
+    } finally {
+      await client.close();
+      await omcToolsServer.instance.close();
+    }
   });
 });
 
@@ -222,5 +250,35 @@ describe('on-demand search', () => {
     const result = await callTool(env, 'external_memory_search', { query: 'deploy' });
     expect(JSON.parse(textOf(result)).untrusted_external_context.items).toEqual([{ id: MEMORY_ID, content: 'alpha' }]);
     expect(service.requests).toHaveLength(1);
+  });
+
+  it('refuses the search in an off-record session before any request, and sends it once the session is on record again', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ results: [{ id: MEMORY_ID, memory: 'alpha', user_id: SCOPE_USER }] }) }));
+    const env = writeProviderFiles(dir, service.origin, { autoRecall: false });
+    const switchEnv = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(dir, 'jev') };
+    const saved = {
+      OMC_OFF_RECORD: process.env.OMC_OFF_RECORD,
+      OMC_JEV_LOG_DIR: process.env.OMC_JEV_LOG_DIR,
+      CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID,
+    };
+    try {
+      Object.assign(process.env, switchEnv, { CLAUDE_CODE_SESSION_ID: 'sess-off-record' });
+      expect(setOffRecord({ sessionId: 'sess-off-record', offRecord: true }, switchEnv)).toBe(true);
+      const refused = await callTool(env, 'external_memory_search', { query: 'deploy' });
+      expect(refused.isError).toBe(true);
+      expect(textOf(refused)).toContain('off-record');
+      expect(service.requests).toHaveLength(0);
+
+      expect(setOffRecord({ sessionId: 'sess-off-record', offRecord: false }, switchEnv)).toBe(true);
+      const allowed = await callTool(env, 'external_memory_search', { query: 'deploy' });
+      expect(allowed.isError).toBeUndefined();
+      expect(JSON.parse(textOf(allowed)).untrusted_external_context.items).toEqual([{ id: MEMORY_ID, content: 'alpha' }]);
+      expect(service.requests).toHaveLength(1);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });

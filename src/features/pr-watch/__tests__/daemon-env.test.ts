@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { createPrWatchDaemonEnv, prWatchDaemonStatus, stopPrWatchDaemon } from '../daemon.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { createPrWatchDaemonEnv, prWatchDaemonStatus, startPrWatchDaemon, stopPrWatchDaemon } from '../daemon.js';
 
 const SOURCE = {
   PATH: '/bin',
@@ -49,6 +50,20 @@ describe('createPrWatchDaemonEnv', () => {
 });
 
 describe('daemon pid file', () => {
+  it('a start while another start holds the lock spawns nothing and writes no pid file', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr-watch-start-'));
+    const held = acquireFileLockSync(join(root, 'daemon.lock'));
+    try {
+      expect(held).not.toBeNull();
+      const result = startPrWatchDaemon(root, {}, { modulePath: join(root, 'missing.js') });
+      expect(result).toEqual({ success: false, message: 'pr-watch daemon is being started by another process' });
+      expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
+    } finally {
+      if (held) releaseFileLockSync(held);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('a pid whose start time is another process is not the daemon, and stop sends it no signal', () => {
     const root = mkdtempSync(join(tmpdir(), 'pr-watch-pid-'));
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);

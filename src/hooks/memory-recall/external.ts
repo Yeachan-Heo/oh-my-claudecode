@@ -13,24 +13,29 @@ import { getSecurityConfig } from '../../lib/security-config.js';
 const SEARCH_LIMIT = 5;
 
 /** The envelope text for one prompt, or null when the service is off, out of scope, failing, or empty. */
-export async function externalRecallText(root: string, query: string, env: NodeJS.ProcessEnv): Promise<string | null> {
-  const claudeMem = loadClaudeMemConfig(env);
+export async function externalRecallText(
+  root: string,
+  query: string,
+  env: NodeJS.ProcessEnv,
+  mask: (text: string) => string = text => text,
+): Promise<string | null> {
+  const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
     if (!isInsideRepository(claudeMem.repositoryRoot, root) || getSecurityConfig(root).disableExternalLLM) return null;
     const context = await claudeMemContext(claudeMem, env, { scope: 'agent', query });
-    return context === null ? null : claudeMemEnvelope(context);
+    return context === null ? null : claudeMemEnvelope(mask(context));
   }
-  const config = loadProviderConfig(env);
+  const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null) return null;
   if (!isInsideRepository(config.autoRecall.repositoryRoot, root)) return null;
   const result = await createMemoryProvider(config, env).search(query, SEARCH_LIMIT, config.autoRecall.timeoutMs);
   if (!result.ok) return null;
-  return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: memory.id, content: memory.content })));
+  return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: mask(memory.id), content: mask(memory.content) })));
 }
 
 /** The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty. */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
-  const config = loadClaudeMemConfig(env);
+  const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd) || getSecurityConfig(cwd).disableExternalLLM) return null;
   const context = await claudeMemContext(config, env, { scope: 'session-start' });
   return context === null ? null : claudeMemEnvelope(context);

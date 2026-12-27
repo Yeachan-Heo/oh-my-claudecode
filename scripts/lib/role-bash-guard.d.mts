@@ -4,6 +4,8 @@
 export type RoleBashVerdict = { ok: true; reason: null } | { ok: false; reason: string };
 
 export interface RoleBashOptions {
+  /** The hook working directory; a /tmp redirect must not write into it. */
+  cwd?: string;
   teamApi?: boolean;
   ownWorkerDir?: string;
 }

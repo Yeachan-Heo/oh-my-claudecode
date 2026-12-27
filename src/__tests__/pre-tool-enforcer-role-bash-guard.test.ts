@@ -3,7 +3,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -117,11 +117,16 @@ function resetLog() {
 }
 
 describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
-  it('does nothing when OMC_ROLE_BASH_GUARD is off or unset, and writes no row', () => {
+  it('off: does nothing and writes no row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'off' }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('unset: the guard is shadow, so an explore rm passes with a would-deny row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: undefined }))).toBe('allow');
-    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'on' }))).toBe('allow');
-    expect(logRows()).toEqual([]);
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny' })]);
   });
 
   it('shadow: lets an explore rm through and leaves one would-deny row', () => {
@@ -152,6 +157,42 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     const reason = parseOutput(result)?.hookSpecificOutput?.permissionDecisionReason as string;
     expect(reason).toMatch(/^\[ROLE BASH\] oh-my-claudecode:explore runs with a read-only shell: rm is not read-only\. Allowed: /);
     expect(logRows()[0]).toMatchObject({ decision: 'deny' });
+  });
+
+  it('deny: a PowerShell call passes with a would-deny row, though its text is not read', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, EXPLORE))).toBe('allow');
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' })]);
+  });
+
+  it.skipIf(process.platform === 'win32')('deny: a /tmp redirect is allowed only to a plain file that resolves under /tmp', () => {
+    const scratch = mkdtempSync('/tmp/omc-role-guard-');
+    try {
+      const plain = join(scratch, 'review.diff');
+      writeFileSync(plain, '');
+      const hardSource = join(scratch, 'hard-source.diff');
+      writeFileSync(hardSource, '');
+      const hardLink = join(scratch, 'hard-link.diff');
+      linkSync(hardSource, hardLink);
+      const symlinkFile = join(scratch, 'symlink-file.diff');
+      symlinkSync(SCRIPT_PATH, symlinkFile);
+      const symlinkDir = join(scratch, 'symlink-dir');
+      symlinkSync(process.cwd(), symlinkDir);
+      expect(verdictOf(callBash(`git diff > ${plain}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff >> ${join(scratch, 'new.diff')}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff > ${symlinkFile}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${hardLink}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${symlinkDir}/x.diff`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${scratch}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${join(process.cwd(), 'out.diff')}`, EXPLORE))).toBe('deny');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('deny: a brace expansion that turns into find options is refused', () => {
+    expect(verdictOf(callBash('find . {-delete,-print}', EXPLORE))).toBe('deny');
+    expect(verdictOf(callBash("find . -name '*.{ts,js}' -print", EXPLORE))).toBe('allow');
   });
 
   it('deny: a parse error is refused', () => {
@@ -266,9 +307,14 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
   });
 
-  it('deny: PowerShell is refused in both profiles', () => {
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('deny');
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('deny');
+  it('deny: PowerShell passes in both profiles and is only logged as would-deny', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('allow');
+    expect(logRows()).toEqual([
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+    ]);
   });
 
   it('deny: the Monitor command is read like a Bash command', () => {

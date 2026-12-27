@@ -163,6 +163,17 @@ const TEST_FORMS = [
 ];
 
 describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production hook entries', () => {
+  it('judges the target of offload_task like a write of that file', () => {
+    const call = (target: string) => runHook('pre-tool-enforcer.mjs', {
+      tool_name: 'mcp__t__offload_task',
+      tool_input: { task: 'gen', text: 'x', files: ['src/a.ts'], target },
+    }, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the control: an Edit of the source is refused').toBe(true);
+    const run = call('src/a.ts');
+    expect(run.denied, run.detail).toBe(true);
+    expect(call('').denied).toBe(false);
+  });
+
   it('classifies writes against the project root when the payload cwd is a subdirectory', () => {
     execFileSync('git', ['init', '-q'], { cwd: ws });
     mkdirSync(join(ws, 'pkg'), { recursive: true });

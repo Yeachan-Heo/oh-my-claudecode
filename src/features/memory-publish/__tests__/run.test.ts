@@ -1,5 +1,5 @@
 /**
- * The drain as the worker runs it: sinks built from the environment, the source id kept under the home directory, a stored wiki page
+ * The drain as the worker runs it: sinks built from the environment, the source id kept in the global OMC state root, a stored wiki page
  * ending up as an Obsidian note in its project folder, and a drain process started from the source module.
  */
 import { execFileSync, spawn } from 'node:child_process';
@@ -55,6 +55,7 @@ beforeEach(() => {
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', vault);
   vi.stubEnv('HOME', home);
+  vi.stubEnv('OMC_HOME', join(root, 'omc'));
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -73,7 +74,7 @@ function storePage(dir = project, filename = 'auth.md'): void {
 }
 
 function sourceId(): string {
-  return readFileSync(join(home, '.omc', 'memory-publish-source-id'), 'utf8').trim();
+  return readFileSync(join(root, 'omc', 'state', 'memory-publish-source-id'), 'utf8').trim();
 }
 
 /** A child process that loads the drain from the module the drainer names and runs it, as the detached drain does. */
@@ -93,7 +94,7 @@ function runDrainChild(dir: string): Promise<number | null> {
 }
 
 describe('runMemoryPublishDrain', () => {
-  it('turns a stored page into an Obsidian note in its project folder under the source id from the home directory', async () => {
+  it('turns a stored page into an Obsidian note in its project folder under the source id from the global OMC state root', async () => {
     storePage();
     const report = await runMemoryPublishDrain(project, process.env);
     expect(report.published).toBe(1);

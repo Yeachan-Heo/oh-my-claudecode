@@ -5,6 +5,11 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { atomicWriteFileSync } from "../lib/atomic-write.js";
+
+/** Past this many replies the buffer drops the oldest ones, down to KEPT_RECORDS. An agent that far behind loses them. */
+export const MAX_BUFFERED_RECORDS = 10_000;
+export const KEPT_RECORDS = 5_000;
 
 /** One reply as the agent reads it. reply_to_message_id is the id of the platform message it answers. */
 export interface InboundRecord {
@@ -65,6 +70,18 @@ export function createInboundBuffer(file: string): InboundBuffer {
     write(JSON.stringify({ buffer: bufferId }));
   }
   const id: string = bufferId;
+  const compact = (): void => {
+    if (records.length <= MAX_BUFFERED_RECORDS) return;
+    records.splice(0, records.length - KEPT_RECORDS);
+    const lines = [{ buffer: id }, ...records].map((line) => `${JSON.stringify(line)}\n`);
+    try {
+      atomicWriteFileSync(file, lines.join(""));
+      lineOpen = false;
+    } catch {
+      // The record is already stored: the longer file stays and the next start compacts it.
+    }
+  };
+  compact();
   const waiters = new Set<() => void>();
   const wake = (): void => {
     for (const waiter of [...waiters]) waiter();
@@ -76,6 +93,7 @@ export function createInboundBuffer(file: string): InboundBuffer {
       const numbered: InboundRecord = { seq: (records[records.length - 1]?.seq ?? 0) + 1, ...record };
       write(JSON.stringify(numbered));
       records.push(numbered);
+      compact();
       wake();
       return numbered;
     },

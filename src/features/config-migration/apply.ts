@@ -436,7 +436,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         const before = ownEntry(projectTarget.beforeEntries, name);
         servers.push({ name, scope: 'project', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
-      atomicWriteJsonSync(projectTarget.path, { ...projectTarget.doc, mcpServers: nextServers });
+      atomicWriteJsonSync(projectTarget.path, { ...projectTarget.doc, mcpServers: nextServers }, undefined, undefined, true);
       // Recorded right after the atomic write and before the mode is set: a failing chmod then still leaves a record for rollback.
       files.push({
         path: projectTarget.path,

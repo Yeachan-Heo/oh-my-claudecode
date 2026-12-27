@@ -66,23 +66,20 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   }
   const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const server = createServer((request, response) => {
-    // A rejection means the client broke off mid-request. The socket is dropped and the server keeps running.
+    // A rejection drops that one socket and the server keeps running.
     serve(request, response, options.routes, expected, maxBytes).catch(() => response.destroy());
   });
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
     server.on('upgrade', (request, socket, head) => {
-      const path = pathOf(request.url ?? '/');
-      if (path === undefined) {
-        const status = badPathStatus(request, expected) === 401 ? '401 Unauthorized\r\nWWW-Authenticate: Bearer' : '400 Bad Request';
-        // The http server no longer listens on an upgraded socket, so a reset by the client is handled here.
-        socket.on('error', () => socket.destroy());
-        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+      const pathname = requestPath(request.url ?? '/');
+      if (pathname === undefined) {
+        socket.destroy();
         return;
       }
       // A failing upgrade closes that one socket; the server keeps running.
       try {
-        upgrade(path, request, socket, head);
+        upgrade(pathname, request, socket, head);
       } catch {
         socket.destroy();
       }
@@ -105,20 +102,6 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   });
 }
 
-/** The path of a request target, or undefined when the target is not a valid URL (`//`). */
-function pathOf(target: string): string | undefined {
-  try {
-    return new URL(target, 'http://127.0.0.1').pathname;
-  } catch {
-    return undefined;
-  }
-}
-
-/** The answer to a target without a path. A request without the receiver token learns nothing about its path. */
-function badPathStatus(request: IncomingMessage, expected: Buffer | undefined): 400 | 401 {
-  return expected !== undefined && !sameToken(request.headers.authorization ?? '', expected) ? 401 : 400;
-}
-
 async function serve(
   request: IncomingMessage,
   response: ServerResponse,
@@ -127,11 +110,10 @@ async function serve(
   maxBytes: number,
 ): Promise<void> {
   const target = request.url ?? '/';
-  const path = pathOf(target);
+  const path = requestPath(target);
   if (path === undefined) {
     request.resume();
-    const status = badPathStatus(request, expected);
-    send(response, status, status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});
+    send(response, 400, { Connection: 'close' });
     return;
   }
   const onPath = routes.filter((route) => route.path === path);
@@ -153,7 +135,14 @@ async function serve(
     send(response, 405);
     return;
   }
-  const body = await readBody(request, maxBytes);
+  let body: string | 'too-large';
+  try {
+    body = await readBody(request, maxBytes);
+  } catch {
+    // The client dropped the connection while sending the body. The answer is for a socket that may already be closed.
+    send(response, 400, { Connection: 'close' });
+    return;
+  }
   if (body === 'too-large') {
     send(response, 413, { Connection: 'close' });
     return;
@@ -192,6 +181,15 @@ function readBody(request: IncomingMessage, maxBytes: number): Promise<string | 
     request.on('end', () => resolve(tooLarge ? 'too-large' : Buffer.concat(chunks).toString('utf8')));
     request.on('error', reject);
   });
+}
+
+/** The path of a request target, or undefined when the target is not a URL, such as `//[`. */
+function requestPath(target: string): string | undefined {
+  try {
+    return new URL(target, 'http://127.0.0.1').pathname;
+  } catch {
+    return undefined;
+  }
 }
 
 function sameToken(header: string, expected: Buffer): boolean {

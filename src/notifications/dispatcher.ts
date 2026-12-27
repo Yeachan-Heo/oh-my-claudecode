@@ -14,6 +14,7 @@ import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
 import { randomBytes } from "crypto";
 import { basename } from "path";
+import { redactTokens } from "./redact.js";
 import type { Socket } from "net";
 import type {
   DiscordNotificationConfig,
@@ -439,7 +440,7 @@ export async function sendDiscord(
     // Legacy tags go on the session-end message only, as the legacy stop callback sends them; other events go untagged.
     const tags = payload.event === "session-end" ? normalizeDiscordTagList(config.tagList) : [];
     const { content, allowed_mentions } = composeDiscordContent(
-      prefixMessageWithTags(payload.message, tags),
+      prefixMessageWithTags(redactTokens(payload.message, { tokenShapedAuthorization: true }), tags),
       config.mention,
     );
     const body: Record<string, unknown> = { content, allowed_mentions: addTagMentions(allowed_mentions, tags) };
@@ -544,7 +545,7 @@ async function sendDiscordBotText(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      withTaskLabel(payload.message, "discord-bot", channelId, payload.tmuxPaneId),
+      withTaskLabel(redactTokens(payload.message, { tokenShapedAuthorization: true }), "discord-bot", channelId, payload.tmuxPaneId),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -738,7 +739,7 @@ async function sendTelegramText(
     // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
     const textFor = (mode: string | undefined): string =>
       prefixMessageWithTags(
-        withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId, (label) =>
+        withTaskLabel(redactTokens(payload.message, { tokenShapedAuthorization: true }), "telegram", config.chatId, payload.tmuxPaneId, (label) =>
           mode === undefined ? label : escapeTelegramLabel(label, mode),
         ),
         tags,
@@ -1039,7 +1040,7 @@ export async function sendSlack(
   }
 
   try {
-    const text = composeSlackText(payload.message, config.mention);
+    const text = composeSlackText(redactTokens(payload.message, { tokenShapedAuthorization: true }), config.mention);
     const body: Record<string, unknown> = { text };
     // Defense-in-depth: validate channel/username at point of use to guard
     // against crafted config values containing shell metacharacters or
@@ -1115,7 +1116,7 @@ async function sendSlackBotText(
   }
 
   try {
-    const text = composeSlackText(withTaskLabel(payload.message, "slack-bot", channelId, payload.tmuxPaneId), config.mention);
+    const text = composeSlackText(withTaskLabel(redactTokens(payload.message, { tokenShapedAuthorization: true }), "slack-bot", channelId, payload.tmuxPaneId), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {
@@ -1206,8 +1207,8 @@ export async function sendFeishu(
       return { platform: "feishu", success: true, messageId };
     }
     const text = config.mention
-      ? `${config.mention} ${payload.message}`
-      : payload.message;
+      ? `${config.mention} ${redactTokens(payload.message, { tokenShapedAuthorization: true })}`
+      : redactTokens(payload.message, { tokenShapedAuthorization: true });
     const messageId = await sendFeishuText({ domain, chatId, text, token });
     return { platform: "feishu", success: true, messageId };
   } catch (error) {
@@ -1254,7 +1255,7 @@ export async function sendWebhook(
   const body = {
     event: payload.event,
     session_id: payload.sessionId,
-    message: payload.message,
+    message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
     timestamp: payload.timestamp,
     tmux_session: payload.tmuxSession,
     project_name: payload.projectName,
@@ -1263,8 +1264,13 @@ export async function sendWebhook(
     duration_ms: payload.durationMs,
     reason: payload.reason,
     active_mode: payload.activeMode,
-    question: payload.question,
-    ask_user_question_prompts: payload.askUserQuestionPrompts,
+    question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
+    // Every string in the prompts (question, header, option labels and descriptions) is masked.
+    ask_user_question_prompts:
+      payload.askUserQuestionPrompts &&
+      JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
+        typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
+      ),
     ...(payload.replyChannel && { channel: payload.replyChannel }),
     ...(payload.replyTarget && { to: payload.replyTarget }),
     ...(payload.replyThread && { thread_id: payload.replyThread }),

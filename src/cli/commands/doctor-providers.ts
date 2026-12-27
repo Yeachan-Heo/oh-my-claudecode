@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
 import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
 import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
@@ -29,7 +30,7 @@ import {
 } from '../../shared/types.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 
-export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
+export type ProviderStatus = 'ok' | 'missing' | 'below_floor' | 'blocked';
 
 export interface ProviderRow {
   provider: string;
@@ -130,7 +131,10 @@ async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ 
   const fixes: Fix[] = [];
 
   let status: ProviderStatus = 'ok';
-  if (!probe.found) {
+  if (provider !== 'claude' && isExternalLLMDisabled()) {
+    // The security policy refuses the contract and the probe, so there is nothing to install or log in to.
+    status = 'blocked';
+  } else if (!probe.found) {
     status = 'missing';
     fixes.push({ rank: 2, text: getContract(provider).installInstructions });
   } else {
@@ -168,7 +172,8 @@ function askOnlyRow(name: string): { row: ProviderRow; fixes: Fix[] } {
     row: {
       provider: name,
       kind: 'cli',
-      status: probe.found ? 'ok' : 'missing',
+      // `omc ask` refuses every provider but claude when external LLMs are disabled.
+      status: isExternalLLMDisabled() ? 'blocked' : probe.found ? 'ok' : 'missing',
       auth: 'unknown',
       model: '-',
       cost: 'unknown',
@@ -243,7 +248,11 @@ function profileRows(): ProviderRow[] {
   const profiles = (doc as { profiles?: unknown } | null)?.profiles;
   if (!profiles || typeof profiles !== 'object') return [];
 
-  return Object.entries(profiles as Record<string, Record<string, unknown>>).map(([name, profile]): ProviderRow => {
+  return Object.entries(profiles as Record<string, unknown>).map(([name, entry]): ProviderRow => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { provider: name, kind: 'profile', status: 'missing', auth: 'unreadable', model: '-', cost: 'unknown', version: '-' };
+    }
+    const profile = entry as Record<string, unknown>;
     const auth = keySourceOf(profile);
     const stateDir = nonEmpty(process.env.OMC_PROVIDER_STATE_DIR)
       ?? (typeof profile.stateDir === 'string' && nonEmpty(profile.stateDir) ? expandHome(profile.stateDir) : join(homedir(), '.omc', 'state', 'provider', name));
@@ -264,18 +273,18 @@ function profileRows(): ProviderRow[] {
 function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
   if (process.env.OMC_COPILOT_CLI !== '1') return null;
   const probe = probeCli('copilot');
-  const found = probe.found;
+  const blocked = isExternalLLMDisabled();
   return {
     row: {
       provider: 'copilot',
       kind: 'copilot',
-      status: found ? 'ok' : 'missing',
+      status: blocked ? 'blocked' : probe.found ? 'ok' : 'missing',
       auth: 'unknown',
       model: '-',
       cost: 'unknown',
       version: nonEmpty(probe.version) ?? '-',
     },
-    fixes: found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
+    fixes: blocked || probe.found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
   };
 }
 

@@ -125,8 +125,9 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(RELAY_SEND_TIMEOUT_MS),
     });
-    const data = (await response.json().catch(() => ({}))) as { success?: unknown; message_id?: unknown; error?: unknown };
-    if (response.ok && data.success !== false) {
+    // Only the connector's own confirmation counts: a portal or a proxy also answers 2xx, with another body or none.
+    const data = ((await response.json().catch(() => null)) ?? {}) as { success?: unknown; message_id?: unknown; error?: unknown };
+    if (response.ok && data.success === true) {
       return {
         platform: RELAY_PLATFORM_ID,
         success: true,
@@ -154,7 +155,7 @@ function queueOrFail(
   const queued = outboxEnabled() && options.secretFile !== undefined ? maskedQueueBody(body) : undefined;
   if (queued !== undefined) {
     const createdAt = new Date().toISOString();
-    queueDelivery(id, {
+    const stored = queueDelivery(id, {
       kind: "notify",
       url,
       method: "POST",
@@ -164,7 +165,8 @@ function queueOrFail(
       createdAt,
       body: queued,
     });
-    return { platform: RELAY_PLATFORM_ID, success: false, error: `${error}; queued for retry` };
+    const retry = stored ? "queued for retry" : "the retry could not be queued";
+    return { platform: RELAY_PLATFORM_ID, success: false, error: `${error}; ${retry}` };
   }
   return { platform: RELAY_PLATFORM_ID, success: false, error };
 }

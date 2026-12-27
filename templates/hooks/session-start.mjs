@@ -6,6 +6,7 @@
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -977,6 +978,8 @@ function buildSessionStartAdditionalContext(messages) {
 // `omc operate` finds the session behind a tmux pane through this marker. The same marker is written by
 // scripts/session-start.mjs; a standalone install gets it from this template. Only file writes: no process starts here.
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+// Start time of the last SessionStart, read by the session-end manifest to tell a resumed session from a repeated end.
+const LAST_START_FILE = 'last-start.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
@@ -1003,11 +1006,13 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    const startedAt = new Date().toISOString();
+    atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
     writeFileSync(
       join(dir, SESSION_STARTED_MARKER_FILE),
       JSON.stringify({
         session_id: sessionId,
-        started_at: new Date().toISOString(),
+        started_at: startedAt,
         cwd: directory,
         pid: process.pid,
         boot_id: readLinuxBootId(),
@@ -1214,6 +1219,10 @@ async function main() {
       }
       console.log(JSON.stringify({ continue: true }));
       return;
+    }
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
+    if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);

@@ -4,6 +4,7 @@ import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GraphError, type GraphClient } from '../client.js';
 import {
+  enqueueTranscriptNotification,
   handleTranscriptNotification,
   interruptedJobs,
   parseTranscriptResource,
@@ -181,6 +182,30 @@ describe('transcript job', () => {
     expect(emit.mock.calls.map((call) => call[0])).toEqual(['n-13:failed']);
   });
 
+  it('keeps the job pending while a retry waits, so a stop in the wait resumes it after a restart', async () => {
+    const controller = new AbortController();
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        throw new GraphError('Graph transcript: HTTP 503', 503);
+      }),
+    });
+    const { deps } = harness(graph);
+    const stopping = handleTranscriptNotification(
+      { id: 'n-10', resource: RESOURCE },
+      { ...deps, retryDelaysMs: [60_000], signal: controller.signal },
+    );
+    await vi.waitFor(() => expect(jobs()['n-10']).toMatchObject({ state: 'pending', reason: 'Graph transcript: HTTP 503' }));
+    controller.abort();
+    expect(await stopping).toBe('skipped');
+    expect(jobs()['n-10']?.state).toBe('pending');
+
+    const restarted = harness();
+    expect(interruptedJobs(omcRoot)).toEqual([{ id: 'n-10', resource: RESOURCE }]);
+    expect(await handleTranscriptNotification({ id: 'n-10', resource: RESOURCE }, restarted.deps)).toBe('delivered');
+    expect(restarted.emit).toHaveBeenCalledTimes(1);
+    expect(jobs()['n-10']?.state).toBe('delivered');
+  });
+
   it('retries when the channel does not take the event', async () => {
     const { graph, deps } = harness();
     let accepted = false;
@@ -193,6 +218,50 @@ describe('transcript job', () => {
     expect(emit).toHaveBeenCalledTimes(2);
     expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
     expect(jobs()['n-9']?.state).toBe('delivered');
+  });
+
+  it('emits nothing when the server stops during the fetch, and leaves the job pending for the next start', async () => {
+    const controller = new AbortController();
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        controller.abort();
+        return VTT;
+      }),
+    });
+    const { emit, deps } = harness(graph);
+    expect(await handleTranscriptNotification({ id: 'n-16', resource: RESOURCE }, { ...deps, signal: controller.signal })).toBe('skipped');
+    expect(emit).not.toHaveBeenCalled();
+    expect(jobs()['n-16']?.state).toBe('pending');
+    expect(interruptedJobs(omcRoot)).toEqual([{ id: 'n-16', resource: RESOURCE }]);
+  });
+
+  it('does not run a resource again under another notification id, while its job runs or once it has settled', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        await gate;
+        return VTT;
+      }),
+    });
+    const { emit, deps } = harness(graph);
+    const first = handleTranscriptNotification({ id: 'n-17', resource: RESOURCE }, deps);
+    expect(enqueueTranscriptNotification({ id: 'n-18', resource: RESOURCE }, omcRoot)).toBe(false);
+    expect(await handleTranscriptNotification({ id: 'n-18', resource: RESOURCE }, deps)).toBe('skipped');
+    release();
+    expect(await first).toBe('delivered');
+    expect(await handleTranscriptNotification({ id: 'n-19', resource: RESOURCE }, deps)).toBe('skipped');
+    expect(enqueueTranscriptNotification({ id: 'n-20', resource: RESOURCE }, omcRoot)).toBe(false);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(jobs()['n-18']).toBeUndefined();
+  });
+
+  it('records a pending job with its resource before the job runs', () => {
+    expect(enqueueTranscriptNotification({ id: 'e-1', resource: RESOURCE }, omcRoot)).toBe(true);
+    expect(jobs()['e-1']).toMatchObject({ state: 'pending', resource: RESOURCE });
   });
 
   it('keeps the transcript inside the msgraph folder when the meeting id has path characters', async () => {

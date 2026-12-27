@@ -145,6 +145,8 @@ export interface WikiIngestInput {
   category: WikiCategory;
   /** Source identifier (e.g., session ID) */
   sources?: string[];
+  /** Sources taken off the page, as stored (e.g. file:src/gone.ts). Only this takes a source off a page. */
+  removeSources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
   /** Other names of the page's entity; merged into the existing aliases on a later ingest */
@@ -168,6 +170,12 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** File sources stored without a hash (missing, outside the project or not a regular file); they are not checked on read */
+  unhashed: string[];
+  /** Sources taken off the page by removeSources */
+  removed: string[];
+  /** Kept file sources whose file is not a project file now */
+  missing: string[];
   /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
   rejectedRelations?: WikiRejectedRelation[];
   /** Set when relations were given but ignored, e.g. "graph mode off" */
@@ -262,8 +270,6 @@ export interface WikiLintReport {
 
 /** Wiki configuration (from .omc-config.json). */
 export interface WikiConfig {
-  /** Whether auto-capture is enabled at session end (default: true) */
-  autoCapture: boolean;
   /** Days after which a page is considered stale (default: 30) */
   staleDays: number;
   /** Maximum page content size in bytes before lint warns (default: 10240) */
@@ -272,7 +278,6 @@ export interface WikiConfig {
 
 /** Default wiki configuration. */
 export const DEFAULT_WIKI_CONFIG: WikiConfig = {
-  autoCapture: true,
   staleDays: 30,
   maxPageSize: 10_240, // 10KB
 };

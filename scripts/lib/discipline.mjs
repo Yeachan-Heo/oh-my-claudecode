@@ -86,11 +86,30 @@ function runnerOf(words) {
   return { tool: first, args: words.slice(1) };
 }
 
-/** True for a single verification command: a test, lint or typecheck runner, with no shell operator (its exit code is the check's). */
+// Leading `cd <dir> &&` and `timeout <seconds>` pass the check's exit code through, so they do not stop it from counting.
+const TIMEOUT_SECONDS = /^\d+(\.\d+)?[smhd]?$/;
+function skipPassThroughPrefix(tokens, command) {
+  const text = (token) => String(wordValue(token, command) ?? '');
+  let rest = tokens;
+  for (;;) {
+    const [head, arg, next] = rest;
+    if (head?.type === 'word' && text(head) === 'cd' && arg?.type === 'word' && next?.type === 'op' && next.value === '&&') {
+      rest = rest.slice(3);
+    } else if (head?.type === 'word' && text(head) === 'timeout' && arg?.type === 'word' && TIMEOUT_SECONDS.test(text(arg))) {
+      rest = rest.slice(2);
+    } else {
+      return rest;
+    }
+  }
+}
+
+/** True for a single verification command: a test, lint or typecheck runner, with no shell operator after the prefix (its exit code is the check's). */
 export function isVerifyCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return false;
-  const { tokens, errors } = tokenizeBash(command);
-  if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
+  const { tokens: parsed, errors } = tokenizeBash(command);
+  if (errors.length > 0) return false;
+  const tokens = skipPassThroughPrefix(parsed, command);
+  if (tokens.some((token) => token.type === 'op')) return false;
   const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
@@ -109,7 +128,16 @@ export function isVerifyCommand(command) {
     return first === 'npm' ? second === 'test' : CHECK_SCRIPT.test(second ?? '');
   }
   if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
+  if (first === 'node' && second === '--test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
+}
+
+/** The fresh-test mode from OMC_FRESH_TEST: `on` (one reminder per stale completion), `shadow` (log only) or `off` (default). */
+export function freshTestMode(env = process.env) {
+  const value = String(env?.OMC_FRESH_TEST ?? '').trim();
+  if (value === '1') return 'on';
+  if (value === 'shadow') return 'shadow';
+  return 'off';
 }
 
 function readState(path) {

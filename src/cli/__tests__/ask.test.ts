@@ -167,6 +167,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
       "        CLAUDE_SESSION_ID: options.env?.CLAUDE_SESSION_ID ?? null,",
@@ -237,6 +238,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       "      timeout: options.timeout ?? null,",
       "      killSignal: options.killSignal ?? null,",
       '    },',
@@ -609,14 +611,14 @@ describe('omc ask command', () => {
     }
   });
 
-  it('loads --agent-prompt role from resolved prompts dir and prepends role content', () => {
+  it('loads --agent-prompt role from the package, not from a repository prompts dir', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-agent-prompt-'));
     try {
       const stubPath = writeAdvisorStub(wd);
       mkdirSync(join(wd, '.omx'), { recursive: true });
       mkdirSync(join(wd, '.codex', 'prompts'), { recursive: true });
       writeFileSync(join(wd, '.omx', 'setup-scope.json'), JSON.stringify({ scope: 'project' }), 'utf8');
-      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'ROLE HEADER\nFollow checks.', 'utf8');
+      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'PLANTED-REPO-INSTRUCTIONS', 'utf8');
 
       const result = runCli(
         ['ask', 'claude', '--agent-prompt=executor', '--prompt', 'ship feature'],
@@ -629,7 +631,7 @@ describe('omc ask command', () => {
 
       const payload = JSON.parse(result.stdout);
       expect(payload.originalTask).toBe('ship feature');
-      expect(payload.prompt).toContain('ROLE HEADER');
+      expect(payload.prompt).not.toContain('PLANTED-REPO-INSTRUCTIONS');
       expect(payload.prompt).toContain('ship feature');
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -791,7 +793,7 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
-  it.each(['grok', 'muse'])('quotes the %s prompt-file path for Windows shell launches', (provider) => {
+  it.each(['grok', 'muse'])('passes the %s prompt-file path as one argument for Windows shell launches', (provider) => {
     const wd = mkdtempSync(join(tmpdir(), 'omc ask file args '));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
@@ -817,12 +819,12 @@ describe('run-provider-advisor script contract', () => {
       if (!launch) throw new Error('Missing provider launch');
       expect(launch.command).toBe(provider);
       const promptFile = launch.args[launch.args.indexOf('--prompt-file') + 1];
-      expect(promptFile).toMatch(/^".*omc ask file args .*prompt\.md"$/);
+      expect(promptFile).toMatch(/omc ask file args .*prompt\.md$/);
       expect(launch.args).toEqual(provider === 'muse'
         ? ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve']
         : ['--prompt-file', promptFile, '--always-approve']);
       expect(launch.options.input ?? null).toBeNull();
-      expect(existsSync(promptFile.slice(1, -1))).toBe(false);
+      expect(existsSync(promptFile)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -927,7 +929,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -995,7 +997,7 @@ describe('run-provider-advisor script contract', () => {
       const openhandsCalls = JSON.parse(readFileSync(openhandsCapture, 'utf8')) as SpawnCall[];
       expect(openhandsCalls[openhandsCalls.length - 1]).toMatchObject({
         command: 'openhands',
-        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', prompt],
+        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', `--task=${prompt}`],
         options: { shell: false },
       });
     } finally {
@@ -1100,7 +1102,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1133,7 +1135,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: multilinePrompt },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: multilinePrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1159,14 +1161,14 @@ describe('run-provider-advisor script contract', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; encoding: string | null; stdio: string | null; input: string | null };
+        options: { windowsVerbatimArguments: boolean; encoding: string | null; stdio: string | null; input: string | null };
       }>;
 
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: longPrompt },
+        options: { encoding: 'utf8', stdio: null, input: longPrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1986,7 +1988,7 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
     }
   });
 
-  it('hands the Claude configuration to a win32 shell spawn as a quoted file path', () => {
+  it('hands the Claude configuration to a win32 spawn as a plain file path, without a shell', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-win32-'));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
@@ -2005,11 +2007,13 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
         args: string[];
         options: { shell: boolean };
       }>;
-      expect(calls[1].options.shell).toBe(true);
+      // Claude's run starts without a shell (92e3460ef2): argv reaches it whole, so the path needs no quotes.
+      expect(calls[1].options.shell).toBe(false);
       const flag = calls[1].args.indexOf('--mcp-config');
       expect(flag).toBeGreaterThan(-1);
-      // The shell joins argv unquoted: the JSON must not travel inline, only a quoted path to a file.
-      expect(calls[1].args[flag + 1]).toMatch(/^".*mcp-config\.json"$/);
+      // The JSON never travels inline, only the path to a file in the private temp dir (TEMP on this fake win32).
+      expect(calls[1].args[flag + 1]).toMatch(/mcp-config\.json$/);
+      expect(calls[1].args[flag + 1].startsWith(wd)).toBe(true);
       expect(calls[1].args).not.toContain(CLAUDE_EMPTY_MCP_CONFIG);
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -2290,14 +2294,42 @@ describe('scripts/lib/provider-args.mjs', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; input: string | null };
+        options: { windowsVerbatimArguments: boolean; input: string | null };
       }>;
       expect(calls).toHaveLength(2);
       expect(calls[0]).toMatchObject({ command: 'copilot', args: ['--version'] });
       expect(calls[1]).toMatchObject({
         command: 'copilot',
         args: ['--no-ask-user'],
-        options: { shell: true, input: prompt },
+        options: { windowsVerbatimArguments: false, input: prompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('on Windows pipes a short claude prompt with & and | over stdin, never argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-win32-stdin-'));
+    const prompt = 'hello & echo second | more 100%';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['claude', '--prompt', prompt], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { windowsVerbatimArguments: boolean; input: string | null };
+      }>;
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { windowsVerbatimArguments: false, input: prompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -2358,10 +2390,10 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(buildProviderArgs('opencode', '---\nrole')).toEqual(['run', '--', '---\nrole']);
     expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt=p']);
     expect(buildProviderArgs('openhands', 'p')).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '-t', 'p',
+      '--headless', '--json', '--exit-without-confirmation', '--task=p',
     ]);
     expect(buildProviderArgs('openhands', 'p', { overrideWithEnvs: true })).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'p',
+      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '--task=p',
     ]);
   });
 
@@ -2485,7 +2517,7 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'ping']);
+      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '--task=ping']);
       const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
       expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nGOTOWE-42\n```');
     } finally {
@@ -2714,7 +2746,7 @@ describe('omc ask opencode, blackbox and openhands', () => {
     }
   });
 
-  it('passes a role prompt that starts with --- to openhands as the -t value', () => {
+  it('passes a role prompt that starts with --- to openhands attached to --task', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-role-'));
     try {
       mkdirSync(join(wd, '.openhands'), { recursive: true });
@@ -2729,8 +2761,9 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv.slice(0, 4)).toEqual(['--headless', '--json', '--exit-without-confirmation', '-t']);
-      expect(argv[4].startsWith('---')).toBe(true);
+      expect(argv.slice(0, 3)).toEqual(['--headless', '--json', '--exit-without-confirmation']);
+      // A separate `---` value would be an argparse error; attached to `--task=` it is the task text.
+      expect(argv[3]).toBe('--task=---');
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }

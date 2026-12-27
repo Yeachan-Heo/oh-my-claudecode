@@ -641,6 +641,41 @@ describe('idempotency key, a2a_status and a2a_cancel on the protected channel', 
     expect(sendCalls()).toBe(1);
   });
 
+  it('keeps the message and the reply encrypted on the wire', async () => {
+    const result = await sendTool().handler({ peer: 'bravo', text: 'ile to 6*7?' });
+    expect(result.content[0]!.text).toContain('42');
+    expect(wire.requestBodies.length).toBeGreaterThan(0);
+    expect(wire.responseBodies.length).toBeGreaterThan(0);
+    for (const body of [...wire.requestBodies, ...wire.responseBodies]) {
+      expect(body).not.toContain('6*7');
+      expect(body).not.toContain('"reply":"42"');
+    }
+  });
+
+  it('shows the error the peer gave for a failed task in a2a_status', async () => {
+    core.mockRejectedValueOnce(new Error('the core is down'));
+    await sendTool().handler({ peer: 'bravo', text: 'hi', idempotency_key: 'k13' });
+    const status = await statusTool().handler({ agent: 'bravo', idempotency_key: 'k13' });
+    expect(status.content[0]!.text).toContain('failed');
+    expect(status.content[0]!.text).toContain('Error from peer "bravo" (untrusted text');
+    expect(status.content[0]!.text).toContain('the core failed to answer this message');
+  });
+
+  it('shows why the peer refused or failed the read of a2a_status', async () => {
+    core.mockImplementation(async () => ({ text: 'need an owner decision', inputRequired: true }));
+    expect((await sendTool().handler({ peer: 'bravo', text: 'deploy?', idempotency_key: 'k14' })).isError).toBeFalsy();
+    answerSigned({ error: { message: 'no such task' } });
+    const refused = await statusTool().handler({ agent: 'bravo', idempotency_key: 'k14' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain('Refusal from peer "bravo" (untrusted text');
+    expect(refused.content[0]!.text).toContain('no such task');
+    answerSigned({ error: 'internal' }, 500);
+    const failed = await statusTool().handler({ agent: 'bravo', idempotency_key: 'k14' });
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0]!.text).toContain('Error from peer "bravo" (untrusted text');
+    expect(failed.content[0]!.text).toContain('internal');
+  });
+
   it('clips the text of a2a_status to 4096 bytes', async () => {
     core.mockImplementation(async () => ({ text: 'y'.repeat(6000), inputRequired: true }));
     expect((await sendTool().handler({ peer: 'bravo', text: 'long?', idempotency_key: 'k5' })).isError).toBeFalsy();
@@ -678,6 +713,14 @@ describe('idempotency key, a2a_status and a2a_cancel on the protected channel', 
     await expect(sendA2aMessage(key)).rejects.toThrow('refused the message');
     await expect(sendA2aMessage(key)).rejects.toThrow('refused the earlier send');
     expect(sendCalls()).toBe(1);
+  });
+
+  it('refuses a reply or an error that is not a string, before the guard reads it', async () => {
+    const options = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env };
+    answerSigned(taskAnswer('completed', { reply: 5 }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('sent a non-string reply');
+    answerSigned(taskAnswer('failed', { error: 123 }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('sent a non-string error');
   });
 
   it('refuses a plain reply, and a completed task without a sealed reply, under the guard', async () => {

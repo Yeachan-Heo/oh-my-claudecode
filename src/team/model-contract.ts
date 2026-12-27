@@ -1,8 +1,7 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync, statSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -26,6 +25,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
 import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
@@ -76,7 +76,7 @@ export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission, sandbox?: WorkerSandboxMode): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -96,12 +96,14 @@ export interface WorkerLaunchConfig {
    */
   leaderCwd?: string;
   extraFlags?: string[];
-  /** Role of the worker (an agent name) for its permission profile. */
+  /** The worker's assignment role (an agent name) for its permission profile. */
   role?: string;
   /** Team state root; a guarded worker may write its state there. */
   stateRoot?: string;
   /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
   cliHome?: CliHome;
+  /** The OMC_SANDBOX_MODE value the user set for this launch: read-only or workspace-write. */
+  sandboxMode?: string;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -297,17 +299,6 @@ export const _testInternals = {
   isTrustedPrefix,
 };
 
-/**
- * Detect parent launch env for Claude Code API-key auth.
- *
- * Claude Code's `--dangerously-skip-permissions` only bypasses permission
- * prompts. When an API key is present, `--bare` is needed to avoid the
- * interactive OAuth/session login path for team worker panes.
- */
-export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
-}
-
 const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
@@ -316,9 +307,6 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
       const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
       const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
-      if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
-        args.push('--bare');
-      }
       if (model) {
         // Provider-specific model IDs (Bedrock, Vertex) must be passed as-is.
         // Normalizing them to aliases like "sonnet" causes Claude Code to expand
@@ -344,9 +332,13 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission, sandbox?: WorkerSandboxMode): string[] {
       const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
-      const args = profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
+      // OMC_SANDBOX_MODE (workspace-write here) is enforced by Codex's own sandbox with approvals never asked, so an unattended pane
+      // cannot stall on a prompt. The guarded profile already sets that sandbox and keeps its read-role restrictions.
+      const args = sandbox && profile?.mode !== 'profile'
+        ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
+        : profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
@@ -628,7 +620,96 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   return resolveCliBinaryPath(contract.binary);
 }
 
+/**
+ * The sandbox a worker runs under when OMC_SANDBOX_MODE asks for one. Only workspace-write is launchable:
+ * read-only is refused because a team worker must write its verdict and task state.
+ */
+export type WorkerSandboxMode = 'workspace-write';
+
+const WORKER_SANDBOX_MODES: readonly string[] = ['read-only', 'workspace-write'];
+
+// Only Codex's CLI can enforce a sandbox. Gemini has no sandbox flag and Claude is not sandboxed here, so every
+// other provider refuses to start when OMC_SANDBOX_MODE is set.
+const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex']);
+
+/**
+ * Resolves the sandbox a worker runs under from OMC_SANDBOX_MODE alone. The role does not change it: a reviewer
+ * keeps the launch arguments it always had. Without OMC_SANDBOX_MODE, no restriction is requested.
+ */
+export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandboxMode'>): WorkerSandboxMode | undefined {
+  const requested = config.sandboxMode?.trim() || undefined;
+  if (requested === undefined) return undefined;
+  if (!WORKER_SANDBOX_MODES.includes(requested)) {
+    throw new Error(`OMC_SANDBOX_MODE '${requested}' is not supported; use read-only or workspace-write.`);
+  }
+  if (requested === 'read-only') {
+    throw new Error('OMC_SANDBOX_MODE=read-only would stop this worker writing its verdict and task state; use workspace-write.');
+  }
+  return 'workspace-write';
+}
+
+/**
+ * Refuses a Codex worker that would run in a worktree under a sandbox while a flow needs the worker's own git writes:
+ * the PR flow (the worker pushes and opens its pull request) and the stacked base (the worker commits when it finishes).
+ * The sandbox denies those writes, so the work would stay uncommitted. Auto-merge alone is fine: the leader commits the
+ * worker's leftovers.
+ */
+export function assertSandboxAllowsWorktreeFlow(input: {
+  agentType: CliAgentType;
+  sandboxMode: string | undefined;
+  hasWorktree: boolean;
+  prFlow: boolean;
+  stackBase: boolean;
+}): void {
+  if (input.agentType !== 'codex' || !input.sandboxMode?.trim() || !input.hasWorktree) return;
+  const flows: string[] = [];
+  if (input.prFlow) flows.push('OMC_TEAM_PR_FLOW=1');
+  if (input.stackBase) flows.push('OMC_TEAM_STACK_BASE=1');
+  if (flows.length === 0) return;
+  throw new Error(
+    `OMC_SANDBOX_MODE=${input.sandboxMode.trim()} cannot run a worktree worker under ${flows.join(' and ')}: ` +
+      'the sandbox denies the worker the git writes that flow needs (commit, push, pull request), so its work would stay uncommitted. ' +
+      `Unset OMC_SANDBOX_MODE, or unset ${flows.join(' and ')}; auto-merge alone is allowed.`,
+  );
+}
+
+/** Whether `path` is `dir` or lies under it, compared by real path so a symlinked root such as macOS /var matches. */
+function isInsideDir(path: string, dir: string): boolean {
+  const target = realpathOfNearestAncestor(path);
+  const base = realpathOfNearestAncestor(dir);
+  return target === base || target.startsWith(base + sep);
+}
+
+/** `path` with its longest existing ancestor resolved to a real path and the missing remainder appended. */
+function realpathOfNearestAncestor(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  const missing: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) return absolute;
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
+/**
+ * The team state root, granted with --add-dir when it lies outside the workspace-write cwd. No git directory is
+ * granted: a write under the common git dir (objects, refs, hooks, config) would let the worker run code under the
+ * leader's git, so the worker cannot commit and the leader takes its changes.
+ */
+function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
+  const stateRoot = teamStateRoot(config.leaderCwd ?? config.cwd, config.teamName);
+  return isInsideDir(stateRoot, config.cwd) ? [] : ['--add-dir', stateRoot];
+}
+
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
+  const sandbox = resolveWorkerSandboxMode(config);
+  if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
+    throw new Error(`${agentType} cannot enforce OMC_SANDBOX_MODE=${sandbox}; refusing to start this worker.`);
+  }
+  const extraFlags = sandbox === undefined ? config.extraFlags : [...sandboxWritableDirFlags(config), ...(config.extraFlags ?? [])];
   const permission = resolveWorkerPermission({
     agentType,
     role: config.role,
@@ -638,7 +719,7 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
     outputFile: config.output_file,
     cliHome: config.cliHome,
   });
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, permission, sandbox);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
@@ -740,8 +821,9 @@ function assertContainerImageAvailable(runtimePath: string, image: string): void
   }
 }
 
-function resolveGitCommonDir(cwd: string): string | undefined {
-  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+/** The path git reports for `flag` (`--git-dir` or `--git-common-dir`) from `cwd`, resolved, or undefined outside a repository. */
+function resolveGitRevPath(cwd: string, flag: '--git-dir' | '--git-common-dir'): string | undefined {
+  const result = spawnSync('git', ['rev-parse', flag], {
     cwd,
     encoding: 'utf8',
     timeout: 5000,
@@ -749,8 +831,8 @@ function resolveGitCommonDir(cwd: string): string | undefined {
     windowsHide: true,
   });
   if (result.status !== 0) return undefined;
-  const commonDir = result.stdout.trim();
-  return commonDir ? resolve(cwd, commonDir) : undefined;
+  const reported = result.stdout.trim();
+  return reported ? resolve(cwd, reported) : undefined;
 }
 
 /** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
@@ -824,8 +906,10 @@ function buildContainerWorkerLaunchDescriptor(
   }
   const binary = resolveContainerRuntimeBinary(runtime);
   assertContainerImageAvailable(binary, containerConfig.image);
-  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const gitCommonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
   const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
   const args = buildContainerRunArgv({
     name,
     runtime,
@@ -835,6 +919,7 @@ function buildContainerWorkerLaunchDescriptor(
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
     markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
@@ -844,7 +929,7 @@ function buildContainerWorkerLaunchDescriptor(
     tty: !isPromptModeAgent(agentType),
     providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
-  return validateWorkerLaunchDescriptor({
+  const descriptor = validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
@@ -852,11 +937,15 @@ function buildContainerWorkerLaunchDescriptor(
     args,
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
 }
 
 /**
  * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
  * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
  */
 export function removeWorkerContainer(
   descriptor: WorkerLaunchDescriptor,
@@ -865,8 +954,9 @@ export function removeWorkerContainer(
   leaderCwd: string,
 ): void {
   const name = containerNameFor(teamName, workerName, leaderCwd);
-  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
-  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
     encoding: 'utf8',
     timeout: 30_000,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -938,21 +1028,24 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
-  // The loopback proxy of --headroom: a Claude worker treats it as its own proxy, not a foreign provider, with or without the account pool.
-  // The marker alone is not enough: isTransparentLoopbackProxyUrl (scripts/lib/provider-env-helpers.mjs) also needs the port below.
   'OMC_PROXY_TRANSPARENT',
-  // The port of that loopback proxy, passed with or without the account pool.
+] as const;
+
+// The loopback proxy of `omc --headroom` is not an account session: a Claude worker keeps its marker and port
+// so its model gate accepts that proxy address, whether or not the account pool marker is set.
+const TRANSPARENT_PROXY_ENV_ALLOWLIST = [
+  'OMC_PROXY_TRANSPARENT',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
 ] as const;
 
-// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list,
-// OMC_ALLOW_LOOPBACK_PROXY_PORT in the Claude worker list):
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
 // not an account key.
 const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
   'OMC_ACCOUNTS_STATE_DIR',
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',
@@ -1008,6 +1101,14 @@ export function getWorkerEnv(
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    if (env.OMC_PROXY_TRANSPARENT === '1') {
+      for (const key of TRANSPARENT_PROXY_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
     // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.

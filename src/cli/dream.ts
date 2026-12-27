@@ -255,15 +255,17 @@ export function dreamDecisionCommand(
       (item) => item.id === id,
     );
     if (!found) return { code: 1, stdout: `No proposal named ${id} in this dry run; run omc dream dry-run first.` };
+    // Before the capture: captureWish appends an updated record even for a wish that is done or dropped.
+    const previous = listWishes(omcRoot).find((record) => record.wish_key === wishKey);
+    if (previous && previous.status !== 'open') {
+      return { code: 1, stdout: `${id} is ${previous.status}; the wish list keeps it and nothing changed.` };
+    }
     const result = captureWish(omcRoot, { wish_key: wishKey, kind: 'idea', text: found.text, evidence: found.evidence });
     switch (result.status) {
       case 'accepted':
         return { code: 0, stdout: `Submitted ${id}: open in omc wish list.` };
-      case 'duplicate': {
-        const status = listWishes(omcRoot).find((record) => record.wish_key === wishKey)?.status;
-        if (status === 'open') return { code: 0, stdout: `Updated ${id}: it is already open in omc wish list.` };
-        return { code: 1, stdout: `${id} is ${status}; the wish list keeps it and nothing changed.` };
-      }
+      case 'duplicate':
+        return { code: 0, stdout: `Updated ${id}: it is already open in omc wish list.` };
       case 'wish_limit_turn':
         return { code: 1, stdout: `Another wish was recorded in this turn; submit ${id} in a later turn.` };
       case 'wish_list_full':

@@ -422,6 +422,36 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Session Pull Request Binding (`omc pr`, `OMC_SESSION_PR`)
+
+Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.
+
+- A binding is identified by repository (`host/owner/repo`, lower-cased, from the URL gh returns) and number. The same number in two repositories is two bindings.
+- Every bind calls gh. An already bound pull request returns `already-bound` and the file does not change. A failed gh call writes nothing.
+- `omc pr unbind <number|#N|url>` removes a binding. A bare number bound in more than one repository is refused; pass the URL.
+- `omc pr list [--session id] [--pr n]` lists bindings. `omc session search <query> --pr <number>` keeps sessions bound to that number in any bound repository.
+- API (`src/features/session-pr/`): `bindPullRequest`, `unbindPullRequest`, `listPullRequestBindings`, `repositoryOf(url)`.
+- A `pr.json` written before the `repository` field existed is malformed: delete it and bind again.
+
+## PR Watch (`omc pr-watch`, `OMC_PR_WATCH`)
+
+Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` watches a pull request for the current directory; `list` prints the records as JSON; `rm <pr>` stops watching; `daemon start|stop|status` runs the detached watcher. Records live under `pr-watch/` in the global OMC state root, one file per pull request.
+
+- Each cycle (`OMC_PR_WATCH_CYCLE_MS`, default 60000) reads every open watched PR, at most `OMC_PR_WATCH_LIMIT` (default 30) of them. Issue and review comments are read on every page; the cursor moves only after all of them are read.
+- One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself (recorded from gh output) are skipped.
+- Pending events reach the session through the UserPromptSubmit, PostToolUse and SessionStart hooks and the Stop-hook wake `scripts/pr-watch-wake.mjs`. Only the user's own session gets them, not a subagent, a team worker or a headless run. A hook takes whole events up to 4000 bytes at a time and the rest stay pending; one event longer than that is shown shortened. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered. A wake waits at most `OMC_PR_WATCH_WAKE_MAX_MS` (default 55 minutes).
+
+## Decision trail
+
+Import `defaultDecisionTrailPath`, `appendDecisionTrail` and `readDecisionTrail`
+from `src/features/decision-trail/index.ts`. Resolve a lowercase kebab-case task slug with
+`defaultDecisionTrailPath(slug, worktreeRoot)` to share the same
+`state/decision-trail-{slug}.tsv` as `show-me-your-work` and `recall`.
+Sessions using the same state root and slug share a log. Both operations
+take the path and return promises. Append a `DecisionTrailEntry` as the
+second argument; for corrections, set `supersedes` to the earlier row's
+physical `line` number. Notes are not verification receipts.
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at
@@ -435,10 +465,99 @@ Durable, append-only record of verification verdicts at
 import { appendLedgerEntry, readLedger } from './features/verification-ledger/index.js';
 
 await appendLedgerEntry(path, {
-  ts: '2026-10-26T00:00:00Z', kind: 'babysit', verdict: 'unit-test-verified', evidence: 'npm test',
+  ts: '2026-10-26T00:00:00Z', kind: 'fix-ci', verdict: 'unit-test-verified', evidence: 'npm test',
 });
 const entries = await readLedger(path);
 ```
+
+### Receipts and assessment
+
+A receipt is declared execution evidence, not authenticated execution or authorship.
+Import these APIs directly from the feature entry point
+`src/features/verification-ledger/index.ts` (built as
+`dist/features/verification-ledger/index.js`); they are not re-exported from the package
+root. `appendVerificationReceipt` validates a receipt against a current context and
+appends it only when fresh; `readVerificationReceipts` reads history under the writer's
+lock, includes stale receipts, and rejects malformed or conflicting receipt rows;
+`assessVerificationReceipt` checks a receipt against a caller-owned policy.
+
+```ts
+import {
+  appendVerificationReceipt, assessVerificationReceipt, defaultLedgerPath,
+  readVerificationReceipts,
+  type TrustedVerificationRequirements, type VerificationReceipt,
+  type VerificationReceiptContext,
+} from './features/verification-ledger/index.js';
+
+const ledgerPath = defaultLedgerPath();
+const verifiedAt = new Date().toISOString();
+const startedAt = new Date(Date.parse(verifiedAt) - 5 * 60_000).toISOString();
+const finishedAt = new Date(Date.parse(verifiedAt) - 60_000).toISOString();
+const receipt: VerificationReceipt = {
+  schemaVersion: 1,
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  verifiedAt,
+  verdict: 'unit-test-verified',
+  checks: [{
+    command: 'npm test', executed: true, exitCode: 0,
+    startedAt, finishedAt,
+    evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+  }],
+};
+const context: VerificationReceiptContext = {
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  now: verifiedAt,
+  maxAgeMs: 3_600_000,
+};
+const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
+
+await appendVerificationReceipt(ledgerPath, receipt, context);
+const persisted = (await readVerificationReceipts(ledgerPath)).find(
+  (candidate) => candidate.verifiedAt === receipt.verifiedAt && candidate.headSha === receipt.headSha,
+);
+if (!persisted) throw new Error('appended receipt was not found');
+const assessment = assessVerificationReceipt(persisted, context, requirements);
+// assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
+```
+
+- `VerificationReceipt` is caller-supplied data, not proof. Construction is strict:
+  `schemaVersion` is `1`; `source` is `committed-head`; `baseSha` and `headSha` are
+  40- or 64-character lowercase hex strings of equal length; `repositoryId`, `verifierId`,
+  and artifact names are nonblank single ledger cells; `authorIds` is non-empty and
+  unique; `verifiedAt` is an ISO timestamp with offset; `verdict` excludes
+  `verifier-blocked` and `verifier-failed`; and `checks` contains at least one
+  successful (`executed: true`, `exitCode: 0`) check whose `startedAt`/`finishedAt`
+  bound precedes `verifiedAt` and whose evidence names an artifact plus a 64-character
+  lowercase hex `sha256`. `self` verification requires `verifierId` to be in
+  `authorIds`; `non-author` requires it to be absent.
+- `VerificationReceiptContext` supplies the current repository, SHAs, authors, mode, and
+  verifier, plus `now` and non-negative `maxAgeMs` for freshness. A receipt is fresh only
+  when all context binding fields match, `verifiedAt` is not after `now`, and every
+  check finished within `maxAgeMs` of `now`.
+- `TrustedVerificationRequirements` is supplied by the caller and never taken from the
+  receipt. `requiredCommands` is non-empty, exact, nonblank, and unique; command matching
+  is exact. When present, `liveCommands` is non-empty and unique, must all be declared,
+  and requires the receipt verdict to be `live-ui-verified`. On rejection,
+  `missingCommands` lists the unmatched required (or live) commands and is empty for
+  non-coverage failures.
+- Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
+  `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
+  `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
+  `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
+- Acceptance means the declared checks satisfy the policy. It does not authenticate the
+  verifier, prove a command ran, inspect an artifact, or grant a merge.
 
 ### Verdicts
 
@@ -517,24 +636,6 @@ The Discord voice channel turns each utterance into text with a recognizer you c
 
 Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
-## Jev Task-Size Configuration
-
-Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_JEV_TASK_SIZE_NOTICE` | unset | Set to `1` or `true` to report suppressed modes and their reasons in `additionalContext`, matching the TypeScript bridge's output format. Also enables use of `taskSizeDetection` word limits from config (default 50/200). |
-| `OMC_JEV_TASK_SIZE_PREFIX_WINS` | unset | Set to `1` or `true` to let a classifier size prefix (`quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:`, `only:`) drop heavy modes regardless of Jev's confidence or answer. |
-| `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE` | unset | Set to `1` or `true` to keep heavy modes from slash commands anywhere in the prompt (`/ralph`, `/omc:ralph`), not just at the start. Filenames (`/ralph.md`) and paths (`a/ralph`) are excluded. |
-
-### Implementation
-
-- Script: `scripts/keyword-detector.mjs`
-- Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
-
 ## Jev Model Routing: Named Models
 
 Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:active`). By default Jev is asked only about Task/Agent calls whose model is `haiku`, `sonnet` or `opus`.
@@ -577,6 +678,10 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 - `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
 - `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
 
+### Feature panel (`omc features`)
+
+`omc features list [--json]` shows the features of `src/features/feature-panel/registry.ts` with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). `omc features enable <id>` and `omc features disable <id>` write the feature's switch into the `env` block of the user's `settings.json` and keep the other keys. The file from before the first change is kept as `settings.json.bak`, the copy that `omc whats-new record` also uses. A value the registry does not know is kept unless `--force` is given. A `settings.json` that cannot be read is left as it was. A change applies to the next Claude Code session. Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
@@ -607,7 +712,7 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
 
 - `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
-- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked` rows of `.omc/ultragoal/ledger.jsonl`.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked`, `goal_user_blocked` or `goal_review_blocked` rows, counted over `.omc/ultragoal/ledger.jsonl` and every `.omc/ultragoal/plans/<id>/ledger.jsonl`.
 - `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
 - `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
 
@@ -725,7 +830,7 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 
 ## PR Fleet
 
-Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+Registry of the PRs that the PR fix loop keeps moving, and escalation to a human when the fix loop stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
 
 ### Configuration
 

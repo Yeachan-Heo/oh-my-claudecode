@@ -55,7 +55,7 @@ const { pathToFileURL } = require('node:url');
 const { ProfileError, PROFILE_DEFAULTS, advisorModel, loadProfile } = require('./lib/profile.cjs');
 const { isForeignProvider } = require('./lib/env.cjs');
 const { childEnv, safeCallArgs, startChild } = require('./lib/claude-child.cjs');
-const { shimDir } = require('./lib/settings.cjs');
+const { shimDir, windowsPathDirs } = require('./lib/settings.cjs');
 const { ADVISOR_EVENTS, ADVISOR_STATUSES } = require('./lib/vocab.cjs');
 const input = require('./lib/advisor-input.cjs');
 const verdict = require('./lib/advisor-verdict.cjs');
@@ -172,9 +172,12 @@ if (journal.enabled(env) && !eventInfo.event) finish(2, S.REFUSED_EVENT, `missin
 // The advisor binary: the test variable, then advisor.claudeBinary, then the first `claude` on PATH that is not a generated provider shim.
 const isShimFile = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
 const shimDirs = new Set([shimDir(profile, env, 'session'), shimDir(profile, env, 'worker')].map((d) => resolve(d)));
-const pathEntries = String(env.PATH || '/usr/bin:/bin').split(':').filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
+// Windows: windowsPathDirs (quotes removed, relative entries skipped); elsewhere the entries split by the path delimiter.
+const pathDirs = process.platform === 'win32' ? windowsPathDirs(env) : String(env.PATH || '/usr/bin:/bin').split(require('node:path').delimiter);
+const pathEntries = pathDirs.filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
 const explicitBinary = String(env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN || '').trim() || profile.advisor.claudeBinary || null;
-const chosenBinary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+const claudeNames = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+const chosenBinary = explicitBinary || claudeNames.flatMap((n) => pathEntries.map((p) => join(p, n))).find((c) => existsSync(c)) || null;
 // Resolved now, while the working directory is still the caller's: the child runs in a temporary directory.
 const binary = chosenBinary && resolve(chosenBinary);
 if (!binary || !existsSync(binary)) finish(127, S.NO_BINARY, `no claude binary (${env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN ? 'OMC_PROVIDER_ADVISOR_CLAUDE_BIN' : explicitBinary ? 'advisor.claudeBinary' : 'none found on PATH'})`, question.length, 0);
@@ -202,7 +205,7 @@ if (isForeignProvider(env) && !ownSessionAddress()) finish(2, S.REFUSED_ENV, 'th
 const clean = childEnv(env);
 // The advisor child keeps the team worker context variables (the profile of the advisor reads them for the prompt).
 for (const [key, value] of Object.entries(env)) if (/^OMC_TEAM_/.test(key) && typeof value === 'string') clean[key] = value;
-clean.PATH = pathEntries.join(':');
+clean.PATH = pathEntries.join(require('node:path').delimiter);
 // Kill switches in the env of the advisor process: the advisor does not call the native advisor on its own transcript (double cost) and the OMC hooks do not load.
 // childEnv sets the same two switches for the other callers of the launcher; they stay here so the advisor's own guarantee reads in this file.
 clean.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
@@ -424,6 +427,9 @@ const run = () => {
           // The GO approves only the task diff the advisor read: without a diff base dir or a diff hash nothing is recorded.
           if (!diffBaseDir || inputDiffHash === null) {
             console.error('provider-advisor: the GO is not recorded as an approval: the advisor got no task diff (set OMC_TEAM_WORKTREE_PATH or OMC_PROVIDER_FILE_ROOT, and OMC_PROVIDER_ADVISOR_DIFF_BASE to the base commit).');
+            printAnswer();
+          } else if (inputMeta?.omitted?.length || inputMeta?.hardTrimmed) {
+            console.error('provider-advisor: the GO is not recorded as an approval: the advisor input does not show every changed file (FILES OMITTED or the input was cut to the budget).');
             printAnswer();
           } else {
             import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)

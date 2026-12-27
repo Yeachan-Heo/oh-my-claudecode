@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
+import { claimDelivery, openClaimStore } from "../../delivery-claims.js";
 import {
   ERROR_COMMENT,
   REPLY_SEGMENT_BYTES,
@@ -375,6 +376,41 @@ describe("GitHub channel: inbound", () => {
     expect(decisions).toMatchObject([{ outcome: "skipped", reason: "machine_author" }, { outcome: "already_answered" }]);
     expect(fx.posts()).toHaveLength(1);
     expect(fx.claudeCalls()).toHaveLength(1);
+  });
+
+  it.each(["reply:0", "error"])("answers a request whose %s claim was written before a restart but never sent", async (suffix) => {
+    claimDelivery(openClaimStore(options.stateRoot, "github", "omcbot"), `${ROUTE}:comment:102:${suffix}`);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "skipped" }, { outcome: "answered" }]);
+    expect(fx.posts()).toHaveLength(1);
+  });
+
+  it("reads a page of comments larger than 1 MiB", async () => {
+    fx.setFixture(COMMENTS, [
+      githubComment(102, "alice", "User", "@omcbot sprawdź"),
+      githubComment(130, "alice", "User", "x".repeat(2 * 1024 * 1024)),
+    ]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toContainEqual(expect.objectContaining({ key: `${ROUTE}:comment:102`, outcome: "answered" }));
+    expect(fx.posts()).toHaveLength(1);
+  });
+
+  it("reads every comment page of a mention before the thread is marked read", async () => {
+    const filler = Array.from({ length: 120 }, (_, index) => githubComment(200 + index, "mallory", "User", `note ${index}`));
+    filler[119] = githubComment(319, "alice", "User", "@omcbot the last one");
+    fx.setFixture(COMMENTS, filler);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toHaveLength(120);
+    expect(decisions.filter((decision) => decision.outcome === "answered")).toHaveLength(1);
+    expect(fx.claudeCalls().at(-1)?.at(-1)).toContain("@ omcbot the last one");
+    expect(fx.ghCalls().some((call) => call.includes("issues/12/comments") && call.includes("page=2"))).toBe(true);
+    expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/1");
   });
 });
 

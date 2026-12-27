@@ -162,8 +162,8 @@
       "class": "public"
     },
     {
-      "name": "OMC_AUTO_MEMORY",
-      "class": "public"
+      "name": "OMC_AUTO_MERGE_SERVICE_INPUT",
+      "class": "internal"
     },
     {
       "name": "OMC_BG_JOBS_GATE",
@@ -567,6 +567,10 @@
     },
     {
       "name": "OMC_EMBED_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ENABLE_LEGACY_OFFICE",
       "class": "public"
     },
     {
@@ -995,10 +999,6 @@
     },
     {
       "name": "OMC_JEV_CHECKPOINT",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_COMPACT_BLOCKS",
       "class": "public"
     },
     {
@@ -2014,6 +2014,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLY_TELEGRAM_USER_IDS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPORT_METRIC",
       "class": "public"
     },
@@ -2083,6 +2087,10 @@
     },
     {
       "name": "OMC_RUNTIME_V2",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RUN_BUDGET_USD",
       "class": "public"
     },
     {
@@ -2502,10 +2510,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEAM_READ_GUARD",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEAM_REPORT",
       "class": "public"
     },
@@ -2703,10 +2707,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEST_SQLITE_NO_FTS5",
       "class": "internal"
     },
     {

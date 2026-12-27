@@ -4,9 +4,9 @@
  * messages resume from the stored cursor. Fetch is a stub, so no network is used.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 import { DISPATCH_TIMEOUT_MS } from "../../dispatcher.js";
@@ -390,5 +390,57 @@ describe("relay inbound", () => {
     expect(seen).toEqual(["one", "two"]);
     expect(afterSeen).toEqual(["3", "0", "2"]);
     expect(JSON.parse(readFileSync(cursorFile, "utf-8"))).toEqual({ after: 2, buffer: "new" });
+  });
+});
+
+describe("relay send confirmation and queue", () => {
+  const saved = { home: process.env.OMC_HOME, outbox: process.env.OMC_NOTIFY_OUTBOX };
+  const portal = () => new Response("<html>sign in</html>", { status: 200 });
+  let secretFile: string;
+
+  beforeEach(() => {
+    process.env.OMC_HOME = dir;
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    secretFile = join(dir, "secret.json");
+    writeRelaySecret(secretFile, SECRET);
+  });
+
+  afterEach(() => {
+    if (saved.home === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = saved.home;
+    if (saved.outbox === undefined) delete process.env.OMC_NOTIFY_OUTBOX;
+    else process.env.OMC_NOTIFY_OUTBOX = saved.outbox;
+  });
+
+  const send = () =>
+    sendRelay(payload(), {
+      config: { url: BASE },
+      secret: SECRET,
+      secretFile,
+      fetchImpl: vi.fn(async () => portal()) as unknown as typeof fetch,
+    });
+
+  it("treats a 2xx without the connector's confirmation as failed, at the send and at the drain", async () => {
+    expect(await send()).toMatchObject({ success: false, error: expect.stringContaining("queued for retry") });
+    const fetchImpl = vi.fn(async () => portal()) as unknown as typeof fetch;
+    expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, pending: 1 });
+    expect(outboxStatus().queued).toBe(1);
+  });
+
+  it("does not report a retry when the outbox cannot be written", async () => {
+    mkdirSync(dirname(outboxRoot()), { recursive: true });
+    writeFileSync(outboxRoot(), "");
+    const result = await send();
+    expect(result.error).toContain("the retry could not be queued");
+    expect(result.error).not.toContain("queued for retry");
+  });
+
+  it("sets aside a queued entry whose bearerFile is not a path", async () => {
+    await send();
+    const file = join(outboxRoot(), readdirSync(outboxRoot()).filter((name) => name.endsWith(".json"))[0]);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf-8")), bearerFile: 5 }));
+    const fetchImpl = vi.fn();
+    expect(await drainOutbox({ fetchImpl: fetchImpl as unknown as typeof fetch })).toMatchObject({ sent: 0, corrupt: 1 });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

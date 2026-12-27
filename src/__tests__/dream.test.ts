@@ -311,8 +311,12 @@ describe('omc dream submit, promote, reject and defer', () => {
     const id = refactorId();
     expect(dreamDecisionCommand('submit', id, { cwd: repo, env: DREAM_AND_WISHES }).code).toBe(0);
     expect(dreamDecisionCommand('reject', id, { cwd: repo, env: DREAM_AND_WISHES }).code).toBe(0);
+    const stateBefore = snapshotTree(omcDir());
 
     const again = dreamDecisionCommand('submit', id, { cwd: repo, env: DREAM_AND_WISHES });
+
+    expect(again.stdout).toContain('nothing changed');
+    expect(snapshotTree(omcDir())).toEqual(stateBefore);
 
     expect(again.code).toBe(1);
     expect(again.stdout).toContain('dropped');

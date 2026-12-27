@@ -14,6 +14,7 @@
  */
 
 import { z } from 'zod';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
 import { redactSecrets } from '../hooks/memory-recall/gate.js';
 import { loadProviderConfig } from '../lib/memory-provider/config.js';
@@ -65,6 +66,9 @@ function searchTool(provider: MemoryProvider): ExternalMemoryTool {
     handler: async (input: unknown) => {
       const parsed = args.safeParse(input);
       if (!parsed.success) return text('Invalid arguments: query is required and at most 512 characters.', true);
+      if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+        return text('External memory search is not sent: this session is off-record.', true);
+      }
       // The query leaves the process: stored secret values and credential patterns are masked, as in automatic recall.
       const secrets = loadSecretLiterals();
       if (secrets.notice || secrets.withheld) return text('External memory search not sent: the secret store cannot be read to mask the query.', true);

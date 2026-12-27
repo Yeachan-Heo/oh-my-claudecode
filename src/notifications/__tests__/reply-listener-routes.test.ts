@@ -11,20 +11,24 @@ import { ingressQueuePath } from "../channel-state.js";
 import {
   createMinimalDaemonEnv,
   deliverRoutedMessages,
+  drainIngressQueue,
   takeAgentCredentials,
   pollDiscord,
   resetBotIdentitiesForTests,
   pollTelegram,
   routeDisposition,
   RateLimiter,
-  processAdapterMessage,
+  handleAdapterMessage,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
+import { sendToPane, sendToPaneOutcome } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 import { readRoomEvents } from "../room-events.js";
+import { openIngressQueue } from "../ingress-queue.js";
+import { ADAPTER_INBOUND_KIND } from "../platforms/durable-inbound.js";
+import { platformSwitchName } from "../platforms/registry.js";
 
 // One fake Telegram endpoint: getUpdates returns up to 100 queued updates per call, as Telegram does, getMe returns @omc_bot (id 999), sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
@@ -68,11 +72,19 @@ vi.mock("../../utils/paths.js", async (importOriginal) => ({
   getGlobalOmcStateRoot: () => sandbox.root,
 }));
 
-vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: vi.fn(() => "pane content"),
-  sendToPane: vi.fn(() => true),
-}));
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => {
+  const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
+  return {
+    ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+    providerRunningInPane: vi.fn(() => true),
+    capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
+    sendToPane,
+    // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
+    sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter?: boolean) =>
+      sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
+    ),
+  };
+});
 
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
@@ -161,6 +173,7 @@ function daemonConfig(): ReplyListenerDaemonConfig {
     authorizedSlackUserIds: [],
     telegramBotToken: "123:token",
     telegramChatId: "-1",
+    authorizedTelegramUserIds: ["42"],
     routes: ROUTES,
   };
 }
@@ -306,6 +319,21 @@ describe("chat routes in the reply listener", () => {
     await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("in a group, injects a message from a listed sender into the route's pane and not one from another sender", async () => {
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%97" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    telegram.updates.push(update(3, 502, "run tests", 42, -1), update(4, 503, "delete logs", 99, -1));
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%97", "[reply:telegram] run tests", true);
   });
 
   it("does not read getMe while no route is configured", async () => {
@@ -900,9 +928,9 @@ describe("chat routes of an adapter message whose session has no pane", () => {
     process.env.OMC_SLACK_BOT_ALLOWED_USERS = "U1";
     try {
       vi.mocked(sendToPane).mockClear();
-      const outcome = await processAdapterMessage(message, config, daemonState(), rateLimiter);
+      const outcome = await handleAdapterMessage(message, config, daemonState(), rateLimiter);
 
-      expect(outcome).toEqual({ prompt: "dropped", disposition: { accepted: false } });
+      expect(outcome).toEqual({ outcome: "handled", disposition: { accepted: false }, held: false });
       // The route's no-pane warning tells this case apart from a sender rejection, which also ends as dropped.
       expect(readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8")).toContain("the session of its route has no pane (s-route-no-pane)");
       await deliverRoutedMessages(config, daemonState(), rateLimiter);
@@ -954,6 +982,210 @@ describe("the Telegram offset with the ingress queue on", () => {
     } finally {
       rmSync(ingressQueuePath(), { recursive: true, force: true });
     }
+  });
+});
+
+vi.mock("../platforms/pairing.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platforms/pairing.js")>()),
+  requestPairing: vi.fn(async () => undefined),
+}));
+
+// Durable chat rows (the webhook path): a row is settled only once its text is typed into the pane, and a refused text
+// is retried by the queue. The queue file is shared by the file's cases, so counts are read as differences.
+describe("durable chat rows in the reply listener", () => {
+  const ALLOWED = `${platformSwitchName("slack-bot")}_ALLOWED_USERS`;
+  const slackRoutes = (chat: string, pane: string, activation: "always" | "mention" = "always") =>
+    parseReplyRoutes([{ platform: "slack-bot", chat, target: { pane }, allowFrom: ["U1"], activation, mentionPatterns: ["^omc\\b"] }]);
+  const configFor = (routes: ReplyRoute[]): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes });
+  const counts = () => {
+    const queue = openIngressQueue(ingressQueuePath());
+    try {
+      return queue.countByState();
+    } finally {
+      queue.close();
+    }
+  };
+  const injectionsTo = (pane: string) => vi.mocked(sendToPane).mock.calls.filter(([target]) => target === pane);
+  const sendsTo = (pane: string) => vi.mocked(sendToPaneOutcome).mock.calls.filter(([target]) => target === pane);
+  const enqueueSlack = (messageId: string, text: string, chat: string, senderId = "U1") => {
+    const queue = openIngressQueue(ingressQueuePath());
+    try {
+      const message: InboundMessage = { platform: "slack-bot", chat, senderId, sender: senderId, messageId, text };
+      queue.enqueue("slack-bot", { kind: ADAPTER_INBOUND_KIND, message }, Date.now());
+    } finally {
+      queue.close();
+    }
+  };
+
+  beforeEach(() => {
+    process.env[ALLOWED] = "U1";
+    vi.mocked(sendToPane).mockClear();
+  });
+
+  afterEach(() => {
+    delete process.env[ALLOWED];
+  });
+
+  it("holds a row until its text is typed in, then settles it, and types the text once", async () => {
+    const config = configFor(slackRoutes("D1", "%80"));
+    const state = daemonState();
+    const before = counts();
+    enqueueSlack("d-1", "run the suite", "D1");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    expect(counts()).toEqual({ ...before, pending: before.pending + 1 });
+    expect(injectionsTo("%80")).toHaveLength(0);
+
+    await deliverRoutedMessages(config, state, rateLimiter);
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%80")).toHaveLength(1);
+    expect(injectionsTo("%80")[0][1]).toContain("run the suite");
+    expect(counts()).toEqual({ ...before, done: before.done + 1 });
+  });
+
+  it("types three messages of one debounce batch together and settles all three rows", async () => {
+    const config = configFor(slackRoutes("D2", "%81"));
+    const state = daemonState();
+    const before = counts();
+    enqueueSlack("d-2a", "alpha", "D2");
+    enqueueSlack("d-2b", "beta", "D2");
+    enqueueSlack("d-2c", "gamma", "D2");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%81")).toHaveLength(1);
+    expect(injectionsTo("%81")[0][1]).toContain("alpha / beta / gamma");
+    expect(counts()).toEqual({ ...before, done: before.done + 3 });
+  });
+
+  it("ends a row whose text was typed with an unconfirmed Enter as dead, and does not type it again", async () => {
+    const config = configFor(slackRoutes("D5", "%87"));
+    const state = daemonState();
+    const before = counts();
+    vi.mocked(sendToPaneOutcome).mockImplementationOnce(() => "unconfirmed");
+    enqueueSlack("d-5", "rm the branch", "D5");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendsTo("%87")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, dead: before.dead + 1 });
+  });
+
+  it("types three messages with an unconfirmed Enter once, and ends all three rows as dead", async () => {
+    const config = configFor(slackRoutes("D6", "%88"));
+    const state = daemonState();
+    const before = counts();
+    vi.mocked(sendToPaneOutcome).mockImplementationOnce(() => "unconfirmed");
+    enqueueSlack("d-6a", "alpha", "D6");
+    enqueueSlack("d-6b", "beta", "D6");
+    enqueueSlack("d-6c", "gamma", "D6");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendsTo("%88")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, dead: before.dead + 3 });
+  });
+
+  it("leaves a refused text pending, and the queue retries it once", async () => {
+    const config = configFor(slackRoutes("D3", "%82"));
+    const state = daemonState();
+    const before = counts();
+    vi.mocked(sendToPane).mockReturnValueOnce(false);
+    enqueueSlack("d-3", "retry me", "D3");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(injectionsTo("%82")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, pending: before.pending + 1 });
+
+    // The retry waits the queue's first backoff, one second.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%82")).toHaveLength(2);
+    expect(injectionsTo("%82")[1][1]).toContain("retry me");
+    expect(counts()).toEqual({ ...before, done: before.done + 1 });
+  });
+
+  it("settles a message from a sender outside allowFrom at once, and types nothing", async () => {
+    const config = configFor(slackRoutes("D4", "%83"));
+    const state = daemonState();
+    const before = counts();
+    enqueueSlack("d-4", "let me in", "D4", "U9");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%83")).toHaveLength(0);
+    expect(counts()).toEqual({ ...before, done: before.done + 1 });
+  });
+
+  it("settles a command at once, types nothing for it, and applies the mode it names", async () => {
+    const config = configFor(slackRoutes("D5", "%84", "mention"));
+    const state = daemonState();
+    const before = counts();
+    // Message ids are unique across this file (see the context test below).
+    enqueueSlack("d-5b", "/activation always", "D5");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%84")).toHaveLength(0);
+    expect(counts()).toEqual({ ...before, done: before.done + 1 });
+
+    // The mode is now "always": a text without a mention is injected alone. In "mention" it would wait as context.
+    enqueueSlack("d-5c", "after the command", "D5");
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%84")).toHaveLength(1);
+    expect(injectionsTo("%84")[0][1]).toContain("after the command");
+    expect(counts()).toEqual({ ...before, done: before.done + 2 });
+  });
+
+  it("keeps a context message held until a mention types it, and settles both rows then", async () => {
+    const config = configFor(slackRoutes("D6", "%85", "mention"));
+    const state = daemonState();
+    const before = counts();
+    // Message ids are unique across this file: the adapter deduper keeps an id for 20 minutes and is not reset between tests.
+    enqueueSlack("d-6d", "context a", "D6");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(injectionsTo("%85")).toHaveLength(0);
+    expect(counts()).toEqual({ ...before, pending: before.pending + 1 });
+
+    enqueueSlack("d-6e", "omc status", "D6");
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%85")).toHaveLength(1);
+    expect(injectionsTo("%85")[0][1]).toContain("context a");
+    expect(injectionsTo("%85")[0][1]).toContain("omc status");
+    expect(counts()).toEqual({ ...before, done: before.done + 2 });
+  });
+
+  it("types a message the platform repeats only once, and settles the repeat as a duplicate", async () => {
+    const config = configFor(slackRoutes("D7", "%86"));
+    const state = daemonState();
+    const before = counts();
+    enqueueSlack("d-7", "once", "D7");
+    enqueueSlack("d-7", "once", "D7");
+
+    await drainIngressQueue(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(injectionsTo("%86")).toHaveLength(1);
+    expect(counts()).toEqual({ ...before, done: before.done + 2 });
   });
 });
 

@@ -1,6 +1,6 @@
 ---
 name: in-your-own-words
-description: "Restate the user's goal, the problem, and the success check in your own words. Honor an explicit request even for a clear or routine brief, without adding an approval gate."
+description: "Restate the user's goal, problem and success check in your own words. Honor explicit requests."
 aliases: []
 metadata:
   credits:

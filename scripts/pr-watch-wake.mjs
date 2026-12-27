@@ -10,13 +10,14 @@ import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
-import { ownsWatchEvents } from './lib/pr-watch-inbox.mjs';
+import { joinWithin, ownsWatchEvents } from './lib/pr-watch-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const POLL_MS = 5_000;
 // At most one wake per session per minute; events that arrive sooner wait for the next claim.
 const WAKE_GAP_MS = 60_000;
-// Bytes of event summaries that one wake claims and writes. Events beyond it stay pending for the next claim.
+// Bytes of event summaries in one wake. Events that do not fit stay pending for the next wake; one event longer than this
+// is cut to it and counts as delivered, so it does not block the queue.
 const SUMMARY_BYTES = 600;
 
 function readWaiter(file) {
@@ -66,10 +67,9 @@ async function run() {
     if (!current || current.pid !== me.pid || current.startMs !== me.startMs) return 0;
     if (Date.now() >= deadline) return 0;
     if (Date.now() - me.lastWakeMs >= WAKE_GAP_MS) {
-      // Only the events that fit SUMMARY_BYTES are claimed, and all of them are written: a claimed event always reaches the session.
-      const events = store.claimPending(cwd, sessionId, root, SUMMARY_BYTES);
+      const events = store.claimPending(cwd, sessionId, root, { maxBytes: SUMMARY_BYTES });
       if (events.length > 0) {
-        const summary = events.map((event) => event.summary).join('\n');
+        const summary = joinWithin(events.map((event) => event.summary), SUMMARY_BYTES);
         process.stderr.write(`${await frame(`[omc pr-watch]\n${summary}`)}\n`);
         writeFileSync(waiterFile, JSON.stringify({ ...me, lastWakeMs: Date.now() }), { mode: 0o600 });
         return 2;

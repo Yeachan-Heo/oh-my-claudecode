@@ -210,17 +210,16 @@ describe('scripts/memory-utility-posttool.mjs', () => {
     expect(observationRows(cwd)).toHaveLength(2);
   });
 
-  it('keeps the observations under the git root and the recall state of a hook started in a subdirectory under that subdirectory', async () => {
+  it('reads the project memory and recall state at the git root from a hook started in a subdirectory', async () => {
     const repo = tempDir('utility-script-subdir-');
     const cwd = join(repo, 'src');
     mkdirSync(cwd);
-    await seedTestCommand(cwd);
+    await seedTestCommand(repo);
     const env = { OMC_MEMORY_UTILITY: '1' };
     const sessionId = 's-utility-subdir';
 
     expect(runHook(failedBash(cwd, sessionId, TEST_COMMAND), env).stdout.trim()).toBe(SILENT);
-    // The recall hook, started from the same subdirectory, keeps its state under that subdirectory.
-    writeRecallState(cwd, sessionId, {
+    writeRecallState(repo, sessionId, {
       ...emptyState(),
       turn: 1,
       injected: { 'wiki:deploy': { turn: 1, sha256: 'a'.repeat(64), preview: 'Deploy notes.' } },
@@ -229,6 +228,7 @@ describe('scripts/memory-utility-posttool.mjs', () => {
 
     expect(observationRows(repo).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
     expect(existsSync(observationsPath(cwd))).toBe(false);
+    expect(existsSync(join(cwd, '.omc'))).toBe(false);
   });
 
   it('writes no state while another process holds its lock, and records once the lock is free', async () => {

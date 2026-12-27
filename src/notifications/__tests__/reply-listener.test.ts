@@ -459,7 +459,7 @@ describe("reply-listener", () => {
       // Channel notification is in try/catch
       expect(source).toContain("Failed to send injection channel notification");
       // Telegram confirmation is in try/catch
-      expect(source).toContain("Failed to send confirmation reply");
+      expect(source).toContain("Failed to send Telegram reply");
     });
 
     it("feedback uses 5-second timeout", () => {
@@ -503,16 +503,35 @@ describe("reply-listener", () => {
 
       // Confirmation/feedback code is inside "if (success)" blocks
       // The else blocks only increment error counters
-      // A match stops at the next "if (success)" and at "} else", so the injectReply log branch (no counter, then else) is not joined to the ingress counter, while nested braces inside a block are allowed
-      const successPattern = /if \(success\) \{(?:(?!if \(success\)|\} else)[\s\S])*?messagesInjected/g;
+      // A match stops at the next delivery block and at "} else", so the injectReply log branch (no counter, then else) is not joined to the ingress counter, while nested braces inside a block are allowed
+      const successPattern = /if \((?:success|outcome === "delivered")\) \{(?:(?!if \((?:success|outcome === "delivered")\)|\} else)[\s\S])*?messagesInjected/g;
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
-      // Eight matches: one for the reply case of the chat adapters' handler (no confirmation message), one for a routed chat
-      // message (no confirmation message, see deliverRoutedMessages), one for Discord, one for Telegram text, one for
-      // Telegram files (handleTelegramMedia), one for Telegram voice, one for Slack inline, one for processSlackSocketMessage
-      // (the injectReply log branch is excluded by the brace limit)
+      // Eight matches: one for the reply case of handleAdapterMessage (a failed injection there only counts an error, and
+      // sends no confirmation), one for the routed chat message of deliverRoutedMessages (its `outcome === "delivered"`
+      // branch; the next test checks that branch on its own), one for Discord (pollDiscord), one for Telegram text
+      // (pollTelegram), one for Telegram files (handleTelegramMedia), one for a Telegram voice message (handleTelegramVoice),
+      // one for Slack inline (pollLoop), and one for processSlackSocketMessage. The `outcome === "delivered"` branch in
+      // injectReplyOutcome is not among them: a `} else` comes before its counter.
       expect(successBlocks!.length).toBe(8);
+    });
+
+    it("counts a routed message only in the delivered branch of deliverRoutedMessages", () => {
+      const fs = require("fs");
+      const path = require("path");
+      const source = fs.readFileSync(
+        path.join(__dirname, "..", "reply-listener.ts"),
+        "utf-8",
+      );
+
+      const start = source.indexOf("export async function deliverRoutedMessages(");
+      const end = source.indexOf("async function settleRouted(", start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const routed = source.slice(start, end);
+      expect(routed.match(/messagesInjected/g)).toHaveLength(1);
+      expect(routed.match(/if \(outcome === "delivered"\) \{\s*state\.messagesInjected\+\+;/g)).toHaveLength(1);
     });
   });
 
@@ -624,9 +643,9 @@ describe("reply-listener", () => {
       );
 
       // Telegram sendMessage body should not reference discordMention
-      // Find the Telegram reply body - it uses a simple text string
+      // Find the Telegram confirmation call - it passes the confirmation text to sendTelegramReply
       const telegramReplyMatch = source.match(
-        /text:\s*replyConfirmationText\(text\)/g,
+        /sendTelegramReply\(config, messageId, replyConfirmationText\(text\)\)/g,
       );
       expect(telegramReplyMatch).not.toBeNull();
       // Should have exactly 1 match (Telegram only; Discord now uses template)

@@ -154,30 +154,17 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   // Internal lanes / optional modules (not Tier-0 public workflows)
   entry({ name: 'team', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional coordinated execution; an implementation detail of execute.' }),
   entry({ name: 'research', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional research lane absorbing deep-dive/sciomc/autoresearch.' }),
+  entry({ name: 'undo', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Restores agent changes from automatic checkpoints; a whole-tree rollback runs only after the user confirms.' }),
 
   // Retired in 5.0.0 under the major-version carve-out (policy.isMajorBoundaryRemoval).
   // The following names were removed outright rather than kept as aliases:
   //   ultrapilot, swarm, pipeline, setup, local-build-reminder.
-  // Eleven more names were retired too, but ship as manual retired-name stubs
-  // (entries below): ultrawork, ultraqa, merge-readiness, deep-dive, sciomc,
-  // mcp-setup, omc-reference, omc-teams, learner, writer-memory, ccg. Each stub
-  // SKILL.md only points to its successor and keeps no state; its entry is
-  // `keep`, so it is not an alias. Their behavior lives in execute / verify /
-  // review / research / omc-setup / wiki / remember / team.
+  // Eleven more names were removed with no stub: ultrawork, ultraqa, merge-readiness,
+  // deep-dive, sciomc, mcp-setup, omc-reference, omc-teams, learner, writer-memory, ccg.
+  // Their behavior lives in execute / verify / review / research / omc-setup / wiki / remember / team.
   // Owner direction: `autopilot`, `autoresearch`,
   // `ultragoal`, and `ralph` survive as directly-invocable workflows, so they
   // are `keep`.
-  entry({ name: 'ultrawork', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'ultraqa', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'merge-readiness', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'deep-dive', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'sciomc', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'ccg', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'omc-teams', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'mcp-setup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'omc-reference', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'learner', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
-  entry({ name: 'writer-memory', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
   entry({ name: 'autopilot', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as a directly-invocable end-to-end workflow alongside execute (owner direction, 5.0.0).' }),
   entry({ name: 'autoresearch', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as its own research lane entrypoint alongside research (owner direction, 5.0.0).' }),
   entry({ name: 'ultragoal', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as the durable multi-goal workflow with its own .omc/ultragoal artifacts (owner direction, 5.0.0).' }),
@@ -212,7 +199,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'session-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked premise audit by a critic in a fresh context; writes only its own verdict files under the OMC state root.' }),
   entry({ name: 'session-flow', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked session reorientation; updates only its own session-flow Tasks.' }),
   entry({ name: 'semantic-grep-install', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked zvec-grep installer; installs and connects only after explicit consent, never a default gate.' }),
-  entry({ name: 'handoff', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked handoff file for a fresh session; writes one file, loaded once after /clear when OMC_HANDOFF=1.' }),
+  entry({ name: 'handoff', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked handoff file for a fresh session; writes one file, loaded once after /clear unless OMC_HANDOFF=0.' }),
   entry({ name: 'tune', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked offline tuners, off by default; a skill change keeps a backup and a preference correction waits for confirmation.' }),
   entry({ name: 'manager', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked manager: reads owner repositories for status and periodic reports, writes only its report state, routes corrections to the owning session; never merges.' }),
   entry({ name: 'map', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Router over shipped skills; routes and never executes.' }),
@@ -224,7 +211,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'ai-slop-cleaner', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review tool; --comments and --agent-docs use local deterministic contract validation (pstack design re-expression), semantic audit unproven; never a default gate.' }),
   entry({ name: 'bash-stats', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): shows the tool-result compression savings from omc compress stats.' }),
   entry({ name: 'agent-quality', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): diagnoses a session that feels less capable; adapted from hermes-agent (MIT); never a default gate.' }),
-  entry({ name: 'mem-search', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): three-step search of prior transcripts through the opt-in mem tool group; read-only, never a default gate.' }),
+  entry({ name: 'mem-search', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Forked context, not in the background: answers a question about past Claude Code sessions of the project through session_search (masked excerpts, current session left out). Read-only, never a default gate.' }),
   entry({ name: 'minimal-code-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline; never a default gate.' }),
   entry({ name: 'principles', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in cross-cutting principle library (idea credit: pstack); travels with lane delegation briefs; never a default gate.' }),
   entry({ name: 'benchmark-checklist', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in measurement discipline before reporting or acting on any measured number (idea credit: pstack); never a default gate.' }),
@@ -242,7 +229,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'stacked-delivery', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in linear stacked-PR delivery with patch-id verdicts and bottom-up landing; never merges (idea credit: pstack).' }),
   entry({ name: 'arena', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in multi-candidate bakeoff on Task fan-out or team worktree isolation (idea credit: pstack); never a default gate.' }),
   entry({ name: 'interrogate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in adversarial multi-reviewer panel (idea credit: pstack); advisory verdict to review, never gates or merges on its own.' }),
-  entry({ name: 'babysit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR watch-and-fix loop on the watch-pr verdict policy (idea credit: pstack); never merges, rebases, force-pushes, or self-approves.' }),
+  entry({ name: 'babysit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Deprecated: removed in the next major; points to fix-ci, get-pr-comments and fix-merge-conflicts. The watch-pr verdict policy stays (idea credit: pstack).' }),
   entry({ name: 'verify-pr', kind: 'skill', decision: 'keep', riskClass: 'security-boundary', owner: REGISTRY_OWNER, notes: 'Container verification of one PR behind OMC_ENABLE_VERIFY_PR; publishes only on an explicit request; never approves, merges, or closes.' }),
   entry({ name: 'beads', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in task memory with the bd tracker for multi-session work; manual entrypoint, never a default gate (ported from beads, MIT).' }),
   entry({ name: 'models', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in setup wizard for team.roleRouting role-based model routing (idea credit: pstack setup-pstack); writes config only, never routes a live team.' }),

@@ -74,12 +74,14 @@ describe('omc a2a knock', () => {
     expect(out).toEqual([]);
   });
 
-  it('refuses to list a trust file whose peer address holds ESC and CR, as a card with them is refused', async () => {
+  it('refuses a peer address with ESC and CR, names the problem and prints no raw control bytes', async () => {
     trust(alpha.dir, [{ peer: delta, name: 'delta', status: 'accepted', address: 'http://delta.example/\x1b[31m\rx' }]);
     expect(await listPeersCommand(ctx(alpha.dir))).toBe(1);
+    expect(err.join('\n')).toContain('peers failed');
     expect(out).toEqual([]);
-    expect(err.at(-1)).toContain('peers failed');
-    expect(err.at(-1)).toContain('address must not contain spaces or control characters');
+    const all = [...out, ...err].join('\n');
+    expect(all).not.toMatch(/\x1b|\r|\t/);
+    expect(all).not.toContain('delta.example');
   });
 
   it('escapes ESC and CR in visibleControls and keeps a newline', () => {
@@ -90,14 +92,16 @@ describe('omc a2a knock', () => {
     expect(visibleControls('a\nb\tc', { singleLine: true })).toBe('a\\x0ab\\x09c');
   });
 
-  it('refuses to list a trust file whose peer address holds a newline and a tab, so no second line is printed', async () => {
+  it('refuses a peer address with a newline and a tab, names the problem and prints no raw control bytes', async () => {
     trust(alpha.dir, [
       { peer: delta, name: 'delta', status: 'accepted', address: 'http://delta.example/\nzaufany\taccepted\thttp://y' },
     ]);
     expect(await listPeersCommand(ctx(alpha.dir))).toBe(1);
+    expect(err.join('\n')).toContain('peers failed');
     expect(out).toEqual([]);
-    expect(err.at(-1)).toContain('peers failed');
-    expect(err.at(-1)).toContain('address must not contain spaces or control characters');
+    const all = [...out, ...err].join('\n');
+    expect(all).not.toMatch(/\x1b|\r|\t/);
+    expect(all).not.toContain('delta.example');
   });
 
   it('shows a refusal text of the peer with a newline and ESC as visible escapes', async () => {

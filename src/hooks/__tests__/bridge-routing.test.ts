@@ -111,8 +111,6 @@ describe('processHook - Routing Matrix', () => {
       'subagent-start',
       'subagent-stop',
       'pre-compact',
-      'setup-init',
-      'setup-maintenance',
       'permission-request',
     ];
 
@@ -2104,8 +2102,6 @@ $ ultrawork search the codebase`,
       'subagent-start',
       'subagent-stop',
       'pre-compact',
-      'setup-init',
-      'setup-maintenance',
     ];
 
     for (const hookType of affectedHooks) {
@@ -2222,13 +2218,6 @@ $ ultrawork search the codebase`,
       expect(requiredKeysForHook('pre-compact')).toEqual(['sessionId', 'directory']);
     });
 
-    it('should return camelCase keys for setup-init', () => {
-      expect(requiredKeysForHook('setup-init')).toEqual(['sessionId', 'directory']);
-    });
-
-    it('should return camelCase keys for setup-maintenance', () => {
-      expect(requiredKeysForHook('setup-maintenance')).toEqual(['sessionId', 'directory']);
-    });
 
     it('should return camelCase keys with toolName for permission-request', () => {
       expect(requiredKeysForHook('permission-request')).toEqual(['sessionId', 'directory', 'toolName']);
@@ -2343,7 +2332,7 @@ $ ultrawork search the codebase`,
   //
   // processHook() normalizes Claude Code's snake_case payload (session_id,
   // cwd, tool_name, tool_input) to camelCase before routing.  The handlers
-  // for session-end, pre-compact, setup-init, setup-maintenance, and
+  // for session-end, pre-compact, and
   // permission-request all expect the original snake_case field names, so
   // processHook must de-normalize before calling them.
   // --------------------------------------------------------------------------
@@ -2402,29 +2391,6 @@ $ ultrawork search the codebase`,
       }
     });
 
-    it('setup-init: snake_case input reaches handler and returns additionalContext', async () => {
-      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-858-setup-'));
-      try {
-        const rawInput = {
-          session_id: 'test-session-858',
-          cwd: tempDir,
-          transcript_path: join(tempDir, 'transcript.jsonl'),
-          permission_mode: 'default',
-          hook_event_name: 'Setup',
-        } as unknown as HookInput;
-
-        const result = await processHook('setup-init', rawInput);
-        expect(result.continue).toBe(true);
-        const out = result as unknown as Record<string, unknown>;
-        expect(out.hookSpecificOutput).toBeDefined();
-        const specific = out.hookSpecificOutput as Record<string, unknown>;
-        expect(specific.hookEventName).toBe('Setup');
-        expect(typeof specific.additionalContext).toBe('string');
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
-    });
-
     it('session-end: snake_case input reaches handler without crashing', async () => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-858-session-end-'));
       try {
@@ -2467,30 +2433,6 @@ $ ultrawork search the codebase`,
       }
     });
 
-    it('setup-maintenance: hook type routing overrides conflicting trigger input', async () => {
-      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-858-setup-maint-'));
-      try {
-        const rawInput = {
-          session_id: 'test-session-858',
-          cwd: tempDir,
-          transcript_path: join(tempDir, 'transcript.jsonl'),
-          permission_mode: 'default',
-          hook_event_name: 'Setup',
-          trigger: 'init',
-        } as unknown as HookInput;
-
-        const result = await processHook('setup-maintenance', rawInput);
-        expect(result.continue).toBe(true);
-        const out = result as unknown as Record<string, unknown>;
-        const specific = out.hookSpecificOutput as Record<string, unknown>;
-        expect(specific.hookEventName).toBe('Setup');
-        const context = String(specific.additionalContext ?? '');
-        expect(context).toContain('OMC maintenance completed:');
-        expect(context).not.toContain('OMC initialized:');
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
-    });
 
     it('subagent stop: the transcript token total is counted on the routed hook input', async () => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-d102-tokens-'));

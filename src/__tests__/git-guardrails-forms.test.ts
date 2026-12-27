@@ -1,0 +1,109 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const REPO_ROOT = resolve(__dirname, '..', '..');
+const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
+
+let root: string;
+let repo: string;
+let home: string;
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'git-guardrails-forms-'));
+  repo = join(root, 'repo');
+  home = join(root, 'home');
+  mkdirSync(repo);
+  mkdirSync(home);
+  spawnSync('git', ['init', '-q', '-b', 'main', repo], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, '-c', 'user.email=test@example.invalid', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'init'], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, 'branch', 'renamed'], { stdio: 'pipe' });
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+// The PreToolUse guard as Claude Code starts it for a Bash call: the payload on stdin, the exit status 2 means refused.
+// Blocking needs the explicit switch OMC_GIT_GUARDRAILS=1, as it does in the other guard tests.
+function runGuard(command: string): { status: number | null; stderr: string } {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: home, OMC_GIT_GUARDRAILS: '1' };
+  delete env.OMC_TEAM_WORKER;
+  delete env.OMC_TEAM_PR_FLOW;
+  const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo });
+  const result = spawnSync(process.execPath, [GUARD], {
+    input: payload,
+    cwd: repo,
+    env: env as NodeJS.ProcessEnv,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 20_000,
+  });
+  return { status: result.status, stderr: String(result.stderr) };
+}
+
+describe('git guardrails: destructive forms missing from the block list', () => {
+  const refused: Array<[string, string]> = [
+    ['checkout -f', 'git checkout -f main'],
+    ['switch -f', 'git switch -f main'],
+    ['switch --discard-changes', 'git switch --discard-changes main'],
+    ['checkout --pathspec-from-file', 'git checkout --pathspec-from-file=paths.txt'],
+    ['stash drop', 'git stash drop'],
+    ['stash clear', 'git stash clear'],
+    ['worktree remove --force', 'git worktree remove --force ../wt'],
+    ['branch -f', 'git branch -f main HEAD~1'],
+    ['branch -M', 'git branch -M renamed'],
+    ['a here-string branch -f after a branch -f that is not refused', "git branch -f fresh; bash <<< 'git branch -f main HEAD~3'"],
+    ['group of echo before a pipe', "(echo 'git reset --hard'; echo ok) | sh"],
+    ['brace group of echo before a pipe', "{ echo 'git reset --hard'; echo ok; } | sh"],
+    ['echo -e with a hex escape before a pipe to bash', "echo -e 'git\\x20reset\\x20--hard' | bash"],
+    ['echo with an octal escape before a pipe to sh', "echo '\\147it reset --hard' | sh"],
+    ['echo with a four-digit octal escape before a pipe to sh', "echo '\\0147it reset --hard' | sh"],
+    ['printf %b with a hex escape before a pipe to bash', "printf '%b' 'git\\x20reset\\x20--hard' | bash"],
+    ['printf format with a hex escape before a pipe to bash', "printf '\\x67it reset --hard' | bash"],
+    ['if with an echo before a pipe to bash', "if true; then echo 'git reset --hard'; fi | bash"],
+    ['for loop with an echo before a pipe to bash', "for i in 1; do echo 'git reset --hard'; done | bash"],
+    ['while loop with a printf before a pipe to sh', "while read -r x; do printf '%s\\n' 'git reset --hard'; done | sh"],
+    ['branch -f with a partial substitution', 'git branch -f "backup-$(date +%F)" HEAD~1'],
+    ['branch -f after the value of --format', "git branch -f --format '%(refname)' renamed"],
+    ['branch -m -f', 'git branch -m -f old main'],
+    ['branch -c -f', 'git branch -c -f old main'],
+    ['branch -mf', 'git branch -mf old main'],
+    ['branch --force -m', 'git branch --force -m old main'],
+    ['printf -- without the option end', "printf -- 'git reset --hard' | bash"],
+    ['printf with a width and a string conversion', "printf '%-5s\\n' 'git reset --hard' | bash"],
+  ];
+
+  // -u takes the rest of its cluster as the upstream: the letters of origin/feature are not git branch -f flags.
+  it('lets git branch -uorigin/feature through', () => {
+    expect(runGuard('git branch -uorigin/feature').status).toBe(0);
+  });
+
+  // A listing overwrites no branch, -f or not; -u sets the upstream of the branch after its value and overwrites none.
+  it.each([
+    'git branch --force --list',
+    'git branch -f --contains main',
+    'git branch -f --show-current',
+    'git branch -f -l',
+    'git branch -f -u main renamed',
+    'for f in a; do echo x; done | cat',
+  ])('lets %s through', (command) => {
+    expect(runGuard(command).status).toBe(0);
+  });
+
+  it.each(refused)('[D01101, D01099, D01111] refuses %s (exit 2)', (_label, command) => {
+    const r = runGuard(command);
+    expect(r.status, `${command}: ${r.stderr}`).toBe(2);
+  });
+
+  // The format is repeated over 25 000 arguments: the expansion is refused once it passes 64 KiB, so it never grows to the full size.
+  it('refuses a 100 kB printf that repeats its format before a pipe to bash, within 2 seconds', () => {
+    const command = `printf '${'x'.repeat(50_000)}%s' ${'a '.repeat(25_000)}| bash`;
+    const started = Date.now();
+    const r = runGuard(command);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(r.status, r.stderr).toBe(2);
+  });
+});

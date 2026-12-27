@@ -168,7 +168,7 @@ const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
 // The judge of the file edit claims (OMC_FILE_LOCKS=1): the hardening's paths, with the file that a copy or move writes into a directory named after
 // its source, and no claim of the directory of an archive extraction (bash-write-targets.mjs, namesEntries).
-export const claimJudge = {
+const claimJudge = {
   ...hardeningJudge,
   namesEntries: true,
   isDirectory: (path) => {

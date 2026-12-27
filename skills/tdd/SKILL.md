@@ -1,6 +1,6 @@
 ---
 name: tdd
-description: Test-first at pre-agreed seams — one test, one implementation, tracer-bullet red/green; independent expected values; substitutions only at the seam's boundary class; launch Phase 4 reference.
+description: "Test-first at pre-agreed seams: one test, one implementation, red/green; independent values."
 ---
 
 # TDD

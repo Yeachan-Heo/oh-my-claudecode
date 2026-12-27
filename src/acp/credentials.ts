@@ -32,6 +32,11 @@ export const PROVIDER_LOGIN_FILES: Readonly<Record<string, string>> = {
   opencode: '.local/share/opencode/auth.json',
 };
 
+/** The table's entry for an alias that it names itself; an inherited name such as `constructor` or `__proto__` is no alias. */
+function ownEntry<T>(table: Readonly<Record<string, T>>, alias: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(table, alias) ? table[alias] : undefined;
+}
+
 export interface StoreEntry {
   name: string;
   kind: string;
@@ -41,7 +46,7 @@ export interface StoreEntry {
 
 /** The store's `env` values that name this provider's key variables. A protected entry is never returned. */
 export function providerCredentialEnv(alias: string, entries: readonly StoreEntry[]): Record<string, string> {
-  const names = PROVIDER_CREDENTIAL_VARS[alias] ?? [];
+  const names = ownEntry(PROVIDER_CREDENTIAL_VARS, alias) ?? [];
   const out: Record<string, string> = {};
   for (const entry of entries) {
     if (entry.kind === 'env' && entry.value !== undefined && names.includes(entry.name)) out[entry.name] = entry.value;
@@ -51,7 +56,7 @@ export function providerCredentialEnv(alias: string, entries: readonly StoreEntr
 
 /** Whether the login file of this provider exists under home. An alias with no login file has none. */
 export function hasLogin(alias: string, home: string): boolean {
-  const file = PROVIDER_LOGIN_FILES[alias];
+  const file = ownEntry(PROVIDER_LOGIN_FILES, alias);
   return file !== undefined && existsSync(join(home, file));
 }
 
@@ -72,7 +77,7 @@ export function storedProviderCredentials(alias: string, spec: AcpAgentSpec, env
 
 /** The doctor lines for the login of one provider: nothing when no login file exists. */
 export function loginReport(options: { alias: string; home?: string }): string[] {
-  const file = PROVIDER_LOGIN_FILES[options.alias];
+  const file = ownEntry(PROVIDER_LOGIN_FILES, options.alias);
   if (!file || !hasLogin(options.alias, options.home ?? homedir())) return [];
   return [
     `  login: ${options.alias} login-detected (${file})`,

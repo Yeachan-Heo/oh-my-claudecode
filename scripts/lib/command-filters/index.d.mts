@@ -2,4 +2,4 @@
 export function registerCommandFilter(filter: any): void;
 export function filterFor(command: string): any;
 export function commandFilters(): any[];
-export function runCommandFilter(command: string, text: string): any;
+export function runCommandFilter(command: string, text: string, options?: { defaultOnly?: boolean }): any;

@@ -1,9 +1,9 @@
-/* global process */
+/* global Buffer, process */
 // PR watch inbox for the hooks: the pending events of the PRs bound to this session, as text for additionalContext.
 // The events carry titles and comments from GitHub, so the text is framed as untrusted data (scripts/lib/context-text-sanitize.mjs).
 // Everything here is fail-open: a hook never fails because the watch failed.
 // A hook that shows events claims them, so no other hook or wake shows them again. A claim takes whole events within
-// INBOX_BYTES; an event alone over that limit is taken shortened, as in the store. SessionStart peeks and confirms instead.
+// INBOX_BYTES; an event alone over that limit is claimed too and shown shortened. SessionStart peeks and confirms instead.
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,6 +12,17 @@ import { loadEnvelope } from './context-text-loader.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 // Bytes of event summaries that one hook call shows. Events beyond it stay pending for the next claim.
 const INBOX_BYTES = 4000;
+const SHORTENED_MARK = '\n[omc pr-watch: event shortened to fit the delivery limit]';
+
+/** The longest start of the text that is at most maxBytes in UTF-8, cut between characters. */
+function clipBytes(text, maxBytes) {
+  let out = '';
+  for (const ch of text) {
+    if (Buffer.byteLength(out + ch) > maxBytes) break;
+    out += ch;
+  }
+  return out;
+}
 
 async function watchStore() {
   try {
@@ -29,9 +40,19 @@ function cwdOf(data) {
   return data.cwd || data.directory || process.cwd();
 }
 
+/**
+ * The summaries of one claim, one per line, within maxBytes. Only an event that alone is longer than the limit can exceed it,
+ * because a claim takes such an event whole: its text is cut and ends with a mark that says so.
+ */
+export function joinWithin(summaries, maxBytes) {
+  const joined = summaries.join('\n');
+  if (Buffer.byteLength(joined) <= maxBytes) return joined;
+  return `${clipBytes(joined, maxBytes - Buffer.byteLength(SHORTENED_MARK))}${SHORTENED_MARK}`;
+}
+
 /** The framed text of the given event summaries. It ends with a blank line, so the next block does not join onto it. */
 async function framedText(summaries) {
-  const body = `[omc pr-watch]\n${summaries.join('\n')}`;
+  const body = `[omc pr-watch]\n${joinWithin(summaries, INBOX_BYTES)}`;
   const envelope = await loadEnvelope();
   const text = (envelope && envelope.untrustedEnvelope(body, 'process-output')) || body;
   return `${text}\n\n`;
@@ -46,7 +67,7 @@ export async function prWatchInboxText(data) {
   try {
     const store = await watchStore();
     if (!store) return '';
-    const events = store.claimPending(cwdOf(data), sessionOf(data), undefined, INBOX_BYTES);
+    const events = store.claimPending(cwdOf(data), sessionOf(data), undefined, { maxBytes: INBOX_BYTES });
     if (events.length === 0) return '';
     return await framedText(events.map((event) => event.summary));
   } catch {
@@ -64,7 +85,7 @@ export async function prWatchPeek(data) {
   try {
     const store = await watchStore();
     if (!store) return none;
-    const picked = store.peekPending(cwdOf(data), sessionOf(data), undefined, INBOX_BYTES);
+    const picked = store.peekPending(cwdOf(data), sessionOf(data), undefined, { maxBytes: INBOX_BYTES });
     if (picked.length === 0) return none;
     return { ids: picked.map((item) => item.id), text: await framedText(picked.map((item) => item.event.summary)) };
   } catch {

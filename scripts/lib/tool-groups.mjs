@@ -85,6 +85,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'music': 'music',
 };
 
+// Groups that are on unless OMC_DISABLE_TOOLS names them: OMC_ENABLE_TOOLS does not need to name them.
+const DEFAULT_ON_GROUPS = ['document'];
+
 // Groups that are off until OMC_ENABLE_TOOLS names them.
 const OPT_IN_GROUPS = [
   'sqlite',
@@ -121,7 +124,6 @@ const OPT_IN_GROUPS = [
   'voice',
   'channels',
   'custom',
-  'document',
   'code',
   'mem',
   'compress',
@@ -190,8 +192,8 @@ function parseEnabledGroups(envValue) {
  * @returns {boolean}
  */
 function isToolGroupEnabled(category, enableEnv, disableEnv) {
-  if (!parseEnabledGroups(enableEnv).groups.has(category)) return false;
+  if (!DEFAULT_ON_GROUPS.includes(category) && !parseEnabledGroups(enableEnv).groups.has(category)) return false;
   return !parseGroupList(disableEnv).groups.has(category);
 }
 
-export { DISABLE_TOOLS_GROUP_MAP, OPT_IN_GROUPS, parseDisabledGroups, parseEnabledGroups, isToolGroupEnabled };
+export { DEFAULT_ON_GROUPS, DISABLE_TOOLS_GROUP_MAP, OPT_IN_GROUPS, parseDisabledGroups, parseEnabledGroups, isToolGroupEnabled };

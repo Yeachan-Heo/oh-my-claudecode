@@ -34,25 +34,25 @@ describe('OMC_JEV=off: the master switch is the exact value by default, and igno
 });
 
 describe('an OMC_JEV entry takes only the modifiers active, shadow and off with OMC_JEV_SESSION_STRICT=1', () => {
-  it.each(['task-size:disabled', 'task-size:false', 'task-size:on'])('released: %s is a plain entry, so the point is in shadow', (value) => {
-    expect(stateOf('task-size', value)).toBe('shadow');
+  it.each(['context-pruning:disabled', 'context-pruning:false', 'context-pruning:on'])('released: %s is a plain entry, so the point is in shadow', (value) => {
+    expect(stateOf('context-pruning', value)).toBe('shadow');
   });
 
-  it.each(['task-size:disabled', 'task-size:false', 'task-size:on'])('strict: %s is ignored, so the point stays off', (value) => {
-    expect(stateOf('task-size', value, STRICT)).toBe('off');
+  it.each(['context-pruning:disabled', 'context-pruning:false', 'context-pruning:on'])('strict: %s is ignored, so the point stays off', (value) => {
+    expect(stateOf('context-pruning', value, STRICT)).toBe('off');
   });
 
   it('released: all:false opts the points in, as shadow', () => {
-    expect(stateOf('task-size', 'all:false')).toBe('shadow');
+    expect(stateOf('context-pruning', 'all:false')).toBe('shadow');
   });
 
   it('strict: all:false is ignored, so the wildcard does not opt the points in', () => {
-    expect(stateOf('task-size', 'all:false', STRICT)).toBe('off');
+    expect(stateOf('context-pruning', 'all:false', STRICT)).toBe('off');
   });
 
   it.each(READINGS)('the active and shadow modifiers ignore case in both readings (%j)', (extra) => {
-    expect(stateOf('task-size', 'task-size:Active', extra)).toBe('active');
-    expect(stateOf('task-size', 'task-size:SHADOW', extra)).toBe('shadow');
+    expect(stateOf('context-pruning', 'context-pruning:Active', extra)).toBe('active');
+    expect(stateOf('context-pruning', 'context-pruning:SHADOW', extra)).toBe('shadow');
   });
 });
 
@@ -60,21 +60,21 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
   it.each([
     ['all:active,all:shadow', 'active', 'shadow'],
     ['all:active,all', 'active', 'shadow'],
-    ['task-size:active,task-size', 'active', 'shadow'],
-    ['task-size:active,task-size:shadow,task-size', 'active', 'shadow'],
-  ])('OMC_JEV=%s: task-size is %s as released and %s with OMC_JEV_SESSION_STRICT=1', (omcJev, released, strict) => {
-    expect(stateOf('task-size', omcJev)).toBe(released);
-    expect(stateOf('task-size', omcJev, STRICT)).toBe(strict);
+    ['context-pruning:active,context-pruning', 'active', 'shadow'],
+    ['context-pruning:active,context-pruning:shadow,context-pruning', 'active', 'shadow'],
+  ])('OMC_JEV=%s: context-pruning is %s as released and %s with OMC_JEV_SESSION_STRICT=1', (omcJev, released, strict) => {
+    expect(stateOf('context-pruning', omcJev)).toBe(released);
+    expect(stateOf('context-pruning', omcJev, STRICT)).toBe(strict);
   });
 
   it.each(READINGS)('an active entry that comes last still activates in both readings (%j)', (extra) => {
-    expect(stateOf('task-size', 'all:shadow,all:active', extra)).toBe('active');
-    expect(stateOf('task-size', 'task-size:shadow,task-size:active', extra)).toBe('active');
+    expect(stateOf('context-pruning', 'all:shadow,all:active', extra)).toBe('active');
+    expect(stateOf('context-pruning', 'context-pruning:shadow,context-pruning:active', extra)).toBe('active');
   });
 });
 
 describe('OMC_JEV=compaction:active: the removed compaction point is an unknown name, so no point of the registry turns on', () => {
-  it.each(['task-size', 'model-routing', 'skill-trigger', 'learner-extraction', 'loop-continuation'])('keeps %s off', (point) => {
+  it.each(['context-pruning', 'model-routing', 'learner-extraction', 'loop-continuation'])('keeps %s off', (point) => {
     expect(stateOf(point, 'compaction:active')).toBe('off');
   });
 });

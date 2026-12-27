@@ -9,9 +9,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   getMeta,
   getRow,
@@ -88,6 +88,18 @@ const OBSERVATION_LIMIT = 100000;
 export function memProjectRoot(directory: string): string {
   const resolved = resolve(directory);
   return getWorktreeRoot(resolved) === null ? resolved : resolveToWorktreeRoot(resolved);
+}
+
+/**
+ * A state root with its real parent folder resolved, so a home folder reached through a symlink equals the root that git reports.
+ * The root itself may not exist yet, so only its parent is resolved; a missing parent is compared as written.
+ */
+function realRoot(path: string): string {
+  try {
+    return join(realpathSync(dirname(path)), basename(path));
+  } catch {
+    return path;
+  }
 }
 
 /** The row kind of a project: `transcript-` and 12 hex digits of the hash of its root. */
@@ -292,7 +304,7 @@ function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => b
     if (!EVENT_KINDS.has(row.kind)) return false;
     if (shared === undefined) {
       const custom = process.env.OMC_STATE_DIR;
-      shared = getOmcRoot(projectRoot) === (custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
+      shared = realRoot(getOmcRoot(projectRoot)) === realRoot(custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
     }
     return !shared || (row.session !== null && hasSource(store, { session: row.session, kind }));
   };

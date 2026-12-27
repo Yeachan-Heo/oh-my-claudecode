@@ -4,4 +4,5 @@ export function loadSecretLiterals(toolInput?: unknown, budgetMs?: number): { li
 export function withheldResponse(response: unknown, notice: string): unknown;
 export function withheldCallData<T>(data: T, notice: string): T;
 export function maskStoredSecretsIn<T>(value: T, literals: readonly string[]): T;
+export function maskStoredSecretsJson(value: unknown, literals: readonly string[]): string | undefined;
 export function maskedCallData<T>(data: T, literals: readonly string[]): T;

@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { getWorktreeProjectMemoryPath } from '../worktree-paths.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readAllPages } from '../../hooks/wiki/storage.js';
 import { memoryItemsOf, wikiIdOf } from './items.js';
@@ -35,7 +35,7 @@ export function readMemorySync(memoryRoot: string): ProjectMemory | null {
  * The open conflicts of a project: each pair once, from either side's flags. Wiki pages are read from root,
  * notes and directives from memoryRoot.
  */
-export function openConflicts(root: string, memoryRoot: string = resolveProjectMemoryRoot(root)): OpenConflict[] {
+export function openConflicts(root: string, memoryRoot: string = resolveAnchoredProjectMemoryRoot(root)): OpenConflict[] {
   const pairs = new Map<string, OpenConflict>();
   const add = (id: string, others: readonly string[] | undefined): void => {
     for (const other of others ?? []) {

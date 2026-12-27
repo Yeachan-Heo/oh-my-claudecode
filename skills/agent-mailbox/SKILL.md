@@ -36,12 +36,12 @@ omc channel launch --sources inbox,email
 - Acknowledge every event that has an `event_id` in its meta with `channel_ack` once it is handled.
 - Attachments are saved under `.omc/email/<id>/`. Never run them.
 - One session polls a mailbox at a time, in any project: the lease, cursor and unacknowledged events are kept per mailbox address in the global OMC state directory. A second session does not start the source while the lease is held; the next one to take the lease inherits them.
-- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. The first start (no cursor and no project state file) sends only mail sent in the last 60 minutes; older mail is not sent. With the mail trigger, the window is its `maxAgeMinutes`. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
+- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. First start: `references/first-start.md`. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
 
 ## Trigger
 
-The mail trigger (`OMC_MAIL_TRIGGER=1`, `trigger.json`, its fields, delivery and retry rules) is in `references/trigger.md`.
+Mail trigger (`OMC_MAIL_TRIGGER=1`): `references/trigger.md`.
 
 ## Check
 
-The check steps (himalaya version, envelope count, what to report and what never to print) are in `references/check.md`.
+Run `himalaya --version`: it must name 3.x. Run `himalaya envelope list --page-size 100 --has-attachment --json | jq -e '.envelopes | arrays | length'`: it must print the number of envelopes on the first page and exit 0. A himalaya error object exits non-zero. Print nothing else from that listing, and open no message with `himalaya message read`: mail is read only through the channel. `omc channel print-config --sources inbox,email` prints the MCP config of the source, not the mailbox state. Report the mailbox address from `OMC_EMAIL_ADDRESS`, the number of envelopes, and whether `OMC_EMAIL_AUTHSERV_ID` is set in the launch environment. Do not print passwords.

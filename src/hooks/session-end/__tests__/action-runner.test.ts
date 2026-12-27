@@ -527,6 +527,39 @@ describe('SessionEnd action runner', () => {
       expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_ATTENTION', '1');
     });
 
+    it('forwards the outbox switch and configured webhook signing secret to notification actions only', () => {
+      const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-outbox-'));
+      directories.push(configDir);
+      writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({
+        notifications: {
+          enabled: true,
+          webhook: { enabled: true, url: 'https://example.invalid/hook', secretEnv: 'OMC_TEST_WEBHOOK_SECRET' },
+        },
+      }));
+      vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+      vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+      vi.stubEnv('OMC_TEST_WEBHOOK_SECRET', 'top-secret');
+      vi.stubEnv('UNRELATED_SECRET', 'not-forwarded');
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-outbox-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification'] as const) {
+        expect(runnerEnvironment(context(directory, name))).toMatchObject({
+          OMC_NOTIFY_OUTBOX: '1',
+          OMC_TEST_WEBHOOK_SECRET: 'top-secret',
+        });
+      }
+      for (const name of ['foreground-cleanup', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory);
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        const env = runnerEnvironment(ctx);
+        expect(env).not.toHaveProperty('OMC_NOTIFY_OUTBOX');
+        expect(env).not.toHaveProperty('OMC_TEST_WEBHOOK_SECRET');
+      }
+      expect(runnerEnvironment(context(directory, 'notification'))).not.toHaveProperty('UNRELATED_SECRET');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');

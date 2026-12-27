@@ -1,12 +1,12 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { captureMemoryCandidates } from '../capture.js';
 import { appendInboxRows, inboxPathOf, readInbox, writeInbox } from '../inbox.js';
-import { readTranscriptLines } from '../transcript.js';
+import { MAX_READ_BYTES, readTranscriptLines } from '../transcript.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 
@@ -204,6 +204,7 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     writeFileSync(file, lines.join(''));
     try {
       const chunk = readTranscriptLines(file, 0, 150);
+      expect(chunk.capped).toBe(true);
       expect(chunk.lines.length).toBeGreaterThan(0);
       expect(chunk.lines.length).toBeLessThan(10);
       for (const line of chunk.lines) expect(() => JSON.parse(line)).not.toThrow();
@@ -212,6 +213,43 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('fails closed when a capped transcript backlog can hide an off-record command', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('omc: off-record'),
+        assistantLine('x'.repeat(MAX_READ_BYTES + 1024)),
+        userLine('Remember: private fact'),
+        userLine('omc: on-record'),
+      ]);
+
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+
+      appendFileSync(transcript, userLine('zapamiętaj public fact'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj public fact']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('reads legacy memory-capture state and writes the session-scoped file', async () => {
+    const legacy = join(getOmcRoot(project), 'state', 'memory-capture.json');
+    mkdirSync(dirname(legacy), { recursive: true });
+    const first = userLine('zapamiętaj old fact');
+    const legacyOffset = Buffer.byteLength(first);
+    writeFileSync(legacy, JSON.stringify({ offset: legacyOffset, skip: 0, turns: 0, offRecord: false }));
+    writeTranscript(transcript, [first, userLine('zapamiętaj new fact')]);
+
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj new fact']);
+    const sessionState = join(getOmcRoot(project), 'state', 'sessions', 'sess-1', 'memory-capture.json');
+    expect(existsSync(sessionState)).toBe(true);
+    expect(JSON.parse(readFileSync(sessionState, 'utf-8')).offset).toBeGreaterThan(legacyOffset);
+    expect(JSON.parse(readFileSync(legacy, 'utf-8')).offset).toBe(legacyOffset);
   });
 
   it('writes nothing while the switch is off', async () => {
@@ -267,6 +305,43 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     } finally {
       delete process.env.OMC_OFF_RECORD;
     }
+  });
+
+  it('keeps off-record state across a capped backlog instead of capturing discarded private lines', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('omc: off-record'),
+        assistantLine('x'.repeat(8 * 1024 * 1024 + 1024)),
+        userLine('zapamiętaj prywatna notatka'),
+        userLine('omc: on-record'),
+      ]);
+
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+
+      appendFileSync(transcript, userLine('zapamiętaj jawna notatka'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj jawna notatka']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('keeps one checkpoint and one inbox for a session when the working directory changes inside the repository', async () => {
+    const repo = join(tempDir, 'repo');
+    const sub = join(repo, 'src');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    writeTranscript(transcript, [userLine('zapamiętaj regułę repozytorium')]);
+
+    expect((await captureMemoryCandidates({ cwd: sub, sessionId: 'sess-1', transcriptPath: transcript })).added).toBe(1);
+    expect((await captureMemoryCandidates({ cwd: repo, sessionId: 'sess-1', transcriptPath: transcript })).added).toBe(0);
+
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(true);
+    expect(existsSync(join(sub, '.omc', 'state', 'sessions', 'sess-1', 'memory-capture.json'))).toBe(false);
+    expect(readInbox(repo).map(row => row.text)).toEqual(['zapamiętaj regułę repozytorium']);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('reads omc: off-record from the first line of a message that also has untrusted data', async () => {
@@ -331,6 +406,12 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     expect((await capture()).added).toBe(0);
   });
 
+  it('keeps an ordinary candidate with apostrophes and quoted key words', async () => {
+    writeTranscript(transcript, [userLine(`zapamiętaj: the key's value isn't in the token's notes, it's \"fine\"`)]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual([`zapamiętaj: the key's value isn't in the token's notes, it's "fine"`]);
+  });
+
   it('takes the English trigger words as well', async () => {
     writeTranscript(transcript, [userLine('Remember: deploy only on Thursday')]);
     expect((await capture()).added).toBe(1);
@@ -340,13 +421,13 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
   const SECRET_VALUE = 'SekretKlucz9137';
 
   // A stored secret in an OMC_HOME of this test, with the secrets group on. A store file that is not JSON is written when `broken` is set.
-  function storeSecret(broken: boolean): string {
+  function storeSecret(broken: boolean, value: string = SECRET_VALUE): string {
     process.env.OMC_HOME = join(tempDir, 'omc-home');
     process.env.OMC_ENABLE_TOOLS = 'secrets';
     const dir = secretsDir(process.env);
     mkdirSync(dir, { recursive: true });
     if (broken) writeFileSync(join(dir, 'store.json'), '{not json');
-    else setSecret(dir, { name: 'DEPLOY_KEY', value: SECRET_VALUE });
+    else setSecret(dir, { name: 'DEPLOY_KEY', value });
     return dir;
   }
 
@@ -358,6 +439,60 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     ]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
+  });
+
+  it('keeps no candidate overlapping a stored secret that spans lines, and keeps other lines of the message', async () => {
+    storeSecret(false, 'alpha-9137\nbeta-9137');
+    writeTranscript(transcript, [
+      userLine('Remember: alpha-9137\nbeta-9137 do deploy\nRemember: deploy only on Thursday'),
+    ]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['Remember: deploy only on Thursday']);
+  });
+
+  it('removes private blocks before extracting candidates when OMC_PRIVATE_TAGS=1', async () => {
+    process.env.OMC_PRIVATE_TAGS = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('zapamiętaj: deploy w czwartek <private>kod dostępu 1234</private>'),
+        userLine('<private>zapamiętaj tajną notatkę</private>'),
+      ]);
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy w czwartek']);
+    } finally {
+      delete process.env.OMC_PRIVATE_TAGS;
+    }
+  });
+
+  it('checks a stored secret that crosses the candidate character cap on the full line', async () => {
+    storeSecret(false);
+    const prefix = `zapamiętaj ${'ok '.repeat(160)}abc`;
+    expect(prefix).toHaveLength(494);
+    writeTranscript(transcript, [userLine(`${prefix}${SECRET_VALUE} do deploy`)]);
+
+    expect((await capture()).added).toBe(0);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('keeps no candidate whose line holds a curl credential from the high-confidence profile', async () => {
+    storeSecret(false, 'unused-9137');
+    writeTranscript(transcript, [
+      userLine('Remember: the deploy command is curl -u alice:violet-meadow https://example.invalid'),
+      userLine('Remember: deploy only on Thursday'),
+    ]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['Remember: deploy only on Thursday']);
+  });
+
+  it('keeps no candidate that overlaps one of overlapping stored secrets across lines', async () => {
+    storeSecret(false, 'prefixSHARED');
+    setSecret(secretsDir(process.env), { name: 'SECOND', value: 'SHARED\nRemember violet meadow' });
+    writeTranscript(transcript, [
+      userLine('prefixSHARED\nRemember violet meadow'),
+      userLine('Remember: deploy only on Thursday'),
+    ]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['Remember: deploy only on Thursday']);
   });
 
   it('writes nothing and moves no offset while the secret store cannot be read', async () => {

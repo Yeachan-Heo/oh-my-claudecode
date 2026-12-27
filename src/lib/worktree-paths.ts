@@ -220,9 +220,11 @@ function resolveSuperprojectRoot(cwd: string): string | null {
 
   let anchor: string | null = null;
   let probeCwd = cacheKey;
-  let completed = false;
+  // Without an enclosing repository there is no superproject to find, so the
+  // answer is known without a git process (about 80 ms a call on Windows).
+  let completed = cannotHaveSuperproject(cacheKey);
   // Bounded by submodule nesting depth; guard against pathological loops.
-  for (let depth = 0; depth < 32; depth++) {
+  for (let depth = 0; !completed && depth < 32; depth++) {
     let superRoot: string;
     try {
       superRoot = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], {
@@ -331,15 +333,20 @@ export function isSensitiveStateLocation(dir: string): boolean {
 /**
  * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
  * team state root `<omc root>/state/team/<team>`. It is returned only for the leader's own directory
- * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree keeps the root the host
- * would resolve, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
+ * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree gets `<worktree>/.omc`, inside the
+ * mounted workspace, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
  * no host HOME, so this makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
  */
 function containerTeamOmcRoot(worktreeRoot: string | undefined, env: NodeJS.ProcessEnv): string | null {
   if (env.OMC_TEAM_IN_CONTAINER !== '1') return null;
   const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
   if (!worktreeRoot || !leaderCwd || !isAbsolute(leaderCwd)) return null;
-  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) {
+    // A worker's own worktree lies in the mounted workspace, but the container may mask `.git`, so git cannot name
+    // its root. Its `.omc` is then the root. OMC_STATE_DIR and a workspace marker still decide first.
+    if (env.OMC_STATE_DIR || findWorkspaceRoot(worktreeRoot, env)) return null;
+    return join(resolve(worktreeRoot), OmcPaths.ROOT);
+  }
   const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
   if (!stateRoot || !isAbsolute(stateRoot)) return null;
   const teamRoot = resolve(stateRoot);
@@ -629,6 +636,30 @@ function canonicalizeExistingPath(path: string): string | null {
   }
 }
 
+/**
+ * True when Git is told where the repository is through the environment, so
+ * the `.git` entries on disk do not say whether `cwd` is inside a work tree.
+ */
+function gitRepositoryComesFromEnvironment(): boolean {
+  return Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
+}
+
+/**
+ * True when `cwd` cannot be inside a submodule: the work tree that holds it
+ * has no `.git` entry above it. `git rev-parse --show-superproject-working-tree`
+ * looks for the superproject from the parent of the toplevel, so it prints
+ * nothing when no repository encloses that parent.
+ */
+function cannotHaveSuperproject(cwd: string): boolean {
+  if (gitRepositoryComesFromEnvironment()) return false;
+  const cwdReal = canonicalizeExistingPath(cwd);
+  if (cwdReal === null) return false;
+  const metadataDir = findGitMetadataDir(cwdReal);
+  if (metadataDir === null) return true;
+  const parent = dirname(metadataDir);
+  return parent === metadataDir || findGitMetadataDir(parent) === null;
+}
+
 /** Real path of an existing path, or of a missing one resolved through its nearest existing ancestor. */
 function canonicalizeWithMissingTail(path: string): string {
   const absolute = resolve(path);
@@ -644,7 +675,7 @@ function canonicalizeWithMissingTail(path: string): string {
   }
 }
 
-function sameCanonicalPath(left: string, right: string): boolean {
+export function sameCanonicalPath(left: string, right: string): boolean {
   const a = expandPathForCompare(left);
   const b = expandPathForCompare(right);
   if (!a || !b) {
@@ -2504,4 +2535,14 @@ export function validateWorkingDirectoryOrLinkedWorktree(workingDirectory?: stri
     );
   }
   return resolution.root;
+}
+
+/**
+ * The omc root that `omc budget` and `omc graph run` use for `cwd`: the same root the budget hook resolves
+ * (resolveOmcStateRoot in scripts/lib/state-root.mjs). A subdirectory resolves to the project root, with the
+ * git toplevel as the anchor.
+ */
+export function budgetOmcRoot(cwd: string): string {
+  const worktreeRoot = (process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+  return getOmcRoot(worktreeRoot);
 }

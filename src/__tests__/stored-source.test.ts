@@ -9,30 +9,16 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
-// store_add resolves a URL's host and connects to the checked address; stub both so the test needs no network.
+// store_add connects to a URL over node:https at the address its lookup returns (ssrf-guard checks that address first), so the
+// reply is served there, not through fetch. The mocks are those of sandbox-tools.test.ts.
 const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
 vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
 vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:http')>()), request: net.request }));
 vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
-
-function serveUrl(body: string): void {
-  net.lookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
-  net.request.mockImplementation((url: URL, options: { lookup: (host: string, opts: object, cb: (error: null, address: string) => void) => void }, callback: (response: unknown) => void) => {
-    const request = new EventEmitter() as EventEmitter & { end: () => void };
-    request.end = () => {
-      options.lookup(url.hostname, {}, () => {});
-      const response = Readable.from([Buffer.from(body)]) as Readable & { statusCode: number; headers: Record<string, string> };
-      response.statusCode = 200;
-      response.headers = { 'content-type': 'text/plain' };
-      callback(response);
-    };
-    return request;
-  });
-}
 
 const SWITCHES = [
   'OMC_STATE_DIR',
@@ -52,6 +38,31 @@ const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type Tool = { name: string; handler: (args: unknown) => Promise<Reply> | Reply };
 
+// Names resolve from a table; a name not in the table does not resolve.
+const dns = (table: Record<string, Array<{ address: string; family: number }>>) => {
+  net.lookup.mockImplementation(async (host: string) => {
+    if (!(host in table)) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
+    return table[host];
+  });
+};
+// Serves the replies in order, one per connection.
+const serve = (...replies: Array<{ status: number; headers: Record<string, string>; body?: string | Buffer }>) => {
+  const queue = [...replies];
+  net.request.mockImplementation((url: URL, options: { lookup: (host: string, opts: object, cb: (error: null, address: string) => void) => void }, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end: () => void };
+    request.end = () => {
+      const reply = queue.shift();
+      if (reply === undefined) throw new Error('store_add test: no reply left');
+      options.lookup(url.hostname, {}, () => undefined);
+      const response = Readable.from(reply.body === undefined ? [] : [Buffer.from(reply.body)]) as Readable & { statusCode: number; headers: Record<string, string> };
+      response.statusCode = reply.status;
+      response.headers = reply.headers;
+      callback(response);
+    };
+    return request;
+  });
+};
+
 let stateDir = '';
 let saved: Record<string, string | undefined> = {};
 
@@ -68,6 +79,10 @@ afterAll(() => {
     else process.env[name] = value;
   }
   rmSync(stateDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  dns({ 'example.com': [{ address: '93.184.216.34', family: 4 }] });
 });
 
 afterEach(() => {
@@ -152,7 +167,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('reads a doc:<label> saved by store_add', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    serveUrl('stored notes for the source test');
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'stored notes for the source test' });
     const added = await storeAdd.handler({ url: 'https://example.com/notes', label: 'srcnotes' });
     expect(replyText(added as Reply)).toContain('doc:srcnotes');
 
@@ -172,9 +187,8 @@ describe('resolveStoredSource: the saved result a source names', () => {
   it('reads only the newest version of a path after two store_add of it', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
     for (const version of ['version one', 'version two']) {
-      serveUrl(version);
+      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: version });
       await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
-      vi.unstubAllGlobals();
     }
 
     const { resolveStoredSource } = await load(STORED_ENV);
@@ -184,9 +198,8 @@ describe('resolveStoredSource: the saved result a source names', () => {
   it('reads the documents of one label one after another, each without its [path] line', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
     for (const [url, text] of [['https://example.com/first', 'first doc'], ['https://example.com/second', 'second doc']]) {
-      serveUrl(text);
+      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: text });
       await storeAdd.handler({ url, label: 'srcmany' });
-      vi.unstubAllGlobals();
     }
 
     const { resolveStoredSource } = await load(STORED_ENV);
@@ -195,9 +208,8 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('counts a document limit in bytes: 1 500 characters of 2 bytes fit 3 000 and not 2 999', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    serveUrl('ż'.repeat(1500));
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'ż'.repeat(1500) });
     await storeAdd.handler({ url: 'https://example.com/wide', label: 'srcwide' });
-    vi.unstubAllGlobals();
 
     const atLimit = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '3000' });
     const fits = atLimit.resolveStoredSource('doc:srcwide', validateWorkingDirectory()) as { text: string; bytes: number };
@@ -210,9 +222,8 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a doc:<label> when the index cannot be read, and does not read it as an empty source', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    serveUrl('stored before the damage');
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'stored before the damage' });
     await storeAdd.handler({ url: 'https://example.com/damaged', label: 'srcdamaged' });
-    vi.unstubAllGlobals();
 
     // kindTexts answers null for a damaged index, as the module does when a body page is unreadable.
     vi.doMock('../../scripts/lib/fts-store.mjs', async (importOriginal) => ({
@@ -241,7 +252,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a source over OMC_STORED_SOURCE_MAX_BYTES, in bytes', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    serveUrl('0123456789abcdef');
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: '0123456789abcdef' });
     await storeAdd.handler({ url: 'https://example.com/big', label: 'srcbig' });
 
     const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '10' });
@@ -317,7 +328,7 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
 
   it('refuses a source over the limit before the program starts', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    serveUrl('x'.repeat(300));
+    serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: 'x'.repeat(300) });
     await storeAdd.handler({ url: 'https://example.com/limit', label: 'srclimit' });
 
     const sandbox = await toolFrom({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '100' }, 'sandbox_run');

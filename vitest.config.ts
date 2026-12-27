@@ -27,6 +27,7 @@ export default defineConfig({
       'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
       'tests/**/*.bench.ts',
       'tests/**/*.{test,spec}.ts',
+      'skills/project-session-manager/tests/**/*.{test,spec}.ts',
     ],
     exclude: [
       'node_modules', 'dist', '.omc',

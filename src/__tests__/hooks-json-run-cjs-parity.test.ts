@@ -58,13 +58,7 @@ const RUN_TIMEOUT_MARKER = /\[run\.cjs\] Hook \S+ timed out after \d+ms/;
 const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
-// Commands that never fire on a SessionStart payload: their matchers are `init` and
-// `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
-// so moving them to Setup fails this list and forces a real scenario.
-const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
-  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
-  'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
-};
+const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {};
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
 // For these the static check replaces the empty-stdin check.
@@ -157,6 +151,9 @@ const SCENARIOS: Scenario[] = [
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'], expectOut: ['<top-of-mind>', 'Never push to main'] },
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
+  { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
+  { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
+  { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
   { id: 'si-media-off', script: 'skill-injector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'si-media-on-missing', script: 'skill-injector.mjs', env: { OMC_MEDIA_UNDERSTANDING: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
@@ -227,6 +224,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
+  { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
   { id: 'ss-archive', script: 'session-archive.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'stop-dispatch', script: 'stop-dispatch.mjs', payload: stop('Done.') },
@@ -278,11 +276,22 @@ function normalize(text: string, base: string): string {
   return text
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
-    .replace(/\d{4}-\d\d-\d\d \d\d:\d\d/g, '<TS>') // notepad entries carry the minute, and it can turn between the two runs
+    .replace(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\r?$/gm, '### <TS>')
+    .replace(/"idempotencyKey":\s*"[0-9a-f]{64}"/g, '"idempotencyKey":"<KEY>"')
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
     .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime|inode)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
 }
+
+describe('normalize', () => {
+  it('ignores the notepad minute stamp but keeps content differences', () => {
+    const base = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in src\n', '/sandbox');
+    const nextMinute = normalize('## Working Memory\n### 2026-12-25 00:41\ntests live in src\n', '/sandbox');
+    const changedContent = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in test\n', '/sandbox');
+    expect(nextMinute).toBe(base);
+    expect(changedContent).not.toBe(base);
+  });
+});
 
 // Detached children of session-start can create or remove entries while the sandbox is walked.
 // An entry that vanishes between listing and reading counts as absent.
@@ -425,7 +434,7 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
     if (!existsSync(join(REPO_ROOT, 'dist', 'hooks'))) throw new Error('dist/hooks is missing; build dist first: npx tsc -p tsconfig.build.json');
     // The mr-prompt scenario loads dist/hooks/memory-recall-bridge.cjs, which the CI build does not produce: build it here, as memory-recall-script.test.ts does.
     execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 120_000 });
-  }, 120_000);
+  });
 
   it('every hooks.json command has a scenario, except the known exceptions', () => {
     const keys = [...new Set(hookCommands().map(({ key }) => key))];

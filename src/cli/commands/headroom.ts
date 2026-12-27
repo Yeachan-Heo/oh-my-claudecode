@@ -328,9 +328,6 @@ export function doctorHeadroomCommand(env: NodeJS.ProcessEnv = process.env): num
   } else {
     lines.push(`ok headroom mode: ${mode}`);
   }
-  if (mode === 'token' && env.OMC_JEV_COMPACT_BLOCKS === 'active') {
-    lines.push('warn OMC_HEADROOM_MODE=token and OMC_JEV_COMPACT_BLOCKS=active both rewrite the context; use one of them.');
-  }
   if (firstClaudeIsProviderShell(env.PATH ?? '')) {
     lines.push('warn a provider shell is first on PATH: its launcher sets its own ANTHROPIC_BASE_URL, which collides with --headroom.');
   }

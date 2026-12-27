@@ -226,12 +226,17 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
  * Arguments of the flush child for the module at moduleUrl. In the CLI bundle
  * (bridge/cli.cjs) the child runs `relay flush` on that file: importing the bundle
  * would run the whole CLI, and without a subcommand its default action launches
- * Claude Code. Elsewhere (the dist build) the child imports the module and drains it.
+ * Claude Code. In the MCP bundle (bridge/mcp-server.cjs) it runs `relay flush` on
+ * the sibling CLI bundle, since importing that bundle would start another MCP
+ * server without exporting drainOutbox. Elsewhere (the dist build) the child
+ * imports the module and drains it.
  */
 export function flushChildArgs(moduleUrl: string): string[] {
   const file = fileURLToPath(moduleUrl);
-  if (basename(file) === "cli.cjs" && basename(dirname(file)) === "bridge") {
-    return [file, "relay", "flush"];
+  const base = basename(file);
+  if (basename(dirname(file)) === "bridge" && (base === "cli.cjs" || base === "mcp-server.cjs")) {
+    const cli = base === "cli.cjs" ? file : join(dirname(file), "cli.cjs");
+    return [cli, "relay", "flush"];
   }
   return ["-e", `import(${JSON.stringify(moduleUrl)}).then((m) => m.drainOutbox()).catch(() => {});`];
 }
@@ -266,6 +271,7 @@ function isEntry(value: unknown): value is OutboxEntry {
     typeof entry.url === "string" &&
     (entry.method === "POST" || entry.method === "PUT") &&
     (entry.secretEnv === null || typeof entry.secretEnv === "string") &&
+    (entry.bearerFile === undefined || (typeof entry.bearerFile === "string" && entry.bearerFile !== "")) &&
     Array.isArray(entry.sessionIds) &&
     entry.sessionIds.every((id) => typeof id === "string") &&
     typeof entry.body === "object" &&
@@ -409,6 +415,11 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
     });
   } catch {
     return "pending";
+  }
+  if (response.ok && entry.bearerFile !== undefined) {
+    // A relay send counts only when the connector confirms it, as in the first attempt.
+    const data = (await response.json().catch(() => null)) as { success?: unknown } | null;
+    return data?.success === true ? "sent" : "pending";
   }
   await response.arrayBuffer().catch(() => undefined);
   if (response.ok) return "sent";

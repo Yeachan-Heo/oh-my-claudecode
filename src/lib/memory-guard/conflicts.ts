@@ -13,7 +13,7 @@ import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
 import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
@@ -200,7 +200,7 @@ async function replaceSide(root: string, memoryRoot: string, kept: string, repla
 export async function resolveConflict(
   root: string,
   input: ResolveConflictInput,
-  memoryRoot: string = resolveProjectMemoryRoot(root),
+  memoryRoot: string = resolveAnchoredProjectMemoryRoot(root),
 ): Promise<string> {
   const { id, other, resolution } = input;
   if (textOf(root, memoryRoot, id) === null || textOf(root, memoryRoot, other) === null) {
