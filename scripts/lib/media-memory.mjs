@@ -507,11 +507,6 @@ async function runSelectorModel(prompt, timeoutMs = SELECTOR_TIMEOUT_MS) {
   return answerText(result);
 }
 
-/** The dist/ folder of the package that holds startDir: scripts/lib in the source tree, bridge/ in the bundled CLI. */
-export function mediaDistRootOf(startDir) {
-  return join(packageRootOf(startDir), 'dist');
-}
-
 /**
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.

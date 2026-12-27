@@ -28,7 +28,7 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
 // built file of dist, so a listed module is included when it exists. A listed module that is missing is skipped; a
 // missing module that is not listed fails verify. A literal '../dist/...' import is a local dependency and is not affected
 // by this list.
-const OPTIONAL_GENERATED_PAYLOADS = new Set([
+export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/config/retired-keys.js',
   'dist/features/enclosing-symbol/index.js',
   'dist/features/pr-watch/daemon.js',
@@ -43,22 +43,17 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/memory-recall-bridge.cjs',
   'dist/hooks/memory-recall/selector.js',
   'dist/hooks/memory-utility-bridge.cjs',
-  'dist/hooks/prompt-prerequisites/index.js',
-  'dist/hooks/registry/cutover.js',
-  'dist/hooks/task-size-detector/index.js',
   'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
   'dist/lib/memory-guard/blacklist.js',
   'dist/lib/memory-guard/config.js',
   'dist/lib/memory-guard/verdict.js',
-  'dist/lib/mode-state-io.js',
   'dist/lib/presence.js',
   'dist/notifications/outbox.js',
   'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',
   'dist/tools/oc-path/oc-path.js',
   'dist/tools/wiki-root.js',
-  'dist/voice/reply.js',
   'dist/voice/stt.js',
 ]);
 
@@ -246,7 +241,7 @@ function pluginRootPaths(value, label) {
 
 // Scripts that skills, commands and agents run as ${CLAUDE_PLUGIN_ROOT}/scripts/<file>. Hooks and the manifest do not name
 // them, so the closure would skip them and the imports they make. A reference to a missing file fails verify.
-const SKILL_SCRIPT_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*\/scripts\/([A-Za-z0-9_./-]+)/g;
+const SKILL_SCRIPT_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*"?\/scripts\/((?:[\w.-]+\/)*[\w.-]+\.(?:mjs|cjs|js|sh|py))(?!\.?[\w<*{$\/-])/g;
 const SKILL_SCRIPT_DIRECTORIES = Object.freeze(['skills', 'commands', 'agents']);
 
 function markdownFiles(root, dir) {
@@ -264,7 +259,7 @@ export function collectSkillScriptPaths(root) {
   for (const dir of SKILL_SCRIPT_DIRECTORIES) {
     for (const repoPath of markdownFiles(root, dir)) {
       for (const match of readFileSync(join(root, repoPath), 'utf8').matchAll(SKILL_SCRIPT_REFERENCE)) {
-        paths.add(normalizeRepoPath(`scripts/${match[1].replace(/\.+$/, '')}`, `${repoPath} script reference`));
+        paths.add(normalizeRepoPath(`scripts/${match[1]}`, `${repoPath} script reference`));
       }
     }
   }
