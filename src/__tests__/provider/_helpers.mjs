@@ -6,6 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import { performance } from 'node:perf_hooks';
 
 export const PLACEHOLDER_KEY = 'FAKE-KEY-0123456789';
 
@@ -196,9 +197,10 @@ export function processAlive(pid) {
 }
 
 // Polls until the process is gone (or a zombie); resolves false when it is still alive after timeoutMs.
+// The deadline is monotonic, so a wall-clock adjustment while waiting cannot end the wait early.
 export async function waitProcessGone(pid, timeoutMs = 5000) {
-  const end = Date.now() + timeoutMs;
-  while (processAlive(pid) && Date.now() < end) await new Promise((done) => setTimeout(done, 50));
+  const end = performance.now() + timeoutMs;
+  while (processAlive(pid) && performance.now() < end) await new Promise((done) => setTimeout(done, 50));
   return !processAlive(pid);
 }
 
