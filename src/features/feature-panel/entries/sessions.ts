@@ -54,7 +54,7 @@ const features: FeatureEntry[] = [
     id: 'recover',
     group: 'sessions',
     title: 'Interrupted session recovery',
-    summary: 'Record each session so omc recover can find and resume the ones a restart or crash interrupted.',
+    summary: 'Plugin only: record sessions so omc recover can resume the interrupted ones; resumed ones cost tokens.',
     switch: { kind: 'env', env: 'OMC_RECOVER', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -67,6 +67,11 @@ const features: FeatureEntry[] = [
         kind: 'runs-program',
         when: 'on',
         text: 'omc recover resume and omc recover auto start claude sessions in tmux for the interrupted ones.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'Each resumed session is prompted to continue and spends your quota or API credit.',
       },
     ],
     surface: 'both',
@@ -281,8 +286,8 @@ const features: FeatureEntry[] = [
   {
     id: 'sdk-ast-tools',
     group: 'sessions',
-    title: 'AST search tools in SDK sessions',
-    summary: 'Give SDK sessions (createOmcSession) the ast-grep tools; Claude Code sessions do not read it.',
+    title: 'Pre-approve AST tools in SDK sessions',
+    summary: 'Pre-approve ast-grep tools in createOmcSession; off only stops pre-approval. Claude Code does not read it.',
     switch: { kind: 'config', file: 'omc-jsonc', path: 'features.astTools', on: true, off: false },
     whenUnset: { state: 'on' },
     effects: [],
