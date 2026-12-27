@@ -10,7 +10,17 @@ import {
 } from '../../../features/feature-panel/types.js';
 import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { closingLines, plainLines, render, type Size } from '../render.js';
-import { exitCodeOf, initialState, searchFeatures, update, type Command, type KeyName, type ScreenEvent, type ScreenState } from '../state.js';
+import {
+  exitCodeOf,
+  initialState,
+  openConditions,
+  searchFeatures,
+  update,
+  type Command,
+  type KeyName,
+  type ScreenEvent,
+  type ScreenState,
+} from '../state.js';
 
 // The screen on sample data: keys go through `update`, and after each one the frame is drawn and measured as the terminal does it.
 
@@ -18,7 +28,16 @@ import { exitCodeOf, initialState, searchFeatures, update, type Command, type Ke
 const SECRET = 'rev-7f3a-secret';
 
 function switchView(overrides: Partial<SwitchView> = {}): SwitchView {
-  return { state: 'off', source: 'default', whenUnset: { state: 'off' }, effects: [], canToggle: true, revision: SECRET, ...overrides };
+  return {
+    state: 'off',
+    source: 'default',
+    whenUnset: { state: 'off' },
+    effects: [],
+    canToggle: true,
+    canReset: true,
+    revision: SECRET,
+    ...overrides,
+  };
 }
 
 function feature(id: string, title: string, overrides: Partial<FeatureView> = {}): FeatureView {
@@ -29,6 +48,7 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
     summary: `What ${title} gives you.`,
     group: 'memory',
     missing: [],
+    requires: [],
     appliesAfter: 'restart',
     settings: [],
     searchNames: [id, `OMC_${id.toUpperCase().replace(/-/g, '_')}`],
@@ -407,6 +427,108 @@ describe('features screen: the confirmation', () => {
     expect(driver.press('interrupt').commands).toEqual([]);
     expect(driver.press('interrupt').commands).toEqual([{ kind: 'quit' }]);
     expect(closingLines(driver.state, { columns: 80, color: false }).join('\n')).toContain('1 change not saved');
+  });
+});
+
+describe('features screen: returning to a confirmation', () => {
+  it('reads the confirmation again when a change was made on a view opened from it, so y does not save unseen changes', () => {
+    const driver = new Driver(sample(), { columns: 60, rows: 14 }).find('recall').press(' ', 's', 'end');
+    expect(driver.state.view).toMatchObject({ name: 'confirm', read: true });
+    driver.press('?').find('everything').press(' ');
+    expect(driver.state.pending.size).toBe(2);
+    driver.press('escape', 'escape');
+    expect(driver.state.view).toMatchObject({ name: 'confirm', read: false });
+    expect(driver.state.layout.maxScroll).toBeGreaterThan(0);
+    driver.press('y');
+    expect(driver.saves()).toEqual([]);
+    const saves = driver.press('end', 'y').saves();
+    expect(saves).toHaveLength(1);
+    expect(saves[0].changes.map((change) => change.target)).toEqual([{ feature: 'recall' }, { feature: 'everything' }]);
+  });
+
+  it('does not save with y on the row before the last one, and saves with the next y', () => {
+    const driver = new Driver(sample(), { columns: 60, rows: 14 }).find('everything').press(' ', 's');
+    const { maxScroll } = driver.state.layout;
+    expect(maxScroll).toBeGreaterThan(1);
+    driver.press(...Array.from({ length: maxScroll - 1 }, () => 'down'));
+    expect(driver.text()).toContain('1 more line below');
+    driver.press('y');
+    expect(driver.saves()).toEqual([]);
+    expect(driver.press('y').saves()).toHaveLength(1);
+  });
+
+  it('shows what going back to the default does, and saves it as a reset', () => {
+    const driver = new Driver().find('recall').press('enter', 'enter', 'down', 'down', 'enter', 's');
+    expect(driver.state.pending.get('feature:recall')?.to).toBe('reset');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('default (off)');
+    expect(text).toContain('Old notes are not checked any more.');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'recall' }, to: 'reset', expected: SECRET }]);
+  });
+
+  it('shows the effects of both states when a default depends on something', () => {
+    const dependent = feature('dep', 'Depends feature', {
+      state: 'on',
+      source: 'settings',
+      whenUnset: { state: 'depends', note: 'On only in repositories.' },
+      effects: [
+        { kind: 'costs-money', when: 'on', text: 'Costs money when on.' },
+        { kind: 'removes-protection', when: 'off', text: 'Removes protection when off.' },
+      ],
+    });
+    const driver = new Driver(sample({ features: [dependent] })).find('dep').press('enter', 'enter', 'down', 'down', 'enter', 's');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('default (depends)');
+    expect(text).toContain('Costs money when on.');
+    expect(text).toContain('Removes protection when off.');
+    expect(text).toContain('Default: On only in repositories.');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'dep' }, to: 'reset', expected: SECRET }]);
+  });
+
+  it('does not bring the confirmation back with Esc once the changes are saved', () => {
+    const driver = new Driver()
+      .find('recall')
+      .press(' ', 's', 'end', '?', 's', 'end', 'y')
+      .send({ type: 'saved', results: [{ target: { feature: 'recall' }, status: 'changed', message: '' }], model: sample() });
+    expect(driver.state.view.name).toBe('results');
+    expect(driver.press('escape').state.view.name).toBe('help');
+    expect(driver.press('escape').state.view.name).toBe('list');
+  });
+});
+
+describe('features screen: what a change breaks', () => {
+  const reply = feature('reply', 'Reply enabled', { state: 'on', source: 'settings' });
+  const conditionsOf = (driver: Driver, id: string): string[] => {
+    const change = driver.state.pending.get(`feature:${id}`);
+    if (change === undefined) throw new Error(`no change for ${id}`);
+    return openConditions(driver.state, change).map((condition) => condition.text);
+  };
+
+  it('says when turning a feature off stops another one that is on and has no other way to work', () => {
+    const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply']] });
+    const driver = new Driver(sample({ features: [reply, channels] })).find('reply').press(' ');
+    expect(conditionsOf(driver, 'reply')).toEqual(['Channel list stops working']);
+  });
+
+  it('says nothing when another feature of the same need stays on', () => {
+    const other = feature('other', 'Other source', { state: 'on', source: 'settings' });
+    const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply', 'other']] });
+    const driver = new Driver(sample({ features: [reply, other, channels] })).find('reply').press(' ');
+    expect(conditionsOf(driver, 'reply')).toEqual([]);
+  });
+
+  it('says nothing about a feature that is off already', () => {
+    const channels = feature('channels', 'Channel list', { requires: [['reply']] });
+    const driver = new Driver(sample({ features: [reply, channels] })).find('reply').press(' ');
+    expect(conditionsOf(driver, 'reply')).toEqual([]);
+  });
+
+  it('offers no reset for a switch that cannot be reset, and offers it for one that can', () => {
+    const command = feature('policy-switch', 'Policy switch', { state: 'on', source: 'other-file', canReset: false });
+    const driver = new Driver(sample({ features: [command] })).find('policy-switch').press('enter', 'enter');
+    expect(driver.text()).toContain('Off');
+    expect(driver.text()).not.toContain('Back to the default');
+    expect(new Driver().find('recall').press('enter', 'enter').text()).toContain('Back to the default: off');
   });
 });
 

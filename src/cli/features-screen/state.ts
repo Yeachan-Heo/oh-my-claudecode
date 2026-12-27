@@ -336,6 +336,24 @@ export interface OpenCondition {
   metBy?: string;
 }
 
+/**
+ * The titles of the features that stop working when `feature` goes off: each is on after the save and needs `feature`, and no other
+ * alternative of that need is on after the save.
+ */
+function stopsWorking(state: ScreenState, feature: FeatureView): string[] {
+  if (feature.state !== 'on') return [];
+  const onAfterSave = (id: string): boolean => {
+    const other = featureById(state.model, id);
+    return other !== undefined && stateAfterSave(state, other) === 'on';
+  };
+  return state.model.features
+    .filter((other) => other.id !== feature.id && stateAfterSave(state, other) === 'on')
+    .filter((other) =>
+      other.requires.some((alternatives) => alternatives.includes(feature.id) && !alternatives.some((id) => id !== feature.id && onAfterSave(id))),
+    )
+    .map((other) => other.title);
+}
+
 /** Everything that still stands between a change and a working feature. */
 export function openConditions(state: ScreenState, change: PendingChange): OpenCondition[] {
   const { control } = change;
@@ -343,6 +361,9 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   const open: OpenCondition[] = [];
   if (view.source === 'shell') open.push({ text: 'The shell sets this too, and it wins over what is saved here.' });
   if (view.source === 'project') open.push({ text: 'A project settings file sets this too, and it wins over what is saved here.' });
+  if (!control.isOption && endStates(change).includes('off')) {
+    for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working` });
+  }
   if (!endStates(change).includes('on')) return open;
   if (control.isOption && stateAfterSave(state, feature) === 'off') {
     open.push({ text: `${feature.title} is off, and this setting does nothing without it.` });
@@ -405,8 +426,10 @@ function open(state: ScreenState, view: View): ScreenState {
 }
 
 function goBack(state: ScreenState): ScreenState {
-  const view = state.back.at(-1);
-  if (view === undefined) return say(state, 'This is the first view. q quits.');
+  const previous = state.back.at(-1);
+  if (previous === undefined) return say(state, 'This is the first view. q quits.');
+  // A confirmation is read again from its first line: the changes it lists may have changed since it was left.
+  const view = previous.name === 'confirm' ? { ...previous, read: false, scroll: 0 } : previous;
   return { ...state, view, back: state.back.slice(0, -1) };
 }
 
@@ -603,7 +626,7 @@ function chooser(state: ScreenState, control: Control): ScreenState {
     { label: 'Off', to: 'off' },
   ];
   // Nothing is saved for a default, and a registration has no default to go back to.
-  if (view.source !== 'default' && view.source !== 'registration') {
+  if (view.canReset && view.source !== 'default' && view.source !== 'registration') {
     choices.push({ label: `Back to the default: ${view.whenUnset.state}`, to: 'reset' });
   }
   const isNow = (choice: { to: Change['to']; mode?: string }): boolean => choice.to === view.state && choice.mode === view.mode;
@@ -649,7 +672,12 @@ function review(state: ScreenState): ScreenState {
 function startSave(state: ScreenState): Step {
   const changes = pendingChanges(state);
   return {
-    state: { ...state, view: { name: 'saving', changes, results: [], stopping: false, scroll: 0, cursor: -1 } },
+    // A confirmation left in the back stack lists changes from before this save, so it is dropped.
+    state: {
+      ...state,
+      back: state.back.filter((view) => view.name !== 'confirm'),
+      view: { name: 'saving', changes, results: [], stopping: false, scroll: 0, cursor: -1 },
+    },
     command: { kind: 'save', changes: changes.map(toChange) },
   };
 }

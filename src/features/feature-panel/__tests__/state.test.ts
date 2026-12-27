@@ -675,6 +675,25 @@ describe('second sources, and the variable of a command', () => {
     expect(view.note).toContain('still registered');
   });
 
+  it('says that a command switch has no reset, and that an env switch has one', () => {
+    const cmd = feature('cmd-reset', { kind: 'command', adapter: 'mobile', item: 'z' });
+    const env = feature('env-reset', { kind: 'env', env: 'OMC_ENV_RESET', on: '1', off: '0' });
+    const model = loadPanelWith(depsOf([cmd, env], reading('off')));
+    expect(viewOf(model, 'cmd-reset').canReset).toBe(false);
+    expect(viewOf(model, 'env-reset').canReset).toBe(true);
+  });
+
+  it('lists the alternatives of each feature need, and no other need', () => {
+    const needy = feature('needy', { kind: 'env', env: 'OMC_NEEDY', on: '1', off: '0' }, {
+      needs: [
+        { kind: 'feature', anyOf: ['alpha', 'beta'] },
+        { kind: 'env', anyOf: ['OMC_NEEDY_KEY'] },
+      ],
+    });
+    const model = loadPanelWith(depsOf([needy], reading('off')));
+    expect(viewOf(model, 'needy').requires).toEqual([['alpha', 'beta']]);
+  });
+
   it('a command that fails after its variable was written says that the variable is already saved', async () => {
     const failing: FeatureAdapter = { read: () => ({ state: 'off' }), apply: async () => ({ ok: false, message: 'The server did not start.' }) };
     const cmd = feature('cmd-failing', { kind: 'command', adapter: 'mobile', item: 'y', env: { env: 'OMC_CMD_WRITTEN', on: '1', off: '0' } });
