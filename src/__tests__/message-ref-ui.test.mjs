@@ -54,6 +54,13 @@ function fakeDollar({ env = {}, transcript = TRANSCRIPT } = {}) {
 const draw = ($, requestId, row = 'ROW') => hooks['ui.render:AssistantMessage']($, { requestId, props: { text: 'hello' } }, async () => row);
 const tagOf = (tree) => tree?.children?.[1]?.children?.[0];
 
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
 // Runs the pending timers, each at its own time, until none is left.
 async function drainTimers(calls) {
   const delays = [];
@@ -275,6 +282,105 @@ describe('message-ref UI module', () => {
       await drainTimers(calls);
       state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
       expect(await hooks['turn.complete']($, 'E', async (e) => e)).toBe('E');
+      expect(calls.invalidate).toBe(1);
+      expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
+    });
+
+    it('reads again at the end of the turn when a render read was in flight before the append', async () => {
+      const { $, calls, state } = fakeDollar();
+      await draw($, 'msg_B-t0');
+      await drainTimers(calls);
+      expect(calls.reads).toBe(1);
+
+      const releaseRead = deferred();
+      const readStarted = deferred();
+      const read = $.fs.read;
+      let defer = true;
+      $.fs.read = async (...args) => {
+        const text = await read(...args);
+        if (defer) {
+          defer = false;
+          readStarted.resolve();
+          await releaseRead.promise;
+        }
+        return text;
+      };
+
+      state.transcript += `\n${JSON.stringify({ type: 'system', content: 'pad' })}`;
+      vi.setSystemTime(Date.now() + 3000);
+      const pending = draw($, 'msg_C-t0');
+      await readStarted.promise;
+      state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
+      const turn = hooks['turn.complete']($, 'E', async (e) => e);
+      releaseRead.resolve();
+      expect(await turn).toBe('E');
+      expect(await pending).toBe('ROW');
+      expect(calls.reads).toBe(3);
+      expect(calls.invalidate).toBe(1);
+      expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
+    });
+
+    it('shares one follow-up read for forced refreshes that arrive while a read is in flight', async () => {
+      const { $, calls, state } = fakeDollar();
+      await draw($, 'msg_B-t0');
+      await drainTimers(calls);
+
+      const releaseRead = deferred();
+      const readStarted = deferred();
+      const read = $.fs.read;
+      let defer = true;
+      $.fs.read = async (...args) => {
+        const text = await read(...args);
+        if (defer) {
+          defer = false;
+          readStarted.resolve();
+          await releaseRead.promise;
+        }
+        return text;
+      };
+
+      state.transcript += `\n${JSON.stringify({ type: 'system', content: 'pad' })}`;
+      vi.setSystemTime(Date.now() + 3000);
+      const pending = draw($, 'msg_C-t0');
+      await readStarted.promise;
+      state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
+      const first = hooks['turn.complete']($, 'E1', async (e) => e);
+      const second = hooks['turn.complete']($, 'E2', async (e) => e);
+      releaseRead.resolve();
+      expect(await Promise.all([first, second])).toEqual(['E1', 'E2']);
+      expect(await pending).toBe('ROW');
+      expect(calls.reads).toBe(3);
+      expect(calls.invalidate).toBe(1);
+      expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
+    });
+
+    it('runs the forced read when the read in flight fails', async () => {
+      const { $, calls, state } = fakeDollar();
+      await draw($, 'msg_B-t0');
+      calls.timers.length = 0;
+      vi.setSystemTime(Date.now() + 3000);
+
+      const statStarted = deferred();
+      const failStat = deferred();
+      const stat = $.fs.stat;
+      let defer = true;
+      $.fs.stat = async () => {
+        if (defer) {
+          defer = false;
+          statStarted.resolve();
+          await failStat.promise;
+        }
+        return stat();
+      };
+
+      const pending = draw($, 'msg_C-t0');
+      await statStarted.promise;
+      state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
+      const turn = hooks['turn.complete']($, 'E', async (e) => e);
+      failStat.reject(new Error('EIO'));
+      expect(await turn).toBe('E');
+      expect(await pending).toBe('ROW');
+      expect(calls.reads).toBe(2);
       expect(calls.invalidate).toBe(1);
       expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
     });

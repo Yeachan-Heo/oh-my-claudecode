@@ -24,6 +24,7 @@ const missing = new Set(); // message ids that were drawn before the transcript 
 let lastRead = 0;
 let lastSeen; // path and size of the transcript at the last read
 let reading;
+let followUp; // the one read queued after reading by a forced refresh
 let enabled;
 
 function isEnabled($) {
@@ -51,13 +52,32 @@ async function readTranscript($) {
   if (found.length) $.ui.invalidate('ui.render');
 }
 
+function startRead($) {
+  lastRead = Date.now();
+  const current = readTranscript($).catch(() => {});
+  reading = current;
+  current.then(() => { if (reading === current) reading = undefined; });
+  return current;
+}
+
 // One read serves every row that asks while it runs. Drawing starts at most one per READ_GAP_MS; a retry always looks.
+// A forced refresh waits for the read in flight and reads again, so an append that landed during that read is seen;
+// forced refreshes that arrive during the same read share the follow-up.
 function refresh($, now = false) {
-  if (!reading && (now || Date.now() - lastRead >= READ_GAP_MS)) {
-    lastRead = Date.now();
-    reading = readTranscript($).catch(() => {}).finally(() => { reading = undefined; });
+  if (now) {
+    if (followUp) return followUp;
+    if (!reading) return startRead($);
+    const current = reading;
+    followUp = current.then(() => {
+      if (reading === current) reading = undefined;
+      followUp = undefined;
+      return startRead($);
+    });
+    return followUp;
   }
-  return reading;
+  if (reading) return reading;
+  if (Date.now() - lastRead >= READ_GAP_MS) return startRead($);
+  return undefined;
 }
 
 function retryLater($, message, attempt = 0) {
