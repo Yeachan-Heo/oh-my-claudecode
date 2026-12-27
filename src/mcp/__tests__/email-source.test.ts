@@ -388,6 +388,50 @@ describe('email source in the omc-channel runtime', () => {
     expect(calls().some((line) => line === 'message send')).toBe(true);
   });
 
+  it('replies in the thread of a mail that is redelivered after a restart', async () => {
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');
+    const { runtime, received } = await startEmail('email:alice@example.com');
+    writeMessage(2, ['From: Alice <alice@example.com>', 'Subject: x', 'Message-ID: <restart@example.com>', 'References: <first@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'Hello');
+    writeEnvelopes([
+      { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+      { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+    ]);
+    await waitFor(() => received.length === 1 && readCursorFile().lastUid === 2);
+    await runtime.close();
+    // The thread list keeps only the newest threads. A pending mail whose thread has left it is still answered.
+    rmSync(mailboxState('threads.json'));
+
+    // Fresh modules stand for the restarted process: no thread or chat is left in memory.
+    vi.resetModules();
+    const channel = await import('../channel-runtime.js');
+    const actions = await import('../../notifications/channel-actions.js');
+    (await import('../sources/email.js')).registerEmailSource();
+    const server = (await import('../channel-server.js')).createChannelServer([]);
+    const client = new Client({ name: 'email-test', version: '1.0.0' });
+    const again: Notification[] = [];
+    client.fallbackNotificationHandler = async (notification) => { again.push(notification); };
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    runtimes.push(channel.startChannelSources(server, channel.planChannelSources(['email'], { omcRoot }), {
+      allowedSenders: parseAllowedSenders('email:alice@example.com'),
+    }));
+    await waitFor(() => again.length === 1);
+    expect((again[0].params as { meta: unknown }).meta).toEqual({
+      chat_id: '<restart@example.com>', email_id: 2, event_id: 'email:email-2', redelivery: '1',
+    });
+
+    await expect(actions.runChannelAction(
+      { action: 'send', channel: 'email', chat_id: '<restart@example.com>', message: 'Thanks' },
+      { config: null, http: unusedHttp },
+    )).resolves.toBe('sent');
+    const sent = readFileSync(join(fake, 'last-send.eml'), 'utf8');
+    expect(sent).toContain('To: alice@example.com\r\n');
+    expect(sent).toContain('Subject: Re: x\r\n');
+    expect(sent).toContain('References: <first@example.com> <restart@example.com>\r\n');
+  });
+
   it('refuses a reply to a chat that the source did not emit', async () => {
     writeEnvelopes([]);
     await startEmail('email:alice@example.com');

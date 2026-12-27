@@ -7,6 +7,8 @@ export interface ChannelEvent {
   meta?: Record<string, string | number>;
   sender?: string;
   eventId?: string;
+  /** What the source needs to reply to this event. A durable source gets it back through restoreReply after a restart. */
+  reply?: unknown;
 }
 
 export interface ChannelToolDefinition {
@@ -45,9 +47,14 @@ export interface ChannelSourceOptions {
    * Omitted, the lease is state/channel/<name>.lease under the OMC root and the pending events are in state/channel/<name>.
    */
   stateDir?: () => string;
+  /** Takes back the reply data of a pending event before the event is sent again. */
+  restoreReply?: (chatId: string, reply: unknown) => void;
 }
 
-export interface RegisteredChannelSource extends Required<Omit<ChannelSourceOptions, 'stateDir'>>, Pick<ChannelSourceOptions, 'stateDir'> {
+type OptionalSourceOption = 'stateDir' | 'restoreReply';
+
+export interface RegisteredChannelSource
+  extends Required<Omit<ChannelSourceOptions, OptionalSourceOption>>, Pick<ChannelSourceOptions, OptionalSourceOption> {
   name: string;
   factory: ChannelSourceFactory;
 }
@@ -72,6 +79,7 @@ export function registerChannelSource(
     durable: options.durable ?? false,
     trusted: options.trusted ?? false,
     stateDir: options.stateDir,
+    restoreReply: options.restoreReply,
   });
 }
 

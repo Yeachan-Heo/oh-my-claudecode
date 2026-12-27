@@ -147,7 +147,7 @@ export function startChannelSources(
         // name, so two sources that use the same id do not share an entry. A repeated id goes out again only when its earlier
         // send failed; a failed send rejects, so the caller can answer with a failure and the sender tries again.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
-        await store.deliver({ eventId, content: event.content, meta }, () =>
+        await store.deliver({ eventId, content: event.content, meta, reply: event.reply }, () =>
           sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } }),
         );
         return true;
@@ -163,7 +163,11 @@ export function startChannelSources(
             for (const row of store.takeForRedelivery()) {
               try {
                 // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
-                if (row.meta.chat_id !== undefined) rememberEmittedChat(source.name, String(row.meta.chat_id));
+                if (row.meta.chat_id !== undefined) {
+                  const chatId = String(row.meta.chat_id);
+                  rememberEmittedChat(source.name, chatId);
+                  if (row.reply !== undefined) source.restoreReply?.(chatId, row.reply);
+                }
                 await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta }, () =>
                   sendChannelEvent(server, {
                     source: source.name,

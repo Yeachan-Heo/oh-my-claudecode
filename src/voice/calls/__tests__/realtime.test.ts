@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CallManager, CallStore, MockProvider, type CallRecord } from '../core.js';
 import { mediaUpgradeHandler, sessionStartEvent } from '../realtime.js';
+import type { RealtimeSettings } from '../realtime.js';
 import { acceptWebSocket, connectWebSocket, type WsConnection } from '../ws.js';
 
 // Local stand-ins: the live voice session (the model) and the Twilio side of the media stream.
@@ -32,7 +33,7 @@ async function waitUntil(check: () => boolean): Promise<void> {
   if (!check()) throw new Error('condition not reached');
 }
 
-/** `gate`, when given, holds the session connection until it resolves, so a test can end the media stream while the session connects. */
+/** Holds the session connection until `gate` resolves, so a test can end the media stream while the session connects. */
 function gatedConnect(gate: Promise<void>) {
   return async (url: string, headers: Record<string, string>): Promise<WsConnection> => {
     await gate;
@@ -40,7 +41,7 @@ function gatedConnect(gate: Promise<void>) {
   };
 }
 
-async function startRig(root: string, consult: (question: string) => Promise<string>, gate?: Promise<void>): Promise<Rig> {
+async function startRig(root: string, consult: (question: string) => Promise<string>, connect?: RealtimeSettings['connect']): Promise<Rig> {
   const modelMessages: Array<Record<string, unknown>> = [];
   const modelAuthorization: string[] = [];
   const twilioMessages: Array<Record<string, unknown>> = [];
@@ -74,13 +75,7 @@ async function startRig(root: string, consult: (question: string) => Promise<str
   const mediaServer = createServer();
   const mediaHandler = mediaUpgradeHandler({
     manager,
-    settings: {
-      apiKey: 'test-key',
-      model: 'gpt-live-1.2',
-      consultModel: 'gpt-6-luna',
-      url: `ws://127.0.0.1:${modelPort}/v1/live/sessions`,
-      ...(gate === undefined ? {} : { connect: gatedConnect(gate) }),
-    },
+    settings: { apiKey: 'test-key', model: 'gpt-live-1.2', consultModel: 'gpt-6-luna', url: `ws://127.0.0.1:${modelPort}/v1/live/sessions`, connect },
   });
   mediaServer.on('upgrade', (request, socket, head) => {
     mediaHandler(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
@@ -185,6 +180,22 @@ describe('realtime voice bridge', () => {
     await waitUntil(() => rig?.manager.get(record.callId).state === 'completed');
   });
 
+  it('closes a session connection that opens after the call has ended, without starting the session', async () => {
+    let opened: ((model: WsConnection) => void) | undefined;
+    rig = await startRig(root, async () => 'x', () => new Promise((resolve) => { opened = resolve; }));
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime' });
+    await rig.start(record);
+    await waitUntil(() => opened !== undefined);
+    rig.twilioSend({ event: 'stop', streamSid: 'MZ1' });
+    await waitUntil(() => rig?.manager.get(record.callId).state === 'completed');
+
+    const calls: string[] = [];
+    const model = { isOpen: true, on: () => model, send: () => calls.push('send'), close: () => calls.push('close') };
+    opened?.(model as unknown as WsConnection);
+    await waitUntil(() => calls.length > 0);
+    expect(calls).toEqual(['close']);
+  });
+
   it('refuses the media stream of a realtime call with policy none, so no session opens', async () => {
     rig = await startRig(root, async () => 'nie powinno się pojawić');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
@@ -230,7 +241,7 @@ describe('realtime voice bridge', () => {
     const gate = new Promise<void>((resolve) => {
       openGate = resolve;
     });
-    rig = await startRig(root, async () => 'x', gate);
+    rig = await startRig(root, async () => 'x', gatedConnect(gate));
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'safe-read-only' });
     await rig.start(record);
     rig.hangUpTwilio();

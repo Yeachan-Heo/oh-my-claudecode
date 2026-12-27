@@ -110,11 +110,12 @@ function withLocalRecall(frontmatter: WikiPageFrontmatter, live: WikiPageFrontma
 /** What an import did to one element. */
 type Outcome = 'created' | 'updated' | 'unchanged';
 
-/** An element an import created or wrote, with the digest of the text it wrote. */
+/** An element an import created or wrote, with the version it wrote. */
 interface JournalEntry {
   kind: string;
   id: string;
-  sha: string;
+  /** The body and meta it wrote, so a local change to either is noticed. */
+  version: string;
   /** The skill location of a skill entry: the file a prune removes. */
   location?: string;
 }
@@ -440,14 +441,14 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
  * as the body, so a changed recall, priority or tag counts as a change. The text is not masked, so a secret or a private block added after
  * the import counts as a change too.
  */
-async function localDigests(projectRoot: string): Promise<Map<string, string | null>> {
-  const digests = new Map<string, string | null>();
+async function localVersions(projectRoot: string): Promise<Map<string, string | null>> {
+  const versions = new Map<string, string | null>();
   for (const element of await collectElements(projectRoot, { events: false, masked: false })) {
     const key = keyOf(element);
     // Two elements with one key (skill files `a/b.md` and `a--b.md` both give `omc--skills--a--b`) get no version: neither can be told apart.
-    digests.set(key, digests.has(key) ? null : versionOf(element));
+    versions.set(key, versions.has(key) ? null : versionOf(element));
   }
-  return digests;
+  return versions;
 }
 
 /**
@@ -455,13 +456,13 @@ async function localDigests(projectRoot: string): Promise<Map<string, string | n
  * spared. Returns how many were removed and the keys that were spared.
  */
 async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
-  const digests = await localDigests(projectRoot);
+  const versions = await localVersions(projectRoot);
   const spared = new Set<string>();
   const removable = stale.filter((entry) => {
-    const digest = digests.get(keyOf(entry));
-    if (digest === undefined) return false;
+    const version = versions.get(keyOf(entry));
+    if (version === undefined) return false;
     // `null`, a key that two elements share, never matches: neither file is removed.
-    if (digest !== entry.sha) {
+    if (version !== entry.version) {
       spared.add(keyOf(entry));
       return false;
     }
@@ -560,8 +561,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const outcome = new Map<string, Outcome>();
   const kept: KeptLocal[] = [];
-  // The digests before the writes: the journal adopts a page only when nobody changed it since this import last wrote it.
-  const before = dryRun ? new Map<string, string | null>() : await localDigests(projectRoot);
+  // The versions before the writes: the journal adopts a page only when nobody changed it since this import last wrote it.
+  const before = dryRun ? new Map<string, string | null>() : await localVersions(projectRoot);
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
@@ -582,8 +583,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const written = results.filter((value) => value !== 'unchanged').length;
   const unchanged = results.length - written;
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
-  // The digests after the writes, read back from the project, so the journal records what is on disk and not the bundle's text.
-  const after = await localDigests(projectRoot);
+  // The versions after the writes, read back from the project, so the journal records what is on disk and not the bundle's text.
+  const after = await localVersions(projectRoot);
 
   // The journal keeps the elements this import created, and the ones it wrote over an element it had written before and that nobody changed
   // since. An element the import left as it was, or that someone changed before this import, keeps the entry it had.
@@ -593,17 +594,17 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     if (!PRUNABLE.has(element.kind)) continue;
     const key = keyOf(element);
     const how = outcome.get(key);
-    const adopt = how === 'created' || (how === 'updated' && owned.has(key) && owned.get(key)?.sha === before.get(key));
-    const digest = after.get(key);
+    const adopt = how === 'created' || (how === 'updated' && owned.has(key) && owned.get(key)?.version === before.get(key));
+    const version = after.get(key);
     // A key with no version after the write (shared by two elements, or gone) is not journaled: the journal claims only files it can tell apart.
-    if (!adopt || typeof digest !== 'string') continue;
+    if (!adopt || typeof version !== 'string') continue;
     // A skill is journaled only when the file on disk is the bundle's element: the same text and the same location. A key can name another file
     // (an own `a--b-2.md` holds the id of a bundle's `a--b.md`), and a journaled entry for that file would make a prune remove it.
-    if (element.kind === 'skill' && digest !== versionOf(element)) continue;
+    if (element.kind === 'skill' && version !== versionOf(element)) continue;
     owned.set(key, {
       kind: element.kind,
       id: element.id,
-      sha: digest,
+      version,
       ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
     });
   }
