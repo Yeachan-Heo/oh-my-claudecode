@@ -138,14 +138,14 @@ export interface PluginConfig {
 
   // Intelligent model routing configuration
   routing?: {
-    /** Enable intelligent model routing */
+    /** Retired: not read (src/config/retired-keys.ts). */
     enabled?: boolean;
     /** Default tier when no rules match */
     defaultTier?: "LOW" | "MEDIUM" | "HIGH";
     /**
-     * Force all agents to inherit the parent model instead of using OMC model routing.
-     * When true, the `model` parameter is stripped from all Task/Agent calls so agents use
-     * the user's Claude Code model setting. Overrides all per-agent model recommendations.
+     * omc serve and ACP: agents use the session model, and agents.<name>.model is ignored there.
+     * Plugin: the PreToolUse hook sets no model and refuses some Task/Agent calls that pass a `model` parameter;
+     * it reads the switch from the variable or .omc-config.json, not from omc.jsonc.
      * Env: OMC_ROUTING_FORCE_INHERIT=true
      */
     forceInherit?: boolean;

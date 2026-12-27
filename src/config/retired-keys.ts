@@ -41,9 +41,9 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
   },
   {
     names: ["routing.enabled", "OMC_ROUTING_ENABLED"],
-    replacement: "routing.forceInherit: true, so agents inherit the session model",
+    replacement: "agents.<name>.model for one agent (plugin only, and not while routing.forceInherit is on)",
     notReplaced:
-      "routing.enabled is not read, so tier routing does not switch off with it. Standalone installs only add a start-up routing notice for forceInherit.",
+      "No single switch turns routing off: routing.enabled is not read. routing.forceInherit does not give agents the session model in the plugin: the hook sets no model, refuses some Agent calls that pass a model parameter, and Claude Code then uses each agent's own model field. The hook reads it from OMC_ROUTING_FORCE_INHERIT or .omc-config.json, not omc.jsonc. omc serve and ACP agents do use the session model.",
   },
   {
     names: [
