@@ -76,10 +76,16 @@ describe('M6: restart recovery', () => {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as { lastShas: Record<string, string> };
   }
 
-  function installGitHook(name: string, command: string): string {
+  function leaderPolicy(): string {
+    const policy = join(config.repoRoot, '.git', 'leader-policy');
+    git(config.repoRoot, 'config', `includeIf.onbranch:${config.leaderBranch}.path`, policy);
+    return policy;
+  }
+
+  function installGitHook(name: string, command: string, ...scope: string[]): string {
     const hooks = join(config.repoRoot, 'fixture-hooks');
     mkdirSync(hooks);
-    git(config.repoRoot, 'config', 'core.hooksPath', hooks);
+    git(config.repoRoot, 'config', ...scope, 'core.hooksPath', hooks);
     const path = join(hooks, name);
     writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
     return path;
@@ -226,7 +232,10 @@ describe('M6: restart recovery', () => {
 
     const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
     commit(repoRoot, 'README.md', '# leader edit\n');
-    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=ours\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.keepLeader.driver', 'true');
+    git(repoRoot, 'config', '--file', policy, 'user.email', 'leader@example.com');
+    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=keepLeader\n');
     expect(ancestryStatus(workerSha)).toBe(1);
 
     if (mode === 'restart') {
@@ -248,6 +257,7 @@ describe('M6: restart recovery', () => {
     expect(await drain(initial)).toEqual({ unmerged: [] });
     expect(ancestryStatus(workerSha)).toBe(0);
     expect(git(repoRoot, 'show', `${leaderBranch}:README.md`)).toBe('# leader edit');
+    expect(git(repoRoot, 'log', '-1', '--format=%ce')).toBe('leader@example.com');
   });
 
   it.each(['current', 'stale'])('skips a repeated merge with a %s observation on disk', async (state) => {
@@ -659,12 +669,23 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
+  it('honors a rejecting leader branch pre-merge hook', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('pre-merge-commit', 'touch "$0.called"\nexit 1', '--file', leaderPolicy());
+
+    await handle.pollOnce();
+    expect.soft(existsSync(hook + '.called')).toBe(true);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('signs detached candidates using the leader branch signing configuration', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const policy = join(repoRoot, '.git', 'leader-signing');
+    const { repoRoot } = config;
+    const policy = leaderPolicy();
     configureSigning('--file', policy);
     git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
-    git(repoRoot, 'config', `includeIf.onbranch:${leaderBranch}.path`, policy);
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
@@ -674,19 +695,32 @@ describe('M6: restart recovery', () => {
     expect(git(repoRoot, 'log', '-1', '--format=%G?')).toBe('G');
   });
 
-  it('fans out the leader tip after a post-merge hook advances it', async () => {
+  it.each(['--allow-empty', '--amend'])('fans out the leader tip after a post-merge hook runs commit %s', async flag => {
     const { repoRoot } = config;
     const [worker, receiver] = fixture.workers;
     const handle = await start();
     await handle.registerWorker(worker.name);
     await handle.registerWorker(receiver.name);
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
-    installGitHook('post-merge', 'git commit --allow-empty -m follow-up');
+    installGitHook('post-merge', `git symbolic-ref -q HEAD && git commit ${flag} -m follow-up`);
 
     await handle.pollOnce();
     expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('follow-up');
     expect(ancestryStatus(sha)).toBe(0);
     expect(fixture.getBranchSha(receiver.branch)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  });
+
+  it('rejects a post-merge reset that keeps only the worker history', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const leader = commit(config.repoRoot, 'leader.txt', 'leader');
+    installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${sha}`);
+
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(sha);
+    expect(ancestryStatus(leader)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
   it('rejects an unsigned worker under leader branch verification even when merge commits are signed', async () => {

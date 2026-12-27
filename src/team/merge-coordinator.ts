@@ -105,6 +105,10 @@ const CONFLICT_PATH_RES = [
   /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
 ];
 
+function mergeConfigArgs(settings: string[] = []): string[] {
+  return settings.flatMap(setting => ['-c', setting]);
+}
+
 /**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
@@ -115,7 +119,8 @@ const CONFLICT_PATH_RES = [
 export function checkMergeConflicts(
   workerBranch: string,
   baseBranch: string,
-  repoRoot: string
+  repoRoot: string,
+  mergeConfig?: string[],
 ): string[] {
   validateBranchName(workerBranch);
   validateBranchName(baseBranch);
@@ -123,7 +128,7 @@ export function checkMergeConflicts(
   // Try git merge-tree --write-tree (Git 2.38+) for accurate conflict detection
   try {
     execFileSync(
-      'git', ['merge-tree', '--write-tree', baseBranch, workerBranch],
+      'git', [...mergeConfigArgs(mergeConfig), 'merge-tree', '--write-tree', baseBranch, workerBranch],
       { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
     );
     // Exit code 0 means no conflicts
@@ -178,7 +183,7 @@ interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
   mergeOptions?: string;
-  signingConfig?: string[];
+  mergeConfig?: string[];
   canMerge: () => boolean;
 }
 
@@ -251,9 +256,8 @@ export function mergeWorkerBranch(
       }
     }
 
-    const mergeConfig: string[] = [];
+    const mergeConfig = mergeConfigArgs(target?.mergeConfig);
     if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
-    for (const setting of target?.signingConfig ?? []) mergeConfig.push('-c', setting);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true

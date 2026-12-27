@@ -277,12 +277,14 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-// Detached HEAD skips the leader's onbranch includes. Replay signing settings
-// in Git's config order, including valueless booleans and multiline values.
-function leaderSigningConfig(repoRoot: string): string[] {
+// Detached HEAD skips onbranch includes. Share only merge-related settings
+// in Git's config order, leaving credentials and worktree routing local.
+function leaderMergeConfig(repoRoot: string): string[] {
   try {
     return gitOutput(repoRoot, 'config', '--null', '--get-regexp',
-      '^(commit\\.gpgsign|merge\\.verifysignatures|user\\.signingkey|gpg\\..*)$')
+      '^(core\\.(hookspath|attributesfile)|commit\\.gpgsign|gpg\\..*|' +
+      'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
+      'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
       .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
   } catch (err) {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
@@ -723,7 +725,8 @@ export async function startMergeOrchestrator(
         }
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
-        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
+        const mergeConfig = leaderMergeConfig(config.repoRoot);
+        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
           if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
@@ -745,7 +748,7 @@ export async function startMergeOrchestrator(
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           mergeOptions: gitOutput(config.repoRoot, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
-          signingConfig: leaderSigningConfig(config.repoRoot),
+          mergeConfig,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),
@@ -790,7 +793,11 @@ export async function startMergeOrchestrator(
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
-        if (!isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName))) return 'worker-base-unknown';
+        // A hook may amend the merge, replacing its SHA while retaining both histories.
+        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (published !== candidate && (!isAncestor(tips.leaderSha, published) || !isAncestor(workerSha, published))) {
+          return 'worker-base-unknown';
+        }
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
         entry.publicationBlocker = undefined;
