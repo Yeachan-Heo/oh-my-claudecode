@@ -59,13 +59,14 @@ const group: GroupFile = {
       id: 'webhook',
       group: 'messages',
       title: 'Webhook notifications',
-      summary: 'Send notifications as HTTP posts to a webhook URL you configure.',
+      summary: 'POST notifications to notifications.webhook.url; the webhook block also needs enabled: true.',
       // notifications/config.ts isPlatformActivated: OMC_WEBHOOK === "1"
       switch: { kind: 'env', env: 'OMC_WEBHOOK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the webhook URL you configured.' }],
       surface: 'session',
       needs: [
+        { kind: 'config', file: 'omc-config', path: 'notifications.webhook.enabled' },
         { kind: 'config', file: 'omc-config', path: 'notifications.webhook.url' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
@@ -93,18 +94,21 @@ const group: GroupFile = {
       id: 'email',
       group: 'messages',
       title: 'Email channel',
-      summary: 'Read mail from the agent mailbox into the session and reply to it by email.',
+      summary: 'Read mail from allowed senders and reply by email; start with omc channel launch --sources email.',
       // mcp/sources/email.ts emailSourceEnabled: OMC_EMAIL === "1"; channel-server-main.ts registers the source only then
       switch: { kind: 'env', env: 'OMC_EMAIL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Replies to mail the session received are sent through himalaya.' },
+        { kind: 'writes-files', when: 'on', text: 'Attachments are saved to .omc/email/<id>/ in the project unless OMC_EMAIL_SKIP_ATTACHMENTS=1.' },
       ],
       surface: 'session',
       needs: [
         { kind: 'feature', anyOf: ['channel'] },
-        { kind: 'listed', env: 'OMC_CHANNEL_SOURCES', item: 'email', unsetItems: ['inbox'] },
+        { kind: 'command', run: 'omc channel launch --sources email' },
         { kind: 'env', anyOf: ['OMC_EMAIL_ADDRESS'] },
+        { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'] },
+        { kind: 'env', anyOf: ['OMC_CHANNEL_ALLOWED_SENDERS'] },
         { kind: 'program', anyOf: ['himalaya'] },
       ],
       docs: 'docs/REFERENCE.md',
@@ -113,12 +117,12 @@ const group: GroupFile = {
       id: 'openclaw',
       group: 'messages',
       title: 'OpenClaw wake-up',
-      summary: 'Send each prompt and stop event to an OpenClaw gateway you configure.',
+      summary: 'Plugin only: send prompts, tool calls, questions and stop events to your OpenClaw gateway.',
       // scripts/keyword-detector.mjs and cli/commands/adapt.ts: OMC_OPENCLAW === "1"
       switch: { kind: 'env', env: 'OMC_OPENCLAW', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'Each prompt and stop event is sent to the OpenClaw gateway you configured.' },
+        { kind: 'sends-data', when: 'on', text: 'With omc_config.openclaw.json enabled, prompts, tool names, Bash commands, questions, session events and terminal lines of the mapped events are sent unmasked; OMC_PRIVATE_TAGS=1 strips private tags from prompts.' },
         { kind: 'runs-program', when: 'on', text: 'A command gateway runs its command through sh for each event.' },
       ],
       surface: 'session',
@@ -170,14 +174,15 @@ const group: GroupFile = {
     {
       id: 'homeassistant',
       group: 'messages',
-      title: 'Home Assistant messages',
-      summary: 'Show messages as Home Assistant notifications and pass on entity changes.',
+      title: 'Home Assistant tools and messages',
+      summary: 'Register the ha_* tools (read entities, call services) and show messages as HA notifications.',
       // notifications/channel-actions.ts homeassistantSwitchOn: OMC_HOMEASSISTANT === "1", or the list item
       switch: { kind: 'env', env: 'OMC_HOMEASSISTANT', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Also on when homeassistant is listed in OMC_CHANNEL_SOURCES or OMC_ENABLE_TOOLS.' },
       reader: 'HOMEASSISTANT',
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Messages are sent to your Home Assistant instance as persistent notifications.' },
+        { kind: 'sends-data', when: 'on', text: 'The model can call Home Assistant services, which act on your devices.' },
       ],
       surface: 'both',
       needs: [
@@ -189,12 +194,16 @@ const group: GroupFile = {
     {
       id: 'mail-trigger',
       group: 'messages',
-      title: 'Mail push trigger',
-      summary: 'Start a push receiver for new mail, so the email channel does not wait only for polls.',
+      title: 'Mail trigger for admitted mail',
+      summary: 'Hand each admitted mail on as trigger.json sets; isolated delivery starts one Claude run per mail.',
       // mcp/sources/email.ts: OMC_MAIL_TRIGGER === "1" and a trigger.json in the mail state directory
       switch: { kind: 'env', env: 'OMC_MAIL_TRIGGER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'runs-program', when: 'on', text: 'Starts a push receiver on 127.0.0.1 at the ingress port named in trigger.json.' }],
+      effects: [
+        { kind: 'runs-program', when: 'on', text: 'With ingress in trigger.json, starts a push receiver on 127.0.0.1 at its port. While it is on, the trigger takes the whole mailbox.' },
+        { kind: 'costs-money', when: 'on', text: 'With isolated delivery (the default), each admitted mail starts one claude run, which costs model usage.' },
+        { kind: 'sends-data', when: 'on', text: 'With deliver true, the reply goes to your enabled notification platforms.' },
+      ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['email'] }],
       docs: 'docs/REFERENCE.md',
@@ -362,7 +371,7 @@ const group: GroupFile = {
       id: 'relay',
       group: 'messages',
       title: 'Relay connector',
-      summary: 'Send and receive chat messages through a relay connector you run.',
+      summary: 'Send and receive chat messages through a relay connector you run; run omc relay enroll first.',
       // notifications/config.ts relayInboundConfigured: OMC_RELAY === "1" and adapters.relay.url set
       switch: { kind: 'env', env: 'OMC_RELAY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -371,6 +380,7 @@ const group: GroupFile = {
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
         { kind: 'config', file: 'omc-config', path: 'notifications.adapters.relay.url' },
+        { kind: 'command', run: 'omc relay enroll --url <url> --token <token>' },
       ],
       docs: 'docs/NOTIFICATIONS.md',
     },
@@ -451,7 +461,7 @@ const group: GroupFile = {
       id: 'simplex',
       group: 'messages',
       title: 'SimpleX Chat notifications',
-      summary: 'Send notifications to a SimpleX contact through a SimpleX daemon on this computer.',
+      summary: 'Send notifications to numeric ids in OMC_SIMPLEX_ALLOWED_USERS via a local SimpleX daemon.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_SIMPLEX === "1"
       switch: { kind: 'env', env: 'OMC_SIMPLEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -459,6 +469,8 @@ const group: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'command', run: 'simplex-chat -p 5225' },
+        { kind: 'env', anyOf: ['OMC_SIMPLEX_ALLOWED_USERS'] },
+        { kind: 'node', major: 22 },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#simplex',
@@ -467,18 +479,18 @@ const group: GroupFile = {
       id: 'line',
       group: 'messages',
       title: 'LINE notifications',
-      summary: 'Send notifications to a LINE chat; LINE messages reach the session only when reply listening is on.',
+      summary: 'Send notifications to OMC_LINE_HOME_CHANNEL; LINE messages are read only when reply listening is on.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_LINE === "1"
       switch: { kind: 'env', env: 'OMC_LINE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Opens a webhook port on 127.0.0.1 for LINE to call.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, opens a webhook port on 127.0.0.1:8646 for LINE to call; receiving needs OMC_LINE_CHANNEL_SECRET.' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are sent to LINE through its messaging API.' },
       ],
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_LINE_CHANNEL_ACCESS_TOKEN'] },
-        { kind: 'env', anyOf: ['OMC_LINE_CHANNEL_SECRET'] },
+        { kind: 'env', anyOf: ['OMC_LINE_HOME_CHANNEL'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#line',
@@ -505,7 +517,7 @@ const group: GroupFile = {
       id: 'raft',
       group: 'messages',
       title: 'Raft agent wake-ups',
-      summary: 'Let the Raft agent bridge send wake hints to a loopback endpoint; wakes reach panes only via reply routes.',
+      summary: 'Raft sends no notifications; with reply listening and routes on, its wake hints reach a pane.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_RAFT === "1"
       switch: { kind: 'env', env: 'OMC_RAFT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -516,6 +528,8 @@ const group: GroupFile = {
       needs: [
         { kind: 'program', anyOf: ['raft'] },
         { kind: 'env', anyOf: ['OMC_RAFT_PROFILE'] },
+        { kind: 'env', anyOf: ['OMC_RAFT_ALLOWED_USERS'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#raft',
@@ -524,7 +538,7 @@ const group: GroupFile = {
       id: 'buzz',
       group: 'messages',
       title: 'Buzz notifications',
-      summary: 'Send notifications to a Buzz channel through its relay.',
+      summary: 'Send notifications to OMC_BUZZ_HOME_CHANNEL through the buzz CLI and your Buzz relay.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_BUZZ === "1"
       switch: { kind: 'env', env: 'OMC_BUZZ', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -533,6 +547,8 @@ const group: GroupFile = {
       needs: [
         { kind: 'env', anyOf: ['OMC_BUZZ_RELAY_URL'] },
         { kind: 'env', anyOf: ['OMC_BUZZ_PRIVATE_KEY'] },
+        { kind: 'env', anyOf: ['OMC_BUZZ_HOME_CHANNEL'] },
+        { kind: 'program', anyOf: ['buzz'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#buzz',
@@ -541,7 +557,7 @@ const group: GroupFile = {
       id: 'dingtalk',
       group: 'messages',
       title: 'DingTalk notifications',
-      summary: 'Send notifications to DingTalk conversations that have written to your robot.',
+      summary: 'Send DingTalk notifications; needs reply listening on and a recent message from an allowed sender.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_DINGTALK === "1"
       switch: { kind: 'env', env: 'OMC_DINGTALK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -550,6 +566,7 @@ const group: GroupFile = {
       needs: [
         { kind: 'env', anyOf: ['OMC_DINGTALK_CLIENT_ID'] },
         { kind: 'env', anyOf: ['OMC_DINGTALK_CLIENT_SECRET'] },
+        { kind: 'env', anyOf: ['OMC_DINGTALK_ALLOWED_USERS'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#dingtalk',
@@ -662,12 +679,12 @@ const group: GroupFile = {
       id: 'teams',
       group: 'messages',
       title: 'Microsoft Teams notifications',
-      summary: 'Send notifications to a Teams chat; its bot messages are read only when reply listening is on.',
+      summary: 'Send notifications to a Teams chat; the chat must first message the bot while reply listening is on.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_TEAMS === "1"
       switch: { kind: 'env', env: 'OMC_TEAMS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Listens on OMC_TEAMS_HOST and OMC_TEAMS_PORT (port 8650) for bot webhooks.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, listens on OMC_TEAMS_HOST and OMC_TEAMS_PORT (port 8650) for bot webhooks.' },
         { kind: 'sends-data', when: 'on', text: 'Notifications go to the Teams chat through the Bot Framework API.' },
       ],
       surface: 'session',
@@ -678,7 +695,7 @@ const group: GroupFile = {
         { kind: 'env', anyOf: ['OMC_TEAMS_HOME_CHANNEL'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/NOTIFICATIONS.md',
     },
     {
       id: 'clickclack',
@@ -757,7 +774,7 @@ const group: GroupFile = {
       id: 'whatsapp',
       group: 'messages',
       title: 'WhatsApp notifications',
-      summary: 'Send notifications to WhatsApp through an unofficial client that you pair once.',
+      summary: 'Send notices to WhatsApp via an unofficial client; pairing needs reply listening (tmux/Herdr).',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_WHATSAPP === "1"
       switch: { kind: 'env', env: 'OMC_WHATSAPP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -776,7 +793,7 @@ const group: GroupFile = {
       id: 'zalo-personal',
       group: 'messages',
       title: 'Zalo personal notifications',
-      summary: 'Send notifications to a Zalo thread of your own account, through an unofficial client.',
+      summary: 'Send notices to your Zalo thread via an unofficial client; pairing needs reply listening (tmux/Herdr).',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_ZALO_PERSONAL === "1"
       switch: { kind: 'env', env: 'OMC_ZALO_PERSONAL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -835,14 +852,14 @@ const group: GroupFile = {
       id: 'sms',
       group: 'messages',
       title: 'SMS notifications',
-      summary: 'Send notifications by SMS through Twilio, and receive replies by Twilio webhook.',
+      summary: 'Send notifications by SMS through Twilio; replies by webhook are read only when reply listening is on.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_SMS === "1"
       switch: { kind: 'env', env: 'OMC_SMS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'costs-money', when: 'on', text: 'Each SMS part is one Messages.json request to Twilio, which bills it.' },
         { kind: 'sends-data', when: 'on', text: 'The message text and the phone numbers are sent to the Twilio API.' },
-        { kind: 'runs-program', when: 'on', text: 'Starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080) for Twilio.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080 by default) for Twilio; replies also need OMC_SMS_WEBHOOK_URL.' },
       ],
       surface: 'session',
       needs: [
@@ -850,7 +867,6 @@ const group: GroupFile = {
         { kind: 'env', anyOf: ['OMC_SMS_AUTH_TOKEN'] },
         { kind: 'env', anyOf: ['OMC_SMS_PHONE_NUMBER'] },
         { kind: 'env', anyOf: ['OMC_SMS_HOME_CHANNEL'] },
-        { kind: 'env', anyOf: ['OMC_SMS_WEBHOOK_URL'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#sms-twilio',
@@ -883,7 +899,7 @@ const group: GroupFile = {
       id: 'attention',
       group: 'messages',
       title: 'Reply into a session panel',
-      summary: 'Send a reply typed in omc attention into the panel of the session it answers.',
+      summary: 'Reply from omc attention into a session panel; needs chat notifications with reply listening on.',
       // cli/commands/attention.ts attentionReply: OMC_ATTENTION !== "1" returns the off notice
       switch: { kind: 'env', env: 'OMC_ATTENTION', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -893,9 +909,19 @@ const group: GroupFile = {
           when: 'on',
           text: 'A decision typed on an approval gate is written to the decision file of its run.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'With OMC_ATTENTION=1, the mission-state file of a session is removed when the session ends.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'With OMC_ATTENTION=1 and the HUD attention element on, the HUD starts a background refresh of the attention queue.',
+        },
       ],
       surface: 'cli',
-      needs: [],
+      needs: [{ kind: 'feature', anyOf: ['reply-enabled'] }],
       docs: 'docs/ATTENTION.md',
     },
     {
@@ -924,12 +950,15 @@ const group: GroupFile = {
       id: 'channels-ops',
       group: 'messages',
       title: 'Channel queue operations',
-      summary: 'Show and resubmit replies that failed to send, with the omc channel commands.',
+      summary: 'Queue incoming chat replies for retry; show status, dead letters and seen chats with omc channel.',
       // notifications/channel-state.ts channelOpsEnabled: OMC_CHANNELS_OPS === "1"
       switch: { kind: 'env', env: 'OMC_CHANNELS_OPS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'The ingress queue file is kept under the OMC state directory.' }],
-      surface: 'cli',
+      effects: [
+        { kind: 'writes-files', when: 'on', text: 'The ingress queue file is kept under the OMC state directory.' },
+        { kind: 'writes-files', when: 'on', text: 'Identifiers and labels of chats and people the listener sees are saved to a file.' },
+      ],
+      surface: 'both',
       needs: [],
       docs: 'docs/REFERENCE.md',
     },
@@ -937,13 +966,22 @@ const group: GroupFile = {
       id: 'chat-sessions',
       group: 'messages',
       title: 'Named chat tasks',
-      summary: 'Keep named tasks for a chat sender, each in its own terminal pane.',
+      summary: 'Chat commands start named Claude sessions in tmux, optionally in a new worktree; needs reply routes.',
       // notifications/chat-tasks.ts chatSessionsEnabled: OMC_CHAT_SESSIONS === "1"
       switch: { kind: 'env', env: 'OMC_CHAT_SESSIONS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'The chat task records are kept as files under the OMC state directory.' }],
+      effects: [
+        { kind: 'writes-files', when: 'on', text: 'The chat task records are kept as files under the OMC state directory.' },
+        { kind: 'runs-program', when: 'on', text: 'A /session new command runs omc launch in a new tmux window.' },
+        { kind: 'costs-money', when: 'on', text: 'Each session started from chat is a Claude session that uses model usage.' },
+        { kind: 'git-or-github', when: 'on', text: 'With the worktree option, the task gets a new git worktree.' },
+      ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['tmux'] }],
+      needs: [
+        { kind: 'program', anyOf: ['tmux'] },
+        { kind: 'feature', anyOf: ['reply-enabled'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -1025,25 +1063,25 @@ const group: GroupFile = {
     {
       id: 'delivery-check',
       group: 'git',
-      title: 'Check before git push or merge',
-      summary: 'Run your own check command before a git push or merge, and refuse it when the check fails.',
+      title: 'Check before git push or PR merge',
+      summary: 'Plugin only: run your check script before git push or gh pr merge and refuse them unless it accepts.',
       // scripts/delivery-check-hook.mjs: the hook exits unless OMC_DELIVERY_CHECK_COMMAND is set; scripts/lib/delivery-check.mjs runs it
       switch: {
         kind: 'manual',
         env: 'OMC_DELIVERY_CHECK_COMMAND',
-        howTo: 'Set OMC_DELIVERY_CHECK_COMMAND to the absolute path of your check script. OMC runs it before a git push or merge.',
+        howTo: 'Set OMC_DELIVERY_CHECK_COMMAND to the absolute path of your check script, outside the repository. The script reads a JSON request on stdin and must print {"verdict":"accepted"} to let the push or merge through.',
       },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A git push or merge is refused when the check script does not accept it.',
+          text: 'A git push or gh pr merge is refused unless the check script accepts it, and so is a call that moves HEAD before it.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Your check script is run, without a shell, before each git push or merge.',
+          text: 'Your check script is run, without a shell, before each git push or gh pr merge.',
         },
       ],
       surface: 'session',
@@ -1080,24 +1118,24 @@ const group: GroupFile = {
     {
       kind: 'option',
       name: 'OMC_CHANNEL_MEDIA',
-      feature: 'channel',
+      feature: 'reply-enabled',
       title: 'Files and locations in chat',
-      summary: 'Download files and locations that arrive in chat messages.',
+      summary: 'Save chat files to the project .omc/inbox and pass them on; the omc channel server does not read it.',
       // notifications/inbound-media.ts channelMediaEnabled: OMC_CHANNEL_MEDIA === "1"
       switch: { kind: 'env', env: 'OMC_CHANNEL_MEDIA', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Files that arrive in chat messages are downloaded to disk.' }],
+      effects: [{ kind: 'writes-files', when: 'on', text: 'Files that arrive in chat messages are downloaded to <project>/.omc/inbox/<message id>/.' }],
     },
     {
       kind: 'option',
       name: 'OMC_CHANNEL_MESSAGE_TOOL',
       feature: 'channel',
       title: 'Message tool for the model',
-      summary: 'Let the model send and react in chat through the message_channel tool.',
+      summary: 'Let the model send, react and upload project files to your chats through message_channel.',
       // mcp/channel-message-tool.ts: registered only when OMC_CHANNEL_MESSAGE_TOOL === "1"
       switch: { kind: 'env', env: 'OMC_CHANNEL_MESSAGE_TOOL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'The model can post messages to the chats you configured.' }],
+      effects: [{ kind: 'sends-data', when: 'on', text: 'The model can post messages and upload project files to the chats you configured.' }],
     },
     {
       kind: 'value',
@@ -1297,8 +1335,8 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_REPLY_INCLUDE_PREFIX',
       feature: 'reply-enabled',
-      title: 'Prefix replies with the sender',
-      summary: 'Put a prefix that names the sender in front of each injected reply.',
+      title: 'Prefix replies with the platform',
+      summary: 'Put a [reply:<platform>] prefix in front of each injected reply.',
       // notifications/config.ts readReplySettings: unset counts as on; "false" turns it off
       switch: { kind: 'env', env: 'OMC_REPLY_INCLUDE_PREFIX', on: 'true', off: 'false' },
       whenUnset: { state: 'depends', note: 'On unless notifications.reply.includePrefix is false in the config file.' },
@@ -1321,12 +1359,14 @@ const group: GroupFile = {
       kind: 'option',
       name: 'OMC_DISABLE_ALIAS_RESOLVER',
       feature: 'alias-resolver',
-      title: 'Turn the alias resolver off by variable',
-      summary: 'Set to 1 to stop resolving old skill names; OMC_ALIAS_RESOLVER_ENABLED wins when it is set.',
+      title: 'Alias usage log off-switch',
+      summary: 'Plugin only: with OMC_WORKFLOW_REGISTRY=1 and no OMC_ALIAS_RESOLVER_ENABLED, stops the alias usage log.',
       // workflow/alias-resolver.ts isResolverEnabled: an explicit OMC_ALIAS_RESOLVER_ENABLED is read first
       switch: { kind: 'env', env: 'OMC_DISABLE_ALIAS_RESOLVER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        { kind: 'writes-files', when: 'off', text: 'With the alias resolver on (OMC_WORKFLOW_REGISTRY=1 or OMC_ALIAS_RESOLVER_ENABLED=1), alias and canonical skill uses are appended to a usage log in the OMC state directory.' },
+      ],
     },
     {
       kind: 'option',
