@@ -27,6 +27,24 @@ describe('calls.json', () => {
     expect(config.realtimeModel).toBe('gpt-live-1.2');
   });
 
+  it('calls are classic by default, over the Haiku model, with no transcription provider named', () => {
+    write({});
+    const config = readCallsConfig(file);
+    expect(config.defaultMode).toBe('classic');
+    expect(config.fastModel).toBe('haiku');
+    expect(config.fastTranscriptionProvider).toBeUndefined();
+    expect(readCallsConfig(join(root, 'absent.json')).defaultMode).toBe('classic');
+  });
+
+  it('takes the fast mode and its settings from the file, and refuses unknown modes by name', () => {
+    write({ defaultMode: 'fast', fastModel: 'sonnet', fastTranscriptionProvider: 'Google' });
+    expect(readCallsConfig(file)).toMatchObject({ defaultMode: 'fast', fastModel: 'sonnet', fastTranscriptionProvider: 'Google' });
+    write({ defaultMode: 'turbo' });
+    expect(() => readCallsConfig(file)).toThrow(/defaultMode must be one of classic, realtime, fast/);
+    write({ fastModel: '' });
+    expect(() => readCallsConfig(file)).toThrow(/fastModel must be a non-empty string/);
+  });
+
   it('requires a public https base for a real provider and drops a trailing slash', () => {
     write({ provider: 'twilio', accountId: 'AC1', from: '+48500000000' });
     expect(() => readCallsConfig(file)).toThrow(/publicBaseUrl is required/);

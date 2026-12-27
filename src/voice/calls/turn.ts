@@ -8,9 +8,9 @@ import { claudeReply } from '../../mail/isolated.js';
 import type { CallPolicy } from './config.js';
 import type { ConsultInput } from './core.js';
 
-const MAX_SPOKEN_CHARS = 400;
+export const MAX_SPOKEN_CHARS = 400;
 
-const POLICY_LINES: Record<CallPolicy, string> = {
+export const POLICY_LINES: Record<CallPolicy, string> = {
   none: 'The agent does not answer on its own on this call.',
   'safe-read-only': 'You have no tools. Do not promise any action or purchase.',
   owner: 'You have no tools. Any action needs the owner approval: propose it, do not promise it.',

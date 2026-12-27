@@ -26,8 +26,11 @@ export interface IsolatedClaudeOptions {
   timeoutMs?: number;
 }
 
-/** The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. */
-export function isolatedClaudeArgs(systemPrompt: string, model: string): string[] {
+/**
+ * The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. `maxTurns` null
+ * leaves out `--max-turns`, for a process that serves many turns in one session.
+ */
+export function isolatedClaudeArgs(systemPrompt: string, model: string, maxTurns: number | null = MAX_TURNS): string[] {
   return [
     '-p',
     '--model',
@@ -39,8 +42,7 @@ export function isolatedClaudeArgs(systemPrompt: string, model: string): string[
     '--strict-mcp-config',
     '--setting-sources',
     'user',
-    '--max-turns',
-    String(MAX_TURNS),
+    ...(maxTurns === null ? [] : ['--max-turns', String(maxTurns)]),
     '--permission-prompts',
     'none',
     '--no-session-persistence',

@@ -15,6 +15,10 @@ export type CallProviderName = (typeof CALL_PROVIDERS)[number];
 export const CALL_POLICIES = ['none', 'safe-read-only', 'owner'] as const;
 export type CallPolicy = (typeof CALL_POLICIES)[number];
 
+/** How a call talks: `classic` gathers and says lines over REST, `realtime` streams audio to a model, `fast` runs one claude session per call over ConversationRelay. */
+export const CALL_MODES = ['classic', 'realtime', 'fast'] as const;
+export type CallMode = (typeof CALL_MODES)[number];
+
 export interface CallsConfig {
   provider: CallProviderName;
   /** Public https address of the receiver, as the provider reaches it (a tunnel the owner runs). Not needed for `mock`. */
@@ -33,6 +37,12 @@ export interface CallsConfig {
   voice?: string;
   /** Policy of a call that does not name one. */
   defaultPolicy: CallPolicy;
+  /** Mode of a call that does not name one. */
+  defaultMode: CallMode;
+  /** Model of the claude session of a fast call. */
+  fastModel: string;
+  /** Twilio transcription provider of a fast call, such as Google. Unset: the provider's default. */
+  fastTranscriptionProvider?: string;
   /** A call with no answer for this long is marked failed:stale. */
   staleCallReaperSeconds: number;
   /** Model of the realtime voice session. */
@@ -54,6 +64,8 @@ const DEFAULTS: CallsConfig = {
   port: 8787,
   language: 'en-US',
   defaultPolicy: 'none',
+  defaultMode: 'classic',
+  fastModel: 'haiku',
   staleCallReaperSeconds: 600,
   realtimeModel: 'gpt-live-1.2',
   consultModel: 'gpt-6-luna',
@@ -88,6 +100,10 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (!(CALL_POLICIES as readonly unknown[]).includes(defaultPolicy)) {
     throw new Error(`calls.json defaultPolicy must be one of ${CALL_POLICIES.join(', ')}`);
   }
+  const defaultMode = raw.defaultMode ?? DEFAULTS.defaultMode;
+  if (!(CALL_MODES as readonly unknown[]).includes(defaultMode)) {
+    throw new Error(`calls.json defaultMode must be one of ${CALL_MODES.join(', ')}`);
+  }
   const stale = raw.staleCallReaperSeconds ?? DEFAULTS.staleCallReaperSeconds;
   if (!Number.isSafeInteger(stale) || (stale as number) < 1) {
     throw new Error('calls.json staleCallReaperSeconds must be a whole number of seconds, at least 1');
@@ -103,6 +119,9 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
     language,
     voice: optionalString(raw, 'voice') ?? DEFAULT_VOICES.get(language),
     defaultPolicy: defaultPolicy as CallPolicy,
+    defaultMode: defaultMode as CallMode,
+    fastModel: optionalString(raw, 'fastModel') ?? DEFAULTS.fastModel,
+    fastTranscriptionProvider: optionalString(raw, 'fastTranscriptionProvider'),
     staleCallReaperSeconds: stale as number,
     realtimeModel: optionalString(raw, 'realtimeModel') ?? DEFAULTS.realtimeModel,
     consultModel: optionalString(raw, 'consultModel') ?? DEFAULTS.consultModel,
