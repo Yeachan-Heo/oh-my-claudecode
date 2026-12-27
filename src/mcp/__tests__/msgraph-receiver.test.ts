@@ -141,6 +141,21 @@ describe('msgraph receiver response codes', () => {
     expect(new Set(onNotification.mock.calls.map(([item]) => item.id)).size).toBe(5);
   });
 
+  it('gives one event for a transcript that two subscriptions deliver, and one for each missed reminder without an id', async () => {
+    const { port, onNotification } = await start({ acceptedResources: [RESOURCE] });
+    const resource = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
+    const post = (items: Record<string, unknown>[]) => call(port, 'POST', '/msgraph', JSON.stringify({ value: items }));
+    const transcript = (subscriptionId: string) => ({ subscriptionId, changeType: 'created', resource, clientState: CLIENT_STATE });
+    expect(await post([transcript('sub-1')])).toMatchObject({ status: 202 });
+    expect(await post([transcript('sub-2')])).toMatchObject({ status: 202 });
+    expect(onNotification).toHaveBeenCalledTimes(1);
+
+    const missed = { subscriptionId: 'sub-1', lifecycleEvent: 'missed', clientState: CLIENT_STATE };
+    expect(await post([missed])).toMatchObject({ status: 202 });
+    expect(await post([missed])).toMatchObject({ status: 202 });
+    expect(onNotification).toHaveBeenCalledTimes(3);
+  });
+
   it('answers 404 on another path and 413 for a body over the limit', async () => {
     const { port, onNotification } = await start({ maxBodyBytes: 16 });
     expect(await call(port, 'GET', '/other')).toMatchObject({ status: 404 });

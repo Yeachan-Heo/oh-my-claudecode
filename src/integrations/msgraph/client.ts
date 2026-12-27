@@ -185,12 +185,12 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     },
 
     async transcriptContent(userId, meetingId, transcriptId) {
-      const response = await request(
-        'GET',
-        `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`,
-        undefined,
-        'text/vtt',
-      );
+      const path = `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content`;
+      let response = await request('GET', `${path}?$format=text/vtt`, undefined, 'text/vtt');
+      // A tenant that turns speaker attribution off refuses the VTT format. The same transcript comes without the format.
+      if (response.status === 403 && (await innerErrorCode(response.clone())) === 'SpeakerAttributionNotAllowed') {
+        response = await request('GET', path, undefined, 'application/vnd.microsoft.graph.transcript+text');
+      }
       if (response.status === 404) return null;
       await expectOk(response, 'transcript content');
       return response.text();
@@ -305,6 +305,17 @@ export function isPublicHttpsUrl(value: string): boolean {
 async function expectOk(response: Response, what: string): Promise<void> {
   if (response.ok) return;
   throw new GraphError(`${what}: HTTP ${response.status}${await errorCode(response)}`, response.status);
+}
+
+/** The innerError code of a failed Graph response, or nothing. The message of the error is never copied. */
+async function innerErrorCode(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { innerError?: { code?: unknown } } };
+    const code = body.error?.innerError?.code;
+    return typeof code === 'string' ? code : '';
+  } catch {
+    return '';
+  }
 }
 
 /** The Graph error code of a failed response, or nothing. The message of the error is never copied. */

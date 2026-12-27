@@ -169,6 +169,16 @@ export class CallManager {
     return TERMINAL.includes(bound.state) && !bound.hungUp ? this.hangUpLate(bound) : bound;
   }
 
+  /**
+   * Hangs up the leg that a webhook names for a call which ended before its id was bound, such as a call whose placing reply was
+   * lost. The id is kept first, so a failed hangup can be retried by `end`.
+   */
+  async hangUpEndedLeg(callId: string, providerCallId: string): Promise<CallRecord> {
+    const record = this.get(callId);
+    if (record.hungUp) return record;
+    return this.hangUpLate(this.write({ ...record, providerCallId: record.providerCallId ?? providerCallId }));
+  }
+
   /** Hangs up a call that was ended before the provider's id was known. A failed hangup leaves it failed, so `end` can retry. */
   private async hangUpLate(record: CallRecord): Promise<CallRecord> {
     const { callId, providerCallId } = record;

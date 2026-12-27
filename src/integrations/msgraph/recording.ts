@@ -36,7 +36,7 @@ const TOOL_TIMEOUT_MS = 10 * 60_000;
 const TOOL_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 const RECORDING_RESOURCE =
-  /^users\/([^/]+)\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/recordings(?:\('([^']+)'\)|\/([^/]+))$/;
+  /^users(?:\('([^']+)'\)|\/([^/]+))\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/recordings(?:\('([^']+)'\)|\/([^/]+))$/;
 
 /** Resources whose recording job runs in this process. A repeat of one of them is skipped, not run again. */
 const inFlight = new Set<string>();
@@ -59,9 +59,9 @@ export interface RecordingDeps extends RetryDeps {
 export function parseRecordingResource(resource: string): RecordingResource | null {
   const match = RECORDING_RESOURCE.exec(resource);
   if (!match) return null;
-  const userId = match[1];
-  const meetingId = match[2] ?? match[3];
-  const recordingId = match[4] ?? match[5];
+  const userId = match[1] ?? match[2];
+  const meetingId = match[3] ?? match[4];
+  const recordingId = match[5] ?? match[6];
   if (!userId || !meetingId || !recordingId) return null;
   // A dot-only id would move the Graph request path up a level, so it is not a recording of this app.
   if ([userId, meetingId, recordingId].some((id) => /^\.+$/.test(id))) return null;

@@ -59,7 +59,7 @@ describe('Telnyx call control', () => {
       newId: () => 'call-1',
     });
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
-    const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+    const deps = { manager, publicKey, language: 'pl-PL', now: () => NOW };
     const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
     const timestamp = String(NOW_SECONDS);
     const headers = {
@@ -94,7 +94,7 @@ describe('Telnyx call control', () => {
     });
     // The mock names the call control ID it returns from initiate; the webhook must carry that same ID.
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
-    const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+    const deps = { manager, publicKey, language: 'pl-PL', now: () => NOW };
     const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
     const timestamp = String(NOW_SECONDS);
     const headers = {
@@ -143,7 +143,7 @@ describe('Telnyx call control', () => {
     const place = provider.initiate.bind(provider);
     provider.initiate = async (request) => {
       const placed = await place(request);
-      const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+      const deps = { manager, publicKey, language: 'pl-PL', now: () => NOW };
       expect(await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered)).toMatchObject({ status: 200 });
       return placed;
     };
@@ -172,11 +172,74 @@ describe('Telnyx call control', () => {
       'telnyx-timestamp': timestamp,
       'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
     };
-    const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+    const deps = { manager, publicKey, language: 'pl-PL', now: () => NOW };
     const result = await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered);
     expect(result.status).toBe(200);
     // The turn runs after the webhook is answered.
     await vi.waitFor(() => expect(manager.get('call-1')).toMatchObject({ state: 'failed', failure: 'turn: no reply', hungUp: true }));
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
+  });
+
+  // The reply that placed the call is lost after Telnyx placed it: the record ends failed without its id, and the answer comes later.
+  async function endedWithoutId(store: string, failHangup = false) {
+    const pair = generateKeyPairSync('ed25519');
+    const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
+    const provider = new MockProvider('telnyx');
+    const placeCall = provider.initiate.bind(provider);
+    provider.initiate = async (request) => {
+      await placeCall(request);
+      throw new Error('reply lost');
+    };
+    const hangUpCall = provider.hangup.bind(provider);
+    let failing = failHangup;
+    provider.hangup = async (target) => {
+      if (failing) throw new Error('telnyx request failed with HTTP 500');
+      await hangUpCall(target);
+    };
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, store)),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Witam',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await expect(manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).rejects.toThrow('reply lost');
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
+    const timestamp = String(NOW_SECONDS);
+    const headers = {
+      'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
+    };
+    const deps = { manager, publicKey, language: 'pl-PL', now: () => NOW };
+    const result = await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered);
+    expect(result.status).toBe(200);
+    return {
+      manager,
+      provider,
+      setFailing: (value: boolean) => {
+        failing = value;
+      },
+    };
+  }
+
+  it('hangs up the leg that answers after its call ended, and records the hangup', async () => {
+    const { manager, provider } = await endedWithoutId('ended.jsonl');
+    await vi.waitFor(() => expect(manager.get('call-1')).toMatchObject({ state: 'failed', providerCallId: 'mock-call-1', hungUp: true }));
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
+  });
+
+  it('keeps the leg id when the hangup fails, so end_call can hang the leg up again', async () => {
+    const { manager, provider, setFailing } = await endedWithoutId('ended-retry.jsonl', true);
+    await vi.waitFor(() => expect(manager.get('call-1').providerCallId).toBe('mock-call-1'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(manager.get('call-1')).toMatchObject({ state: 'failed', providerCallId: 'mock-call-1' });
+    expect(manager.get('call-1').hungUp).toBeUndefined();
+
+    setFailing(false);
+    await manager.end('call-1');
+    expect(manager.get('call-1')).toMatchObject({ state: 'failed', hungUp: true });
     expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
   });
 });
@@ -249,8 +312,8 @@ describe('Plivo answer webhook', () => {
 
   it.each([
     ['completed', { state: 'completed', hungUp: true }],
-    ['busy', { state: 'failed', failure: 'busy', hungUp: true }],
-    ['timeout', { state: 'failed', failure: 'timeout', hungUp: true }],
+    ['busy', { state: 'failed', failure: 'provider: busy', hungUp: true }],
+    ['timeout', { state: 'failed', failure: 'provider: timeout', hungUp: true }],
     [undefined, { state: 'completed', hungUp: true }],
   ])('ends the record when Plivo reports the hangup as %s', async (status, expected) => {
     const manager = new CallManager({

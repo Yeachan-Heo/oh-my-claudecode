@@ -509,7 +509,7 @@ describe('telnyx turn failure', () => {
       headers: { 'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature },
     } as unknown as IngressRequest;
     const result = await handleTelnyxWebhook(
-      { manager, provider, publicKey: publicKeyB64, language: 'pl-PL', now: () => T0 },
+      { manager, publicKey: publicKeyB64, language: 'pl-PL', now: () => T0 },
       request,
       body,
     );
