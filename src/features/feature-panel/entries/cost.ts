@@ -118,23 +118,23 @@ const file: GroupFile = {
       id: 'compress-output',
       group: 'cost',
       title: 'Shorten long command output',
-      summary: 'Cut long Bash output for the model; cut lines are lost to it, the full output is kept on disk.',
+      summary: 'Plugin only: cut long output of known commands; unset: go test and trusted rules. Cut lines are lost to it.',
       switch: {
         kind: 'env',
         env: 'OMC_COMPRESS_OUTPUT',
         on: '1',
         off: '0',
         modes: [
-          { value: '1', label: 'cut long Bash output (default)' },
+          { value: '1', label: 'cut the output of every known command' },
           { value: 'shadow', label: 'shadow' },
         ],
       },
-      whenUnset: { state: 'on' },
+      whenUnset: { state: 'depends', note: 'Unset cuts only go test output and what your trusted rules match; 1 runs every filter.' },
       effects: [
         {
           kind: 'less-context',
           when: 'on',
-          text: 'Outside shadow mode, the model reads a cut version of long Bash output; the rest is kept on disk.',
+          text: 'Outside shadow mode, the model reads a cut version of long output from known Bash commands; the rest is kept on disk.',
         },
         {
           kind: 'writes-files',
@@ -252,25 +252,31 @@ const file: GroupFile = {
       id: 'headroom',
       group: 'cost',
       title: 'Route API calls through headroom',
-      summary: 'Send your Anthropic API calls through a local headroom proxy, started by omc --headroom.',
+      summary: 'Let omc --headroom send Anthropic API calls through the proxy you start first with omc headroom start.',
       switch: { kind: 'env', env: 'OMC_HEADROOM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Starts a headroom proxy on 127.0.0.1 and routes this session API calls through it.',
+          text: 'omc headroom start runs the proxy on 127.0.0.1; omc --headroom routes this session API calls through it.',
         },
         {
           kind: 'writes-files',
           when: 'on',
           text: 'Writes the proxy pid and port to proxy.json in the OMC state directory.',
         },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Remote Control is unavailable in a session that goes through the proxy.',
+        },
       ],
       surface: 'cli',
       needs: [
         { kind: 'program', anyOf: ['headroom'] },
         { kind: 'env', anyOf: ['ANTHROPIC_API_KEY'] },
+        { kind: 'command', run: 'omc headroom start' },
       ],
       docs: 'docs/REFERENCE.md',
     },
@@ -318,8 +324,8 @@ const file: GroupFile = {
     {
       id: 'toolprune',
       group: 'cost',
-      title: 'Deny tools that the project never uses',
-      summary: 'Deny tools that no recent session of the project used, so they leave the model context.',
+      title: 'Deny a few tools no recent session used',
+      summary: 'Plugin only: deny unused NotebookEdit and some OMC MCP tools; off keeps the rules: run omc toolprune restore.',
       switch: {
         kind: 'env',
         env: 'OMC_TOOLPRUNE',
@@ -353,7 +359,7 @@ const file: GroupFile = {
       id: 'panel-quota-wait',
       group: 'cost',
       title: 'Wait out quota in team panels',
-      summary: 'When a team pane hits its quota, wait for the reset, then send continue to the pane by itself.',
+      summary: 'Send continue to a team pane after its quota reset, only for codes in OMC_PANEL_QUOTA_WAIT_CODES.',
       switch: { kind: 'env', env: 'OMC_PANEL_QUOTA_WAIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -382,6 +388,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'env', anyOf: ['OMC_PANEL_QUOTA_READ_URL'] },
         { kind: 'env', anyOf: ['OMC_PANEL_QUOTA_KEY_FILE'] },
+        { kind: 'env', anyOf: ['OMC_PANEL_QUOTA_WAIT_CODES'] },
         { kind: 'program', anyOf: ['tmux'] },
         { kind: 'command', run: 'omc wait start' },
       ],
@@ -419,10 +426,10 @@ const file: GroupFile = {
       id: 'five-hour-guard',
       group: 'cost',
       title: 'Five-hour subscription limit guard',
-      summary: 'Hold tool calls of all your sessions before the five-hour subscription limit runs out.',
+      summary: 'Hold tool calls before the five-hour limit; needs both the hook and a running guard process.',
       switch: {
         kind: 'manual',
-        howTo: 'Add the hook with five-hour-guard-settings.py add; nothing is registered by default.',
+        howTo: 'Nothing is registered by default. Follow tools/five-hour-guard/README.md (not in the npm package): add the hook with five-hour-guard-settings.py add, then start five-hour-guard.py. This panel shows it as off either way.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -489,7 +496,7 @@ const file: GroupFile = {
       id: 'worker-binary-attest',
       group: 'teams',
       title: 'Check the worker binary before launch',
-      summary: 'Attest the binary of each team worker before it starts, and refuse it when the check fails.',
+      summary: 'Refuse a team worker whose CLI binary fails attestation; nothing is attested on native Windows.',
       switch: { kind: 'env', env: 'OMC_WORKER_BINARY_ATTEST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -506,15 +513,15 @@ const file: GroupFile = {
     {
       id: 'worker-descriptor-trust-check',
       group: 'teams',
-      title: 'Refuse workers from untrusted paths',
-      summary: 'Refuse a saved worker launch whose binary sits outside the trusted system and user paths.',
+      title: 'Refuse workers from temp folders',
+      summary: 'Refuse a saved worker launch whose binary is in /tmp, /var/tmp, /private/tmp, /private/var/tmp or /dev/shm.',
       switch: { kind: 'env', env: 'OMC_WORKER_DESCRIPTOR_TRUST_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A saved worker launch whose binary is in an untrusted location is refused.',
+          text: 'A saved worker launch whose binary is in /tmp, /var/tmp, /private/tmp, /private/var/tmp or /dev/shm is refused.',
         },
       ],
       surface: 'cli',
@@ -584,7 +591,7 @@ const file: GroupFile = {
       name: 'OMC_RTK_CHECK',
       feature: 'rtk',
       title: 'Dry-run check of rtk rewrites',
-      summary: 'Enable omc rtk-check, which shows how rtk would rewrite a command without running it.',
+      summary: 'Enable omc rtk-check: a dry-run rtk rewrite. A plain shell skips settings.json; export OMC_RTK_CHECK=1 there.',
       switch: { kind: 'env', env: 'OMC_RTK_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
