@@ -9,9 +9,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import {
+  accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { listTeamWorktrees } from './git-worktree.js';
+import { shellQuote } from './tmux-session.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
@@ -213,6 +218,7 @@ export function mergeWorkerBranch(
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
   let mergeStarted = false;
+  let candidateHooks: string | undefined;
 
   try {
     // Check smudged files with the same clean filters as the candidate merge.
@@ -256,8 +262,27 @@ export function mergeWorkerBranch(
       } catch {
         return undefined;
       }
-    }
 
+      const postMerge = execFileSync('git', [...mergeConfig, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-merge'], {
+        cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
+      }).trim();
+      if (existsSync(postMerge)) {
+        // Only publication runs post-merge. Forward other hooks at their original
+        // paths so validators can still find siblings relative to $0.
+        candidateHooks = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
+        const hooksDir = dirname(postMerge);
+        for (const name of readdirSync(hooksDir)) {
+          if (name === 'post-merge' || !/^[a-z-]+$/.test(name)) continue;
+          const hook = join(hooksDir, name);
+          const stat = statSync(hook, { throwIfNoEntry: false });
+          if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) continue;
+          const wrapper = join(candidateHooks, name);
+          writeFileSync(wrapper, `#!/bin/sh\nexec ${shellQuote(hook)} "$@"\n`, { mode: 0o700 });
+          accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
+        }
+        mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
+      }
+    }
     if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
@@ -294,6 +319,8 @@ export function mergeWorkerBranch(
       success: false,
       conflicts,
     };
+  } finally {
+    if (candidateHooks) rmSync(candidateHooks, { recursive: true, force: true });
   }
 }
 

@@ -28,12 +28,14 @@ describe('auto-merge publication', () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
-    installGitHook('pre-merge-commit', [
+    const hook = installGitHook('pre-merge-commit', [
       'target=${OMC_TEAM_MERGE_TARGET_BRANCH:-$(git branch --show-current)}',
-      `[ "$target" = "${config.leaderBranch}" ] && exit 1`,
+      `[ "$target" = "${config.leaderBranch}" ] && touch "$0.called" && exit 1`,
     ].join('\n'), '--file', leaderPolicy());
+    writeFileSync(join(config.repoRoot, 'fixture-hooks', 'post-merge'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
     await handle.pollOnce();
+    expect(existsSync(hook + '.called')).toBe(true);
     expect(ancestryStatus(sha)).toBe(1);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
@@ -56,6 +58,22 @@ describe('auto-merge publication', () => {
 
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('renormalizes CRLF worker edits with the leader branch autocrlf policy', async () => {
+    const { repoRoot } = config;
+    git(repoRoot, 'config', 'core.autocrlf', 'false');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'core.autocrlf', 'input');
+    git(repoRoot, 'config', '--file', policy, 'merge.renormalize', 'true');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const base = readFileSync(join(repoRoot, 'README.md'), 'utf8');
+    await fixture.commitFile('worker-1', 'README.md', (base + 'worker\n').replaceAll('\n', '\r\n'));
+    commit(repoRoot, 'README.md', 'leader\n' + base);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', 'HEAD:README.md')).toBe('leader\n' + base + 'worker');
   });
 
   it('renormalizes worker content using the leader branch clean filter', async () => {
@@ -187,12 +205,12 @@ describe('auto-merge publication', () => {
     expect(readFileSync(join(repoRoot, 'result.txt'), 'utf8')).toBe('worker');
   });
 
-  it('skips candidate hooks and notifies the leader once per blocker until recovery', async () => {
+  it('notifies once per blocker and runs post-merge once on the leader after recovery', async () => {
     const { repoRoot } = config;
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
-    const hook = installGitHook('post-merge', 'echo merged >> "$0.calls"');
+    const hook = installGitHook('post-merge', 'pwd >> "$0.calls"');
     const inbox = () => readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
     writeFileSync(join(repoRoot, 'README.md'), 'local');
     await handle.pollOnce();
@@ -209,6 +227,7 @@ describe('auto-merge publication', () => {
     rmSync(marker);
     await handle.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(hook + '.calls', 'utf8')).toBe(repoRoot + '\n');
   });
 
   it.each(['existing', 'late', 'late with edit'])('protects the leader on ref lock failure (%s)', async mode => {
@@ -278,7 +297,7 @@ describe('auto-merge publication', () => {
     const base = git(repoRoot, 'rev-parse', 'HEAD');
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
     vi.stubEnv('OMC_TEST_LEADER', repoRoot);
-    const hook = installGitHook('post-merge', [
+    const hook = installGitHook('pre-merge-commit', [
       'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
       'cd "$OMC_TEST_LEADER"',
       change === 'switch' ? 'git checkout -b other' :

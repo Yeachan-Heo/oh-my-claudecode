@@ -286,7 +286,7 @@ function gitOutput(cwd: string, ...args: string[]): string {
 function leaderMergeConfig(repoRoot: string): string[] {
   try {
     return gitOutput(repoRoot, 'config', '--null', '--get-regexp',
-      '^(core\\.(hookspath|attributesfile)|commit\\.gpgsign|gpg\\..*|' +
+      '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
       'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
@@ -300,7 +300,7 @@ function leaderMergeConfig(repoRoot: string): string[] {
 // Materialize files with the leader's filters without enabling its checkout hooks.
 function conversionArgs(settings: string[]): string[] {
   return settings
-    .filter(setting => setting.startsWith('filter.') || setting.startsWith('core.attributesfile='))
+    .filter(setting => setting.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)(=|$)/.test(setting))
     .flatMap(setting => ['-c', setting]);
 }
 
