@@ -169,6 +169,110 @@ describe('panel state (loadPanel)', () => {
     expect(view.missing[0]).toContain('autoCheck.repos');
   });
 
+  it('a command-line feature does not count a variable that only settings.json sets, and the model never holds its value', () => {
+    userSettings({ OMC_CLI_NEEDS_KEY: 'secret-value-cli-7d2a' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('cli-needs', { kind: 'env', env: 'OMC_CLI_SWITCH', on: '1', off: '0' }, {
+          surface: 'cli',
+          needs: [{ kind: 'env', anyOf: ['OMC_CLI_NEEDS_KEY'] }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'cli-needs').missing).toEqual(['Set OMC_CLI_NEEDS_KEY.']);
+    expect(JSON.stringify(model)).not.toContain('secret-value-cli-7d2a');
+  });
+
+  it('a command-line feature counts the same variable from the shell', () => {
+    const model = loadPanelWith(
+      depsWith(
+        [
+          feature('cli-shell', { kind: 'env', env: 'OMC_CLI_SWITCH', on: '1', off: '0' }, {
+            surface: 'cli',
+            needs: [{ kind: 'env', anyOf: ['OMC_CLI_NEEDS_KEY'] }],
+          }),
+        ],
+        { OMC_CLI_NEEDS_KEY: '1' },
+      ),
+    );
+    expect(viewOf(model, 'cli-shell').missing).toEqual([]);
+  });
+
+  it('a command-line feature counts a switch of another command-line feature that settings.json turns on', () => {
+    userSettings({ OMC_CLI_OTHER: '1' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('cli-other', { kind: 'env', env: 'OMC_CLI_OTHER', on: '1', off: '0' }, { surface: 'cli' }),
+        feature('cli-needs-other', { kind: 'env', env: 'OMC_CLI_NEEDS_OTHER', on: '1', off: '0' }, {
+          surface: 'cli',
+          needs: [{ kind: 'env', anyOf: ['OMC_CLI_OTHER'] }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'cli-needs-other').missing).toEqual([]);
+  });
+
+  it('a session feature counts a variable of settings.json', () => {
+    userSettings({ OMC_SESSION_KEY: '1' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('session-needs', { kind: 'env', env: 'OMC_SESSION_SWITCH', on: '1', off: '0' }, {
+          needs: [{ kind: 'env', anyOf: ['OMC_SESSION_KEY'] }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'session-needs').missing).toEqual([]);
+  });
+
+  it('a both feature whose need only settings.json meets has no missing entry, and its note names the variable without its value', () => {
+    userSettings({ OMC_BOTH_KEY: 'secret-value-both-4e1c' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('both-needs', { kind: 'env', env: 'OMC_BOTH_SWITCH', on: '1', off: '0' }, {
+          surface: 'both',
+          needs: [{ kind: 'env', anyOf: ['OMC_BOTH_KEY'] }],
+        }),
+      ]),
+    );
+    const view = viewOf(model, 'both-needs');
+    expect(view.missing).toEqual([]);
+    expect(view.note).toContain('Commands in a plain shell do not see OMC_BOTH_KEY; set it in the shell too.');
+    expect(JSON.stringify(model)).not.toContain('secret-value-both-4e1c');
+  });
+
+  it('a both feature whose need the shell meets has no such note', () => {
+    const model = loadPanelWith(
+      depsWith(
+        [
+          feature('both-shell', { kind: 'env', env: 'OMC_BOTH_SWITCH', on: '1', off: '0' }, {
+            surface: 'both',
+            needs: [{ kind: 'env', anyOf: ['OMC_BOTH_KEY'] }],
+          }),
+        ],
+        { OMC_BOTH_KEY: '1' },
+      ),
+    );
+    const view = viewOf(model, 'both-shell');
+    expect(view.missing).toEqual([]);
+    expect(view.note).toBeUndefined();
+  });
+
+  it('a both feature does not name a variable that omc loads from settings.json', () => {
+    userSettings({ OMC_BOTH_LOADED: '1' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('loaded-cli', { kind: 'env', env: 'OMC_BOTH_LOADED', on: '1', off: '0' }, { surface: 'cli' }),
+        feature('both-loaded', { kind: 'env', env: 'OMC_BOTH_SWITCH', on: '1', off: '0' }, {
+          surface: 'both',
+          needs: [{ kind: 'env', anyOf: ['OMC_BOTH_LOADED'] }],
+        }),
+      ]),
+    );
+    const view = viewOf(model, 'both-loaded');
+    expect(view.missing).toEqual([]);
+    expect(view.note).toBeUndefined();
+  });
+
   it('gives the project settings the lead over the user settings, and names the project source', () => {
     userSettings({ OMC_PROJECT_SWITCH: '0' });
     mkdirSync(join(project, '.claude'), { recursive: true });

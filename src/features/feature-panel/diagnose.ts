@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
-import { variableOf } from './registry.js';
+import { loadedBySettings, variableOf } from './registry.js';
 import type {
   CheckName,
   ConfigFile,
@@ -27,7 +27,6 @@ import type {
   Finding,
   Need,
   PanelModel,
-  Registry,
   Source,
 } from './types.js';
 
@@ -198,15 +197,6 @@ function originOf(found: Found): string {
     default:
       return `set in ${USER_SETTINGS}`;
   }
-}
-
-/** Variables that omc loads from settings.json itself: the switches of the command-line and both features, and their settings. */
-function loadedBySettings(registry: Registry, name: string): boolean {
-  const cliOrBoth = (id: string): boolean => registry.features.some((feature) => feature.id === id && feature.surface !== 'session');
-  return (
-    registry.features.some((feature) => feature.surface !== 'session' && variableOf(feature.switch) === name) ||
-    registry.settings.some((setting) => setting.kind === 'option' && setting.name === name && cliOrBoth(setting.feature))
-  );
 }
 
 function needContextOf(run: Run): NeedContext {
