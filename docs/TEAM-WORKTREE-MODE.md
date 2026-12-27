@@ -62,6 +62,8 @@ target=${OMC_TEAM_MERGE_TARGET_BRANCH:-$(git branch --show-current)}
 # Run the existing validation here.
 ```
 
+For a pinned candidate, OMC suppresses `post-merge` in the detached candidate (including when the merge adds `post-merge` under a versioned `core.hooksPath`) and runs it once against the published tree after the leader ref update. The temporary hook directory that makes this possible is installed on every pinned merge, so repositories with no hooks pay for writing and checking its wrapper files and for a wrapper `git rev-parse` lookup whenever Git consults a hook during the merge; each wrapper exits 0 when the real hook is absent. When the leader has no worktree and the publication moves only the ref, OMC persists the post-merge hook commit tip until the final ref update succeeds, retries it before refreshing the scratch tree or after a restart, and does not overwrite a leader that has moved on (it reports that case instead).
+
 ## Claude Code folder trust
 
 A worker's Claude Code session stops at the "Yes, I trust this folder" dialog when it starts in a folder Claude Code has not seen before, such as a new worktree. `omc team` never answers that dialog, because trusting a folder enables its settings and hooks. The start then fails with `claude_directory_consent_required`, and `omc team` prints the folder to trust. Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", exit Claude Code, and run `omc team` again.

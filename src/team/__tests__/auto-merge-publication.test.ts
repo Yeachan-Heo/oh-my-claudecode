@@ -433,6 +433,36 @@ describe('auto-merge publication', () => {
     rmSync(lock);
   });
 
+  it('preserves an ignored ancestor recreated by a hook after a failed fast-forward', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'generated'), { recursive: true });
+    commit(repoRoot, 'generated/old.txt', 'old\n');
+    commit(repoRoot, '.gitignore', 'generated\n');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(worker.worktreePath, 'rm', '--', 'generated/old.txt');
+    git(worker.worktreePath, 'commit', '-m', 'delete generated');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const marker = join(repoRoot, '.git', 'ignored-ancestor-recreated');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-index-change', [
+      `[ "$(git branch --show-current)" = "${leaderBranch}" ] || exit 0`,
+      `[ -f "${marker}" ] && exit 0`,
+      `touch "${marker}"`,
+      'rm -rf generated',
+      `printf 'hook recreated\\n' > generated`,
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(readFileSync(join(repoRoot, 'generated'), 'utf8')).toBe('hook recreated\n');
+    rmSync(lock);
+  });
+
   it('reads merge configuration in the target leader context when repoRoot is on another branch', async () => {
     const { repoRoot, leaderBranch } = config;
     const policy = join(repoRoot, '.git', 'parked-policy');
@@ -477,6 +507,32 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
     expect(readFileSync(hook + '.seen', 'utf8')).toBe('new worker\n');
     expect(readFileSync(hook + '.cwd', 'utf8').trim()).toBe(handle.getState().mergerWorktreePath);
+  });
+
+  it('suppresses a post-merge hook added by the candidate under a versioned hooksPath', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'config', 'core.hooksPath', '.githooks');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    mkdirSync(join(worker.worktreePath, '.githooks'), { recursive: true });
+    writeFileSync(join(worker.worktreePath, '.githooks', 'post-merge'), [
+      '#!/bin/sh',
+      'n=$(cat counter.txt)',
+      'echo $((n + 1)) > counter.txt',
+      'git add counter.txt',
+      'git commit -m "post-merge bump"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '.githooks/post-merge');
+    git(worker.worktreePath, 'commit', '-m', 'add versioned post-merge hook');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
   });
 
   it('runs a pre-merge validator added by the versioned candidate tree', async () => {
@@ -605,6 +661,81 @@ describe('auto-merge publication', () => {
     expect(spawnSync('git', ['merge-base', '--is-ancestor', base, `refs/heads/${leaderBranch}`], { cwd: repoRoot }).status).toBe(0);
     expect(ancestryStatus(sha)).toBe(0);
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('retries a ref-only post-merge hook commit after a ref lock clears', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('0');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    rmSync(lock);
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('does not overwrite a leader that moved before a pending hook commit publishes', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    rmSync(lock);
+    const current = git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`);
+    const moved = git(repoRoot, 'commit-tree', `${current}^{tree}`, '-p', current, '-m', 'leader moved on');
+    git(repoRoot, 'update-ref', `refs/heads/${leaderBranch}`, moved);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(moved);
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'publication_blocked',
+      reason: expect.stringContaining('Leader branch'),
+    }));
+    const inbox = readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
+    expect(inbox).toContain('post-merge hook commit was not published');
+  });
+
+  it('reports a locked leader ref on ref-only publication without claiming the leader moved', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const base = git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(lock, '');
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
+    rmSync(lock);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it('ignores operation markers in an unrelated checkout when the leader is in another worktree', async () => {

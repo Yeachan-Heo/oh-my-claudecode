@@ -647,6 +647,34 @@ describe('M6: restart recovery', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('retries a persisted ref-only post-merge hook commit after restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('0');
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: 'worker-1', reason: 'publication-blocked' }],
+    });
+    rmSync(lock);
+    const restarted = await start();
+    await restarted.registerWorker('worker-1');
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('keeps a merge reversed by a post-merge hook pending through poll and drain', async () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);

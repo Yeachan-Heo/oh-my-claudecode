@@ -212,7 +212,7 @@ function defaultHappyPath(repoRoot: string, leaderBranch: string): void {
     (_args, cwd) => cwd === repoRoot ? leaderBranch : '',
   );
   on(
-    (args) => args[0] === 'merge' && args[1] === '--no-ff',
+    (args) => args.includes('merge') && args.includes('--no-ff'),
     (args) => {
       workerTip = args[args.length - 1];
       candidate = `merged-${workerTip}`;
@@ -470,7 +470,7 @@ describe('commit watcher + auto-merge', () => {
       await new Promise((r) => setTimeout(r, 200));
 
       const mergeAttempts = mocks.calls.filter(
-        (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
+        (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
       );
       expect(mergeAttempts.map((call) => call.args.at(-1))).toEqual(['sha-B']);
       expect(mocks.calls).toContainEqual(expect.objectContaining({
@@ -563,7 +563,7 @@ describe('commit watcher + auto-merge', () => {
       await new Promise((r) => setTimeout(r, 250));
 
       const mergeAttempts = mocks.calls.filter(
-        (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
+        (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
       );
       // Alice's branch changed → at least one merge attempt; Bob never advanced.
       expect(mergeAttempts.length).toBeGreaterThanOrEqual(1);
@@ -682,7 +682,7 @@ describe('commit watcher + auto-merge', () => {
       await handle.pollOnce();
 
       const sequence = mocks.calls
-        .filter(({ args }) => args[0] === 'merge' || (args[0] === 'checkout' && args.includes('--detach')))
+        .filter(({ args }) => args.includes('--no-ff') || args.includes('--ff-only') || (args[0] === 'checkout' && args.includes('--detach')))
         .map(({ args }) => args.at(-1));
       expect(sequence).toEqual([
         leaderHeadSha, 'a-1', 'merged-a-1',
@@ -748,7 +748,7 @@ describe('commit watcher + auto-merge', () => {
       // No actual merge should have been invoked when conflicts are detected
       // pre-flight.
       const merges = mocks.calls.filter(
-        (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
+        (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
       );
       expect(merges.length).toBe(0);
 
@@ -1394,7 +1394,8 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
 
-      const mergeIndexes = mocks.calls.flatMap((call, index) => (call.args[0] === 'merge' ? [index] : []));
+      const mergeIndexes = mocks.calls.flatMap((call, index) =>
+        (call.args.includes('--no-ff') || call.args.includes('--ff-only') ? [index] : []));
       const unsetIndex = mocks.calls.findIndex((call) =>
         call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
       );
@@ -1517,7 +1518,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
       expect(mocks.calls).toContainEqual(expect.objectContaining({
-        args: ['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1'],
+        args: expect.arrayContaining(['merge', '--no-ff', '-m', `Merge ${branchA} into ${cfg.leaderBranch}`, 'a-1']),
       }));
 
       // Read the orchestrator event log: there must be no rebase_triggered or

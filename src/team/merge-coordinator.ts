@@ -10,11 +10,11 @@
 
 import { execFileSync } from 'node:child_process';
 import {
-  accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync,
+  accessSync, appendFileSync, constants, mkdirSync, mkdtempSync,
   readFileSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
@@ -403,39 +403,32 @@ export function mergeWorkerBranch(
       }
 
       if (target.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
-      const postMergeRaw = execFileSync('git', [...mergeConfig, 'rev-parse', '--git-path', 'hooks/post-merge'], {
-        cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
-      }).trim();
-      if (!postMergeRaw || postMergeRaw.includes('\n')) {
-        throw new Error('Failed to resolve git hooks path for post-merge');
+      // Always install the wrapper directory so the candidate never runs
+      // post-merge, including when the merge adds it under a versioned
+      // core.hooksPath; publication runs it once. Repositories with no hooks
+      // pay for the temporary directory, one executable wrapper per candidate
+      // hook name, and a wrapper `git rev-parse` lookup for each hook Git consults.
+      candidateHooks = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
+      const executableCheck = process.platform === 'win32'
+        ? '[ -f "$hook" ] || exit 0'
+        : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
+      for (const name of CANDIDATE_HOOK_NAMES) {
+        const wrapper = join(candidateHooks, name);
+        // Drop only the final -c override so child Git commands see the original hooksPath.
+        writeFileSync(wrapper, [
+          '#!/bin/sh',
+          `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
+          `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve candidate hook ${name}" >&2; exit 1; }`,
+          `case "$hook" in ''|*'`,
+          `'*) echo "omc: unusable candidate hook path for ${name}: $hook" >&2; exit 1 ;; esac`,
+          `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
+          executableCheck,
+          'exec "$hook" "$@"',
+          '',
+        ].join('\n'), { mode: 0o700 });
+        accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
       }
-      const postMerge = resolve(repoRoot, postMergeRaw);
-      if (existsSync(postMerge)) {
-        // Only publication runs post-merge. Forward other hooks by resolving
-        // them from the candidate tree at hook time so versioned hooksPath
-        // additions and removals stay in sync with the merge.
-        candidateHooks = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
-        const executableCheck = process.platform === 'win32'
-          ? '[ -f "$hook" ] || exit 0'
-          : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
-        for (const name of CANDIDATE_HOOK_NAMES) {
-          const wrapper = join(candidateHooks, name);
-          // Drop only the final -c override so child Git commands see the original hooksPath.
-          writeFileSync(wrapper, [
-            '#!/bin/sh',
-            `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
-            `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve candidate hook ${name}" >&2; exit 1; }`,
-            `case "$hook" in ''|*'`,
-            `'*) echo "omc: unusable candidate hook path for ${name}: $hook" >&2; exit 1 ;; esac`,
-            `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
-            executableCheck,
-            'exec "$hook" "$@"',
-            '',
-          ].join('\n'), { mode: 0o700 });
-          accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
-        }
-        mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
-      }
+      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
     }
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
