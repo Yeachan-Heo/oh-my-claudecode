@@ -79,7 +79,7 @@ const group: GroupFile = {
       id: 'git-guardrails',
       group: 'safety',
       title: 'Block destructive git commands',
-      summary: 'Refuse git commands that discard uncommitted work. Unset, only unattended modes are guarded.',
+      summary: 'Plugin only: refuse git commands that discard uncommitted work. Unset, only unattended modes are guarded.',
       switch: { kind: 'env', env: 'OMC_GIT_GUARDRAILS', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Refuses destructive git commands only while an unattended mode is active.' },
       effects: [
@@ -102,7 +102,7 @@ const group: GroupFile = {
       id: 'preserve-dirty',
       group: 'safety',
       title: 'Snapshot dirty work before git resets',
-      summary: 'Copy uncommitted work before a destructive git command runs. An incomplete copy stops it only with require.',
+      summary: 'Plugin only: copy uncommitted work to the git directory first; an incomplete copy stops it only with require.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
@@ -119,6 +119,11 @@ const group: GroupFile = {
           kind: 'git-or-github',
           when: 'on',
           text: 'Each snapshot is stored as git refs under refs/omc/preserve. A copy over 100 MB is incomplete, and a worktree removal skips build folders such as node_modules.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days.',
         },
         {
           kind: 'blocks',
@@ -140,14 +145,14 @@ const group: GroupFile = {
       id: 'guard-set',
       group: 'safety',
       title: 'Enable the standard guard rules',
-      summary: 'Turn on five tool rules: kubectl delete, Terraform destroy, cloud delete, curl-to-shell and .env files.',
+      summary: 'Plugin only: five rules that only log: kubectl delete, Terraform destroy, cloud delete, curl-to-shell, .env.',
       switch: { kind: 'command', adapter: 'guard-set' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'In enforce mode, calls that match those five rules are refused. In observe mode they are only logged.',
+          text: 'The five rules refuse nothing: a matching call is only logged, even in enforce mode, until you enable that rule with omc tool-policy enable <rule>.',
         },
         {
           kind: 'writes-files',
@@ -213,20 +218,25 @@ const group: GroupFile = {
     {
       id: 'redact-tool-output',
       group: 'safety',
-      title: 'Mask credentials in subagent questions',
-      summary: 'Also mask credential patterns in subagent questions sent to the parent. Tool output is not covered.',
+      title: 'Mask credential patterns in results',
+      summary: 'Also mask credential patterns in tool results and subagent questions; stored secret values are always masked.',
       switch: { kind: 'env', env: 'OMC_REDACT_TOOL_OUTPUT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
+          kind: 'blocks',
+          when: 'on',
+          text: 'A Write, Edit or MultiEdit that would put a mask back over a real value in a file is refused; with the switch on, *** masks count too.',
+        },
+        {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Credential patterns in subagent questions reach the parent unmasked; only stored secret values are masked.',
+          text: 'Credential patterns in tool results, memory writes and subagent questions are not masked.',
         },
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The parent reads subagent questions with credential patterns masked, not the original text.',
+          text: 'Claude reads tool results and subagent questions with credential patterns masked, not the original text.',
         },
       ],
       surface: 'session',
@@ -346,14 +356,14 @@ const group: GroupFile = {
       id: 'public-boundary',
       group: 'safety',
       title: 'Keep private text off public GitHub',
-      summary: 'Refuse gh, git push and GitHub writes that match your org markers or private paths. None set, none refused.',
+      summary: 'Plugin only: refuse gh, git push and GitHub MCP writes holding credentials, local paths or org markers.',
       switch: { kind: 'env', env: 'OMC_PUBLIC_BOUNDARY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Matching calls are refused before they run. If the rules file cannot be read, every send is refused.',
+          text: 'Matching calls are refused before they run. If the rules file cannot be read, every send is refused. With publicBoundary.publicRemotes empty, every remote counts as public, so every git push is checked.',
         },
         {
           kind: 'removes-protection',
@@ -369,7 +379,7 @@ const group: GroupFile = {
       id: 'effect-accept',
       group: 'safety',
       title: 'Send protected effects to a provider',
-      summary: 'Let protected actions, such as releases, go to your provider command, within the effect rules file.',
+      summary: 'Let effect_commit send protected actions to your provider command; rules block them even when off.',
       switch: { kind: 'env', env: 'OMC_EFFECT_ACCEPT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -383,23 +393,31 @@ const group: GroupFile = {
           when: 'on',
           text: 'Starts the provider command in the foreground for each protected effect.',
         },
+        {
+          kind: 'blocks',
+          when: 'off',
+          text: 'With the switch off, protected Bash and MCP calls are still refused, and effect_commit refuses too, so such an action cannot be sent.',
+        },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_EFFECT_PROVIDER_CMD'] }],
+      needs: [
+        { kind: 'env', anyOf: ['OMC_EFFECT_PROVIDER_CMD'] },
+        { kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'effect' },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
       id: 'egress-tunnel',
       group: 'safety',
-      title: 'Route HTTPS through an SSH host',
-      summary: 'Run a local HTTPS proxy on 127.0.0.1 that sends traffic through an SSH reverse tunnel to a remote host.',
+      title: "Lend this machine's HTTPS to an SSH host",
+      summary: 'Let a remote SSH host reach HTTPS through this machine: loopback proxy plus an SSH reverse forward.',
       switch: { kind: 'env', env: 'OMC_EGRESS_TUNNEL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'HTTPS traffic from the proxy leaves through the remote SSH host.',
+          text: 'Processes on the remote host that reach the forwarded port send HTTPS out through this machine, without authentication.',
         },
         {
           kind: 'runs-program',
@@ -433,14 +451,14 @@ const group: GroupFile = {
       id: 'off-record',
       group: 'safety',
       title: 'Keep marked sessions off the record',
-      summary: 'A session marked with omc: off-record sends nothing and writes no memory, journal or crash-log rows.',
+      summary: 'Plugin only: with OMC_OFF_RECORD=1, an off-record session stops OMC sends; Bash, web and SSH still send.',
       switch: { kind: 'env', env: 'OMC_OFF_RECORD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point.',
+          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send.',
         },
         {
           kind: 'removes-protection',
@@ -456,7 +474,7 @@ const group: GroupFile = {
       id: 'content-rules',
       group: 'safety',
       title: 'Content rules at stop and tool calls',
-      summary: 'Match tool calls, tool results and the final reply against your rule files; a rule can deny, remind or block.',
+      summary: 'Plugin only: match tool calls, tool results and the final reply against your rules; deny, remind or block.',
       switch: { kind: 'env', env: 'OMC_CONTENT_RULES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -479,7 +497,7 @@ const group: GroupFile = {
       id: 'generated-file-guard',
       group: 'safety',
       title: 'Block edits to generated files',
-      summary: 'Refuse writes to files with a generated-file marker. Deleting them is not checked.',
+      summary: 'Plugin only: refuse writes to files with a generated-file marker. Plain deletes are not checked.',
       switch: { kind: 'env', env: 'OMC_GENERATED_FILE_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -525,7 +543,7 @@ const group: GroupFile = {
       id: 'text-toolcall-guard',
       group: 'safety',
       title: 'Block tool calls written as plain text',
-      summary: 'Block a turn end when the reply writes a tool call as text, outside code blocks and inline code.',
+      summary: 'Plugin only: block a turn end when the reply writes a tool call as text, outside code blocks and inline code.',
       switch: { kind: 'env', env: 'OMC_TEXT_TOOLCALL_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -571,14 +589,14 @@ const group: GroupFile = {
       id: 'shell-checks',
       group: 'safety',
       title: 'Check Bash commands before they run',
-      summary: 'Refuse Bash commands that fail a syntax check or, on Windows, a length limit.',
+      summary: 'Plugin only: refuse Bash syntax errors, long Windows commands, writes under /dev (Bash, Write, Edit).',
       switch: { kind: 'env', env: 'OMC_SHELL_CHECKS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused.',
+          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused. A Bash, Write, Edit, MultiEdit or NotebookEdit call that deletes, moves, overwrites or truncates a path under /dev is refused; redirects to /dev/null and similar stay allowed. The /dev check has no switch of its own: it runs with OMC_SHELL_CHECKS=1.',
         },
         {
           kind: 'writes-files',
@@ -599,7 +617,7 @@ const group: GroupFile = {
       id: 'session-guard',
       group: 'safety',
       title: 'Freeze writes to one directory',
-      summary: 'Refuse writes outside a directory frozen with session-guard-cli.mjs freeze, until it is lifted.',
+      summary: 'Refuse Write and Edit tools outside a folder frozen with /oh-my-claudecode:guard; Bash can still write.',
       switch: { kind: 'env', env: 'OMC_SESSION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -615,7 +633,7 @@ const group: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'command', run: 'session-guard-cli.mjs freeze <dir>' }],
+      needs: [{ kind: 'command', run: '/oh-my-claudecode:guard freeze <dir>' }],
       docs: 'docs/HOOKS.md',
     },
     {
@@ -721,7 +739,7 @@ const group: GroupFile = {
       switch: {
         kind: 'manual',
         env: 'OMC_STATE_DIR',
-        howTo: 'Set OMC_STATE_DIR to a directory in the shell or in the env block of settings.json. The old .omc state is not moved; copy it by hand, or set OMC_MIGRATE_LEGACY_STATE=1 so some writers copy session state.',
+        howTo: 'Set OMC_STATE_DIR to a directory in the shell or in the env block of settings.json. The old .omc state is not moved; copy it by hand. OMC_MIGRATE_LEGACY_STATE=1 does not copy it: it only copies the mission board state file into its session folder.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -810,14 +828,14 @@ const group: GroupFile = {
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask key-shaped text in notifications',
-      summary: 'Also mask tokens that look like keys in the text of notifications.',
+      summary: 'Mask key-like tokens in Discord, Telegram, Slack, Lark and webhook messages, not in other channels.',
       switch: { kind: 'env', env: 'OMC_REDACT_KEY_SHAPES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Key-shaped tokens in notification text are sent unmasked.',
+          text: 'Without it only the built-in token formats are masked in those five channels; other keys and NAME=value secrets are sent as written. Other channels, such as ntfy, get no masking from this switch.',
         },
       ],
     },
@@ -826,14 +844,19 @@ const group: GroupFile = {
       name: 'OMC_CONTENT_RULES_WHEN',
       feature: 'content-rules',
       title: 'Rule conditions and judges',
-      summary: 'Read call conditions and judges of content rules. Needs OMC_CONTENT_RULES=1.',
+      summary: 'Reads rule conditions; OMC_JEV=content-rule-judge sends call text to the judge. Needs OMC_CONTENT_RULES=1.',
       switch: { kind: 'env', env: 'OMC_CONTENT_RULES_WHEN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Classifier questions of content rules are sent to the judgment point.',
+          text: 'With OMC_JEV=content-rule-judge and a TYPESAFE_API_KEY or loopback endpoint, the masked tool input and output (2000 characters each), the start of your last user message (200 characters) and the classifier questions are sent to the JEV provider. An off-record session sends nothing.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each judge question is a request to the provider, which may charge.',
         },
       ],
     },
@@ -842,14 +865,14 @@ const group: GroupFile = {
       name: 'OMC_PUBLIC_BOUNDARY_LOCK',
       feature: 'public-boundary',
       title: 'Lock the boundary rules',
-      summary: 'Keep the boundary rules fixed for the session. Needs OMC_PUBLIC_BOUNDARY=1.',
+      summary: 'Plugin only: needs OMC_PUBLIC_BOUNDARY=1; locks rules and refuses edits or commands naming .omc-config.json.',
       switch: { kind: 'env', env: 'OMC_PUBLIC_BOUNDARY_LOCK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A call is refused when the boundary check cannot run.',
+          text: 'A call is refused when the boundary check cannot run. A write to a rules file is refused, and so are --accept-rules and any shell command that names a rules file or a session snapshot. A send of text is refused unless its session snapshot matches the rules now.',
         },
         {
           kind: 'removes-protection',
