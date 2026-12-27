@@ -754,4 +754,97 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
     expect(readFileSync(join(leaderWt, 'result.txt'), 'utf8')).toBe('worker');
   });
+
+  it('resumes fan-out after a post-merge hook starts a paused leader rebase', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', [
+      'base=$(git rev-parse HEAD)',
+      'git checkout -q -b upstream "$base"',
+      'echo upstream > conflict.txt',
+      'git add conflict.txt',
+      'git commit -q -m upstream',
+      `git checkout -q ${leaderBranch}`,
+      'echo leader > conflict.txt',
+      'git add conflict.txt',
+      'git commit -q -m leader',
+      'git rebase upstream',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'status', '--porcelain')).toMatch(/^(?:AA|UU) conflict\.txt$/m);
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'resolved\n');
+    git(repoRoot, 'add', 'conflict.txt');
+    execFileSync('git', ['rebase', '--continue'], {
+      cwd: repoRoot, env: { ...process.env, GIT_EDITOR: 'true' }, stdio: 'pipe',
+    });
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+  });
+
+  it('fast-forwards a checked-out leader when publishing a pending hook commit', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('0');
+    git(repoRoot, 'checkout', leaderBranch);
+    expect(readFileSync(join(repoRoot, 'counter.txt'), 'utf8')).toBe('0\n');
+    rmSync(lock);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
+    expect(readFileSync(join(repoRoot, 'counter.txt'), 'utf8')).toBe('1\n');
+    expect(git(repoRoot, 'status', '--porcelain', '--untracked-files=no')).toBe('');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('retries fan-out when a pending hook commit cannot rebase a dirty receiver', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('0');
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    rmSync(lock);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
+    expect(ancestryStatus(fixture.getBranchSha(worker.branch), receiver.branch)).toBe(1);
+    git(receiver.worktreePath, 'restore', 'README.md');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(fixture.getBranchSha(worker.branch), receiver.branch)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
 });
