@@ -425,11 +425,12 @@ describe('runtime-v2 committed service reconciliation', () => {
     const name = 'rebase-takeover';
     const base = config().workers;
     const branches = base.map((worker) => worktrees.getBranchName(name, worker.name));
-    const paths = base.map((worker) => worktrees.getWorktreePath(cwd, name, worker.name));
-    const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch')
-      .mockImplementation((_root, wtPath) => (wtPath === paths[0] ? 'HEAD' : branches[1]));
+    let registered: { mockRestore: () => void } | undefined;
     try {
       initRepo(cwd);
+      const paths = base.map((worker) => worktrees.getWorktreePath(cwd, name, worker.name));
+      registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch')
+        .mockImplementation((_root, wtPath) => (wtPath === paths[0] ? 'HEAD' : branches[1]));
       detachedWorktree(cwd, paths[0]!, branches[0]);
       const team = config({
         name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
@@ -445,7 +446,7 @@ describe('runtime-v2 committed service reconciliation', () => {
       expect(cadenceMocks.installCommitCadence.mock.calls.map(([context]) => context!.workerName))
         .toEqual(['worker-1', 'worker-2']);
     } finally {
-      registered.mockRestore();
+      registered?.mockRestore();
       rmSync(cwd, { recursive: true, force: true });
     }
   });
@@ -456,10 +457,11 @@ describe('runtime-v2 committed service reconciliation', () => {
     // Plain detached HEAD, then a rebase of another worker's branch.
     for (const rebaseHead of [undefined, worktrees.getBranchName(name, 'worker-2')]) {
       const cwd = mkdtempSync(join(tmpdir(), 'service-detached-refusal-'));
-      const path = worktrees.getWorktreePath(cwd, name, 'worker-1');
-      const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue('HEAD');
+      let registered: { mockRestore: () => void } | undefined;
       try {
         initRepo(cwd);
+        const path = worktrees.getWorktreePath(cwd, name, 'worker-1');
+        registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue('HEAD');
         detachedWorktree(cwd, path, rebaseHead);
         const team = config({
           name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1), worker_count: 1,
@@ -467,12 +469,13 @@ describe('runtime-v2 committed service reconciliation', () => {
         });
         team.service_descriptor!.workspace_root = cwd;
         writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
+        expect(team.workers[0]!.worktree_path).toBe(worktrees.getWorktreePath(cwd, name, 'worker-1'));
 
         await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('repair_required');
         expect(mergeMocks.registerWorker).not.toHaveBeenCalled();
         expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
       } finally {
-        registered.mockRestore();
+        registered?.mockRestore();
         rmSync(cwd, { recursive: true, force: true });
       }
     }
