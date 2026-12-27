@@ -460,8 +460,8 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   });
 }
 
-function leaderBlocker(repoRoot: string): string | undefined {
-  const gitDir = gitOutput(repoRoot, 'rev-parse', '--absolute-git-dir');
+function leaderBlocker(cwd: string): string | undefined {
+  const gitDir = gitOutput(cwd, 'rev-parse', '--absolute-git-dir');
   const operation = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_START', 'sequencer']
     .find(marker => existsSync(join(gitDir, marker)));
   if (operation) return `Finish the Git operation indicated by ${operation}.`;
@@ -585,6 +585,7 @@ function advanceLeader(
   leaderSha: string,
   mergeCommit: string,
   hookConfig: string[] = [],
+  publishedTree = repoRoot,
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -601,7 +602,9 @@ function advanceLeader(
       gitOutput(leaderWt, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
     } else {
       gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
-      runPostMergeHook(repoRoot, hookConfig);
+      // The ref-only path has no checkout update, so run the hook against the
+      // candidate tree instead of repoRoot's stale or unrelated files.
+      runPostMergeHook(publishedTree, hookConfig);
     }
   } catch (err) {
     if (!leaderWt) return { status: 'moved' };
@@ -1111,6 +1114,17 @@ export async function startMergeOrchestrator(
     }
   }
 
+  function leaderOperationBlocker(): string | undefined {
+    let leaderWt: string | undefined;
+    try {
+      leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+    } catch {
+      // A leader checkout that cannot take the update is reported when publication runs.
+      return undefined;
+    }
+    return leaderWt ? leaderBlocker(leaderWt) : undefined;
+  }
+
   async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
@@ -1144,7 +1158,13 @@ export async function startMergeOrchestrator(
         // Resume before idle/integrated checks can skip the already published worker.
         const pending = pendingFanOut.get(entry.workerName);
         if (pending && !draining) {
-          if (gitOutput(config.repoRoot, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
+          let leaderWt: string | undefined;
+          try {
+            leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+          } catch {
+            return 'publication-blocked';
+          }
+          if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           const result = await finishPublication(entry, pending, pending.candidate);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
           // A blocked receiver must not prevent publication of newer sender work.
@@ -1180,7 +1200,7 @@ export async function startMergeOrchestrator(
         }
 
         if (status === 'eligible') {
-          const blocker = leaderBlocker(config.repoRoot);
+          const blocker = leaderOperationBlocker();
           if (blocker) return reportBlocked(entry, blocker);
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
@@ -1250,7 +1270,7 @@ export async function startMergeOrchestrator(
 
         // Keep the verified base on refusal so the same worker tip can be retried.
         try {
-          const blocker = leaderBlocker(config.repoRoot);
+          const blocker = leaderOperationBlocker();
           if (blocker) return reportBlocked(entry, blocker);
         } catch (err) {
           return reportBlocked(entry, err instanceof Error ? err.message : String(err));
@@ -1269,13 +1289,14 @@ export async function startMergeOrchestrator(
           return reportLeaderBlocked(entry, tips.leaderSha, workerSha, gitErrorText(err));
         }
         if (leaderWtBefore && leaderWtAtMerge !== leaderWtBefore) {
-          const branch = gitOutput(config.repoRoot, 'branch', '--show-current');
-          const head = gitOutput(config.repoRoot, 'rev-parse', 'HEAD');
+          const where = leaderWtAtMerge ?? leaderWtBefore ?? config.repoRoot;
+          const branch = gitOutput(where, 'branch', '--show-current');
+          const head = gitOutput(where, 'rev-parse', 'HEAD');
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
-        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig);
+        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig, mergerPath);
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
@@ -1306,7 +1327,7 @@ export async function startMergeOrchestrator(
             pendingFanOut.set(entry.workerName, { ...tips, candidate, receiverBases });
             persistState();
           }
-          const where = leaderWtAfterPublish ?? config.repoRoot;
+          const where = leaderWtAfterPublish ?? leaderWtBefore ?? config.repoRoot;
           const branch = checkedOut ?? gitOutput(where, 'branch', '--show-current');
           const head = gitOutput(where, 'rev-parse', 'HEAD');
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +

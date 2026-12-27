@@ -167,6 +167,32 @@ describe('auto-merge publication', () => {
     expect(events().filter(event => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(1);
   });
 
+  it('resumes pending fan-out when the leader is restored in another worktree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    expect(ancestryStatus(sha, receiver.branch)).toBe(1);
+    rmSync(hook);
+
+    const leaderWt = join(repoRoot, '..', 'leader-wt');
+    git(repoRoot, 'worktree', 'add', '-q', '--force', leaderWt, leaderBranch);
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next');
+
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+    expect(ancestryStatus(next)).toBe(0);
+    expect(events().filter(event => event.type === 'rebase_succeeded' && event.worker === receiver.name).length).toBeGreaterThanOrEqual(1);
+  });
+
   it('retires a receiver from an older pending fan-out after a newer publication rebases it', async () => {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
@@ -436,6 +462,37 @@ describe('auto-merge publication', () => {
 
     await handle.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
-    expect(readFileSync(hook + '.calls', 'utf8')).toBe(repoRoot + '\n');
+    expect(readFileSync(hook + '.calls', 'utf8')).toBe(handle.getState().mergerWorktreePath + '\n');
+  });
+
+  it('runs ref-only post-merge hooks against the published tree', async () => {
+    const { repoRoot } = config;
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'README.md', 'new worker\n');
+    const hook = installGitHook('post-merge', 'pwd > "$0.cwd"; cat README.md > "$0.seen"');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(hook + '.seen', 'utf8')).toBe('new worker\n');
+    expect(readFileSync(hook + '.cwd', 'utf8').trim()).toBe(handle.getState().mergerWorktreePath);
+  });
+
+  it('ignores operation markers in an unrelated checkout when the leader is in another worktree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    git(repoRoot, 'checkout', '-qb', 'unrelated');
+    const leaderWt = join(repoRoot, '..', 'leader-wt');
+    git(repoRoot, 'worktree', 'add', '-q', '--force', leaderWt, leaderBranch);
+    const gitDir = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    writeFileSync(join(gitDir, 'CHERRY_PICK_HEAD'), `${fixture.getBranchSha(leaderBranch)}\n`);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(leaderWt, 'result.txt'), 'utf8')).toBe('worker');
   });
 });
