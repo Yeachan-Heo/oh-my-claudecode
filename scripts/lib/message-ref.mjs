@@ -140,15 +140,16 @@ const matches = (reply, prefix) => reply.parts.some(part => part.uuid.startsWith
 const textFrom = (reply, prefix) =>
   reply.parts.slice(reply.parts.findIndex(part => part.uuid.startsWith(prefix))).map(part => part.text).join('\n\n');
 
-// Reads the end of the transcript first, and the whole file only when the tail does not hold what is asked for: every
-// prefix, or a full list. A reply found in the tail comes after any boundary outside the tail, so its inContext value holds.
+// Reads the end of the transcript for a list, and the whole file for an ID: only the whole active branch shows whether a
+// prefix names exactly one reply, since an older reply before the tail can share it. A full list needs only the last
+// LIST_LIMIT replies, which are in the tail. A reply found in the tail comes after any boundary outside the tail, so
+// its inContext value holds.
 function loadReplies(path, prefixes) {
   const tail = readTail(path, TAIL_BYTES);
   const replies = parseReplies(tail.text, tail.whole);
-  const enough = prefixes.length
-    ? prefixes.every(prefix => replies.some(reply => matches(reply, prefix)))
-    : replies.length >= LIST_LIMIT;
-  return tail.whole || enough ? replies : parseReplies(readFileSync(path, 'utf-8'), true);
+  if (tail.whole) return replies;
+  if (!prefixes.length && replies.length >= LIST_LIMIT) return replies;
+  return parseReplies(readFileSync(path, 'utf-8'), true);
 }
 
 function preview(text) {

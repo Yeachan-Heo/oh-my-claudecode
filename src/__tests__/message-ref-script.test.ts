@@ -112,6 +112,31 @@ describe('message-ref hook script', () => {
     expect(run('#abcdef0', file)).toEqual({ continue: true, suppressOutput: true });
   });
 
+  // A padding record longer than the 8 MiB tail puts the older reply before the tail while the newer reply stays in it.
+  function oversizedTranscript(older: string, newer: string) {
+    const file = join(makeTempDir('message-ref-oversized-'), 'transcript.jsonl');
+    const records = [
+      { ...prompt(), uuid: 'u1', parentUuid: null },
+      said(older, 'Older reply body', { parentUuid: 'u1' }),
+      { type: 'system', uuid: 'pad1', parentUuid: older, content: 'x'.repeat(8 * 1024 * 1024 + 1024) },
+      { ...prompt(), uuid: 'u2', parentUuid: 'pad1' },
+      said(newer, 'Newer reply body', { parentUuid: 'u2' }),
+    ];
+    writeFileSync(file, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+    return file;
+  }
+
+  it('does not inject when a matching prefix also has a reply before the 8 MiB tail', () => {
+    const file = oversizedTranscript('abcdef01-0000-4000-8000-000000000001', 'abcdef02-0000-4000-8000-000000000002');
+    expect(run('#abcdef0', file)).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('resolves a reply before the 8 MiB tail by reading the whole transcript', () => {
+    const file = oversizedTranscript(OLD, NEW);
+    const ctx = run('#aaaaaaa', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('#aaaaaaa is your reply 1 replies ago, the one starting "Older reply body".');
+  });
+
   it('treats text around tool calls in one turn as one reply, named by any of its text entries', () => {
     const SECOND = 'eeeeeee5-0000-4000-8000-000000000005';
     const file = writeTranscript([
