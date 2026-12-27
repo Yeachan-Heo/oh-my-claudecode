@@ -759,6 +759,8 @@ export async function startMergeOrchestrator(
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // Checkout can run a hook. Check the worker phase again at the actual merge.
+        // canMerge clears entry.baseSha; keep the verified value for a failed merge that left the leader alone.
+        const baseBeforeMerge = entry.baseSha;
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           canMerge: () => {
@@ -779,6 +781,11 @@ export async function startMergeOrchestrator(
         }
         if (!result.success) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
+          // Restored here so the finally block persists it. Ownership is checked before any later await.
+          if (baseBeforeMerge && isCurrentWorker(entry)
+              && gitRevParseHead(config.repoRoot, leaderBranchName) === tips.leaderSha) {
+            entry.baseSha = baseBeforeMerge;
+          }
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
           await reportMergeConflict(entry, files, 'unknown');
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';

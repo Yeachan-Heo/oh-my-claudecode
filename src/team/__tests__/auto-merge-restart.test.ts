@@ -401,6 +401,26 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
   });
 
+  it('keeps the worker eligible after a hook rejects a merge with the leader unmoved', async () => {
+    config.instanceId = randomUUID();
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'first.txt', 'first worker work\n');
+    const hook = installGitHook('commit-msg', 'exit 1');
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(savedState().verified?.bases[worker.name]).toBe(base);
+    rmSync(hook);
+
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next worker work\n');
+    await handle.pollOnce();
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(next)).toBe(0);
+  });
+
   it('recovers work committed between owners despite a missing ref at registration and respects a later leader reset', async () => {
     config.instanceId = randomUUID();
     const worker = fixture.workers[0];
