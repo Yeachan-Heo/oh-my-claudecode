@@ -19,9 +19,9 @@ vi.mock('../../scripts/lib/jev-mask.mjs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    maskHighConfidenceSecrets: (text) => {
+    maskHighConfidenceSecrets: (text, options) => {
       if (String(text).includes('MASK-FAILS')) throw new RangeError('Maximum call stack size exceeded');
-      return actual.maskHighConfidenceSecrets(text);
+      return actual.maskHighConfidenceSecrets(text, options);
     },
   };
 });
@@ -63,7 +63,21 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     expect(out.updatedToolOutput.stdout).toContain('ok');
   });
 
-  it('returns no replacement when the switch is off', () => {
+  it('returns no replacement when the switch and the compression are off', () => {
+    // With the compression on (its default), a Bash result is masked by its credential patterns whatever the switch says; this case is the switch alone.
+    const previous = process.env.OMC_COMPRESS_OUTPUT;
+    process.env.OMC_COMPRESS_OUTPUT = '0';
+    let out;
+    try {
+      out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+    } finally {
+      if (previous === undefined) delete process.env.OMC_COMPRESS_OUTPUT;
+      else process.env.OMC_COMPRESS_OUTPUT = previous;
+    }
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('keeps the output as the host sent it when the variable is not set (masking is off by default)', () => {
     const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
     expect(out.updatedToolOutput).toBeUndefined();
   });
@@ -106,6 +120,13 @@ describe('composeToolOutput: the replacement of an MCP result', () => {
   });
 });
 
+describe('composeToolOutput: a stored value is masked whatever the switch says', () => {
+  it.each([['unset', undefined], ['empty', ''], ['0', '0']])('replaces the stored value in a Bash result when the switch is %s', (_name, value) => {
+    const out = withSwitch(value, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('token=stored-value-7 ok') }, '', { literals: ['stored-value-7'] }));
+    expect(out.updatedToolOutput.stdout).toBe('token=[REDACTED] ok');
+  });
+});
+
 describe('composeToolOutput: the message, the notices and the log rows', () => {
   it('masks a secret in the message when the switch is on', () => {
     const message = `note\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
@@ -113,9 +134,18 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
     expect(out.message).toBe('note\nAWS_SECRET_ACCESS_KEY=***');
   });
 
+  it('masks the union of a stored literal and a credential pattern in the message when redaction is on', () => {
+    const out = withSwitch('1', () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: bashResult('ok') },
+      'note: run curl --password=private-alphabetic-value',
+      { literals: ['pass'] },
+    ));
+    expect(out.message).not.toContain('private-alphabetic-value');
+  });
+
   it('leaves the message as it is when the switch is off', () => {
     const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
-    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
+    const out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
     expect(out.message).toBe(message);
   });
 
@@ -194,12 +224,35 @@ describe('composeToolOutput: a masking failure of a Grep or an Agent result keep
 });
 
 describe('redactToolResponse', () => {
+  it('masks the union of a stored literal and a credential pattern on the original text', () => {
+    const out = redactToolResponse('Bash', bashResult('curl --password=private-alphabetic-value'), { literals: ['pass'] });
+    expect(out.value.stdout).toBe('curl --[REDACTED]word=***');
+    expect(out.value.stdout).not.toContain('private-alphabetic-value');
+  });
+
   it('withholds every string when the budget is already spent, and counts the characters', () => {
     const text = 'line one\nline two\n';
     const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 0 });
     expect(out.changed).toBe(true);
     expect(out.value.stdout).toBe(WITHHELD_MARKER);
     expect(out.unscanned).toBe(text.length);
+  });
+
+  it('withholds the text when the budget runs out during the literal scan', () => {
+    const text = 'a'.repeat(5000);
+    const literal = 'a'.repeat(1000);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      for (const patterns of [false, true]) {
+        let calls = 0;
+        now.mockImplementation(() => (calls++ === 0 ? 0 : calls < 6 ? 50 : 200));
+        const out = redactToolResponse('Bash', bashResult(text), { budgetMs: 100, literals: [literal], patterns });
+        expect(out.value.stdout).toBe(WITHHELD_MARKER);
+        expect(out.unscanned).toBe(text.length);
+      }
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('masks a 1.5 MB result with the secret in its second half, well within the hook limit', () => {
@@ -243,6 +296,25 @@ describe('the hook process', () => {
       }));
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(out.hookSpecificOutput.updatedToolOutput.stdout).not.toContain(AWS_SECRET);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a large Bash result as the host sent it when the switch is not set', () => {
+    const home = mkdtempSync(join(tmpdir(), 'tool-output-redact-unset-'));
+    try {
+      const env = { ...process.env, HOME: home, USERPROFILE: home, OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '', DISABLE_OMC: '', OMC_SKIP_HOOKS: '' };
+      delete env.OMC_REDACT_TOOL_OUTPUT;
+      const out = JSON.parse(execFileSync('node', [SCRIPT_PATH], {
+        cwd: home,
+        input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'cat big.txt' }, tool_response: bashResult(largeOutputWithSecret()), session_id: 'redact-unset', cwd: home }),
+        encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
+        env,
+        timeout: 10_000,
+      }));
+      expect(out.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

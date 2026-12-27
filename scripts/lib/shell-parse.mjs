@@ -904,21 +904,198 @@ export function walkParts(parts, fn, ancestors = []) {
 //   closed }]. In "..." and @"..."@ a $(...) subexpression may hold its own quotes; it stays inside the double segment.
 // ---------------------------------------------------------------------------------------------------------------------------
 
-export function tokenizePowerShell(src) {
-  const s = String(src ?? '');
+// Fold typographic delimiters only for boundary scans. Offsets still index
+// the original text, including literal smart quotes in here-strings.
+const powerShellSyntax = text => text.replace(/[‘’‚‛]/g, "'").replace(/[“”„]/g, '"');
+
+// Consume $$ together so its second dollar cannot start a substitution.
+function startsVariable(s, i) {
+  return s.startsWith('$$', i) || s.startsWith('${', i);
+}
+
+function variableEnd(s, start) {
+  if (s[start + 1] === '$') return start + 2;
+  for (let k = start + 2; k < s.length; k++) {
+    if (s[k] === '`') k++;
+    else if (s[k] === '}') return k + 1;
+  }
+  return s.length;
+}
+
+// PowerShell stops interpreting native arguments until a pipe or line break.
+function nativeEnd(s, i) {
+  if (!s.startsWith('--%', i) || !/[ \t]/.test(s[i + 3])) return i;
+  // Follow continued lines back to an unescaped argument separator.
+  let boundary = i;
+  while (true) {
+    const prev = s[boundary - 1];
+    const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
+    let start = separator;
+    while (s[start - 1] === '`') start--;
+    if ((separator - start) % 2 === 0) {
+      if (prev !== ' ' && prev !== '\t') return i;
+      break;
+    }
+    if (prev !== '\n') return i;
+    boundary = separator - 1;
+  }
+  let end = i + 3;
+  while (end < s.length && !/[|\r\n]/.test(s[end])) end++;
+  return end;
+}
+
+export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) {
+  const source = String(src ?? '');
+  const s = powerShellSyntax(source);
   const n = s.length;
   const segs = [];
   let i = 0;
   let codeStart = 0;
-  const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
-  const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
-  const doubleEnd = (j, level = 0) => {
+  const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: source.slice(codeStart, end), start: codeStart, end, closed: true }); };
+  const push = (kind, start, end, closed) => { segs.push({ kind, text: source.slice(start, end), start, end, closed }); i = end; codeStart = end; };
+  const { quotedEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
+  let continuedTo = -1;
+  let beforeContinuation;
+  while (i < n) {
+    const c = s[i];
+    if (c === '`') {
+      // A continued line inherits the preceding argument boundary.
+      const next = s[i + 1] === '\r' ? i + 2 : i + 1;
+      if (s[next] === '\n') {
+        if (i !== continuedTo) beforeContinuation = s[i - 1];
+        continuedTo = next + 1;
+        i = continuedTo;
+      } else i += 2;
+      continue;
+    }
+    if (startsVariable(s, i)) { i = variableEnd(s, i); continue; }
+    // Opt in only for callers that recursively inspect grouped arguments.
+    if (splitGroups && c === '-') {
+      const end = nativeEnd(s, i);
+      if (end > i) {
+        flushCode(i);
+        push('native', i, end, true);
+        continue;
+      }
+    }
+    const prefixed = (c === '@' || c === '$') && s[i + 1] === '(';
+    const previous = i === continuedTo ? beforeContinuation : s[i - 1];
+    const arrayElement = arrayBody && (!previous || /[,;\r\n]/.test(previous));
+    const compactForeach = splitGroups && c === '(' && s.slice(i - 7, i).toLowerCase() === 'foreach'
+      && (/(?:^|[;{}\n])\s*$/.test(s.slice(0, i - 7)) || endsAssignment.test(s.slice(0, i - 7)));
+    if (splitGroups && (prefixed || (c === '(' && (compactForeach || arrayElement || /[ \t&]/.test(previous))))) {
+      const end = subexprEnd(i + (prefixed ? 2 : 1), 1);
+      if (s[end - 1] === ')') {
+        flushCode(i);
+        push('group', i, end, true);
+        continue;
+      }
+      splitGroups = false; // Don't rescan the remaining unclosed suffix.
+    }
+    const here = hereAt(i);
+    if (here) {
+      flushCode(i);
+      push(s[i + 1] === "'" ? 'here-single' : 'here-double', i, here.end, here.closed);
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      flushCode(i);
+      const e = quotedEnd(i);
+      push(c === "'" ? 'single' : 'double', i, e < 0 ? n : e, e >= 0);
+      continue;
+    }
+    const comment = commentAt(i, arrayBody);
+    if (comment) {
+      flushCode(i);
+      push('comment', i, comment.end, comment.closed);
+      continue;
+    }
+    i++;
+  }
+  flushCode(n);
+  return segs;
+}
+
+// Only consume data operands; executable substitutions must reach the walker.
+const indexOperand = /(?:-?\d+|\$[\p{L}\p{Nd}_:]+)/u.source;
+const indexExpression = String.raw`\[[ \t]*${indexOperand}(?:[ \t]*[+*/%-][ \t]*${indexOperand})*[ \t]*\]`;
+const targetRoot = /[ \t]*(?:\[[\p{L}\p{Nd}_.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})/u.source;
+const memberName = /(?:\.[ \t]*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})|\.[\p{L}\p{Nd}_]+)/u.source;
+const target = String.raw`${targetRoot}(?:${memberName}|${indexExpression})*[ \t]*`;
+export const powerShellAssignment = String.raw`(^|[;(\n{}])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
+const endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`, 'u');
+
+function powerShellBoundaries(s) {
+  const n = s.length;
+  const hereAt = (i, level = 0) => {
+    if (s[i] !== '@' || (s[i + 1] !== "'" && s[i + 1] !== '"')) return null;
+    if (!/^[ \t]*[\r\n]/.test(s.slice(i + 2, i + 64))) return null;
+    const expandable = s[i + 1] === '"';
+    const delimiter = `${s[i + 1]}@`;
+    // A nested here-string in a subexpression owns its own terminator.
+    for (let k = i + 2; k < n;) {
+      if ((s[k] === '\r' || s[k] === '\n') && s.startsWith(delimiter, k + 1)) return { end: k + 3, closed: true };
+      if (expandable && startsVariable(s, k)) { k = variableEnd(s, k); continue; }
+      if (expandable && s.startsWith('$(', k)) k = subexprEnd(k + 2, level + 1);
+      else if (expandable && s[k] === '`' && !/[\r\n]/.test(s[k + 1])) k += 2;
+      else k++;
+    }
+    return { end: n, closed: false };
+  };
+  let expressionEnd = -1;
+  // A comma separates expression values even outside @(). In a native
+  // command argument it can instead be literal (e.g. git status a,#tag).
+  const expressionComma = boundary => {
+    let start = boundary - 1;
+    while (start > 0 && !/[;|({\r\n]/.test(s[start - 1])) start--;
+    while (start < boundary && /[ \t]/.test(s[start])) start++;
+    // Common cmdlets bind comma lists as arrays. A hyphen alone isn't
+    // sufficient: native commands such as git-lfs keep literal commas.
+    return /['"$\d(@[]/.test(s[start]) ||
+      /^(?:Write|Out|Get|Set|New|Add|Remove|Select|Join|ForEach|Where|Invoke|Import|Export|ConvertTo|ConvertFrom|Test|Start|Read|Format|Sort|Measure)-[a-z]\w*\s/i.test(s.slice(start, boundary));
+  };
+  const commentAt = (i, arrayBody) => {
+    const block = s.startsWith('<#', i);
+    if (!block && s[i] !== '#') return null;
+    // Both comment forms require a boundary. Skip continued newlines,
+    // but treat escaped separators as part of the preceding argument.
+    let boundary = i;
+    while (boundary > 0) {
+      if (boundary === expressionEnd) break;
+      const prev = s[boundary - 1];
+      // An assignment starts an expression; '=' inside a native argument does not.
+      if (prev === '=' && endsAssignment.test(s.slice(0, boundary))) break;
+      if (!/[\s;|&({]/.test(prev) && !(prev === ',' && (arrayBody || expressionComma(boundary)))) return null;
+      const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
+      let start = separator;
+      while (s[start - 1] === '`') start--;
+      if ((separator - start) % 2 === 0) break;
+      if (prev !== '\n') return null;
+      boundary = separator - 1;
+    }
+    // PowerShell block comments do not nest: the first #> closes the comment, and a <# inside it is text.
+    if (block) {
+      const close = s.indexOf('#>', i + 2);
+      return close === -1 ? { end: n, closed: false } : { end: close + 2, closed: true };
+    }
+    let end = i + 1;
+    while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
+    return { end, closed: true };
+  };
+  // A quoted assignment value ends an expression token, unlike a quoted
+  // fragment inside a native argument. Both quote styles allow doubled quotes.
+  const quotedEnd = (j, level = 0) => {
     let k = j + 1;
     while (k < n) {
       const c = s[k];
+      if (c === s[j]) {
+        if (s[k + 1] === c) { k += 2; continue; }
+        if (/[<#]/.test(s[k + 1]) && endsAssignment.test(s.slice(0, j))) expressionEnd = k + 1;
+        return k + 1;
+      }
+      if (s[j] === "'") { k++; continue; }
       if (c === '`') { k += 2; continue; }
-      if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
+      if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
       k++;
     }
@@ -927,56 +1104,55 @@ export function tokenizePowerShell(src) {
   // End index (after ')') of code starting at j inside $( ... ).
   const subexprEnd = (j, level) => {
     if (level > MAX_NESTING) return n;
-    let depth = 0;
+    const arrays = [s[j - 2] === '@'];
     let k = j;
     while (k < n) {
       const c = s[k];
       if (c === '`') { k += 2; continue; }
-      if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
-      if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { if (depth === 0) return k + 1; depth--; }
+      if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
+      const here = hereAt(k, level);
+      if (here) { k = here.end; continue; }
+      if (c === "'" || c === '"') { const e = quotedEnd(k, level); k = e < 0 ? n : e; continue; }
+      const end = nativeEnd(s, k);
+      if (end > k) { k = end; continue; }
+      const comment = commentAt(k, arrays.at(-1));
+      if (comment) { k = comment.end; continue; }
+      if (c === '(') arrays.push(s[k - 1] === '@');
+      else if (c === ')') {
+        arrays.pop();
+        if (!arrays.length) return k + 1;
+      }
       k++;
     }
     return n;
   };
-  while (i < n) {
-    const c = s[i];
-    if (c === '`') { i += 2; continue; }
-    if (c === '@' && (s[i + 1] === "'" || s[i + 1] === '"') && /^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) {
-      flushCode(i);
-      const quote = s[i + 1];
-      const close = s.indexOf(`\n${quote}@`, i + 2);
-      push(quote === "'" ? 'here-single' : 'here-double', i, close >= 0 ? close + 3 : n, close >= 0);
+  return { quotedEnd, subexprEnd, commentAt, hereAt };
+}
+
+// Keep variables separate from literal text and executable $() bodies.
+export function mapPowerShellString(text, literal, expression, variable) {
+  const { subexprEnd } = powerShellBoundaries(powerShellSyntax(text));
+  const simpleVariable = /\$[\p{L}\p{Nd}_:]+/uy;
+  let result = '';
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '`') { i++; continue; }
+    if (text[i] !== '$') continue;
+    simpleVariable.lastIndex = i;
+    const simple = simpleVariable.test(text);
+    if (simple || startsVariable(text, i)) {
+      const end = simple ? simpleVariable.lastIndex : variableEnd(text, i);
+      result += literal(text.slice(start, i)) + variable(text.slice(i, end));
+      start = end;
+      i = end - 1;
       continue;
     }
-    if (c === "'") {
-      flushCode(i);
-      let k = i + 1;
-      while (k < n) { if (s[k] === "'") { if (s[k + 1] === "'") { k += 2; continue; } break; } k++; }
-      push('single', i, k < n ? k + 1 : n, k < n);
-      continue;
-    }
-    if (c === '"') {
-      flushCode(i);
-      const e = doubleEnd(i);
-      push('double', i, e < 0 ? n : e, e >= 0);
-      continue;
-    }
-    if (c === '<' && s[i + 1] === '#') {
-      flushCode(i);
-      const e = s.indexOf('#>', i + 2);
-      push('comment', i, e < 0 ? n : e + 2, e >= 0);
-      continue;
-    }
-    if (c === '#' && (i === 0 || /[\s;|&(]/.test(s[i - 1]))) {
-      flushCode(i);
-      const e = s.indexOf('\n', i);
-      push('comment', i, e < 0 ? n : e, true);
-      continue;
-    }
-    i++;
+    if (!text.startsWith('$(', i)) continue;
+    const end = subexprEnd(i + 2, 1);
+    if (text[end - 1] !== ')') break;
+    result += literal(text.slice(start, i)) + expression(text.slice(i + 2, end - 1));
+    start = end;
+    i = end - 1;
   }
-  flushCode(n);
-  return segs;
+  return result + literal(text.slice(start));
 }

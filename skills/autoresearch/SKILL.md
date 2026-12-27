@@ -1,6 +1,6 @@
 ---
 name: autoresearch
-description: Stateful single-mission improvement loop with strict evaluator contract, markdown decision logs, and max-runtime stop behavior
+description: "Stateful improvement loop for one mission: strict evaluator, decision logs, max-runtime stop."
 level: 4
 ---
 

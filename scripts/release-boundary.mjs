@@ -28,13 +28,15 @@ const GITHUB_HOSTED_BUILDER_ID = 'https://github.com/actions/runner/github-hoste
 
 const REPOSITORY_URL = 'https://github.com/Yeachan-Heo/oh-my-claudecode';
 const WORKFLOW_PATH = '.github/workflows/ci.yml';
-const EXPECTED_BINS = Object.freeze({
+export const EXPECTED_BINS = Object.freeze({
   'oh-my-claudecode': 'bin/oh-my-claudecode.js',
   omc: 'bin/oh-my-claudecode.js',
+  'omc-acp': 'bin/omc-acp.js',
   'omc-cli': 'bridge/cli.cjs',
 });
 const REQUIRED_ENTRYPOINTS = Object.freeze([
   'bin/oh-my-claudecode.js',
+  'bin/omc-acp.js',
   'bridge/cli.cjs',
   'bridge/claude-md-coordinator.cjs',
   'bridge/mcp-server.cjs',

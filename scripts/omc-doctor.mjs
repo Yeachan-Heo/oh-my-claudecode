@@ -15,9 +15,13 @@
 //   cache-versions     the version directories of the plugin cache, per marketplace
 //   cache-outdated     moves the unprotected cached versions to plugins/backups after an update (never deletes)
 //   cache-stale        the same cleanup for a stale cache with several versions
+//   load-check        whether the hooks, the MCP server and the HUD of the plugin load: the files of hooks/hooks.json exist, the dist
+//                      modules and the HUD module import in a child process, and the MCP server answers initialize; reports the first error
 //   guide <section>    prints one section of omc-doctor-guide.md, the details the skill leaves out
 //   secret-scan-hint [dir]  prints the recommendation to add a secret scanner when the repository of dir (the working directory by
 //                      default) shows no trace of one; prints nothing otherwise, and nothing unless OMC_SECRET_HINT=1 (opt-in)
+//   sqlite             the SQLite engine of the full-text and code/semantic indexes (better-sqlite3, or node:sqlite when Node has
+//                      it), and the npm rebuild command for better-sqlite3 in the plugin directory when that binding is missing
 //
 // Everything is plain Node (no shell), so it runs the same on Windows and POSIX. The sections below hold the code
 // the commands share: each of them exists once, here.
@@ -27,6 +31,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 // Windows executable search (the same as hardenWindowsExeSearch in src/utils/windows-search.ts, inline so that the doctor
@@ -45,14 +50,7 @@ if (process.platform === 'win32') {
 // ~ and a backslash means the home directory, and any other value is used as given, normalized as text like the
 // runtime does (a .. after a link folds the link away, a ~ anywhere else is literal).
 const home = os.homedir();
-const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim();
-const configDir = !configured
-  ? path.join(home, '.claude')
-  : configured === '~'
-    ? home
-    : /^~[/\\]/.test(configured)
-      ? path.join(home, configured.slice(2))
-      : path.normalize(configured);
+const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);
 
 // == plugin ids ==
 // The plugin IDs the installer accepts (OMC_PLUGIN_IDS in src/installer/index.ts), compared in lower case.
@@ -1766,39 +1764,64 @@ const guide = () => {
   );
 };
 
-// == contained-fs native module ==
-// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
-// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
-const containedFs = () => {
+// The directory of the OMC package this script belongs to (the package.json that names oh-my-claude-sisyphus), or null.
+const omcPackageDirectory = () => {
   let directory = path.dirname(fileURLToPath(import.meta.url));
   for (;;) {
     const manifest = path.join(directory, 'package.json');
     if (fs.existsSync(manifest)) {
       try {
         const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-        if (metadata.name === 'oh-my-claude-sisyphus') {
-          const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
-          if (fs.existsSync(binary)) {
-            console.log(`contained-fs: present at ${binary}`);
-          } else {
-            console.log(`contained-fs: missing at ${binary}`);
-            // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
-            const force = process.platform === 'darwin' ? '' : ' --force';
-            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
-          }
-          return;
-        }
+        if (metadata.name === 'oh-my-claude-sisyphus') return directory;
       } catch {
         // If we can't parse package.json, continue walking up
       }
     }
     const parent = path.dirname(directory);
-    if (parent === directory) {
-      console.log('contained-fs: unable to locate the OMC package');
-      return;
-    }
+    if (parent === directory) return null;
     directory = parent;
   }
+};
+
+// == contained-fs native module ==
+// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
+// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
+const containedFs = () => {
+  const directory = omcPackageDirectory();
+  if (directory === null) {
+    console.log('contained-fs: unable to locate the OMC package');
+    return;
+  }
+  const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
+  if (fs.existsSync(binary)) {
+    console.log(`contained-fs: present at ${binary}`);
+  } else {
+    console.log(`contained-fs: missing at ${binary}`);
+    // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
+    const force = process.platform === 'darwin' ? '' : ' --force';
+    console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
+  }
+};
+
+// == SQLite engine ==
+// The full-text index and the code and semantic indexes open through scripts/lib/sqlite-engine.mjs: better-sqlite3, or node:sqlite
+// where Node has it. A plugin install runs no build step, so the better-sqlite3 binding can be missing; the line names the
+// directory to rebuild it in.
+const sqlite = async () => {
+  // Loaded here, not at the top: a copy of this script alone (without lib/) still answers the other commands.
+  const { loadSqliteEngine } = await import(new URL('./lib/sqlite-engine.mjs', import.meta.url).href);
+  const { engine, reason } = loadSqliteEngine();
+  if (engine === 'better-sqlite3') {
+    console.log('sqlite: better-sqlite3 has FTS5');
+    return;
+  }
+  const directory = omcPackageDirectory();
+  console.log(engine === null
+    ? `sqlite: no engine has FTS5, so the full-text and code indexes are off: ${reason}`
+    : `sqlite: node:sqlite serves the indexes; better-sqlite3 is not usable: ${reason}`);
+  console.log(directory === null
+    ? 'To rebuild better-sqlite3, run "npm rebuild better-sqlite3" in the OMC plugin directory'
+    : `To rebuild better-sqlite3, run "npm rebuild better-sqlite3" in "${directory}"`);
 };
 
 // == secret scanner hint ==
@@ -1871,6 +1894,265 @@ const secretScanHint = () => {
   );
 };
 
+// == load check ==
+// Whether the plugin's hooks, the dist modules they import, the HUD module and the MCP server load. No hook runs: a hook
+// script is only parsed (node --check), and the modules are imported in a child process, because a hook writes state. The
+// first failure is printed and the command ends with 1. A missing dist file is CRITICAL in an installed plugin and WARN in
+// a git checkout, where the build may not have run. Static and dynamic imports of dist in the hook scripts are checked.
+// Modules and servers run with a throwaway HOME, config dir and working directory.
+const LOAD_IMPORT_TIMEOUT_MS = 15_000;
+const LOAD_MCP_TIMEOUT_MS = 10_000;
+// Printed by the import child after its last module, so a module that ends the process early is not read as success.
+const LOAD_DONE = 'omc-doctor: modules loaded';
+// Runs the callback with a throwaway HOME, config dir and working directory, which is removed afterwards. A module or server that
+// writes state then touches neither the user's home nor the plugin.
+const withIsolatedHome = (run) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-load-'));
+  try {
+    return run(home);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+};
+const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, 'config') });
+const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
+// Why a child process failed: the error code of a spawn or a timeout, else the line of its stderr that names the error (the first
+// line is often a location), else the exit status.
+const failureOf = (result) => {
+  if (result.error) return result.error.code;
+  const named = String(result.stderr ?? '').split('\n').find((line) => /Error\b/.test(line));
+  return named?.trim() || firstLine(result.stderr) || `exit ${result.status}`;
+};
+// The plugin files that hooks/hooks.json names through ${CLAUDE_PLUGIN_ROOT}, relative to the package root.
+const hookFiles = () => {
+  const config = readJson(path.join(SCRIPT_ROOT, 'hooks', 'hooks.json'));
+  const files = new Set();
+  for (const [, rel] of JSON.stringify(config).matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}\/([^\s"'\\]+)/g)) files.add(rel);
+  return [...files];
+};
+const checkHooks = () => {
+  let files;
+  try {
+    files = hookFiles();
+  } catch (error) {
+    return `hooks/hooks.json cannot be read: ${firstLine(error.message)}`;
+  }
+  for (const rel of files) {
+    const file = path.join(SCRIPT_ROOT, rel);
+    if (!fs.existsSync(file)) return `hooks/hooks.json names ${rel}, which does not exist`;
+    if (!/\.(m|c)?js$/.test(rel)) continue;
+    // node --check reads the script and runs nothing.
+    const parsed = childProcess.spawnSync(process.execPath, ['--check', file], { encoding: 'utf8', killSignal: 'SIGKILL', timeout: LOAD_IMPORT_TIMEOUT_MS, windowsHide: true });
+    if (parsed.error || parsed.status !== 0) return `${rel} does not parse: ${failureOf(parsed)}`;
+  }
+  return null;
+};
+const checkModules = () => {
+  const severity = fs.existsSync(path.join(SCRIPT_ROOT, '.git')) ? 'WARN' : 'CRITICAL';
+  const modules = new Set([path.join(SCRIPT_ROOT, 'dist', 'hud', 'index.js')]);
+  for (const rel of hookFiles()) {
+    if (!/\.(m|c)?js$/.test(rel)) continue;
+    const file = path.join(SCRIPT_ROOT, rel);
+    // Static imports may span lines; dynamic imports are checked too, so a module that a hook loads lazily is reported.
+    const source = fs.readFileSync(file, 'utf8');
+    for (const [, spec] of [
+      ...source.matchAll(/^import\s+(?:[^'";]*?\bfrom\s*)?['"](\.\.\/dist\/[^'"]+)['"]/gm),
+      ...source.matchAll(/\bimport\(\s*['"](\.\.\/dist\/[^'"]+)['"]\s*\)/g),
+    ]) {
+      modules.add(path.resolve(path.dirname(file), spec));
+    }
+  }
+  for (const file of modules) {
+    if (!fs.existsSync(file)) return `${severity} missing ${path.relative(SCRIPT_ROOT, file)}`;
+  }
+  // One child process imports them all, so a module that exits or hangs cannot end the doctor.
+  const code = [
+    "import { pathToFileURL } from 'node:url';",
+    'for (const file of JSON.parse(process.env.OMC_LOAD_MODULES)) {',
+    '  try {',
+    '    await import(pathToFileURL(file).href);',
+    '  } catch (error) {',
+    "    console.error(file + ': ' + String((error && error.message) || error).split('\\n')[0]);",
+    '    process.exit(1);',
+    '  }',
+    '}',
+    `console.log(${JSON.stringify(LOAD_DONE)});`,
+    'process.exit(0);',
+  ].join('\n');
+  const imported = withIsolatedHome((home) => childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: home,
+    env: { ...isolatedEnv(home), OMC_LOAD_MODULES: JSON.stringify([...modules]) },
+    encoding: 'utf8',
+    killSignal: 'SIGKILL',
+    timeout: LOAD_IMPORT_TIMEOUT_MS,
+    windowsHide: true,
+  }));
+  if (imported.error || imported.status !== 0) return `dist import failed: ${failureOf(imported)}`;
+  if (!String(imported.stdout).includes(LOAD_DONE)) return 'dist import ended before every module loaded';
+  return null;
+};
+const checkMcp = () => {
+  let config;
+  try {
+    config = readJson(path.join(SCRIPT_ROOT, '.mcp.json'));
+  } catch (error) {
+    return `.mcp.json cannot be read: ${firstLine(error.message)}`;
+  }
+  const request = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'omc-doctor', version: '0' } },
+  });
+  for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
+    if (typeof server?.command !== 'string') return `.mcp.json server ${name} has no command`;
+    const args = (server.args ?? []).map((arg) => String(arg).split('${CLAUDE_PLUGIN_ROOT}').join(SCRIPT_ROOT));
+    // The server gets one initialize request on stdin and its answer on stdout is what counts. A server that keeps running
+    // after the answer is stopped by the timeout, so the answer is read even when the call timed out.
+    const run = withIsolatedHome((home) => childProcess.spawnSync(server.command, args, {
+      cwd: home,
+      env: { ...isolatedEnv(home), CLAUDE_PLUGIN_ROOT: SCRIPT_ROOT },
+      killSignal: 'SIGKILL',
+      input: request + '\n',
+      encoding: 'utf8',
+      timeout: LOAD_MCP_TIMEOUT_MS,
+      windowsHide: true,
+    }));
+    const answered = String(run.stdout ?? '').split('\n').some((line) => {
+      try {
+        const message = JSON.parse(line);
+        return message.id === 1 && message.result !== undefined;
+      } catch {
+        return false;
+      }
+    });
+    if (!answered) return `MCP server ${name} did not answer initialize: ${failureOf(run)}`;
+  }
+  return null;
+};
+// Stops at the first failing stage and prints it; the stages that pass are printed as they pass.
+const loadCheck = () => {
+  for (const [stage, check] of [
+    ['hooks', checkHooks],
+    ['modules', checkModules],
+    ['mcp', checkMcp],
+  ]) {
+    const problem = check();
+    if (problem) {
+      console.log(`load: ${stage} FAILED: ${problem}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`load: ${stage} ok`);
+  }
+};
+
+// == report ==
+// The text for an issue report: the OMC and Claude Code versions, the system, Node, the results of the checks above and the
+// last rows of the crash journal, when there is one. The whole text goes through sanitizeCrashText (scripts/lib/crash-sanitize.mjs),
+// and the sanitized text is printed for the user to paste into the issue. Nothing is sent. A refusal of the sanitizer prints
+// no text, only its reason, and ends with exit code 1.
+const REPORT_CRASH_ROWS = 10;
+// The output of a check as text: the lines it prints are collected, in order, instead of shown; its exit code is kept as it was.
+const collectedOutput = (check) => {
+  const lines = [];
+  const savedLog = console.log;
+  const savedError = console.error;
+  const savedWrite = process.stdout.write;
+  const exitCode = process.exitCode;
+  const collect = (...args) => lines.push(args.join(' '));
+  console.log = collect;
+  console.error = collect;
+  process.stdout.write = (chunk) => {
+    lines.push(String(chunk).replace(/\n$/, ''));
+    return true;
+  };
+  try {
+    check();
+  } catch (failure) {
+    lines.push(`check failed: ${failure && failure.message ? failure.message : String(failure)}`);
+  } finally {
+    console.log = savedLog;
+    console.error = savedError;
+    process.stdout.write = savedWrite;
+    process.exitCode = exitCode;
+  }
+  return lines.join('\n');
+};
+const omcVersion = () => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(SCRIPT_ROOT, 'package.json'), 'utf8')).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+};
+const claudeCodeVersion = () => {
+  const run = childProcess.spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const first = String(run.stdout ?? '').trim().split('\n')[0];
+  return run.status === 0 && first ? first : 'unknown';
+};
+// The last rows of the crash journal (scripts/lib/crash-log.cjs writes crashes.jsonl in this directory), as plain text built from
+// the fields of each row, like crashReportBody does; the raw JSON line never reaches the sanitizer. A line that does not parse,
+// or is not an object, is only counted. Null when there is no journal.
+const crashJournalText = () => {
+  // crash-log.cjs owns the journal directory. It is loaded here, not at start, so the other commands do not need it.
+  const { crashLogDir } = createRequire(import.meta.url)('./lib/crash-log.cjs');
+  const dir = crashLogDir(process.env);
+  const file = path.join(dir, 'crashes.jsonl');
+  if (!fs.existsSync(file)) return null;
+  const rows = [];
+  let unreadable = 0;
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      unreadable += 1;
+      continue;
+    }
+    if (row && typeof row === 'object') rows.push(row);
+    else unreadable += 1;
+  }
+  const blocks = rows.slice(-REPORT_CRASH_ROWS).map((row) => [
+    `kind: ${row.kind}`,
+    `component: ${row.component}`,
+    `hook: ${row.hook}`,
+    `exit code: ${row.exit_code ?? 'none'}`,
+    `time: ${row.ts}`,
+    `omc version: ${row.version}, node ${row.node}, platform ${row.platform}`,
+    `message: ${row.message}`,
+  ].join('\n'));
+  return { text: blocks.join('\n\n'), unreadable };
+};
+const issueReport = async () => {
+  const { sanitizeCrashText } = await import(new URL('./lib/crash-sanitize.mjs', import.meta.url).href);
+  const journal = crashJournalText();
+  const checks = [
+    ['Step 1: channel and version', step1],
+    ['CLAUDE.md opt-out', claudeMdOptOut],
+    ['CLAUDE.md version', claudeMdVersion],
+    ['Cache versions', cacheVersions],
+    ['Load check', loadCheck],
+  ];
+  const text = [
+    '## OMC Doctor report',
+    `OMC version: ${omcVersion()}`,
+    `Claude Code: ${claudeCodeVersion()}`,
+    `System: ${os.platform()} ${os.release()} ${os.arch()}`,
+    `Node: ${process.version}`,
+    ...checks.flatMap(([title, check]) => [`### ${title}`, collectedOutput(check)]),
+    ...(journal ? ['### Crash journal, last rows', journal.text, `unreadable rows skipped: ${journal.unreadable}`] : []),
+  ].join('\n');
+  const clean = sanitizeCrashText(text);
+  if (clean.refused) {
+    console.error(`omc-doctor: the report was not printed, because the sanitizer refused it: ${clean.reason}. Nothing was sent.`);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`${clean.text}\n`);
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1881,19 +2163,20 @@ const COMMANDS = {
   'cache-outdated': () => cacheRepair('outdated'),
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
+  'load-check': loadCheck,
+  report: issueReport,
+  sqlite,
   guide,
   'secret-scan-hint': secretScanHint,
 };
 const name = process.argv[2];
 if (Object.hasOwn(COMMANDS, name)) {
-  try {
-    COMMANDS[name]();
-  } catch (error) {
+  Promise.resolve().then(() => COMMANDS[name]()).catch((error) => {
     // process.cwd(), and every path.resolve of a relative path, throws ENOENT (uv_cwd) once the working directory is deleted.
     if (!error || error.syscall != 'uv_cwd') throw error;
     console.error('omc-doctor: current directory no longer exists, so a relative path (the configuration directory, a plugin root or an install path that is not absolute) cannot be resolved; change to a directory that exists and run the command again');
     process.exitCode = 1;
-  }
+  });
 } else {
   console.error('omc-doctor.mjs: unknown command ' + JSON.stringify(name) + '; use one of ' + Object.keys(COMMANDS).join(', '));
   process.exitCode = 2;

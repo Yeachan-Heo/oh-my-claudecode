@@ -1,0 +1,181 @@
+/**
+ * The gbrain sink against a fake `gbrain` command: the project page first, then one page per entry, the request ids, the already-present
+ * answers, the retries and the stops, the flags an older gbrain refuses, and the cut of a long page.
+ */
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createGbrainSink, GBRAIN_MAX_CONTENT_CHARS, runGbrainCommand } from '../gbrain.js';
+import { projectSegment, type PublishEntry } from '../queue.js';
+
+// A stand-in for the gbrain command: it logs its arguments and the page on stdin, then answers by GBRAIN_MODE.
+const FAKE_GBRAIN = `#!/bin/sh
+printf '%s\\n' "$*" >> "$GBRAIN_LOG"
+cat > "$GBRAIN_STDIN"
+case "$GBRAIN_MODE" in
+  revision)
+    printf '{"code":"revision_required","message":"page exists"}\\n'
+    exit 1 ;;
+  transient)
+    printf '{"code":"locked","retryable":true,"message":"database is locked"}\\n'
+    exit 1 ;;
+  config)
+    printf '{"code":"not_initialized","message":"brain is not initialized"}\\n'
+    exit 1 ;;
+  refused)
+    printf '{"code":"too_large","message":"page is too large"}\\n'
+    exit 1 ;;
+  flags)
+    case "$*" in
+      *--content-origin*)
+        printf '{"code":"unknown_flag","message":"unknown flag --content-origin"}\\n'
+        exit 1 ;;
+    esac ;;
+esac
+printf '{"status":"ok"}\\n'
+exit 0
+`;
+
+let root: string;
+let bin: string;
+let log: string;
+let stdinFile: string;
+
+function entry(key: string, overrides: Partial<PublishEntry> = {}): PublishEntry {
+  return {
+    project: '/work/demo',
+    key,
+    kind: 'wiki',
+    title: `Title ${key}`,
+    body: `Body of ${key}.\n`,
+    tags: [],
+    sources: [],
+    created: '2026-12-18T00:00:00.000Z',
+    sinks: ['gbrain'],
+    ...overrides,
+  };
+}
+
+function calls(): string[] {
+  return existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [];
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-gbrain-sink-'));
+  bin = join(root, 'gbrain');
+  log = join(root, 'calls.log');
+  stdinFile = join(root, 'stdin.md');
+  writeFileSync(bin, FAKE_GBRAIN);
+  chmodSync(bin, 0o755);
+  vi.stubEnv('GBRAIN_LOG', log);
+  vi.stubEnv('GBRAIN_STDIN', stdinFile);
+  vi.stubEnv('GBRAIN_MODE', '');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('gbrain sink', () => {
+  it('writes the project page once, before the first entry of a project', async () => {
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toEqual({ kind: 'done' });
+    const first = calls();
+    expect(first).toHaveLength(2);
+    expect(first[0]).toMatch(/^put omc\/projects\/demo-[0-9a-f]{8} --request-id /);
+    expect(first[1]).toMatch(new RegExp(`^put omc/obs/source-1/${projectSegment('/work/demo')}/auth --request-id `));
+
+    expect(await sink.publish(entry('billing.md'))).toEqual({ kind: 'done' });
+    expect(calls()).toHaveLength(3);
+  });
+
+  it('keeps the observation pages of two projects with one name apart', async () => {
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    await sink.publish(entry('auth.md'));
+    await sink.publish(entry('auth.md', { project: '/other/demo' }));
+    const observations = calls().filter(line => line.includes('/obs/'));
+    expect(observations).toHaveLength(2);
+    expect(observations[0]).not.toEqual(observations[1]);
+  });
+
+  it('never passes --force, and links the observation page to the project page', async () => {
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    await sink.publish(entry('auth.md'));
+    expect(calls().some(line => line.includes('--force'))).toBe(false);
+    const page = readFileSync(stdinFile, 'utf8');
+    expect(page).toContain('type: note');
+    expect(page).toMatch(/\[\[omc\/projects\/demo-[0-9a-f]{8}\]\]/);
+  });
+
+  it('counts revision_required as written and does not retry it', async () => {
+    vi.stubEnv('GBRAIN_MODE', 'revision');
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toEqual({ kind: 'done' });
+    expect(calls()).toHaveLength(2);
+  });
+
+  it('retries a transient answer and leaves the entry for the drain to retry', async () => {
+    vi.stubEnv('GBRAIN_MODE', 'transient');
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toMatchObject({ kind: 'retry', reason: expect.stringContaining('locked') });
+    expect(calls()).toHaveLength(1);
+  });
+
+  it('stops the sink on a configuration failure and writes nothing more', async () => {
+    vi.stubEnv('GBRAIN_MODE', 'config');
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toMatchObject({ kind: 'stop', reason: expect.stringContaining('not_initialized') });
+    expect(calls()).toHaveLength(1);
+  });
+
+  it('drops the write flags an older gbrain refuses and goes on without them', async () => {
+    vi.stubEnv('GBRAIN_MODE', 'flags');
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toEqual({ kind: 'done' });
+    const lines = calls();
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain('--content-origin');
+    expect(lines[1]).not.toContain('--content-origin');
+    expect(lines[2]).not.toContain('--content-origin');
+  });
+
+  it('skips an entry whose content gbrain refuses, and goes on with the sink', async () => {
+    vi.stubEnv('GBRAIN_MODE', 'refused');
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    expect(await sink.publish(entry('auth.md'))).toMatchObject({ kind: 'skip', reason: expect.stringContaining('too_large') });
+    expect(calls()).toHaveLength(2);
+  });
+
+  it('kills a command that runs past its time limit and reports it as timed out', async () => {
+    const slow = join(root, 'slow-gbrain');
+    writeFileSync(slow, '#!/bin/sh\nexec sleep 5\n');
+    chmodSync(slow, 0o755);
+    const result = await runGbrainCommand(slow, [], '', 200);
+    expect(result.timedOut).toBe(true);
+  });
+
+  it('stops the sink when the binary is missing', async () => {
+    const sink = createGbrainSink({ bin: join(root, 'no-such-gbrain'), prefix: 'omc', sourceId: 'source-1' });
+    const result = await sink.publish(entry('auth.md'));
+    expect(result.kind).toBe('stop');
+    expect(result).toMatchObject({ reason: expect.stringContaining('ENOENT') });
+  });
+
+  it('cuts a page longer than the cap and keeps the project link', async () => {
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1' });
+    await sink.publish(entry('long.md', { body: 'x'.repeat(GBRAIN_MAX_CONTENT_CHARS + 5000) }));
+    const page = readFileSync(stdinFile, 'utf8');
+    expect(page.length).toBeLessThanOrEqual(GBRAIN_MAX_CONTENT_CHARS);
+    expect(page).toMatch(/\[\[omc\/projects\/demo-[0-9a-f]{8}\]\]/);
+  });
+
+  it('uses the slug prefix it is given', async () => {
+    const sink = createGbrainSink({ bin, prefix: 'notes/claude', sourceId: 'source-1' });
+    await sink.publish(entry('auth.md'));
+    expect(calls()[0]).toMatch(/^put notes\/claude\/projects\//);
+  });
+});

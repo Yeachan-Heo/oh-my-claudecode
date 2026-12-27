@@ -179,7 +179,7 @@ function branchOption(words, long, short, fallback) {
 }
 
 function git(cwd, args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS });
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS });
 }
 
 // The commit a revision names, or null when it names none.
@@ -213,7 +213,7 @@ function topOf(cwd) {
 
 // Whether a settings file of the repository is modified, staged or untracked. A commit or an add can then carry it into HEAD.
 function settingsDirty(cwd) {
-  return git(cwd, ['status', '--porcelain=v1', '-uall', '--', SETTINGS_PATHSPEC]).trim() !== '';
+  return git(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--', SETTINGS_PATHSPEC]).trim() !== '';
 }
 
 // The parsed settings file at a revision, or null when the tree does not hold the file. A byte order mark is skipped.

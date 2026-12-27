@@ -1,8 +1,7 @@
 /**
- * Writes one accepted switch into the user's settings.json `env`. Claude Code passes that env to
- * the hook processes too, so the switch reaches them. The settings from before the first switch
- * was written are kept as settings.json.bak; the merge runs in scripts/settings-merge.mjs, which
- * writes the result atomically and reads its input before it replaces it.
+ * Reads and writes one `env` value of the user's settings.json. Claude Code passes that env to the hook processes
+ * too, so a switch reaches them. The settings from before the first write are kept as settings.json.bak; the merge
+ * runs in scripts/settings-merge.mjs, which writes the result atomically and reads its input before it replaces it.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -11,7 +10,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { getRuntimePackageRoot } from '../../installer/index.js';
-import { parseJevCore } from '../../hooks/jev/config.js';
 import { atomicWriteFileSync, userFileWriteTarget } from '../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { WhatsNewEntry } from './types.js';
@@ -30,46 +28,30 @@ function currentEnvValue(settingsPath: string, name: string): unknown {
   return parsed.data.env?.[name];
 }
 
-/** Whether the current value already achieves the manifest switch, including semantic Jev point lists. */
-function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown, strict: string | undefined): boolean {
-  if (typeof current !== 'string') return false;
-  if (current === entry.value) return true;
-  if (entry.env === 'OMC_JEV' && entry.value === 'compaction') {
-    const config = parseJevCore({ OMC_JEV: current, OMC_JEV_SESSION_STRICT: strict });
-    return !config.masterOff && !config.offPoints.has('compaction') && config.points.has('compaction');
-  }
-  return false;
+/** Whether settings.json already holds the manifest value of the switch. */
+function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown): boolean {
+  return current === entry.value;
 }
 
-export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
+/** The value of `env[name]` in the user's settings.json; undefined when the file or the name is missing. */
+export function readUserSettingsEnv(name: string): unknown {
+  const targetPath = userFileWriteTarget(join(getClaudeConfigDir(), 'settings.json'));
+  return existsSync(targetPath) ? currentEnvValue(targetPath, name) : undefined;
+}
+
+/** Sets `env[name] = value` in the user's settings.json. Throws, and leaves the file as it was, when the merge fails. */
+export function writeUserSettingsEnv(name: string, value: string): void {
   const settingsPath = join(getClaudeConfigDir(), 'settings.json');
   const backupPath = `${settingsPath}.bak`;
   const targetPath = userFileWriteTarget(settingsPath);
-  const current = existsSync(targetPath) ? currentEnvValue(targetPath, entry.env) : undefined;
-  // The reading of OMC_JEV follows OMC_JEV_SESSION_STRICT as the hooks see it: settings.json first, then the process environment.
-  const strictInSettings = existsSync(targetPath) ? currentEnvValue(targetPath, 'OMC_JEV_SESSION_STRICT') : undefined;
-  const strict = typeof strictInSettings === 'string' ? strictInSettings : process.env.OMC_JEV_SESSION_STRICT;
-  if (switchAlreadySatisfied(entry, current, strict)) return;
-  if (current !== undefined && options.force !== true) {
-    // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
-    const listNote =
-      typeof current === 'string' && current.includes(',')
-        ? ` It lists other points; to keep them, edit ${entry.env} in settings.json to add ${entry.value} instead of using --force.`
-        : '';
-    throw new SwitchConflictError(
-      `${entry.env} is already ${JSON.stringify(current)} in settings.json; it was not changed. ` +
-        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force.${listNote}`,
-    );
-  }
-
   if (!existsSync(targetPath)) atomicWriteFileSync(targetPath, '{}\n');
   // The first copy is kept, so a later switch does not replace the user's own settings in the backup.
   if (!existsSync(backupPath)) copyFileSync(targetPath, backupPath);
 
-  const dir = mkdtempSync(join(tmpdir(), 'omc-whats-new-'));
+  const dir = mkdtempSync(join(tmpdir(), 'omc-settings-env-'));
   try {
     const patchPath = join(dir, 'patch.json');
-    writeFileSync(patchPath, JSON.stringify({ env: { [entry.env]: entry.value } }), { mode: 0o600 });
+    writeFileSync(patchPath, JSON.stringify({ env: { [name]: value } }), { mode: 0o600 });
     execFileSync(
       process.execPath,
       [
@@ -87,4 +69,21 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
+  const current = readUserSettingsEnv(entry.env);
+  if (switchAlreadySatisfied(entry, current)) return;
+  if (current !== undefined && options.force !== true) {
+    // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
+    const listNote =
+      typeof current === 'string' && current.includes(',')
+        ? ` It lists other points; to keep them, edit ${entry.env} in settings.json to add ${entry.value} instead of using --force.`
+        : '';
+    throw new SwitchConflictError(
+      `${entry.env} is already ${JSON.stringify(current)} in settings.json; it was not changed. ` +
+        `To set it to ${JSON.stringify(entry.value)}, run: omc whats-new record ${entry.id} on --force.${listNote}`,
+    );
+  }
+  writeUserSettingsEnv(entry.env, entry.value);
 }

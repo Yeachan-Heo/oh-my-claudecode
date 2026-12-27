@@ -59,6 +59,12 @@ describe('storiesFromPlan', () => {
     expect(prompt).toContain('o/r#46');
     expect(prompt).toContain('US-001 (from #70)');
   });
+
+  it('keeps a multi-line story title on one prompt line across every line separator', () => {
+    const title = 'first\r\nsecond\u000bthird\u000cfourth\u0085fifth\u2028sixth\u2029seventh';
+    const prompt = mapRunTaskPrompt(plan, [{ ticket: 70, id: 'US-001', title, description: '', acceptanceCriteria: ['widget exists'] }]);
+    expect(prompt).toContain('- US-001 (from #70): first second third fourth fifth sixth seventh\n');
+  });
 });
 
 describe('launchGate', () => {

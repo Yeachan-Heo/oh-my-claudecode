@@ -262,7 +262,7 @@ describe('HUD count', () => {
     const wishes = [{ wish_key: 'ux:a', kind: 'question', text: 'Keep?', evidence: 'x', bound_agent: 'main', status: 'open', created_at: NOW, updated_at: NOW }];
 
     expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes } as never)).toContain('WISHES 1');
-    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [] })).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [], asks: [] })).toBeNull();
   });
 });
 

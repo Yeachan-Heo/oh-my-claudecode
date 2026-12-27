@@ -22,6 +22,7 @@ import { parseRuleFrontmatter } from './parser.js';
 import { packContext } from '../context-limit-notice.js';
 import {
   clearInjectedRules,
+  injectedRulesStoreKey,
   loadInjectedRules,
   saveInjectedRules,
 } from './storage.js';
@@ -40,6 +41,7 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+export { clearInjectedRules } from './storage.js';
 // Media understanding (scripts/lib/media-understanding.mjs) gets its functions from this loader, see its loadBuilt(). The
 // imports run only when that step asks: the hooks that load this module on every session do not pay for voice or frames.
 export async function loadMediaUnderstanding() {
@@ -123,6 +125,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
   function processFilePathForRules(
     filePath: string,
     sessionId: string,
+    agentId: string,
     maxChars: number,
     measure: (text: string) => number,
     scheduleCommit: (commit: () => void) => void,
@@ -131,7 +134,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
     if (!resolved || isInNodeModules(resolved)) return '';
 
     const projectRoot = findProjectRoot(resolved);
-    const cache = getSessionCache(sessionId);
+    // The injected-rule record is per session, and per subagent within it. The InstructionsLoaded journal is per session only.
+    const storeKey = injectedRulesStoreKey(sessionId, agentId);
+    const cache = getSessionCache(storeKey);
     // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
     // persisted: a compaction clears the journal, and the files must then be injectable again.
     const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionId) : new Set<string>();
@@ -187,7 +192,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
           cache.realPaths.add(entry.path);
           cache.contentHashes.add(entry.contentHash);
         }
-        saveInjectedRules(sessionId, cache);
+        saveInjectedRules(storeKey, cache);
       });
     }
 
@@ -209,12 +214,13 @@ export function createRulesInjectorHook(workingDirectory: string) {
       maxChars: number = Infinity,
       measure: (text: string) => number = text => text.length,
       scheduleCommit: (commit: () => void) => void = commit => commit(),
+      agentId: string = '',
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
+      return processFilePathForRules(filePath, sessionId, agentId, maxChars, measure, scheduleCommit);
     },
 
     /**

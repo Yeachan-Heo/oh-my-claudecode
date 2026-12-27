@@ -22,7 +22,7 @@ import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxE
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
 export const DEFAULT_MAX_RESUMES = 10;
-export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue; do not repeat work that is already finished.';
+export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue. Before repeating a push or a send, check whether its effect already happened (the remote branch, the sent message); do not repeat work that is already finished.';
 
 type Out = (line: string) => void;
 

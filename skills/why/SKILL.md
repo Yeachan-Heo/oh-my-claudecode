@@ -1,6 +1,6 @@
 ---
 name: why
-description: "Investigate why code is the way it is from evidence — human rulings verbatim, git archaeology, linked issues, incident records — every claim labeled evidence, inference, or guess. For 'why was this built this way'."
+description: "Explain why code is this way, from evidence and git history. For 'why was this built this way'."
 aliases: []
 metadata:
   credits:

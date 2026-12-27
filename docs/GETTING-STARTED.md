@@ -154,6 +154,8 @@ OMC automatically checks for updates every 24 hours. To update manually, re-run 
 
 ### Uninstalling
 
+Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt, because `/plugin uninstall` alone leaves OMC's settings.json entries, HUD statusLine and CLAUDE.md block in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`).
+
 ```bash
 /plugin uninstall oh-my-claudecode@oh-my-claudecode
 ```

@@ -10,6 +10,8 @@ export interface PendingChannelEvent {
   content: string;
   meta: Record<string, string | number>;
   redeliveries: number;
+  /** The reply data of the source. It is not sent to the session. */
+  reply?: unknown;
 }
 
 /**
@@ -19,6 +21,10 @@ export interface PendingChannelEvent {
 export class PendingChannelStore {
   private readonly pendingPath: string;
   private readonly deadPath: string;
+  /** Ids whose send went out in this process. Cleared when the event is acknowledged, so it is bounded by the pending rows. */
+  private readonly sent = new Set<string>();
+  /** Sends in flight by id: a repeat that arrives meanwhile waits for the first send instead of sending again. */
+  private readonly sending = new Map<string, Promise<void>>();
 
   constructor(private readonly dir: string) {
     this.pendingPath = join(dir, 'pending.jsonl');
@@ -26,7 +32,7 @@ export class PendingChannelStore {
   }
 
   /** Stores the event as pending. Returns false, and stores nothing, when an event with this id is already pending. */
-  append(event: { eventId: string; content: string; meta: Record<string, string | number> }): boolean {
+  append(event: Omit<PendingChannelEvent, 'redeliveries'>): boolean {
     if (this.read().some((row) => row.eventId === event.eventId)) return false;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const row: PendingChannelEvent = { ...event, redeliveries: 0 };
@@ -34,11 +40,35 @@ export class PendingChannelStore {
     return true;
   }
 
+  /**
+   * Stores the event as pending and sends it through `send`. An id whose send already went out in this process is not sent
+   * again. An id whose send failed, or that a previous start left pending, is sent now. A failed send rejects and leaves
+   * the event pending.
+   */
+  deliver(
+    event: Omit<PendingChannelEvent, 'redeliveries'>,
+    send: () => Promise<void>,
+  ): Promise<void> {
+    const running = this.sending.get(event.eventId);
+    if (running) return running;
+    if (!this.append(event) && this.sent.has(event.eventId)) return Promise.resolve();
+    const attempt = send()
+      .then(() => {
+        this.sent.add(event.eventId);
+      })
+      .finally(() => {
+        this.sending.delete(event.eventId);
+      });
+    this.sending.set(event.eventId, attempt);
+    return attempt;
+  }
+
   /** Removes the event. Returns false when no pending event has this id. */
   ack(eventId: string): boolean {
     const rows = this.read();
     const kept = rows.filter((row) => row.eventId !== eventId);
     if (kept.length === rows.length) return false;
+    this.sent.delete(eventId);
     this.write(kept);
     return true;
   }
@@ -119,5 +149,5 @@ function parsePendingRow(line: string): PendingChannelEvent | null {
     return null;
   }
   if (typeof row.redeliveries !== 'number') return null;
-  return { eventId: row.eventId, content: row.content, meta: row.meta, redeliveries: row.redeliveries };
+  return { eventId: row.eventId, content: row.content, meta: row.meta, redeliveries: row.redeliveries, reply: row.reply };
 }
