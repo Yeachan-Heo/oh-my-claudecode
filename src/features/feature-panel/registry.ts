@@ -45,13 +45,17 @@ export function loadedBySettings(registry: Registry, name: string): boolean {
 }
 
 /**
- * Whether a feature sees the value of `name` that settings.json holds. A session or both feature always does. A command-line feature
- * sees it when omc loads the variable, or when one of its env needs is marked `readBy: 'session'`.
+ * Whether a feature reads the session layers for `name`: the shell, the project files and settings.json. A session or both feature always
+ * does. A command-line feature does only for an env need that the session reads (`readBy: 'session'`).
  */
-export function settingsValueSeen(feature: FeatureEntry, registry: Registry, name: string): boolean {
+export function readsSessionLayers(feature: FeatureEntry, name: string): boolean {
   if (feature.surface !== 'cli') return true;
-  if (loadedBySettings(registry, name)) return true;
   return feature.needs.some((need) => need.kind === 'env' && need.readBy === 'session' && need.anyOf.includes(name));
+}
+
+/** Whether a feature sees the value of `name` that settings.json holds: the session layers, or a variable that omc loads. */
+export function settingsValueSeen(feature: FeatureEntry, registry: Registry, name: string): boolean {
+  return readsSessionLayers(feature, name) || loadedBySettings(registry, name);
 }
 
 /** The name two switches must not share. A list item shares its variable with the other items, so it is named with its item. */

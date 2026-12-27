@@ -535,6 +535,30 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('Commands in a plain shell');
   });
 
+  it('does not report a session need that a command-line feature finds only in settings.local.json, and prints no value', async () => {
+    projectSettings('settings.local.json', { env: { OMC_TEST_PROJECT_SESSION: 'secret-value-project-2d4f' } });
+    const cli = feature({
+      id: 'cli-project-session',
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_PROJECT_SESSION'], readBy: 'session' }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([cli]) }), 'cli-project-session', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(JSON.stringify(findings)).not.toContain('secret-value-project-2d4f');
+  });
+
+  it('still reports a command-line need without a session read when only settings.local.json sets it', async () => {
+    projectSettings('settings.local.json', { env: { OMC_TEST_PROJECT_PLAIN: 'secret-value-project-9b3c' } });
+    const cli = feature({
+      id: 'cli-project-plain',
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_PROJECT_PLAIN'] }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([cli]) }), 'cli-project-plain', ctxWith());
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: 'Set OMC_TEST_PROJECT_PLAIN.' })]);
+    expect(JSON.stringify(findings)).not.toContain('secret-value-project-9b3c');
+  });
+
   it('reports a settings file that is not valid JSON, without its text', async () => {
     mkdirSync(join(project, '.claude'), { recursive: true });
     writeFileSync(join(project, '.claude', 'settings.json'), '{"env": SECRET-BROKEN-9c1');

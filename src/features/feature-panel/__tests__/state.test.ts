@@ -241,6 +241,42 @@ describe('panel state (loadPanel)', () => {
     expect(view.note ?? '').not.toContain('Commands in a plain shell');
   });
 
+  it('a command-line feature with a session need counts a variable that only the project settings.local.json sets', () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(
+      join(project, '.claude', 'settings.local.json'),
+      JSON.stringify({ env: { OMC_CLI_PROJECT_KEY: 'secret-value-project-5e7b' } }),
+    );
+    const model = loadPanelWith(
+      depsWith([
+        feature('cli-project-session', { kind: 'env', env: 'OMC_CLI_PROJECT_SWITCH', on: '1', off: '0' }, {
+          surface: 'cli',
+          needs: [{ kind: 'env', anyOf: ['OMC_CLI_PROJECT_KEY'], readBy: 'session' }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'cli-project-session').missing).toEqual([]);
+    expect(JSON.stringify(model)).not.toContain('secret-value-project-5e7b');
+  });
+
+  it('a command-line feature without a session need still does not count a variable that only the project settings.local.json sets', () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(
+      join(project, '.claude', 'settings.local.json'),
+      JSON.stringify({ env: { OMC_CLI_PLAIN_KEY: 'secret-value-project-8a1d' } }),
+    );
+    const model = loadPanelWith(
+      depsWith([
+        feature('cli-project-plain', { kind: 'env', env: 'OMC_CLI_PLAIN_SWITCH', on: '1', off: '0' }, {
+          surface: 'cli',
+          needs: [{ kind: 'env', anyOf: ['OMC_CLI_PLAIN_KEY'] }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'cli-project-plain').missing).toEqual(['Set OMC_CLI_PLAIN_KEY.']);
+    expect(JSON.stringify(model)).not.toContain('secret-value-project-8a1d');
+  });
+
   it('a session feature counts a variable of settings.json', () => {
     userSettings({ OMC_SESSION_KEY: '1' });
     const model = loadPanelWith(

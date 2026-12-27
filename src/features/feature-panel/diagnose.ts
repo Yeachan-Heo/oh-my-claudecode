@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
-import { settingsValueSeen, variableOf } from './registry.js';
+import { readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import type {
   CheckName,
   ConfigFile,
@@ -137,19 +137,26 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
   return shell;
 }
 
+function projectFiles(deps: DiagnoseDeps): Files['project'] {
+  return [
+    { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
+    { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
+  ];
+}
+
 /** The project files are read only for a feature that the session uses: omc commands read the shell and settings.json, not them. */
 function readFiles(deps: DiagnoseDeps, shell: NodeJS.ProcessEnv, surface: FeatureEntry['surface']): Files {
   return {
     shell,
-    project:
-      surface === 'cli'
-        ? []
-        : [
-            { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
-            { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
-          ],
+    project: surface === 'cli' ? [] : projectFiles(deps),
     user: jsonObject(join(getClaudeConfigDir(), USER_SETTINGS)),
   };
+}
+
+/** The files that decide a variable of a need or a setting: a command-line feature reads the project files only for a name the session reads. */
+function filesOf(run: Run, name: string): Files {
+  if (run.entry.surface !== 'cli' || !readsSessionLayers(run.entry, name)) return run.files;
+  return { ...run.files, project: projectFiles(run.deps) };
 }
 
 function userFound(files: Files, name: string): Found | undefined {
@@ -202,7 +209,7 @@ function originOf(found: Found): string {
 function needContextOf(run: Run): NeedContext {
   return {
     valueOf(name) {
-      const found = lookupOf(run.files, name);
+      const found = lookupOf(filesOf(run, name), name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
       if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) return undefined;
@@ -533,7 +540,7 @@ function needFindings(run: Run): Finding[] {
 /** A setting that is a value the user types: a variable, or a key of a config file. A config key is read, never printed. */
 function valueFindings(run: Run, name: string): Finding[] {
   if (ENV_NAME.test(name)) {
-    const found = lookupOf(run.files, name);
+    const found = lookupOf(filesOf(run, name), name);
     if (found === undefined) return [ok(`${name}: not set.`)];
     if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) {
       return [
