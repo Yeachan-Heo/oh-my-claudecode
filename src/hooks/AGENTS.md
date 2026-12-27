@@ -10,7 +10,6 @@
 Hooks intercept Claude Code events to enable:
 - **Execution modes**: autopilot, ralph, ultrapilot, swarm, pipeline (mode-registry)
 - **Validation**: thinking blocks, empty messages, comments
-- **Recovery**: edit errors, session recovery, context window
 - **Enhancement**: rules injection, directory READMEs, notepad
 - **Detection**: keywords, think mode, slash commands
 
@@ -47,7 +46,6 @@ Hooks intercept Claude Code events to enable:
 
 | Directory | Purpose |
 |-----------|---------|
-| `recovery/` | Edit error recovery, session recovery |
 | `preemptive-compaction/` | Prevents context overflow |
 | `pre-compact/` | Pre-compaction processing |
 

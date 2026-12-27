@@ -255,68 +255,6 @@ export {
 } from './comment-checker/index.js';
 
 export {
-  // Unified Recovery Module
-  createRecoveryHook,
-  handleRecovery,
-  detectRecoverableError,
-  // Context Window Limit Recovery
-  handleContextWindowRecovery,
-  detectContextLimitError,
-  detectContextLimitErrorInText,
-  parseContextLimitError,
-  parseTokenLimitError,
-  containsTokenLimitError,
-  // Edit Error Recovery
-  handleEditErrorRecovery,
-  detectEditError,
-  detectEditErrorInOutput,
-  detectEditErrorInText,
-  processEditOutput,
-  // Session Recovery
-  handleSessionRecovery,
-  detectSessionErrorType,
-  isRecoverableError,
-  isSessionRecoverable,
-  // Storage utilities
-  readMessages as readRecoveryMessages,
-  readParts as readRecoveryParts,
-  findEmptyMessages as findRecoveryEmptyMessages,
-  findMessagesWithThinkingBlocks as findRecoveryThinkingBlocks,
-  findMessagesWithOrphanThinking as findRecoveryOrphanThinking,
-  injectTextPart as injectRecoveryTextPart,
-  prependThinkingPart as prependRecoveryThinkingPart,
-  stripThinkingParts as stripRecoveryThinkingParts,
-  replaceEmptyTextParts as replaceRecoveryEmptyTextParts,
-  // Constants
-  TOKEN_LIMIT_PATTERNS,
-  TOKEN_LIMIT_KEYWORDS,
-  CONTEXT_LIMIT_RECOVERY_MESSAGE,
-  CONTEXT_LIMIT_SHORT_MESSAGE,
-  NON_EMPTY_CONTENT_RECOVERY_MESSAGE,
-  TRUNCATION_APPLIED_MESSAGE,
-  RECOVERY_FAILED_MESSAGE,
-  EDIT_ERROR_PATTERNS,
-  EDIT_ERROR_REMINDER,
-  RETRY_CONFIG,
-  TRUNCATE_CONFIG,
-  RECOVERY_MESSAGES,
-  PLACEHOLDER_TEXT as RECOVERY_PLACEHOLDER_TEXT,
-  // Types
-  type ParsedTokenLimitError,
-  type RetryState,
-  type TruncateState,
-  type RecoveryResult,
-  type RecoveryConfig,
-  type RecoveryErrorType,
-  type MessageData as RecoveryMessageData,
-  type StoredMessageMeta as RecoveryStoredMessageMeta,
-  type StoredPart as RecoveryStoredPart,
-  type StoredTextPart as RecoveryStoredTextPart,
-  type StoredToolPart as RecoveryStoredToolPart,
-  type StoredReasoningPart as RecoveryStoredReasoningPart
-} from './recovery/index.js';
-
-export {
   // Preemptive Compaction
   createPreemptiveCompactionHook,
   estimateTokens,
