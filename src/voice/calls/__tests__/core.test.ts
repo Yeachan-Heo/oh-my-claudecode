@@ -172,6 +172,16 @@ describe('voice call manager', () => {
     expect(manager.setState('call-1', 'failed', { failure: 'late' }).state).toBe('completed');
   });
 
+  it('refuses to speak a line on a realtime call and leaves the call and its transcript alone', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime' });
+    manager.setState('call-1', 'answered');
+    await expect(manager.speak('call-1', 'Dzień dobry.')).rejects.toThrow('is realtime');
+    await expect(manager.hear('call-1', null)).rejects.toThrow('is realtime');
+    expect(provider.calls.get('mock-call-1')?.said).toEqual([]);
+    expect(manager.get('call-1')).toMatchObject({ state: 'answered', transcript: [] });
+  });
+
   it('records the owner line verbatim, and speaks it through the provider', async () => {
     const manager = build();
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });

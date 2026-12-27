@@ -189,8 +189,7 @@ export class CallManager {
    * when the policy allows it. Returns the line to speak, or an empty string when the agent stays silent.
    */
   async hear(callId: string, heard: string | null): Promise<string> {
-    let record = this.get(callId);
-    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    let record = this.speakable(callId);
     if (heard !== null) record = this.append(record, 'callee', heard);
     if (record.policy === 'none') return '';
     const spoken = await this.options.consult({
@@ -223,10 +222,17 @@ export class CallManager {
 
   /** Speaks a line on the call through the provider, without writing it to the transcript. */
   async sayOnCall(callId: string, text: string): Promise<void> {
-    const record = this.get(callId);
-    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    const record = this.speakable(callId);
     if (record.providerCallId === undefined) throw new Error(`call ${callId} is not connected yet`);
     await this.options.provider.say({ callId, providerCallId: record.providerCallId }, text);
+  }
+
+  /** An open call that takes single lines. On a realtime call a line would replace the media stream and so end the call. */
+  private speakable(callId: string): CallRecord {
+    const record = this.get(callId);
+    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    if (record.mode === 'realtime') throw new Error(`call ${callId} is realtime: its live session does the talking, so no line can be spoken on it`);
+    return record;
   }
 
   /** Says the owner's own line on the call, verbatim, and records it as the owner's. */

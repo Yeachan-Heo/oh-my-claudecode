@@ -197,12 +197,42 @@ describe('Plivo answer webhook', () => {
     const signature = plivoSignature('plivo-token', url, 'n1', params);
     const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
     expect(result.status).toBe(200);
-    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak>');
+    // Plivo hangs up at the end of the instructions, so a wait must follow the opening line.
+    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak><Wait length="14400" silence="true"/></Response>');
     expect(manager.get('call-1')).toMatchObject({ state: 'answered', providerCallId: 'u1' });
+
+    // Plivo can send the same callback again. The call stays open and the line is not repeated.
+    const again = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
+    expect(again.body).toContain('<Response><Wait length="14400" silence="true"/></Response>');
+  });
+
+  it.each([
+    ['completed', { state: 'completed', hungUp: true }],
+    ['busy', { state: 'failed', failure: 'busy', hungUp: true }],
+    ['timeout', { state: 'failed', failure: 'timeout', hungUp: true }],
+  ])('ends the record when Plivo reports the hangup as %s', async (status, expected) => {
+    const manager = new CallManager({
+      provider: new MockProvider('plivo'),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const deps = { manager, authToken: 'plivo-token', publicBaseUrl: 'https://voice.example.com', language: 'pl-PL' };
+    const target = '/voice/plivo?callId=call-1';
+    const params = { CallUUID: 'u1', Event: 'Hangup', CallStatus: status };
+    const signature = plivoSignature('plivo-token', `https://voice.example.com${target}`, 'n1', params);
+    const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
+    expect(result).toEqual({ status: 200 });
+    expect(manager.get('call-1')).toMatchObject(expected);
   });
 
   it('builds the REST calls of the provider from the account settings', async () => {
     const requests: Array<{ url: string; method: string | undefined }> = [];
+    const bodies: unknown[] = [];
     const provider = new PlivoProvider({
       authId: 'MA1',
       authToken: 'plivo-token',
@@ -212,12 +242,15 @@ describe('Plivo answer webhook', () => {
       apiBase: 'https://api.test',
       fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
         requests.push({ url: String(url), method: init?.method });
+        bodies.push(init?.body === undefined ? undefined : JSON.parse(String(init.body)));
         return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
       }) as typeof fetch,
     });
     const placed = await provider.initiate({ callId: 'call-1', to: '+48500000000' });
     expect(placed.providerCallId).toBe('req-1');
     expect(requests[0]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/', method: 'POST' });
+    const webhook = 'https://voice.example.com/voice/plivo?callId=call-1';
+    expect(bodies[0]).toMatchObject({ answer_url: webhook, answer_method: 'POST', hangup_url: webhook, hangup_method: 'POST' });
     await provider.hangup({ callId: 'call-1', providerCallId: 'u1' });
     expect(requests[1]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/u1/', method: 'DELETE' });
   });

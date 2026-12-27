@@ -11,6 +11,11 @@ import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.j
 import { xmlEscape } from './twilio.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Plivo hangs up when it runs out of instructions, so the answer ends with a silent wait that keeps the call open for later
+ * lines. The length is Plivo's default limit for a whole call.
+ */
+const HOLD = '<Wait length="14400" silence="true"/>';
 
 /** The V3 signature for one request. `params` is the form body of a POST; a GET has none. */
 export function plivoSignature(
@@ -65,11 +70,14 @@ export class PlivoProvider implements CallProvider {
 
   /** The request UUID stands for the call until the answer webhook reports the call UUID. */
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
+    const webhook = `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`;
     const body = await this.request('POST', '/Call/', {
       from: request.from ?? this.settings.from,
       to: request.to,
-      answer_url: `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`,
+      answer_url: webhook,
       answer_method: 'POST',
+      hangup_url: webhook,
+      hangup_method: 'POST',
     });
     const uuid = typeof body.request_uuid === 'string' ? body.request_uuid : undefined;
     if (uuid === undefined) throw new Error('plivo returned no request_uuid');
@@ -110,7 +118,8 @@ export interface PlivoWebhookDeps {
 
 /**
  * The answer webhook. A bad signature is refused with 403. The first answer binds the call UUID, and the answer XML speaks
- * the opening line. A later hit, or a hangup callback, marks the call completed.
+ * the opening line and holds the call open. A repeated answer only holds it open. The hangup callback ends the record: a call
+ * that Plivo reports as anything but completed, such as busy or timeout, has failed.
  */
 export async function handlePlivoWebhook(
   deps: PlivoWebhookDeps,
@@ -132,7 +141,10 @@ export async function handlePlivoWebhook(
   }
   if (record.provider !== 'plivo') return { status: 404 };
   if (params.Event === 'Hangup') {
-    deps.manager.setState(callId, 'completed', { hungUp: true });
+    const ended = { providerCallId: params.CallUUID, hungUp: true };
+    const status = params.CallStatus ?? 'completed';
+    if (status === 'completed') deps.manager.setState(callId, 'completed', ended);
+    else deps.manager.setState(callId, 'failed', { ...ended, failure: status });
     return { status: 200 };
   }
   if (record.state === 'completed' || record.state === 'failed') return xml('<Response><Hangup/></Response>');
@@ -148,7 +160,7 @@ export async function handlePlivoWebhook(
     return xml('<Response><Hangup/></Response>');
   }
   const speak = spoken === '' ? '' : `<Speak language="${xmlEscape(deps.language)}">${xmlEscape(spoken)}</Speak>`;
-  return xml(`<Response>${speak}</Response>`);
+  return xml(`<Response>${speak}${HOLD}</Response>`);
 }
 
 function xml(body: string): IngressResult {
