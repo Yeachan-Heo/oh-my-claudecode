@@ -17,6 +17,8 @@ const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-template-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+// The standalone install places bundled skills at <config>/skills, two levels above hooks/lib.
+cpSync(join(root, 'skills'), join(TEMPLATE_ROOT, 'skills'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
 
@@ -1911,7 +1913,10 @@ const PROSE_AFTER_DECLARATION_WORD = [
   'of', 'for', 'us', 'that', 'these', 'those', 'your', 'my', 'our', 'in', 'on', 'with', 'at', 'by', 'from', 'is', 'are', 'and', 'or', 'you', 'we', 'about',
 ];
 
-describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
+describe.each([
+  ['script', SCRIPT_PATH],
+  ['template', TEMPLATE_PATH],
+])('%s keyword-detector: ralph RALPLAN gate (issue #997)', (_label, detectorPath) => {
   function ralphStatePresent(cwd: string, sessionId: string): boolean {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
   }
@@ -1924,7 +1929,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
         mkdirSync(join(cwd, '.claude'));
         writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
       }
-      const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector(prompt, cwd, sessionId, {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       return {
         context,
         ralphState: ralphStatePresent(cwd, sessionId),
@@ -1974,6 +1979,14 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(ralphState).toBe(true);
   });
 
+  it('keeps ralph for an anchored ralph prompt', () => {
+    const { context, ralphState } = detectInFreshRepo('ralph fix src/app.ts', 'session-ralph-gate-anchored');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
   it('drops ultragoal from the redirect and arms no ultragoal state', () => {
     const { context, ralphState, ultragoalState } = detectInFreshRepo('ralph: run ultragoal to fix this', 'session-ralph-gate-ultragoal');
 
@@ -1981,6 +1994,19 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
     expect(ralphState).toBe(false);
     expect(ultragoalState).toBe(false);
+  });
+
+  it('does not start ultragoal for a maintenance request that only names it', () => {
+    const { context, ultragoalState } = detectInFreshRepo('rename the ultragoal settings label in src/ui.ts', 'session-ultragoal-mention');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    expect(ultragoalState).toBe(false);
+  });
+
+  it('starts ultragoal for an explicit invocation', () => {
+    const { context } = detectInFreshRepo('use ultragoal to finish this', 'session-ultragoal-explicit');
+
+    expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
   });
 
   it('keeps ralph for a backtick-quoted path, as for the same prompt without backticks', () => {
@@ -2002,7 +2028,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
       mkdirSync(join(cwd, '.omc'));
       writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
-      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off', {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       expect(context).not.toContain('MAGIC KEYWORD');
       expect(context).not.toContain('Redirecting');
       expect(context).toContain('[RALPLAN GATE] Planning is disabled.');
