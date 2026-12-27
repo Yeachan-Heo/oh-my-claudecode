@@ -6,7 +6,7 @@ import { type GraphClient } from '../client.js';
 import { handleTranscriptNotification, TRANSCRIPT_NOTICE, type TranscriptEvent } from '../transcript.js';
 
 // The ffmpeg and speech-to-text commands are shell fakes on PATH, so the test runs on POSIX only.
-const RESOURCE = "communications/onlineMeetings('MEET-2')/transcripts('TR-2')";
+const RESOURCE = "users/USER-1/onlineMeetings('MEET-2')/transcripts('TR-2')";
 
 let root: string;
 let bin: string;
@@ -52,7 +52,7 @@ describe.skipIf(process.platform === 'win32')('transcript from a recording when 
       { omcRoot, graph, env: { PATH: `${bin}:${process.env.PATH ?? ''}`, OMC_MSGRAPH_STT_CMD: 'fake-stt {wav}' }, emit },
     );
     expect(outcome).toBe('delivered');
-    expect(graph.recordingContent).toHaveBeenCalledWith('MEET-2', 'REC-1');
+    expect(graph.recordingContent).toHaveBeenCalledWith(expect.objectContaining({ userId: 'USER-1', meetingId: 'MEET-2' }), 'REC-1');
     const [eventId, event] = emit.mock.calls[0];
     expect(eventId).toBe('stt-1');
     expect(event.content).toBe(`${TRANSCRIPT_NOTICE}\n\nhello`);

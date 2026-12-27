@@ -44,15 +44,21 @@ export interface NewSubscription {
   expirationDateTime: string;
 }
 
+/** A meeting as Graph addresses it with an application token: under the user that organized it. */
+export interface MeetingRef {
+  userId: string;
+  meetingId: string;
+}
+
 export interface GraphClient {
   tokenHealth(): Promise<{ expiresAt: string }>;
   createSubscription(input: NewSubscription): Promise<GraphSubscription>;
   listSubscriptions(): Promise<GraphSubscription[]>;
   updateSubscriptionExpiration(id: string, expirationDateTime: string): Promise<GraphSubscription>;
   /** The transcript as WebVTT, or null when Graph has no transcript for it. */
-  transcriptContent(meetingId: string, transcriptId: string): Promise<string | null>;
-  recordingIds(meetingId: string): Promise<string[]>;
-  recordingContent(meetingId: string, recordingId: string): Promise<Uint8Array>;
+  transcriptContent(meeting: MeetingRef, transcriptId: string): Promise<string | null>;
+  recordingIds(meeting: MeetingRef): Promise<string[]>;
+  recordingContent(meeting: MeetingRef, recordingId: string): Promise<Uint8Array>;
   /** Posts a text message to a chat and returns the message id. */
   postChatMessage(chatId: string, text: string): Promise<string>;
 }
@@ -140,6 +146,8 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       const response = await request('POST', `${GRAPH_BASE_URL}/subscriptions`, {
         changeType: 'created',
         notificationUrl: input.notificationUrl,
+        // Graph refuses a transcript subscription of more than one hour without it. The receiver takes both kinds.
+        lifecycleNotificationUrl: input.notificationUrl,
         resource: input.resource,
         expirationDateTime: input.expirationDateTime,
         clientState: input.clientState,
@@ -169,10 +177,10 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       return (await response.json()) as GraphSubscription;
     },
 
-    async transcriptContent(meetingId, transcriptId) {
+    async transcriptContent(meeting, transcriptId) {
       const response = await request(
         'GET',
-        `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`,
+        `${meetingUrl(meeting)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`,
         undefined,
         'text/vtt',
       );
@@ -181,18 +189,18 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       return response.text();
     },
 
-    async recordingIds(meetingId) {
-      const response = await request('GET', `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/recordings`);
+    async recordingIds(meeting) {
+      const response = await request('GET', `${meetingUrl(meeting)}/recordings`);
       if (response.status === 404) return [];
       await expectOk(response, 'list recordings');
       const page = (await response.json()) as { value?: { id?: unknown }[] };
       return (page.value ?? []).flatMap((item) => (typeof item.id === 'string' ? [item.id] : []));
     },
 
-    async recordingContent(meetingId, recordingId) {
+    async recordingContent(meeting, recordingId) {
       const response = await request(
         'GET',
-        `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/content`,
+        `${meetingUrl(meeting)}/recordings/${encodeURIComponent(recordingId)}/content`,
         undefined,
         undefined,
         RECORDING_TIMEOUT_MS,
@@ -250,6 +258,10 @@ export async function renewDueSubscriptions(
 function matchesAny(resource: string | undefined, accepted: readonly string[]): boolean {
   if (resource === undefined) return false;
   return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
+}
+
+function meetingUrl({ userId, meetingId }: MeetingRef): string {
+  return `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}`;
 }
 
 function recordingTooLarge(): GraphError {

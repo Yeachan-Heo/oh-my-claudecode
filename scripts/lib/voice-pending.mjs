@@ -8,8 +8,10 @@ import { processStartIdentity } from './state-lock.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-/** Written by `omc voice listen` when a spoken request reached a pane. */
-export const VOICE_PENDING_FILE = 'voice-pending.json';
+/** The marker `omc voice listen` writes when a spoken request reached this pane (src/voice/pending.ts builds the same name). */
+export function voicePendingFile(paneId) {
+  return `voice-pending-${paneId.replace(/[^A-Za-z0-9]/g, '_')}.json`;
+}
 /** Written by the speech engine runner (src/voice/tts.ts). */
 export const VOICE_SPEAKER_PID_FILE = 'voice-speaker.pid';
 export const VOICE_PENDING_MAX_AGE_MS = 60_000;
@@ -65,12 +67,12 @@ function removeSpokenText(stateRoot, textPath) {
 }
 
 /**
- * Consumes the marker in stateRoot. Returns the note for a request spoken less
+ * Consumes the marker of the pane in stateRoot. Returns the note for a request spoken less
  * than 60 seconds ago, and interrupts the speech then; an older or unreadable
  * marker is removed without a note.
  */
-export function consumeVoicePending(stateRoot, now) {
-  const markerPath = join(stateRoot, VOICE_PENDING_FILE);
+export function consumeVoicePending(stateRoot, now, paneId) {
+  const markerPath = join(stateRoot, voicePendingFile(paneId));
   if (!existsSync(markerPath)) return null;
   let createdAt = Number.NaN;
   try {
@@ -93,10 +95,13 @@ export function consumeVoicePending(stateRoot, now) {
  */
 export async function consumeSpokenRequestNote(now) {
   try {
+    // A spoken request is typed into a terminal pane, so a session outside one has none.
+    const paneId = process.env.TMUX_PANE || process.env.HERDR_PANE_ID;
+    if (!paneId) return null;
     const pathsModule = join(__dirname, '..', '..', 'dist', 'utils', 'paths.js');
     if (!existsSync(pathsModule)) return null;
     const { getGlobalOmcStateRoot } = await import(pathToFileURL(pathsModule).href);
-    return consumeVoicePending(getGlobalOmcStateRoot(), now);
+    return consumeVoicePending(getGlobalOmcStateRoot(), now, paneId);
   } catch {
     return null;
   }

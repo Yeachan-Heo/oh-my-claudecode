@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { truncateUtf8 } from '../../mcp/channel-server.js';
-import { type GraphClient, GraphError } from './client.js';
+import { type GraphClient, GraphError, type MeetingRef } from './client.js';
 import { transcribeRecording } from './stt.js';
 
 /** The part of the transcript that goes into the event, notice included. The channel frame cuts it further to its own budget. */
@@ -31,8 +31,7 @@ export interface MsgraphJob {
   updatedAt: string;
 }
 
-export interface TranscriptResource {
-  meetingId: string;
+export interface TranscriptResource extends MeetingRef {
   transcriptId: string;
 }
 
@@ -64,16 +63,18 @@ export const TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 6
 /** Notification ids whose job runs in this process, with the signal that owns the run. A repeat of a live one is skipped. */
 const inFlight = new Map<string, AbortSignal | null>();
 
-const TRANSCRIPT_RESOURCE = /^communications\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
+const TRANSCRIPT_RESOURCE =
+  /^users(?:\('([^']+)'\)|\/([^/]+))\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
 
-/** The meeting and transcript ids of a transcript resource, or null for any other resource. */
+/** The organizer, meeting and transcript ids of the resource in a transcript notification, or null for any other resource. */
 export function parseTranscriptResource(resource: string): TranscriptResource | null {
   const match = TRANSCRIPT_RESOURCE.exec(resource);
   if (!match) return null;
-  const meetingId = match[1] ?? match[2];
-  const transcriptId = match[3] ?? match[4];
-  if (!meetingId || !transcriptId) return null;
-  return { meetingId, transcriptId };
+  const userId = match[1] ?? match[2];
+  const meetingId = match[3] ?? match[4];
+  const transcriptId = match[5] ?? match[6];
+  if (!userId || !meetingId || !transcriptId) return null;
+  return { userId, meetingId, transcriptId };
 }
 
 /**
@@ -242,7 +243,7 @@ async function fetchTranscript(
   rawResource: string,
 ): Promise<Stored> {
   const { meetingId } = resource;
-  const vtt = await deps.graph.transcriptContent(meetingId, resource.transcriptId);
+  const vtt = await deps.graph.transcriptContent(resource, resource.transcriptId);
   if (vtt !== null) {
     const transcriptPath = join(dir, 'transcript.vtt');
     writeFile(transcriptPath, dir, vtt);
@@ -250,7 +251,7 @@ async function fetchTranscript(
     return { text: vtt, transcriptPath };
   }
   // No transcript: fall back to the recording and speech-to-text.
-  const transcript = await transcribeRecording(deps.graph, meetingId, dir, deps.env);
+  const transcript = await transcribeRecording(deps.graph, resource, dir, deps.env);
   saveJob(deps.omcRoot, id, { state: 'stt', meetingId, resource: rawResource, transcriptPath: transcript.path });
   return { text: transcript.text, transcriptPath: transcript.path };
 }

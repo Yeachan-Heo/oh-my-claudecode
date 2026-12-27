@@ -113,6 +113,7 @@ describe('Graph client', () => {
     expect(JSON.parse(post?.body ?? '')).toEqual({
       changeType: 'created',
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       resource: 'communications/onlineMeetings/getAllTranscripts',
       expirationDateTime: '2026-12-21T08:00:00.000Z',
       clientState: 'state-1',
@@ -155,11 +156,11 @@ describe('Graph client', () => {
       call.url.includes('/transcripts/TR-1/content') ? new Response('WEBVTT\n', { status: 200 }) : new Response('', { status: 404 }),
     );
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
-    expect(await client.transcriptContent('MEET-1', 'TR-1')).toBe('WEBVTT\n');
+    expect(await client.transcriptContent({ userId: 'USER-1', meetingId: 'MEET-1' }, 'TR-1')).toBe('WEBVTT\n');
     expect(seen.find((s) => s.url.includes('/transcripts/TR-1/content'))?.url).toBe(
-      'https://graph.microsoft.com/v1.0/communications/onlineMeetings/MEET-1/transcripts/TR-1/content?$format=text/vtt',
+      'https://graph.microsoft.com/v1.0/users/USER-1/onlineMeetings/MEET-1/transcripts/TR-1/content?$format=text/vtt',
     );
-    expect(await client.transcriptContent('MEET-1', 'TR-404')).toBeNull();
+    expect(await client.transcriptContent({ userId: 'USER-1', meetingId: 'MEET-1' }, 'TR-404')).toBeNull();
   });
 
   it('posts a text chat message and returns its id', async () => {

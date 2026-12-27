@@ -130,9 +130,10 @@ export async function handleTelnyxWebhook(
   const event = parseEvent(rawBody);
   if (event === undefined) return { status: 400 };
   // A webhook for another call control leg must not drive this call.
-  if (record.providerCallId !== event.callControlId) return { status: 404 };
+  // The id is not known yet when the webhook overtakes the reply that places the call; the signed event then supplies it.
+  if (record.providerCallId !== undefined && record.providerCallId !== event.callControlId) return { status: 404 };
   if (event.eventType === 'call.answered' && (record.state === 'initiated' || record.state === 'ringing')) {
-    deps.manager.setState(callId, 'answered');
+    deps.manager.setState(callId, 'answered', { providerCallId: event.callControlId });
     try {
       const spoken = await deps.manager.hear(callId, null);
       if (spoken !== '') await deps.manager.sayOnCall(callId, spoken);

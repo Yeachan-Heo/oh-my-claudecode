@@ -10,6 +10,8 @@ import type { IngressRequest, IngressResult } from '../../ingress/http.js';
 import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** The CallStatus values of a call that has ended. */
+const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -38,11 +40,14 @@ export function xmlEscape(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/** Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. */
+/**
+ * Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. Silence comes back
+ * too: without actionOnEmptyResult Twilio would go on to the next instruction, and with none left it ends the call.
+ */
 export function gatherTwiml(actionUrl: string, language: string, spoken: string): string {
   const say = spoken === '' ? '' : `<Say>${xmlEscape(spoken)}</Say>`;
   return twiml(
-    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto">${say}</Gather>`,
+    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto" actionOnEmptyResult="true">${say}</Gather>`,
   );
 }
 
@@ -96,7 +101,15 @@ export class TwilioProvider implements CallProvider {
 
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
     const answer = this.settings.publicBaseUrl + twilioAnswerPath(request.callId);
-    const body = await this.post('/Calls.json', { To: request.to, From: request.from ?? this.settings.from, Url: answer, Method: 'POST' });
+    const body = await this.post('/Calls.json', {
+      To: request.to,
+      From: request.from ?? this.settings.from,
+      Url: answer,
+      Method: 'POST',
+      // By default Twilio reports only the end of the call here, whatever ended it.
+      StatusCallback: answer,
+      StatusCallbackMethod: 'POST',
+    });
     const sid = body.sid;
     if (typeof sid !== 'string') throw new Error('twilio returned no call sid');
     return { providerCallId: sid };
@@ -135,9 +148,9 @@ export interface TwilioWebhookDeps {
 }
 
 /**
- * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
+ * The answer, gather and status webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
- * keeps listening without a new turn. A turn that fails ends the call with failed:turn.
+ * keeps listening without a new turn. The status of an ended call ends the record without a turn. A turn that fails ends the call with failed:turn.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -157,9 +170,15 @@ export async function handleTwilioWebhook(
     return { status: 404 };
   }
   if (record.provider !== 'twilio') return { status: 404 };
+  if (ENDED_STATUSES.includes(params.CallStatus)) {
+    const ended = { providerCallId: params.CallSid, hungUp: true };
+    if (params.CallStatus === 'completed') deps.manager.setState(callId, 'completed', ended);
+    else deps.manager.setState(callId, 'failed', { ...ended, failure: params.CallStatus });
+    return { status: 200 };
+  }
   if (record.state === 'completed' || record.state === 'failed') return xml(hangupTwiml());
   if (record.mode === 'realtime') {
-    deps.manager.setState(callId, 'answered');
+    deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
@@ -169,7 +188,8 @@ export async function handleTwilioWebhook(
   const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
   let spoken = '';
   try {
-    if (firstHit) deps.manager.setState(callId, 'answered');
+    // The webhook can overtake the reply that places the call, and that reply can be lost; the signed CallSid names the call.
+    if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
   } catch (error) {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}`, hungUp: true });

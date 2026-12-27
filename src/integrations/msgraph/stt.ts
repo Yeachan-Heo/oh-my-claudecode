@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { GraphClient } from './client.js';
+import type { GraphClient, MeetingRef } from './client.js';
 
 const execFileAsync = promisify(execFile);
 const TOOL_TIMEOUT_MS = 10 * 60_000;
@@ -25,14 +25,14 @@ export interface RecordingTranscript {
  */
 export async function transcribeRecording(
   graph: GraphClient,
-  meetingId: string,
+  meeting: MeetingRef,
   dir: string,
   env: NodeJS.ProcessEnv,
 ): Promise<RecordingTranscript> {
   const template = env.OMC_MSGRAPH_STT_CMD;
   if (!template) throw new Error('OMC_MSGRAPH_STT_CMD is not set');
   if (!template.includes('{wav}')) throw new Error('OMC_MSGRAPH_STT_CMD must contain {wav}');
-  const [recordingId] = await graph.recordingIds(meetingId);
+  const [recordingId] = await graph.recordingIds(meeting);
   if (recordingId === undefined) throw new Error('no transcript or recording for the meeting');
   // Checked before the download, so a missing tool costs no transfer.
   await runTool('ffmpeg', ['-version'], env);
@@ -42,7 +42,7 @@ export async function transcribeRecording(
   const wav = join(dir, 'recording.wav');
   const path = join(dir, 'transcript.txt');
   try {
-    writeFileSync(video, await graph.recordingContent(meetingId, recordingId), { mode: 0o600 });
+    writeFileSync(video, await graph.recordingContent(meeting, recordingId), { mode: 0o600 });
     await runTool('ffmpeg', ['-y', '-loglevel', 'error', '-i', video, '-vn', '-ac', '1', '-ar', '16000', wav], env);
     const [command, ...args] = template
       .split(/\s+/)

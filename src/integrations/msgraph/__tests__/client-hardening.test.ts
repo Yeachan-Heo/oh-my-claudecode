@@ -50,7 +50,7 @@ describe('Graph client requests and downloads', () => {
         : new Response('x', { status: 200, headers: { 'content-length': String(4 * 1024 ** 3) } }),
     );
     const client = createGraphClient({ credentials: CREDENTIALS, fetch });
-    await expect(client.recordingContent('MEET-1', 'REC-1')).rejects.toThrow(/too large/);
+    await expect(client.recordingContent({ userId: 'USER-1', meetingId: 'MEET-1' }, 'REC-1')).rejects.toThrow(/too large/);
   });
 });
 

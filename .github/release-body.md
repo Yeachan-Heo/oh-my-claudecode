@@ -2,7 +2,7 @@
 
 ## Release Notes
 
-Release with **15 new features**, **1 security improvement**, **15 bug fixes**, **6 other changes** across **53 merged PRs**.
+Release with **15 new features**, **1 security improvement**, **17 bug fixes**, **7 other changes** across **56 merged PRs**.
 
 ### Highlights
 
@@ -52,6 +52,8 @@ Release with **15 new features**, **1 security improvement**, **15 bug fixes**, 
 - **fix(mcp): merge non-adjacent Codex mcp_servers .env and .headers subtables** (#6239)
 - **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
 - **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
+- **fix: make Teams transcripts, WhatsApp pairing and phone calls work with the real services** (#6245)
+- **fix(team): start detached teams on tmux servers without a current target** (#6044)
 
 ### Documentation
 
@@ -66,6 +68,7 @@ Release with **15 new features**, **1 security improvement**, **15 bug fixes**, 
 
 - **chore(team): remove wrappers that live paths replaced** (#5552)
 - **chore(team): remove team helpers nothing calls** (#5553)
+- **test(hooks): retry parity sandbox cleanup on ENOTEMPTY** (#5597)
 - **Keep session data and settings across a preserve-mode relaunch** (#6153)
 - **Refuse more destructive git forms and read shell-fed text as commands** (#6154)
 - **Wake OpenClaw from the script hooks** (#6157)
@@ -73,7 +76,7 @@ Release with **15 new features**, **1 security improvement**, **15 bug fixes**, 
 
 ### Stats
 
-- **53 PRs merged** | **15 new features** | **15 bug fixes** | **1 security/hardening improvement** | **6 other changes**
+- **56 PRs merged** | **15 new features** | **17 bug fixes** | **1 security/hardening improvement** | **7 other changes**
 
 ### Install / Update
 

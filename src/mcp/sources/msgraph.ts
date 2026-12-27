@@ -5,10 +5,10 @@
  * The source runs only when OMC_CHANNEL_SOURCES names it, and it is a singleton: one session holds the port.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
-import { createGraphClient, readGraphCredentials } from '../../integrations/msgraph/client.js';
+import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
 import {
   enqueueTranscriptNotification,
   handleTranscriptNotification,
@@ -38,10 +38,18 @@ export interface GraphNotification {
   changeType: string;
 }
 
+/** A notice about a subscription itself, such as reauthorizationRequired. It names no resource. */
+export interface GraphLifecycleNotification {
+  subscriptionId: string;
+  lifecycleEvent: string;
+}
+
 export interface MsgraphReceiverOptions {
   config: MsgraphReceiverConfig;
   /** Takes one notification. A rejection makes the receiver answer 5xx, so Graph sends the batch again. */
   onNotification: (notification: GraphNotification) => void | Promise<void>;
+  /** Takes one lifecycle notification. Repeats are passed on: Graph asks again with the same content. */
+  onLifecycle: (notification: GraphLifecycleNotification) => void | Promise<void>;
 }
 
 export interface MsgraphReceiver {
@@ -90,7 +98,7 @@ export function readReceiverConfig(env: NodeJS.ProcessEnv): MsgraphReceiverConfi
 
 /** Starts the HTTP listener. A notification passes the checks in order and reaches `onNotification` once per id. */
 export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphReceiver> {
-  const { config, onNotification } = options;
+  const { config, onNotification, onLifecycle } = options;
   const peers = config.allowedCidrs.length > 0 ? blockListOf(config.allowedCidrs) : undefined;
   const seen = new IdSet(DEDUP_CAPACITY);
   const counters = { accepted: 0, duplicates: 0, rejected: 0 };
@@ -126,11 +134,13 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
 
     const body = await readBody(req, config.maxBodyBytes);
     if (body === null) return reject(res, 413, { Connection: 'close' });
-    const notifications = parseNotifications(body, config.clientState);
-    if (notifications === 'forbidden') return reject(res, 403);
-    if (notifications === null) return reject(res, 400);
+    const batch = parseNotifications(body, config.clientState);
+    if (batch === 'forbidden') return reject(res, 403);
+    if (batch === null) return reject(res, 400);
+    const { notifications, lifecycle } = batch;
     if (notifications.some((item) => !acceptedResource(item.resource, config.acceptedResources))) return reject(res, 400);
 
+    for (const notification of lifecycle) await onLifecycle(notification);
     for (const notification of notifications) {
       if (!seen.add(notification.id)) {
         counters.duplicates += 1;
@@ -217,6 +227,24 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
         });
         if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
       },
+      onLifecycle: async ({ subscriptionId, lifecycleEvent }) => {
+        if (lifecycleEvent === 'reauthorizationRequired') {
+          // Graph stops the notifications of a subscription that does not answer. A renewal also reauthorizes it. It runs on
+          // its own, so Graph gets its 202 at once; Graph asks again when the renewal fails.
+          graph
+            .updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString())
+            .catch((error: unknown) => {
+              console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not reauthorized: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          return;
+        }
+        const delivered = await ctx.emit({
+          eventId: randomUUID(),
+          content: `Microsoft Graph reported ${lifecycleEvent} for subscription ${subscriptionId}: some notifications may be missing`,
+          meta: { change_type: lifecycleEvent },
+        });
+        if (!delivered) throw new Error(`the channel did not take the ${lifecycleEvent} notice of subscription ${subscriptionId}`);
+      },
     });
     if (ctx.signal.aborted) await receiver.close();
     else ctx.signal.addEventListener('abort', () => void receiver.close(), { once: true });
@@ -252,11 +280,16 @@ function readBody(req: IncomingMessage, limit: number): Promise<string | null> {
   });
 }
 
+interface NotificationBatch {
+  notifications: GraphNotification[];
+  lifecycle: GraphLifecycleNotification[];
+}
+
 /**
- * The notifications of a batch, or 'forbidden' when a clientState is wrong or missing, or null when the body is not a
+ * The change and lifecycle notifications of a batch, or 'forbidden' when a clientState is wrong or missing, or null when the body is not a
  * batch of well-formed notifications.
  */
-function parseNotifications(body: string, clientState: string): GraphNotification[] | 'forbidden' | null {
+function parseNotifications(body: string, clientState: string): NotificationBatch | 'forbidden' | null {
   let raw: unknown;
   try {
     raw = JSON.parse(body);
@@ -270,17 +303,47 @@ function parseNotifications(body: string, clientState: string): GraphNotificatio
     if (!isRecord(item)) return null;
     if (!sameSecret(item.clientState, clientState)) return 'forbidden';
   }
-  const out: GraphNotification[] = [];
+  const notifications: GraphNotification[] = [];
+  const lifecycle: GraphLifecycleNotification[] = [];
   for (const item of items as Record<string, unknown>[]) {
-    if (typeof item.id !== 'string' || item.id.length === 0) return null;
-    if (typeof item.resource !== 'string' || typeof item.changeType !== 'string') return null;
-    out.push({ id: item.id, resource: item.resource, changeType: item.changeType });
+    if (typeof item.lifecycleEvent === 'string') {
+      if (typeof item.subscriptionId !== 'string' || item.subscriptionId.length === 0) return null;
+      lifecycle.push({ subscriptionId: item.subscriptionId, lifecycleEvent: item.lifecycleEvent });
+      continue;
+    }
+    const { id, resource, changeType } = item;
+    if (typeof resource !== 'string' || typeof changeType !== 'string') return null;
+    if (id !== undefined && id !== null && (typeof id !== 'string' || id.length === 0)) return null;
+    notifications.push({ id: id ?? derivedId(item, resource, changeType), resource, changeType });
   }
-  return out;
+  return { notifications, lifecycle };
 }
 
+/**
+ * The id of a notification that Graph sent without one, as it does for transcripts. A redelivery gets the same id. An update
+ * without an etag looks the same as the next update of its resource, so it gets a new id: a repeat is better than a loss.
+ */
+function derivedId(item: Record<string, unknown>, resource: string, changeType: string): string {
+  const etag = isRecord(item.resourceData) ? item.resourceData['@odata.etag'] : undefined;
+  if (changeType === 'updated' && etag === undefined) return randomUUID();
+  return digest(JSON.stringify([item.subscriptionId, changeType, resource, etag])).toString('hex');
+}
+
+/**
+ * Whether the list covers the resource. A transcript notification names the transcript under its organizer, not the resource
+ * that was subscribed to, so an entry for a subscription that sends it covers it too.
+ */
 function acceptedResource(resource: string, accepted: readonly string[]): boolean {
-  return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
+  const names = [resource];
+  const transcript = parseTranscriptResource(resource);
+  if (transcript) {
+    names.push(
+      'communications/onlineMeetings/getAllTranscripts',
+      `communications/onlineMeetings/${transcript.meetingId}/transcripts`,
+      `users/${transcript.userId}/onlineMeetings/getAllTranscripts`,
+    );
+  }
+  return accepted.some((entry) => names.some((name) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry)));
 }
 
 /** Compares two secrets through their digests, so the comparison takes the same time for any length. */

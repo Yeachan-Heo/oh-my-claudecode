@@ -1,8 +1,8 @@
 /**
  * Zalo personal-account adapter over zca-js, an unofficial client for the personal Zalo API. It is optional: the package
  * is an optionalDependency and is loaded only when OMC_ZALO_PERSONAL=1. The session credentials are kept under
- * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code printed to the
- * terminal. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
+ * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run writes a QR code for
+ * pairing to pairing-qr.png there and logs its path. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
  * (a thread id), with the thread type set by OMC_ZALO_PERSONAL_HOME_TYPE ("user" or "group", default "user").
  * zca-js is not an official Zalo API; the account can be restricted for automation, and this is stated in the setup notes.
  */
@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { removePairingQr, writePairingQr } from "./pairing-qr.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 
 export interface ZaloPersonalSettings {
@@ -38,10 +39,11 @@ export interface ZcaModule {
   ThreadType: { User: number; Group: number };
 }
 
-/** The zca-js login-QR event that carries the session credentials (LoginQRCallbackEventType.GotLoginInfo). */
+/** A zca-js login-QR event: a new code carries its PNG image as base64, the login carries the session credentials. */
 export interface LoginEvent {
   type: number;
-  data?: StoredCredentials;
+  data?: unknown;
+  actions?: { retry(): unknown } | null;
 }
 
 /** What zca-js needs to log in again without a QR scan: the device id, the cookie jar and the user agent. */
@@ -51,6 +53,9 @@ export interface StoredCredentials {
   userAgent: string;
 }
 
+// LoginQRCallbackEventType of zca-js.
+const QR_GENERATED = 0;
+const QR_EXPIRED = 1;
 const QR_GOT_LOGIN_INFO = 4;
 
 export interface ZcaApi {
@@ -102,10 +107,21 @@ function credentialsFile(settings: ZaloPersonalSettings): string {
 async function pair(settings: ZaloPersonalSettings, zca: ZcaModule, log: (message: string) => void): Promise<ZcaApi> {
   const zalo = new zca.Zalo({});
   let credentials: StoredCredentials | undefined;
-  const api = await zalo.loginQR({}, (event) => {
-    if (event.type === 0) log("Zalo personal: scan the QR code with the Zalo app to pair this session");
-    if (event.type === QR_GOT_LOGIN_INFO && event.data) credentials = event.data;
-  });
+  const qrFile = join(settings.authDir, "pairing-qr.png");
+  let api: ZcaApi;
+  try {
+    api = await zalo.loginQR({}, (event) => {
+      if (event.type === QR_GENERATED) {
+        writePairingQr(qrFile, Buffer.from((event.data as { image: string }).image, "base64"));
+        log(`Zalo personal: open ${qrFile} and scan the QR code with the Zalo app to pair this session`);
+      }
+      // With a callback, zca-js leaves the request of a new code to it; without one the login would never settle.
+      if (event.type === QR_EXPIRED) event.actions?.retry();
+      if (event.type === QR_GOT_LOGIN_INFO && event.data) credentials = event.data as StoredCredentials;
+    });
+  } finally {
+    removePairingQr(qrFile);
+  }
   if (!credentials) throw new Error("Zalo login did not report credentials");
   const file = credentialsFile(settings);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
