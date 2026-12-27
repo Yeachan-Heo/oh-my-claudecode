@@ -84,6 +84,7 @@ import {
 
 export interface OrchestratorConfig {
   teamName: string;
+  instanceId?: string;
   repoRoot: string;
   leaderBranch: string;
   cwd: string;
@@ -122,6 +123,7 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  verified?: { instanceId: string; leaderBranch: string; bases: Record<string, string> };
   service?: { generation: number; attemptId: string };
 }
 
@@ -418,12 +420,35 @@ export async function startMergeOrchestrator(
   };
 
   const workers = new Map<string, WorkerEntry>();
+  // Keep unregistered workers' bases through the successor's incremental registration.
+  const bases = new Map<string, string>();
+  if (config.instanceId && existsSync(persistedPath)) {
+    try {
+      const { verified } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
+      if (verified?.instanceId === config.instanceId && verified.leaderBranch === leaderBranchName) {
+        for (const [name, sha] of Object.entries(verified.bases)) {
+          if (typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) bases.set(name, sha);
+        }
+      }
+    } catch {
+      // Without a verified base a divergent worker remains unknown.
+    }
+  }
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
 
-  function persistState(): void {
+  function persistState(merging?: WorkerEntry): void {
+    if (config.instanceId) {
+      for (const worker of workers.values()) {
+        if (worker !== merging && worker.baseSha) bases.set(worker.workerName, worker.baseSha);
+        else bases.delete(worker.workerName);
+      }
+    }
     const payload: PersistedState = {
+      ...(config.instanceId ? {
+        verified: { instanceId: config.instanceId, leaderBranch: leaderBranchName, bases: Object.fromEntries(bases) },
+      } : {}),
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
@@ -431,8 +456,8 @@ export async function startMergeOrchestrator(
     };
     try {
       atomicWriteJson(persistedPath, payload);
-    } catch {
-      // Observations on disk are diagnostic. A write failure cannot change eligibility.
+    } catch (error) {
+      if (merging) throw error;
     }
   }
 
@@ -731,6 +756,8 @@ export async function startMergeOrchestrator(
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
+        // Retire the old base before Git can move the leader, including across a crash.
+        if (config.instanceId) persistState(entry);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
@@ -779,6 +806,10 @@ export async function startMergeOrchestrator(
           reason: `git_check_failed:${err instanceof Error ? err.message : String(err)}`,
         });
         return 'worker-base-unknown';
+      } finally {
+        if (config.instanceId && bases.get(entry.workerName) !== entry.baseSha && isCurrentWorker(entry)) {
+          persistState();
+        }
       }
     });
   }
@@ -863,7 +894,7 @@ export async function startMergeOrchestrator(
           const status = workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },
-            freshWorktreeBaseSha,
+            freshWorktreeBaseSha ?? bases.get(workerName),
           );
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
@@ -877,6 +908,7 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
+      bases.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },
 

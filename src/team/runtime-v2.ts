@@ -43,6 +43,7 @@ import {
   canonicalTeamStatePath,
   teamStateRoot,
   canonicalTeamCwd,
+  teamIdentityCwd,
   teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
@@ -218,7 +219,6 @@ import {
   getBranchName,
   getWorktreePath,
   getRegisteredWorktreeBranch,
-  listTeamWorktrees,
   isStackBaseEnabled,
 } from "./git-worktree.js";
 export { resolveLeaderBranch } from "./git-worktree.js";
@@ -878,12 +878,15 @@ export async function reconcileCommittedTeamServices(
   } : undefined;
   if (ownsService && !ownsService()) return "repair_required";
   try {
+    const workspace = descriptor.workspace_root;
+    if ((owner || startupBases) && workspace !== cwd &&
+        (workspace !== config.leader_cwd || teamIdentityCwd(workspace) !== teamIdentityCwd(cwd)))
+      return "repair_required";
     const matchesCheckout = (worker: WorkerInfo): boolean => {
       const branch = getBranchName(config.name, worker.name);
-      return descriptor.workspace_root === cwd &&
-        worker.worktree_path === getWorktreePath(cwd, config.name, worker.name) &&
+      return worker.worktree_path === getWorktreePath(workspace, config.name, worker.name) &&
         worker.worktree_branch === branch &&
-        getRegisteredWorktreeBranch(cwd, worker.worktree_path) === branch;
+        getRegisteredWorktreeBranch(workspace, worker.worktree_path) === branch;
     };
     for (const worker of config.workers) {
       const launch = validateWorkerLaunchDescriptor(worker.launch_descriptor);
@@ -907,9 +910,10 @@ export async function reconcileCommittedTeamServices(
       if (!(await assertLifecycleStillActive())) return "repair_required";
       orchestrator = await startMergeOrchestrator({
         teamName: config.name,
-        repoRoot: descriptor.workspace_root,
+        instanceId: owner && config.instance_id,
+        repoRoot: workspace,
         leaderBranch: descriptor.leader_branch,
-        cwd,
+        cwd: owner ? workspace : cwd,
         serviceGeneration: descriptor.service_generation,
         serviceAttemptId: descriptor.service_attempt_id,
         ownsService,
@@ -953,18 +957,10 @@ export async function reconcileCommittedTeamServices(
       config.name,
       expectedContexts,
     );
-    let recorded: ReturnType<typeof listTeamWorktrees> | undefined;
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        let base = worker.worktree_created && startupBases?.[worker.name];
-        if (!startupBases && owner && worker.worktree_created) {
-          // Successors have no launch IPC. Recover the creation commit for this checkout only.
-          if (!matchesCheckout(worker)) return "repair_required";
-          recorded ??= listTeamWorktrees(config.name, cwd);
-          const sha = recorded.find(entry => entry.teamName === config.name && entry.workerName === worker.name &&
-            entry.path === worker.worktree_path && entry.branch === worker.worktree_branch)?.baseCommit;
-          if (sha && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) base = sha;
-        }
+        if (!startupBases && owner && worker.worktree_created && !matchesCheckout(worker)) return "repair_required";
+        const base = worker.worktree_created && startupBases?.[worker.name];
         if (base) await orchestrator.registerWorker(worker.name, base);
         else await orchestrator.registerWorker(worker.name);
         local.registeredWorkers.add(worker.name);
@@ -987,7 +983,7 @@ export async function reconcileCommittedTeamServices(
           ? startFallbackPoller(context.worktreePath, context.workerName, {
               ownsService,
               ...(startupBases || owner
-                ? { initialSweep: { repoRoot: cwd, teamName: config.name } } : {}),
+                ? { initialSweep: { repoRoot: workspace, teamName: config.name } } : {}),
             })
           : undefined,
       );

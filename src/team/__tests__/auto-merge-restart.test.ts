@@ -378,15 +378,19 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(verified)).toBe(0);
   });
 
-  it('does not restore a previously accepted worker commit after a leader reset and restart', async () => {
+  it('recovers work committed between owners but respects a later leader reset', async () => {
+    config.instanceId = randomUUID();
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
     const initial = await start();
     await initial.registerWorker(worker.name);
+    await drain(initial);
     const sha = await fixture.commitFile(worker.name, 'worker.txt', 'previously accepted work\n');
-    await initial.pollOnce();
+    const successor = await start();
+    await successor.registerWorker(worker.name);
+    await successor.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
-    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(await drain(successor)).toEqual({ unmerged: [] });
     expect(savedState().lastShas[worker.name]).toBe(sha);
 
     git(config.repoRoot, 'reset', '--hard', reset);

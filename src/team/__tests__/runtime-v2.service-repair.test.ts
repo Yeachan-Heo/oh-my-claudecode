@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publishOwnerEpoch } from '../team-owner-epoch.js';
@@ -148,26 +149,26 @@ describe('runtime-v2 committed service reconciliation', () => {
     const name = 'fenced';
     const workerName = 'worker-1';
     const branch = worktrees.getBranchName(name, workerName);
-    const path = worktrees.getWorktreePath(cwd, name, workerName);
-    const baseCommit = 'a'.repeat(40);
-    const metadata = vi.spyOn(worktrees, 'listTeamWorktrees').mockReturnValue([{
-      teamName: name, workerName, path, branch, baseCommit, createdAt: new Date().toISOString(),
-    }]);
+    execFileSync('git', ['init', '-q', cwd]);
+    const workspace = join(cwd, 'pkg');
+    mkdirSync(workspace);
+    const path = worktrees.getWorktreePath(workspace, name, workerName);
     const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue(branch);
     try {
       const team = config({
         name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
         worker_count: 1, workers: [{ ...config().workers[0], worktree_created: true, worktree_branch: branch, worktree_path: path }],
       });
-      team.service_descriptor!.workspace_root = cwd;
+      team.leader_cwd = workspace;
+      team.service_descriptor!.workspace_root = workspace;
       const configPath = absPath(cwd, TeamPaths.config(name));
       writeFileSync(configPath, JSON.stringify(team));
       cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
       await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
       const guard = mergeMocks.startMergeOrchestrator.mock.calls[0]![0].ownsService;
-      expect(mergeMocks.registerWorker).toHaveBeenCalledWith(workerName, baseCommit);
+      expect(mergeMocks.registerWorker).toHaveBeenCalledWith(workerName);
       expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledWith(path, workerName, {
-        ownsService: guard, initialSweep: { repoRoot: cwd, teamName: name },
+        ownsService: guard, initialSweep: { repoRoot: workspace, teamName: name },
       });
       expect(guard()).toBe(true);
       writeFileSync(configPath, JSON.stringify({ ...team, service_descriptor: { ...team.service_descriptor, service_attempt_id: 'new' } }));
@@ -176,7 +177,6 @@ describe('runtime-v2 committed service reconciliation', () => {
       publishOwnerEpoch(cwd, name, 2);
       expect(guard()).toBe(false);
     } finally {
-      metadata.mockRestore();
       registered.mockRestore();
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -286,6 +286,7 @@ describe('runtime-v2 committed service reconciliation', () => {
           created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
         },
       });
+      team.service_descriptor!.workspace_root = cwd;
       monitorMocks.readRevisionedTeamConfig.mockResolvedValue({ config: team, stateRevision: 2 });
       writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
       await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
