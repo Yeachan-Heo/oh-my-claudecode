@@ -1,5 +1,5 @@
-// Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a ralph or autopilot run saves the
-// files and tool calls it names. The PreToolUse hook advises before a blocking tool. It refuses only when the hook dispatcher is rolled back
+// Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a run (ralph and autopilot by default,
+// see executionKeywords) saves the files and tool calls it names. The requirements last as long as the run's mode is active in the session. The PreToolUse hook advises before a blocking tool. It refuses only when the hook dispatcher is rolled back
 // for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per session. Without the key
 // nothing is written, and the hook loads the built package only when the session has a state file. A missing or unreadable file never
 // blocks. Every read and write of the state runs under the state file's mutation lock.
@@ -13,8 +13,9 @@ import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const STATE_MODE = 'prompt-prerequisites';
 const REFUSAL_LIMIT = 3;
-// The runs whose prerequisites this module keeps. Only their state is written by the hook; the other modes are not part of it.
-const EXECUTION_MODES = ['ralph', 'autopilot'];
+// The modes whose run state keyword-detector.mjs writes (its stateModes). executionKeywords of the config picks among them; by default only
+// ralph and autopilot start requirements.
+const EXECUTION_MODES = ['ralph', 'autopilot', 'ultragoal', 'ralplan'];
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const SECTION_KINDS = ['memory', 'skills', 'verifyFirst', 'context'];
 const EXIT_PROMPT_PATTERN = /\b(?:cancelomc|stopomc)\b|^\s*\/(?:oh-my-claudecode:)?cancel\b/i;
@@ -46,23 +47,22 @@ function rootOf(directory) {
   return projectRootOf(cwd) ?? cwd;
 }
 
-// The project's promptPrerequisites section: the first of the session directory and the project root (the order the rest of the hook uses,
-// and loader.ts for its own directory) that has one.
-function projectSection(directory) {
-  for (const dir of new Set([directory || process.cwd(), rootOf(directory)])) {
-    const section = readRawConfig(join(dir, '.claude', 'omc.jsonc'))?.promptPrerequisites;
-    if (isPlainObject(section)) return section;
-  }
-  return null;
+// The promptPrerequisites sections of the project files: the session directory's first, then the project root's (the order the rest of the
+// hook uses). A directory that is the root is read once.
+function projectSections(directory) {
+  return [...new Set([directory || process.cwd(), rootOf(directory)])]
+    .map((dir) => readRawConfig(join(dir, '.claude', 'omc.jsonc'))?.promptPrerequisites)
+    .filter(isPlainObject);
 }
 
 /**
- * The promptPrerequisites section of the raw config files, or null unless one of them sets enabled: true. The project section wins key by key,
- * as the user file is merged under it. sectionNames is joined field by field, so a project list does not drop the user's list of another field.
+ * The promptPrerequisites section of the raw config files, or null unless one of them sets enabled: true. The nearest value wins key by key:
+ * the session directory's file, then the project root's, then the user's. sectionNames is joined field by field across all of them, so a list
+ * in one file does not drop the list of another field.
  */
 function explicitSettings(directory) {
   const sections = [
-    projectSection(directory),
+    ...projectSections(directory),
     readRawConfig(join(configDir(), 'claude-omc', 'config.jsonc'))?.promptPrerequisites,
   ].filter(isPlainObject);
   const decisive = sections.find((section) => typeof section.enabled === 'boolean');
