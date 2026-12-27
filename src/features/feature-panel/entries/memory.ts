@@ -173,7 +173,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The search words of a prompt can go to any judge, reranker, embedding or external memory server that is set; judge and reranker also get note text.',
+          text: 'The prompt text can go to a judge, reranker, embedding or external memory server that you set; the judge and the reranker also get note text. With OMC_MEMORY_INDEX=1 the embedding server gets the indexed notes too.',
         },
         {
           kind: 'writes-files',
@@ -623,7 +623,12 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With a judge, reranker, embedding or external memory server set, the search words of each prompt can go there, not only for questions about the past.',
+          text: 'With a judge, reranker, embedding or external memory server set, the text of each prompt can go there, not only for questions about the past.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'With async delivery and OMC_MEMORY_SELECTOR=model, each prompt can start a paid Claude call that gets the prompt text and note summaries.',
         },
       ],
     },
