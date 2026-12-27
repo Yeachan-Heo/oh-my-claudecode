@@ -81,7 +81,7 @@ const file: GroupFile = {
       id: 'tools-channels',
       group: 'messages',
       title: 'Notification rooms',
-      summary: 'Reads what a notification room recorded and posts messages to the room.',
+      summary: 'Reads and posts in notification rooms; needs OMC_REPLY_ROUTES=1, OMC_ROOM_EVENTS=1 and routes.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'channels' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'room_send posts text to the chat of the room.' }],
@@ -89,8 +89,11 @@ const file: GroupFile = {
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.rooms' },
+        { kind: 'config', file: 'omc-config', path: 'notifications.reply.routes' },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
+        { kind: 'env', anyOf: ['OMC_ROOM_EVENTS'] },
       ],
-      docs: 'docs/NOTIFICATIONS.md',
+      docs: 'docs/TOOLS.md#rooms',
     },
     {
       id: 'tools-x',
@@ -135,7 +138,11 @@ const file: GroupFile = {
       group: 'messages',
       title: 'Comments from the inbox',
       summary: 'Delivers the comments that omc watch queues in the inbox to the session.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'inbox', unsetItems: ['inbox'] },
+      switch: {
+        kind: 'manual',
+        howTo:
+          'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox. --sources takes a comma list and defaults to inbox; launch sets OMC_CHANNEL_SOURCES from it.',
+      },
       whenUnset: { state: 'depends', note: 'On when OMC_CHANNEL=1 is set and OMC_CHANNEL_SOURCES is not set.' },
       effects: [
         {
@@ -146,7 +153,7 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'An entry that does not parse is moved to done without reaching the session.',
+          text: 'An entry that does not parse, is older than a day, or is tracked by git is moved to done without reaching the session.',
         },
       ],
       surface: 'session',
@@ -158,7 +165,11 @@ const file: GroupFile = {
       group: 'messages',
       title: 'Mail from the agent mailbox',
       summary: 'Delivers mail that arrives in the agent mailbox to the session.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'email', unsetItems: ['inbox'] },
+      switch: {
+        kind: 'manual',
+        howTo:
+          'Set OMC_EMAIL=1, then start the session with OMC_CHANNEL=1 omc channel launch --sources inbox,email. launch sets OMC_CHANNEL_SOURCES from --sources.',
+      },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -171,21 +182,36 @@ const file: GroupFile = {
           when: 'on',
           text: 'The mailbox cursor and the thread records are kept in the mail and OMC state folders.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Attachments are saved in the email folder under the OMC root of the project.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Mail is dropped without OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM=1, and from senders not listed as email:<sender> in OMC_CHANNEL_ALLOWED_SENDERS.',
+        },
       ],
       surface: 'session',
       needs: [
         { kind: 'feature', anyOf: ['email'] },
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'program', anyOf: ['himalaya'] },
+        { kind: 'env', anyOf: ['OMC_EMAIL_ADDRESS'] },
       ],
-      docs: 'docs/TOOLS.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'channel-homeassistant',
       group: 'messages',
       title: 'Home Assistant state changes',
       summary: 'Sends Home Assistant state changes to the session, filtered and with a cooldown.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'homeassistant', unsetItems: ['inbox'] },
+      switch: {
+        kind: 'manual',
+        howTo:
+          'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox,homeassistant. launch sets OMC_CHANNEL_SOURCES from --sources.',
+      },
       whenUnset: { state: 'off' },
       effects: [
         {
@@ -201,20 +227,24 @@ const file: GroupFile = {
         { kind: 'env', anyOf: ['OMC_HA_WATCH_DOMAINS', 'OMC_HA_WATCH_ENTITIES', 'OMC_HA_WATCH_ALL'] },
         { kind: 'node', major: 22 },
       ],
-      docs: 'docs/TOOLS.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'channel-msgraph',
       group: 'messages',
       title: 'Microsoft Graph notifications',
       summary: 'Receives Microsoft Graph change notifications on a local port and passes them to the session.',
-      switch: { kind: 'list', env: 'OMC_CHANNEL_SOURCES', item: 'msgraph', unsetItems: ['inbox'] },
+      switch: {
+        kind: 'manual',
+        howTo:
+          'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox,msgraph. launch sets OMC_CHANNEL_SOURCES from --sources.',
+      },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Pending events, and recordings when OMC_MSGRAPH_STT_CMD is set, are written to the state directory.',
+          text: 'Pending events are written to the state directory. With OMC_MSGRAPH_STT_CMD, a recording is deleted after its job and its transcript text is kept.',
         },
         {
           kind: 'runs-program',
@@ -228,6 +258,9 @@ const file: GroupFile = {
         { kind: 'env', anyOf: ['OMC_MSGRAPH_CLIENT_STATE'] },
         { kind: 'env', anyOf: ['OMC_MSGRAPH_ACCEPTED_RESOURCES'] },
         { kind: 'env', anyOf: ['OMC_MSGRAPH_PORT'] },
+        { kind: 'env', anyOf: ['MSGRAPH_TENANT_ID'] },
+        { kind: 'env', anyOf: ['MSGRAPH_CLIENT_ID'] },
+        { kind: 'env', anyOf: ['MSGRAPH_CLIENT_SECRET'] },
       ],
       docs: 'docs/REFERENCE.md',
     },
@@ -320,7 +353,7 @@ const file: GroupFile = {
       id: 'tools-ssh-files',
       group: 'browser',
       title: 'Read and edit files over SSH',
-      summary: 'Reads, writes, edits and searches files on a registered SSH host.',
+      summary: 'Reads, writes, edits and searches files under --root on an SSH host; the host needs python3 and POSIX sh.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh-files' },
       whenUnset: { state: 'off' },
       effects: [
@@ -330,7 +363,7 @@ const file: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'program', anyOf: ['ssh'] },
-        { kind: 'command', run: 'omc ssh add <name> <host>' },
+        { kind: 'command', run: 'omc ssh add <name> <host> --root <dir>' },
       ],
       docs: 'docs/TOOLS.md',
     },
@@ -358,13 +391,17 @@ const file: GroupFile = {
       id: 'tools-image',
       group: 'browser',
       title: 'Generate and edit images',
-      summary: 'Creates or edits images with the image provider set in OMC_IMAGE_PROVIDER.',
+      summary: 'Creates or edits images with OMC_IMAGE_PROVIDER; make_gif and gif_frames also replace files in the project.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'image' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Prompts and input images are sent to the image provider.' },
         { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
-        { kind: 'writes-files', when: 'on', text: 'Images are saved under .omc/artifacts/images.' },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Images are saved under .omc/artifacts/images; make_gif and gif_frames replace files inside the project.',
+        },
       ],
       surface: 'session',
       needs: [
@@ -467,12 +504,17 @@ const file: GroupFile = {
     {
       id: 'tools-voice',
       group: 'browser',
-      title: 'Phone calls for the owner',
-      summary: 'Places and steers a phone call for the owner through the voice provider.',
+      title: 'Billed phone calls for the owner',
+      summary: 'Places billed phone calls through the calls.json provider; without that file no real call is made.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'voice' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Call audio and transcripts go to the voice provider.' },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Real calls are billed by the phone provider; a realtime call also opens a voice-model session.',
+        },
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['voice-call'] }],
@@ -604,12 +646,13 @@ const file: GroupFile = {
       id: 'tools-music',
       group: 'browser',
       title: 'Generate songs',
-      summary: 'Generates a song from a prompt and writes it to the project as an MP3 file.',
+      summary: "Generates an MP3 song in the project with Letta Cloud; each song spends your organization's credits.",
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'music' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The prompt is sent to Letta Cloud.' },
         { kind: 'writes-files', when: 'on', text: 'The MP3 is written into the project.' },
+        { kind: 'costs-money', when: 'on', text: "Each song is charged to the Letta organization's credits." },
       ],
       surface: 'session',
       needs: [{ kind: 'env', anyOf: ['LETTA_BASE_URL'] }, { kind: 'env', anyOf: ['LETTA_API_KEY'] }],
@@ -621,17 +664,24 @@ const file: GroupFile = {
       id: 'tools-acp',
       group: 'teams',
       title: 'External coding agents (ACP)',
-      summary: 'Sends one prompt to an external coding agent over the Agent Client Protocol.',
+      summary: 'Sends one prompt to an external coding agent (ACP); the run is billed to its account and may edit files.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'acp' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The prompt is sent to the external agent.' },
         { kind: 'writes-files', when: 'on', text: 'The full stream of each turn is kept in .omc/state/acp.' },
         { kind: 'runs-program', when: 'on', text: 'Starts the external agent command configured for ACP once for each prompt.' },
+        { kind: 'costs-money', when: 'on', text: "Each prompt is a model run billed to the external agent's account." },
+        { kind: 'writes-files', when: 'on', text: 'The external agent can change project files under its own permissions.' },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Refused in plan mode and for an agent type whose definition disallows both Write and Edit.',
+        },
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['acp'] }],
-      docs: 'docs/ACP.md',
+      docs: 'docs/REFERENCE.md',
     },
     {
       id: 'tools-a2a',
@@ -671,8 +721,8 @@ const file: GroupFile = {
     {
       id: 'tools-sandbox-run',
       group: 'safety',
-      title: 'Run code in a sandbox',
-      summary: 'Runs Python, Node or bash code in a child process and keeps long output in the index.',
+      title: 'Run code in a child process',
+      summary: 'Runs Python, Node or bash code in a child process with your own file and network access.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'sandbox-run' },
       whenUnset: { state: 'off' },
       effects: [
@@ -713,8 +763,8 @@ const file: GroupFile = {
     {
       id: 'tools-secrets',
       group: 'safety',
-      title: 'Secrets kept out of the chat',
-      summary: 'Stores secrets outside the conversation and fills them into commands the model never sees.',
+      title: 'Stored secrets for Bash commands',
+      summary: 'Stores secrets outside the chat; fills them into Bash commands you approve; failed output is not masked.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'secrets' },
       whenUnset: { state: 'off' },
       effects: [
@@ -723,9 +773,19 @@ const file: GroupFile = {
           when: 'on',
           text: 'Secrets are kept in a 0600 file in a 0700 directory under OMC_HOME.',
         },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'A command with a secret asks you first; subagent requests and file-tool access to the store are refused.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'A protected secret starts a local proxy on 127.0.0.1 for the length of that command.',
+        },
       ],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'program', anyOf: ['openssl'] }],
       docs: 'docs/TOOLS.md',
     },
 
@@ -790,13 +850,13 @@ const file: GroupFile = {
       id: 'debug',
       group: 'sessions',
       title: 'Debug messages on stderr',
-      summary: 'Prints debug messages on stderr from hooks and the status line; OMC_DEBUG=<area> limits them.',
+      summary: 'Debug messages on stderr from hooks and the status line; some print even for 0. An area name limits only some.',
       switch: { kind: 'env', env: 'OMC_DEBUG', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [],
       surface: 'session',
       needs: [],
-      docs: 'docs/HOOKS.md',
+      docs: 'docs/DELEGATION-ENFORCER.md',
     },
     {
       id: 'tools-debug',
@@ -988,13 +1048,13 @@ const file: GroupFile = {
       id: 'tools-offload',
       group: 'cost',
       title: 'Offload tasks to a cheaper model',
-      summary: "Runs a named summary or digest on a cheaper model, so file text stays out of the context.",
+      summary: 'Runs a summary or log digest on a cheaper model, so file text stays out of context; needs providers.jsonc.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'offload' },
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: "File text is sent to the offload model's provider." },
-        { kind: 'costs-money', when: 'on', text: 'Each call is billed; its cost is printed on the last line.' },
-        { kind: 'writes-files', when: 'on', text: 'Each call appends a row to the offload ledger in the profile state folder.' },
+        { kind: 'costs-money', when: 'on', text: 'Each call is billed; its token counts are printed on the last line.' },
+        { kind: 'writes-files', when: 'on', text: 'A generate task from the profile writes its target file in the project; each answered call adds a row to the offload ledger in the profile state folder.' },
       ],
       surface: 'session',
       needs: [],
@@ -1022,11 +1082,11 @@ const file: GroupFile = {
       id: 'quality-gates',
       group: 'planning',
       title: 'Skill reviews before a stage ends',
-      summary: 'Your own skills review the deep-interview, ralplan and review stages before they end.',
+      summary: 'The model runs your listed skills as reviews of the deep-interview, ralplan and omc-review stages.',
       switch: {
         kind: 'manual',
         howTo:
-          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). Each stage takes a list of skills, and a project list replaces the user list. Check the result with omc quality-gates list.',
+          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). The keys are deep-interview, ralplan and omc-review; each takes a list of skills, and a project list replaces the user list. A gate blocks only with mode "blocking" (the default is advisory). Check with omc quality-gates list --stage ralplan.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -1038,7 +1098,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A blocking gate that returns BLOCK sends the stage back for changes.',
+          text: 'The model is told to rework the stage when a blocking gate returns BLOCK; no code enforces it.',
         },
       ],
       surface: 'session',
