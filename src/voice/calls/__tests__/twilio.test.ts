@@ -133,6 +133,7 @@ describe('Twilio classic voice', () => {
 
   it('builds the TwiML with escaped text and a wss address for the media stream', () => {
     expect(xmlEscape(`a<b>&"'`)).toBe('a&lt;b&gt;&amp;&quot;&apos;');
+    expect(gatherTwiml('https://x/y', 'pl-PL', '')).toContain('actionOnEmptyResult="true"');
     expect(gatherTwiml('https://x/y?a=1&b=2', 'pl-PL', '')).toContain('action="https://x/y?a=1&amp;b=2"');
     expect(mediaUrl('https://voice.example.com', 'abc')).toBe('wss://voice.example.com/voice/media/abc');
   });

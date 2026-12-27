@@ -82,6 +82,36 @@ describe('Telnyx call control', () => {
     expect(manager.get('call-1').state).toBe('completed');
   });
 
+  it('answers a call whose webhook arrives before the reply that carries its id', async () => {
+    const pair = generateKeyPairSync('ed25519');
+    const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
+    const provider = new MockProvider('telnyx');
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'early.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Dzień dobry',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
+    const timestamp = String(NOW_SECONDS);
+    const headers = {
+      'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
+    };
+    const place = provider.initiate.bind(provider);
+    provider.initiate = async (request) => {
+      const placed = await place(request);
+      const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+      expect(await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered)).toMatchObject({ status: 200 });
+      return placed;
+    };
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'answered', providerCallId: 'mock-call-1' });
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Dzień dobry']);
+  });
+
   it('hangs up the call when the opening turn fails', async () => {
     const pair = generateKeyPairSync('ed25519');
     const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');

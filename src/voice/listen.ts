@@ -42,7 +42,7 @@ export async function listenOnce(paneId: string, env: NodeJS.ProcessEnv = proces
     if (!sendToPane(paneId, sanitizeReplyInput(text), true)) {
       throw new Error(`pane ${paneId} did not take the text`);
     }
-    writeVoicePending(Date.now());
+    writeVoicePending(paneId, Date.now());
     return "sent";
   } finally {
     rmSync(workDir, { recursive: true, force: true });

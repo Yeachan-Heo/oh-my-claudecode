@@ -132,7 +132,7 @@ export async function handlePlivoWebhook(
   }
   if (record.provider !== 'plivo') return { status: 404 };
   if (params.Event === 'Hangup') {
-    deps.manager.setState(callId, 'completed');
+    deps.manager.setState(callId, 'completed', { hungUp: true });
     return { status: 200 };
   }
   if (record.state === 'completed' || record.state === 'failed') return xml('<Response><Hangup/></Response>');

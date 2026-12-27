@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
+import { voicePendingPath } from "../pending.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const KEYWORD_DETECTOR = join(REPO_ROOT, "scripts", "keyword-detector.mjs");
@@ -52,6 +53,7 @@ describe("voice-pending note in the prompt hook", () => {
     stateDir = join(dir, "omc-home", "state");
     mkdirSync(stateDir, { recursive: true });
     for (const name of names) saved[name] = process.env[name];
+    process.env.OMC_HOME = join(dir, "omc-home");
   });
 
   afterEach(() => {
@@ -64,8 +66,8 @@ describe("voice-pending note in the prompt hook", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function runHook(voiceOn: boolean, prompt = "please check the build"): string {
-    const env: NodeJS.ProcessEnv = { ...process.env, OMC_HOME: join(dir, "omc-home") };
+  function runHook(voiceOn: boolean, prompt = "please check the build", pane = "%7"): string {
+    const env: NodeJS.ProcessEnv = { ...process.env, OMC_HOME: join(dir, "omc-home"), TMUX_PANE: pane };
     if (voiceOn) env.OMC_VOICE = "1";
     else delete env.OMC_VOICE;
     const result = spawnSync(process.execPath, [KEYWORD_DETECTOR], {
@@ -79,7 +81,7 @@ describe("voice-pending note in the prompt hook", () => {
   }
 
   function writePending(createdAt: number): string {
-    const path = join(stateDir, "voice-pending.json");
+    const path = voicePendingPath("%7");
     writeFileSync(path, JSON.stringify({ createdAt }));
     return path;
   }
@@ -90,6 +92,15 @@ describe("voice-pending note in the prompt hook", () => {
     const stdout = runHook(true);
 
     expect(stdout).toContain(NOTE);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("leaves the marker for the pane that took the request when another session prompts first", () => {
+    const marker = writePending(Date.now() - 5_000);
+
+    expect(runHook(true, "please check the build", "%8")).not.toContain("Spoken request:");
+    expect(existsSync(marker)).toBe(true);
+    expect(runHook(true)).toContain(NOTE);
     expect(existsSync(marker)).toBe(false);
   });
 

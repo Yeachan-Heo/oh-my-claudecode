@@ -64,7 +64,7 @@ describe("omc voice listen", () => {
   }
 
   function pendingPath(): string {
-    return join(process.env.OMC_HOME as string, "state", "voice-pending.json");
+    return join(process.env.OMC_HOME as string, "state", "voice-pending-_7.json");
   }
 
   it("sends the transcript to the pane with Enter and writes the pending marker", async () => {

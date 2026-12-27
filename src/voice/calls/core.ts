@@ -124,17 +124,35 @@ export class CallManager {
       notes: [],
       transcript: [],
     };
-    try {
-      const placed = await this.options.provider.initiate({ callId: record.callId, to: input.to, from: this.options.from });
-      record.providerCallId = placed.providerCallId;
-    } catch (error) {
-      record.state = 'failed';
-      record.failure = `initiate: ${reason(error)}`;
-      this.options.store.save({ ...record, updatedAt: this.stamp() });
-      throw new Error(record.failure);
-    }
+    // Written first: the callee can answer, and the webhook can look the call up, before the provider's reply arrives.
     this.options.store.save(record);
-    return record;
+    let placed: { providerCallId: string };
+    try {
+      placed = await this.options.provider.initiate({ callId: record.callId, to: input.to, from: this.options.from });
+    } catch (error) {
+      const latest = this.get(record.callId);
+      // A webhook that answered or ended the call proves that the provider placed it, although its reply was lost.
+      if (latest.state === 'answered' || latest.state === 'completed') return latest;
+      const failure = `initiate: ${reason(error)}`;
+      this.write({ ...latest, state: 'failed', failure });
+      throw new Error(failure);
+    }
+    const latest = this.get(record.callId);
+    // An id that a webhook has already bound names the call itself; the reply can carry only the id of the request.
+    const bound = this.write({ ...latest, providerCallId: latest.providerCallId ?? placed.providerCallId });
+    return TERMINAL.includes(bound.state) && !bound.hungUp ? this.hangUpLate(bound) : bound;
+  }
+
+  /** Hangs up a call that was ended before the provider's id was known. A failed hangup leaves it failed, so `end` can retry. */
+  private async hangUpLate(record: CallRecord): Promise<CallRecord> {
+    const { callId, providerCallId } = record;
+    try {
+      await this.options.provider.hangup({ callId, providerCallId: providerCallId! });
+    } catch (error) {
+      const latest = this.get(callId);
+      return latest.hungUp ? latest : this.write({ ...latest, state: 'failed', failure: latest.failure ?? `hangup: ${reason(error)}` });
+    }
+    return this.write({ ...this.get(callId), hungUp: true });
   }
 
   get(callId: string): CallRecord {

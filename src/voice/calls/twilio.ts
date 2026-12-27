@@ -38,11 +38,14 @@ export function xmlEscape(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/** Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. */
+/**
+ * Speaks `spoken` (when not empty) and listens for the callee's answer, which comes back to `actionUrl`. Silence comes back
+ * too: without actionOnEmptyResult Twilio would go on to the next instruction, and with none left it ends the call.
+ */
 export function gatherTwiml(actionUrl: string, language: string, spoken: string): string {
   const say = spoken === '' ? '' : `<Say>${xmlEscape(spoken)}</Say>`;
   return twiml(
-    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto">${say}</Gather>`,
+    `<Gather input="speech" language="${xmlEscape(language)}" action="${xmlEscape(actionUrl)}" method="POST" speechTimeout="auto" actionOnEmptyResult="true">${say}</Gather>`,
   );
 }
 
