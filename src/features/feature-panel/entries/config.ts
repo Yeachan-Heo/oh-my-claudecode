@@ -440,12 +440,12 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'ast_grep_search, ast_grep_replace, oc_path, repo_map, document_read, archive_read, sqlite_read, text_read, media_read, media_frame, vision_describe, binary_open, conflict_list, the debug launch program and artifact_publish refuse paths outside the project root. Language server tools (lsp_*) and Claude Code\'s own Read and Bash are not limited.',
+          text: 'ast_grep_search, ast_grep_replace, oc_path, repo_map, document_read, archive_read, sqlite_read, text_read, media_read, media_frame, vision_describe, binary_open, conflict_list, the debug launch program and artifact_publish refuse paths outside the project root. Language server tools (lsp_*), the code that research_exec runs and Claude Code\'s own Read and Bash are not limited.',
         },
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'The tools listed above can reach paths outside the project root. These stay inside the project either way: text_edit, apply_patch, apply_patch_undo, edit_file, conflict_resolve, jq_query, image and GIF inputs, compress, TTS output, the sandbox store, Telegram file sends, research_exec data and test_report_import.',
+          text: 'The tools listed above can reach paths outside the project root.',
         },
       ],
       surface: 'session',
@@ -561,14 +561,14 @@ const file: GroupFile = {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: a small plain prompt starts no heavy mode; slash commands are not size-checked by default.',
+      summary: 'Plugin only: holds back ralph, autopilot and ralplan for small plain prompts; short ralph goes to ralplan.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Heavy modes are held back for a small prompt. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
+          text: 'ralph, autopilot and ralplan are held back for a small prompt; ultragoal is not. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
         },
       ],
       surface: 'session',
@@ -891,7 +891,7 @@ const file: GroupFile = {
       summary: 'Set to false to let heavy modes start for small prompts while the size filter itself stays on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.suppressHeavyModesForSmallTasks', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'Heavy modes are held back for small prompts while the size filter is on.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small prompts while the size filter is on.' }],
     },
     {
       kind: 'option',
