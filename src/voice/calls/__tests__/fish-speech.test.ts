@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { openMouth } from '../fish-speech.js';
+import { openMouth, openMouthWithSilenceLimit } from '../fish-speech.js';
 import type { FishSocket, MouthOptions, OpenFishSocket } from '../stream-ports.js';
 
 const options: MouthOptions = { voiceId: 'voice-test', model: 'model-test', latency: 'low' };
@@ -77,6 +77,7 @@ function fakeFish() {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const audio = (...bytes: number[]) => ({ event: 'audio', audio: new Uint8Array(bytes) });
 
 /** Records unhandled promise rejections until `stop` is called. */
@@ -288,5 +289,116 @@ describe('openMouth', () => {
     await tick();
     unhandled.stop();
     expect(unhandled.reasons).toEqual([]);
+  });
+
+  it('sends text written after the socket is open, in order', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouth(fish.open, options);
+    const utterance = mouth.speak(() => {});
+    await tick();
+
+    utterance.write('one ');
+    utterance.write('two ');
+    utterance.write('three');
+    utterance.end();
+    expect(fish.sockets[0].sent).toEqual([
+      { event: 'start', request: { text: '', reference_id: 'voice-test', format: 'pcm', sample_rate: 8000, latency: 'low' } },
+      { event: 'text', text: 'one ' },
+      { event: 'text', text: 'two ' },
+      { event: 'text', text: 'three' },
+      { event: 'flush' },
+      { event: 'stop' },
+    ]);
+    fish.sockets[0].receive({ event: 'finish', reason: 'stop' });
+    await expect(utterance.done).resolves.toBe('finished');
+  });
+
+  it('rejects done when Fish stays silent after the text ends, and closes the socket', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouthWithSilenceLimit(fish.open, options, 30);
+    const utterance = mouth.speak(() => {});
+    await tick();
+
+    utterance.write('hello');
+    utterance.end();
+    await expect(utterance.done).rejects.toThrow('stayed silent');
+    expect(fish.sockets[0].closed).toBe(true);
+  });
+
+  it('does not give up while audio keeps arriving after the text ends', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouthWithSilenceLimit(fish.open, options, 100);
+    const utterance = mouth.speak(() => {});
+    await tick();
+
+    utterance.end();
+    for (let i = 0; i < 15; i += 1) {
+      await sleep(10);
+      fish.sockets[0].receive(audio(1, 0));
+    }
+    fish.sockets[0].receive({ event: 'finish', reason: 'stop' });
+    await expect(utterance.done).resolves.toBe('finished');
+  });
+
+  it('does not report an unhandled rejection when nobody listens for done', async () => {
+    const fish = fakeFish();
+    const unhandled = watchUnhandled();
+    const mouth = await openMouth(fish.open, options);
+    mouth.speak(() => {});
+    await tick();
+
+    fish.sockets[0].closeFromServer();
+    await sleep(10);
+    unhandled.stop();
+    expect(unhandled.reasons).toEqual([]);
+  });
+
+  it('rejects done on an audio message with no audio field, or with text instead of bytes', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouth(fish.open, options);
+    const first = mouth.speak(() => {});
+    await tick();
+    fish.sockets[0].receive({ event: 'audio' });
+    await expect(first.done).rejects.toThrow('without audio bytes');
+
+    const second = mouth.speak(() => {});
+    await tick();
+    fish.sockets[1].receive({ event: 'audio', audio: 'hello' });
+    await expect(second.done).rejects.toThrow('without audio bytes');
+  });
+
+  it('ignores an empty audio message and keeps waiting for finish', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouth(fish.open, options);
+    const chunks: number[][] = [];
+    const utterance = mouth.speak((pcm) => chunks.push(Array.from(pcm)));
+    await tick();
+
+    fish.sockets[0].receive(audio());
+    expect(chunks).toEqual([]);
+    fish.sockets[0].receive({ event: 'finish', reason: 'stop' });
+    await expect(utterance.done).resolves.toBe('finished');
+  });
+
+  it('does not restart the silence timer on an empty audio message', async () => {
+    const fish = fakeFish();
+    const mouth = await openMouthWithSilenceLimit(fish.open, options, 40);
+    const utterance = mouth.speak(() => {});
+    await tick();
+
+    utterance.end();
+    let outcome = 'pending';
+    utterance.done.then(
+      () => {
+        outcome = 'finished';
+      },
+      (error: Error) => {
+        outcome = error.message;
+      },
+    );
+    await sleep(25);
+    fish.sockets[0].receive(audio());
+    await sleep(25);
+    expect(outcome).toContain('stayed silent');
   });
 });

@@ -4,7 +4,7 @@ import { decode, encode } from '@msgpack/msgpack';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openFishSocket } from '../fish-wire.js';
 import type { FishSocket } from '../stream-ports.js';
-import { acceptWebSocket, connectWebSocket, type WsConnection } from '../ws.js';
+import { acceptWebSocket, connectWebSocket, websocketAccept, type WsConnection } from '../ws.js';
 
 const KEY = 'fake-key-for-tests';
 const WRONG_KEY = 'fake-wrong-key';
@@ -12,6 +12,8 @@ const MODEL = 'fake-model';
 const PATH = '/v1/tts/live';
 const OP_BINARY = 0x2;
 const OP_CONTINUATION = 0x0;
+const OP_TEXT = 0x1;
+const OP_CLOSE = 0x8;
 
 let server: Server;
 let base: string;
@@ -192,3 +194,55 @@ async function waitFor(check: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+/** A server that answers the upgrade with 101 and sends `frames` in the same write, so they arrive as one packet. */
+async function serverSendingWithHandshake(frames: Buffer[]): Promise<{ base: string; stop: () => Promise<void> }> {
+  const handshakeServer = createServer();
+  const sockets: Duplex[] = [];
+  handshakeServer.on('upgrade', (request, socket) => {
+    sockets.push(socket);
+    const accept = websocketAccept(String(request.headers['sec-websocket-key']));
+    const answer = ['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${accept}`, '', ''].join('\r\n');
+    socket.write(Buffer.concat([Buffer.from(answer), ...frames]));
+  });
+  await new Promise<void>((resolve) => handshakeServer.listen(0, '127.0.0.1', () => resolve()));
+  const port = (handshakeServer.address() as { port: number }).port;
+  return {
+    base: `ws://127.0.0.1:${port}`,
+    stop: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        handshakeServer.close(() => resolve());
+      }),
+  };
+}
+
+describe('connectWebSocket when frames come with the handshake', () => {
+  it('delivers messages that arrive in the same packet as the 101 answer, in order', async () => {
+    const server = await serverSendingWithHandshake([
+      serverFrame(true, OP_TEXT, Buffer.from('first')),
+      serverFrame(true, OP_TEXT, Buffer.from('second')),
+    ]);
+    try {
+      const client = await connectWebSocket(`${server.base}/`);
+      const received: string[] = [];
+      client.on('message', (text: string) => received.push(text));
+      await waitFor(() => received.length === 2);
+      expect(received).toEqual(['first', 'second']);
+      client.close();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('reports close for a close frame that arrives in the same packet as the 101 answer', async () => {
+    const server = await serverSendingWithHandshake([serverFrame(true, OP_CLOSE, Buffer.from([0x03, 0xe8]))]);
+    try {
+      const client = await connectWebSocket(`${server.base}/`);
+      const closed = new Promise<void>((resolve) => client.on('close', () => resolve()));
+      await closed;
+    } finally {
+      await server.stop();
+    }
+  });
+});

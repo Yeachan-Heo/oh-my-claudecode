@@ -34,6 +34,7 @@ export class WsConnection extends EventEmitter {
   private fragmentBytes = 0;
   private fragmentOpcode = OP_TEXT;
   private closed = false;
+  private started = false;
 
   /** `masking` is true on the client side, where every frame sent is masked. */
   constructor(
@@ -56,10 +57,24 @@ export class WsConnection extends EventEmitter {
     return !this.closed;
   }
 
-  /** Bytes that arrived with the handshake, or any bytes handed over by the caller. */
+  /** Bytes that arrived with the handshake, or any bytes handed over by the caller. They are parsed once `start` has run. */
   push(chunk: Buffer): void {
     if (this.closed) return;
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    if (this.started) this.parse();
+  }
+
+  /**
+   * Starts delivering messages. Until then nothing is emitted, so a caller that attaches its listeners in the same turn sees
+   * every message in order, including the ones that came with the handshake.
+   */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    if (this.closed) {
+      this.emit('close');
+      return;
+    }
     this.parse();
   }
 
@@ -164,7 +179,8 @@ export class WsConnection extends EventEmitter {
   private finish(): void {
     if (this.closed) return;
     this.closed = true;
-    this.emit('close');
+    // Before start() the close event waits for start(), so the caller hears it.
+    if (this.started) this.emit('close');
   }
 }
 
@@ -214,6 +230,8 @@ export function acceptWebSocket(request: IncomingMessage, socket: Duplex, head: 
   );
   const connection = new WsConnection(socket, false);
   if (head.length > 0) connection.push(head);
+  // The caller takes the connection in this turn and attaches its listeners; messages are delivered after that turn.
+  setImmediate(() => connection.start());
   return connection;
 }
 
@@ -257,6 +275,8 @@ export function connectWebSocket(url: string, headers: Readonly<Record<string, s
       const connection = new WsConnection(socket, true);
       if (head.length > 0) connection.push(head);
       resolve(connection);
+      // The caller attaches its listeners in the turn that the promise resolves in; messages are delivered after that turn.
+      setImmediate(() => connection.start());
     });
     request.on('response', (response: IncomingMessage) => {
       clearTimeout(timer);

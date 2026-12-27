@@ -7,8 +7,13 @@ import { bytesToPcm16 } from './ulaw.js';
 
 const PATH = '/v1/tts/live';
 const SAMPLE_RATE = 8000;
+/** How long Fish may stay silent after the text has ended before the utterance is given up. Each audio message restarts it. */
+const SILENCE_LIMIT_MS = 5_000;
 
-export const openMouth: OpenMouth = async (open: OpenFishSocket, options: MouthOptions): Promise<Mouth> => {
+export const openMouth: OpenMouth = (open, options) => openMouthWithSilenceLimit(open, options, SILENCE_LIMIT_MS);
+
+/** `openMouth` with another silence limit after the text ends. Tests use a short one. */
+export async function openMouthWithSilenceLimit(open: OpenFishSocket, options: MouthOptions, silenceMs: number): Promise<Mouth> {
   let closed = false;
   let ahead: Promise<FishSocket> | null = null;
   const active = new Set<() => void>();
@@ -42,7 +47,7 @@ export const openMouth: OpenMouth = async (open: OpenFishSocket, options: MouthO
       if (closed) throw new Error('mouth is closed');
       const link = ahead ?? openSocket();
       ahead = openSocket();
-      return startUtterance(link, options, onAudio, active);
+      return startUtterance(link, options, onAudio, active, silenceMs);
     },
     close() {
       closed = true;
@@ -51,13 +56,14 @@ export const openMouth: OpenMouth = async (open: OpenFishSocket, options: MouthO
       ahead = null;
     },
   };
-};
+}
 
 function startUtterance(
   link: Promise<FishSocket>,
   options: MouthOptions,
   onAudio: (pcm: Int16Array) => void,
   active: Set<() => void>,
+  silenceMs: number,
 ): Utterance {
   let resolveDone!: (outcome: 'finished' | 'cancelled') => void;
   let rejectDone!: (error: Error) => void;
@@ -65,17 +71,22 @@ function startUtterance(
     resolveDone = resolve;
     rejectDone = reject;
   });
+  // A caller that does not listen for the outcome must not turn a rejection into an unhandled one. The caller still gets
+  // the rejection from `done`.
+  done.catch(() => {});
 
   let socket: FishSocket | undefined;
   let settled = false;
   let ended = false;
   let carry = Buffer.alloc(0);
+  let silenceTimer: ReturnType<typeof setTimeout> | undefined;
   const queued: Record<string, unknown>[] = [];
 
   /** Ends the utterance once: closes the socket and drops anything not yet sent. */
   const settle = (outcome: 'finished' | 'cancelled' | Error): void => {
     if (settled) return;
     settled = true;
+    clearTimeout(silenceTimer);
     active.delete(cancel);
     queued.length = 0;
     socket?.close();
@@ -84,6 +95,12 @@ function startUtterance(
   };
 
   const cancel = (): void => settle('cancelled');
+
+  /** Starts the wait for Fish to finish again. Runs when the text ends and on every audio message after that. */
+  const armSilenceTimer = (): void => {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => settle(new Error(`Fish stayed silent for ${silenceMs} ms after the text ended`)), silenceMs);
+  };
 
   const send = (message: Record<string, unknown>): void => {
     if (socket) socket.send(message);
@@ -100,8 +117,16 @@ function startUtterance(
       ready.onMessage((message) => {
         if (settled) return;
         if (message.event === 'audio') {
+          const audio = message.audio;
+          if (!(audio instanceof Uint8Array)) {
+            settle(new Error('Fish sent an audio message without audio bytes'));
+            return;
+          }
+          // An empty frame carries no samples. It is ignored and does not count as Fish still talking.
+          if (audio.length === 0) return;
+          if (ended) armSilenceTimer();
           // Samples are two bytes each; an odd byte waits for the next audio message.
-          const bytes = Buffer.concat([carry, message.audio as Uint8Array]);
+          const bytes = Buffer.concat([carry, audio]);
           const whole = bytes.length - (bytes.length % 2);
           carry = bytes.subarray(whole);
           if (whole > 0) onAudio(bytesToPcm16(bytes.subarray(0, whole)));
@@ -133,6 +158,7 @@ function startUtterance(
       ended = true;
       send({ event: 'flush' });
       send({ event: 'stop' });
+      armSilenceTimer();
     },
     cancel,
     done,
