@@ -11,10 +11,12 @@
  *   - quick:    Skips cwd parity check by default
  */
 
+import { basename, resolve } from 'path';
 import type {
   FactcheckMode,
   FactcheckPolicy,
   FactcheckResult,
+  GuardsConfig,
   Mismatch,
   Severity,
 } from './types.js';
@@ -27,7 +29,8 @@ import {
   checkCommands,
   checkCwdParity,
 } from './checks.js';
-import { loadGuardsConfig } from './config.js';
+import { loadGuardsConfig, shouldUseStrictMode } from './config.js';
+import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 
 export type {
   FactcheckClaims,
@@ -158,6 +161,18 @@ export function runChecks(
 }
 
 /**
+ * The mode of a run that names none: strict when the project directory name matches
+ * guards.factcheck.strict_project_patterns, otherwise guards.factcheck.mode.
+ */
+function defaultModeOf(workspace: string, config: GuardsConfig): FactcheckMode {
+  const projectDir = getWorktreeRoot(workspace) ?? workspace;
+  if (shouldUseStrictMode(basename(projectDir), config.factcheck.strict_project_patterns)) {
+    return 'strict';
+  }
+  return config.factcheck.mode as FactcheckMode;
+}
+
+/**
  * Convenience wrapper: load config and run checks in one call.
  */
 export function runFactcheck(
@@ -169,6 +184,6 @@ export function runFactcheck(
   },
 ): FactcheckResult {
   const config = loadGuardsConfig(options?.workspace);
-  const mode = options?.mode ?? (config.factcheck.mode as FactcheckMode);
+  const mode = options?.mode ?? defaultModeOf(resolve(options?.workspace ?? process.cwd()), config);
   return runChecks(claims, mode, config.factcheck, options?.runtimeCwd);
 }
