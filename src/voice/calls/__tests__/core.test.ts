@@ -45,7 +45,41 @@ describe('voice call manager', () => {
     expect(manager.get('call-1').state).toBe('initiated');
     expect(provider.calls.get('mock-call-1')?.to).toBe('+48500000000');
     expect(statSync(join(root, 'calls.jsonl')).mode & 0o777).toBe(0o600);
-    expect(readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('knows the call while the provider places it, and keeps what a webhook stored meanwhile', async () => {
+    const manager = build();
+    vi.spyOn(provider, 'initiate').mockImplementation(async ({ callId }) => {
+      manager.setState(callId, 'answered', { providerCallId: 'call-uuid' });
+      await manager.hear(callId, 'Halo');
+      return { providerCallId: 'request-uuid' };
+    });
+    const record = await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    expect(record).toMatchObject({ state: 'answered', providerCallId: 'call-uuid' });
+    expect(manager.get('call-1').transcript).toHaveLength(2);
+  });
+
+  it('keeps an answered call when the reply of the provider is lost', async () => {
+    const manager = build();
+    vi.spyOn(provider, 'initiate').mockImplementation(async ({ callId }) => {
+      manager.setState(callId, 'answered', { providerCallId: 'call-uuid' });
+      throw new Error('timeout');
+    });
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'answered', providerCallId: 'call-uuid' });
+  });
+
+  it('hangs up a call that was ended before its provider id was known, and lets end retry a failed hangup', async () => {
+    const manager = build();
+    const place = provider.initiate.bind(provider);
+    vi.spyOn(provider, 'initiate').mockImplementation(async (request) => {
+      await manager.end(request.callId);
+      return place(request);
+    });
+    vi.spyOn(provider, 'hangup').mockRejectedValueOnce(new Error('busy'));
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'failed', failure: 'hangup: busy' });
+    expect(await manager.end('call-1')).toMatchObject({ hungUp: true });
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
   });
 
   it('marks a call that nobody answers within the reaper time as failed:stale', async () => {

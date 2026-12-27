@@ -14,6 +14,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_SILENT_ROUNDS = 3;
 /** Seconds the call is held by a pause while its turn runs. A redirect then asks this address again. */
 const POLL_PAUSE_SECONDS = 1;
+/** The CallStatus values of a call that has ended. */
+const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -162,8 +164,8 @@ export interface TwilioWebhookDeps {
  * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
  * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
- * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. A turn that fails ends
- * the call with failed:turn.
+ * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. The status of an ended
+ * call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -177,7 +179,9 @@ export async function handleTwilioWebhook(
   if (!verifyTwilioSignature(deps.authToken, deps.publicBaseUrl + request.target, params, signature)) {
     return { status: 403 };
   }
-  if (url.searchParams.get('event') === 'status') return statusReport(deps.manager, callId, params);
+  if (url.searchParams.get('event') === 'status' || ENDED_STATUSES.includes(params.CallStatus ?? '')) {
+    return statusReport(deps.manager, callId, params);
+  }
   let record: CallRecord;
   try {
     record = deps.manager.get(callId);
@@ -192,7 +196,7 @@ export async function handleTwilioWebhook(
       deps.manager.setState(callId, 'failed', { failure: 'provider: realtime call with policy none' });
       return xml(hangupTwiml());
     }
-    deps.manager.setState(callId, 'answered');
+    deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
@@ -209,7 +213,8 @@ export async function handleTwilioWebhook(
       }
       return xml(gatherTwiml(action, deps.language, deps.voice, ''));
     }
-    if (firstHit) deps.manager.setState(callId, 'answered');
+    // The webhook can overtake the reply that places the call, and that reply can be lost; the signed CallSid names the call.
+    if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     deps.manager.silence(callId, true);
     void deps.manager.startTurn(callId, speech === '' ? null : speech);
     turn = await deps.manager.takeTurn(callId, waitMs);
@@ -236,10 +241,9 @@ function statusReport(manager: CallManager, callId: string, params: Readonly<Rec
   }
   if (record.provider !== 'twilio') return { status: 404 };
   const status = params.CallStatus ?? '';
-  if (status === 'completed') manager.setState(callId, 'completed');
-  else if (status === 'busy' || status === 'no-answer' || status === 'failed' || status === 'canceled') {
-    manager.setState(callId, 'failed', { failure: `provider: ${status}` });
-  }
+  const ended = { providerCallId: params.CallSid, hungUp: true };
+  if (status === 'completed') manager.setState(callId, 'completed', ended);
+  else if (ENDED_STATUSES.includes(status)) manager.setState(callId, 'failed', { ...ended, failure: `provider: ${status}` });
   return { status: 200 };
 }
 

@@ -61,6 +61,43 @@ describe('Twilio classic voice', () => {
       params,
     );
 
+  it.each(['classic', 'realtime'] as const)('can hang up a %s call that was answered before the reply that places it was lost', async (mode) => {
+    const early = new MockProvider('twilio');
+    const calls = new CallManager({
+      provider: early,
+      store: new CallStore(join(root, `early-${mode}.jsonl`)),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Halo',
+      newId: () => 'call-3',
+    });
+    const place = early.initiate.bind(early);
+    early.initiate = async (request) => {
+      const { providerCallId } = await place(request);
+      const target = '/voice/twilio?callId=call-3';
+      const params = { CallSid: providerCallId };
+      const deps = { manager: calls, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' };
+      const answer = await handleTwilioWebhook(deps, { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, params) } }, params);
+      expect(answer.status).toBe(200);
+      throw new Error('timeout');
+    };
+    expect(await calls.initiate({ to: '+48500000000', task: 'umów wizytę', mode })).toMatchObject({ state: 'answered', providerCallId: 'mock-call-3' });
+    await calls.end('call-3');
+    expect(early.calls.get('mock-call-3')?.hungUp).toBe(true);
+  });
+
+  it.each([
+    ['completed', { state: 'completed', hungUp: true }],
+    ['no-answer', { state: 'failed', failure: 'provider: no-answer', hungUp: true }],
+  ])('ends the record without a turn when Twilio reports the call as %s', async (CallStatus, expected) => {
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    if (CallStatus === 'completed') await webhook({ CallSid: 'CA1', CallStatus: 'in-progress' });
+    const turns = manager.get('call-1').transcript.length;
+    expect(await webhook({ CallSid: 'CA1', CallStatus, SpeechResult: 'Halo' })).toEqual({ status: 200 });
+    expect(manager.get('call-1')).toMatchObject(expected);
+    expect(manager.get('call-1').transcript).toHaveLength(turns);
+  });
+
   it('computes the signature over the URL and the sorted parameters, and compares it in constant time', () => {
     const params = { To: '+48500000000', CallSid: 'CA1', Digits: '1' };
     const url = `${PUBLIC}/voice/twilio?callId=call-1`;
@@ -153,6 +190,7 @@ describe('Twilio classic voice', () => {
 
   it('builds the TwiML with escaped text and a wss address for the media stream', () => {
     expect(xmlEscape(`a<b>&"'`)).toBe('a&lt;b&gt;&amp;&quot;&apos;');
+    expect(gatherTwiml('https://x/y', 'pl-PL', undefined, '')).toContain('actionOnEmptyResult="true"');
     expect(gatherTwiml('https://x/y?a=1&b=2', 'pl-PL', undefined, '')).toContain('action="https://x/y?a=1&amp;b=2"');
     expect(gatherTwiml('https://x/y', 'pl-PL', 'Polly.Ewa', 'Dzień dobry')).toContain(
       '<Say language="pl-PL" voice="Polly.Ewa">Dzień dobry</Say>',

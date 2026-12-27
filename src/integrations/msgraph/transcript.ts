@@ -78,15 +78,15 @@ function isRunning(resource: string): boolean {
 }
 
 const TRANSCRIPT_RESOURCE =
-  /^users\/([^/]+)\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
+  /^users(?:\('([^']+)'\)|\/([^/]+))\/onlineMeetings(?:\('([^']+)'\)|\/([^/]+))\/transcripts(?:\('([^']+)'\)|\/([^/]+))$/;
 
 /** The user, meeting and transcript ids of a transcript resource, or null for any other resource. */
 export function parseTranscriptResource(resource: string): TranscriptResource | null {
   const match = TRANSCRIPT_RESOURCE.exec(resource);
   if (!match) return null;
-  const userId = match[1];
-  const meetingId = match[2] ?? match[3];
-  const transcriptId = match[4] ?? match[5];
+  const userId = match[1] ?? match[2];
+  const meetingId = match[3] ?? match[4];
+  const transcriptId = match[5] ?? match[6];
   if (!userId || !meetingId || !transcriptId) return null;
   return { userId, meetingId, transcriptId };
 }
