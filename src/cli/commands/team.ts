@@ -1022,28 +1022,14 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
     const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
-    const { deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
+    const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
     if (!snapshot) {
       console.log(`No team state found for ${teamName}`);
       return;
     }
-    const leaderGuidance = deriveTeamLeaderGuidance({
-      tasks: {
-        pending: snapshot.tasks.pending,
-        blocked: snapshot.tasks.blocked,
-        inProgress: snapshot.tasks.in_progress,
-        completed: snapshot.tasks.completed,
-        failed: snapshot.tasks.failed,
-      },
-      workers: {
-        total: snapshot.workers.length,
-        alive: snapshot.workers.filter((worker) => worker.alive).length,
-        idle: snapshot.workers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
-        nonReporting: snapshot.nonReportingWorkers.length,
-      },
-    });
+    const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshot));
     const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
     const { readTeamConfig } = await import('../../team/monitor.js');
     const config = await readTeamConfig(teamName, cwd);
