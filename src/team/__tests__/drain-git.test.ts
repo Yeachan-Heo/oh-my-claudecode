@@ -860,6 +860,56 @@ describe('Team drain Git operations', () => {
     git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
   }, 30000);
 
+  it.skipIf(process.platform !== 'linux')('preserves a user edit made by a smudge filter during interrupted leader checkout recovery', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, '.gitattributes', 'README.md filter=recover\nz-slow.bin filter=slow\n');
+    const worker = fixture.workers[0];
+    git(worker.worktreePath, 'reset', '--hard', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    const { pidFile } = installLeaderCheckoutStop('recovery-edit', [
+      '  grep -q "# worker edit" README.md || exit 1',
+    ]);
+    const filter = join(repoRoot, '..', 'recovery-edit-smudge');
+    const counter = join(repoRoot, '..', 'recovery-edit-counter');
+    writeFileSync(filter, [
+      '#!/bin/sh',
+      'content=$(cat)',
+      'if [ "$PWD" -ef "$OMC_TEST_LEADER" ] && [ "$content" = "# test repo" ]; then',
+      '  if [ -e "$OMC_TEST_RECOVER_COUNTER" ]; then',
+      "    printf '# user edit during recovery\\n' > README.md",
+      '  else',
+      '    : > "$OMC_TEST_RECOVER_COUNTER"',
+      '  fi',
+      'fi',
+      'printf "%s\\n" "$content"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('OMC_TEST_RECOVER_FILTER', filter);
+    vi.stubEnv('OMC_TEST_RECOVER_COUNTER', counter);
+    git(repoRoot, 'config', 'filter.recover.smudge', 'exec "$OMC_TEST_RECOVER_FILTER"');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let outcome: Awaited<ReturnType<typeof drain>>;
+    let warnings = '';
+    try {
+      outcome = await drain(handle);
+    } finally {
+      warnings = warn.mock.calls.flat().join('\n');
+      warn.mockRestore();
+    }
+
+    expect(outcome).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(pidFile + '.started')).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# user edit during recovery\n');
+    expect(warnings).toContain('README.md');
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+  }, 30000);
+
   it.skipIf(process.platform !== 'linux')('recovers a CRLF-converted added file after an interrupted leader checkout and permits retry', async () => {
     const { repoRoot, leaderBranch } = config;
     const base = fixture.getBranchSha(leaderBranch);

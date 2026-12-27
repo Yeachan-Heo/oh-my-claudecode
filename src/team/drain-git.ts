@@ -362,33 +362,52 @@ function matchesLeaderEntry(worktree: string, source: string, name: string, entr
   return expected.equals(state.content);
 }
 
-function restoreLeaderBase(worktree: string, name: string, baseEntry: LeaderTreeEntry | undefined, baseCommit: string, timeout: number, deadline: number): boolean {
+function sameLeaderPathState(left: LeaderPathState | undefined, right: LeaderPathState): boolean {
+  if (!left || left.kind !== right.kind) return false;
+  if (left.kind === 'symlink' && right.kind === 'symlink') return left.target.equals(right.target);
+  if (left.kind === 'file' && right.kind === 'file') return left.exec === right.exec && left.content.equals(right.content);
+  return left.kind === 'absent';
+}
+
+function restoreLeaderBase(worktree: string, name: string, baseEntry: LeaderTreeEntry | undefined, baseCommit: string, matched: LeaderPathState, timeout: number, deadline: number): boolean {
   const path = checkoutFile(worktree, name);
   if (!path || !baseEntry || baseEntry.type !== 'blob') return false;
-  const state = readLeaderPathState(path);
-  if (!state || state.kind === 'other') return false;
+  let temp: string | undefined;
   try {
+    let prepared: { kind: 'symlink'; target: Buffer } | { kind: 'file'; content: Buffer };
     if (baseEntry.mode === '120000') {
       const target = rawBlob(worktree, baseEntry.oid, timeout, deadline);
       if (!target) return false;
-      if (state.kind !== 'absent') unlinkSync(path);
-      mkdirSync(dirname(path), { recursive: true });
-      symlinkSync(target.toString('utf8'), path);
-      return true;
+      prepared = { kind: 'symlink', target };
+    } else if (baseEntry.mode === '100644' || baseEntry.mode === '100755') {
+      const content = checkoutRepresentation(worktree, baseCommit, name, baseEntry.oid, timeout, deadline);
+      if (!content) return false;
+      prepared = { kind: 'file', content };
+    } else {
+      return false;
     }
-    if (baseEntry.mode !== '100644' && baseEntry.mode !== '100755') return false;
-    const content = checkoutRepresentation(worktree, baseCommit, name, baseEntry.oid, timeout, deadline);
-    if (!content) return false;
-    if (state.kind === 'absent') mkdirSync(dirname(path), { recursive: true });
-    else if (state.kind === 'symlink') unlinkSync(path);
-    writeFileSync(path, content);
-    if (process.platform !== 'win32') {
-      const mode = lstatSync(path).mode & 0o777;
-      chmodSync(path, baseEntry.mode === '100755' ? (mode | 0o111) : (mode & ~0o111));
+    const dir = dirname(path);
+    mkdirSync(dir, { recursive: true });
+    temp = join(dir, `.omc-restore-${randomUUID()}`);
+    if (prepared.kind === 'symlink') symlinkSync(prepared.target.toString('utf8'), temp);
+    else writeFileSync(temp, prepared.content);
+    const current = readLeaderPathState(path);
+    if (!current || !sameLeaderPathState(current, matched)) return false;
+    if (prepared.kind === 'file' && process.platform !== 'win32') {
+      const mode = current.kind === 'file' ? lstatSync(path).mode & 0o777 : lstatSync(temp).mode & 0o777;
+      chmodSync(temp, baseEntry.mode === '100755' ? (mode | 0o111) : (mode & ~0o111));
     }
+    if (current.kind !== 'absent') setAsideCheckout(worktree, [name], deadline);
+    renameSync(temp, path);
+    temp = undefined;
     return true;
-  } catch {
+  } catch (err) {
+    if (err instanceof DrainTimeout) throw err;
     return false;
+  } finally {
+    if (temp) {
+      try { rmSync(temp, { force: true }); } catch { /* The temporary file is outside the restored path. */ }
+    }
   }
 }
 
@@ -477,7 +496,7 @@ function recoverLeaderCheckout(journal: string, timeout: number, deadline: numbe
       }
       if (matchesLeaderEntry(worktree, base, name, baseEntry, state, timeout, deadline) === true) continue;
       if (matchesLeaderEntry(worktree, commit, name, targetEntry, state, timeout, deadline) === true &&
-          restoreLeaderBase(worktree, name, baseEntry, base, timeout, deadline)) continue;
+          restoreLeaderBase(worktree, name, baseEntry, base, state, timeout, deadline)) continue;
       uncertain.push(name);
     }
   } else if (trackedNames.length > 0 && head !== commit.toLowerCase()) {
