@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { link, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { terminateOwnedProcessGroup } from '../platform/process-utils.js';
 
 
 import {
@@ -891,6 +892,26 @@ function readShutdownMessage(cwd: string, path: string): ShutdownMessage | null 
   return JSON.parse(readFileSync(path, 'utf8')) as ShutdownMessage;
 }
 
+function linuxOwnerGroupStopped(groupId: number): boolean {
+  try {
+    process.kill(-groupId, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  // An unreaped zombie keeps the group visible even after all work has stopped.
+  for (const pid of readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (Number(group) === groupId && state !== 'Z' && state !== 'X') return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+  }
+  return true;
+}
+
 async function retireStalledServiceOwner(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, path: string, id: string, allowDrain: boolean,
 ): Promise<boolean | 'recovering'> {
@@ -920,9 +941,18 @@ async function retireStalledServiceOwner(
     if (observeProcessIdentity({ pid: owner.pid, process_started_at: fence.record.service_owner_started_at }) !== 'matching') {
       throw new Error('runtime_owner_fence_lost');
     }
-    process.kill(owner.pid, 'SIGKILL');
     const deadline = Date.now() + 2_000;
-    while (!isProcessIdentityDead(owner)) {
+    if (process.platform === 'linux') {
+      // The detached service owner leads the group inherited by Git and its hooks.
+      const result = await terminateOwnedProcessGroup({
+        pid: owner.pid, processGroupId: owner.pid, expectedStartIdentity: owner.process_started_at.slice('linux:'.length),
+        deadlineAt: new Date(deadline).toISOString(), force: true,
+      });
+      if (result !== 'terminated' && result !== 'already-dead') throw new Error('runtime_owner_fence_lost');
+    } else {
+      process.kill(owner.pid, 'SIGKILL');
+    }
+    while (!isProcessIdentityDead(owner) || (process.platform === 'linux' && !linuxOwnerGroupStopped(owner.pid))) {
       if (Date.now() >= deadline) throw new Error('runtime_owner_unavailable');
       await new Promise(resolve => setTimeout(resolve, 50));
     }

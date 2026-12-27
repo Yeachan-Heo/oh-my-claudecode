@@ -412,7 +412,6 @@ export async function startMergeOrchestrator(
   if (service && live && (live.generation > service.generation || (live.generation === service.generation && live.attemptId !== service.attemptId))) {
     throw new Error('auto_merge_service_owned_by_live_generation');
   }
-  if (service) liveServiceOwners.set(config.teamName, service);
   const ownsService = (): boolean => {
     const current = liveServiceOwners.get(config.teamName);
     if (service && (current?.generation !== service.generation || current.attemptId !== service.attemptId)) return false;
@@ -422,7 +421,7 @@ export async function startMergeOrchestrator(
   const workers = new Map<string, WorkerEntry>();
   // Keep unregistered workers' bases through the successor's incremental registration.
   const bases = new Map<string, string>();
-  if (config.instanceId && existsSync(persistedPath)) {
+  if (config.instanceId) {
     try {
       const { verified } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
       if (verified?.instanceId === config.instanceId && verified.leaderBranch === leaderBranchName) {
@@ -430,10 +429,13 @@ export async function startMergeOrchestrator(
           if (typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) bases.set(name, sha);
         }
       }
-    } catch {
-      // Without a verified base a divergent worker remains unknown.
+    } catch (error) {
+      // Let reconciliation retry I/O failures before registration overwrites the snapshot.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code && code !== 'ENOENT') throw error;
     }
   }
+  if (service) liveServiceOwners.set(config.teamName, service);
   const mutex = createMutex();
   let stopped = false;
   let polling = false;

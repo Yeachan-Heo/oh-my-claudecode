@@ -1239,10 +1239,17 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     const name = 'shutdown-stalled-owner';
     const config = await seedServiceTeam(name);
     const child = join(repoDir, 'stalled-owner.cjs');
-    writeFileSync(child, "process.once('message', input => process.send(input.attemptId)); setInterval(() => {}, 1000);");
+    writeFileSync(child, `
+      process.once('message', input => {
+        process.send(input.attemptId);
+        require('node:child_process').execFileSync('sh', ['-c', 'echo $$ > blocked.pid; exec sleep 20']);
+      });
+    `);
     vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
     try {
       await startServiceOwner(config, repoDir, {});
+      const pid = await vi.waitFor(() => Number(readFileSync(join(repoDir, 'blocked.pid'), 'utf8')));
+      const blocked = { pid, process_started_at: currentProcessStartIdentity(pid)! };
       const { shutdownTeamV2 } = await import('../runtime-v2.js');
       const owner = config.runtime_owner_epoch!;
       const force = () => shutdownTeamV2(name, repoDir, { force: true, timeoutMs: 0 });
@@ -1256,6 +1263,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
       }
       await expect(force()).resolves.toEqual({ outcome: 'cleaned' });
       expect(isProcessIdentityDead(owner)).toBe(true);
+      expect(isProcessIdentityDead(blocked)).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       const owner = config.runtime_owner_epoch;
