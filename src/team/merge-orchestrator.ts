@@ -756,14 +756,20 @@ export async function startMergeOrchestrator(
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
-        // Retire the old base before Git can move the leader, including across a crash.
-        if (config.instanceId) persistState(entry);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
-          canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
-            && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
-            && canProcess(entry, deadline),
+          canMerge: () => {
+            if (isHookPaused(wtPath) || rebaseStateDir(wtPath)
+                || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef
+                || !canProcess(entry, deadline)) return false;
+            // Git may move the leader even if reading the merge result fails.
+            if (config.instanceId) {
+              persistState(entry);
+              entry.baseSha = undefined;
+            }
+            return true;
+          },
         });
         if (!result) {
           if (!canProcess(entry, deadline)) return 'drain-timeout';
@@ -901,6 +907,7 @@ export async function startMergeOrchestrator(
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.
+        if (config.instanceId && freshWorktreeBaseSha === undefined) entry.baseSha = bases.get(workerName);
       }
       workers.set(workerName, entry);
       persistState();

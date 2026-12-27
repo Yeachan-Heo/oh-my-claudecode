@@ -64,7 +64,10 @@ describe('M6: restart recovery', () => {
   }
 
   function savedState() {
-    return JSON.parse(readFileSync(persistedPath, 'utf-8')) as { lastShas: Record<string, string> };
+    return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      lastShas: Record<string, string>;
+      verified?: { bases: Record<string, string> };
+    };
   }
 
   function installGitHook(name: string, command: string): string {
@@ -378,7 +381,27 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(verified)).toBe(0);
   });
 
-  it('recovers work committed between owners but respects a later leader reset', async () => {
+  it('keeps the base retired when HEAD becomes unreadable after a successful merge', async () => {
+    config.instanceId = randomUUID();
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'discarded work\n');
+    const hook = installGitHook('post-merge', 'git symbolic-ref HEAD refs/heads/unborn');
+    await drain(handle);
+    expect(ancestryStatus(sha)).toBe(0);
+    rmSync(hook);
+    git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', 'refs/heads/' + config.leaderBranch);
+    git(config.repoRoot, 'reset', '--hard', reset);
+
+    const successor = await start();
+    await successor.registerWorker(worker.name);
+    await drain(successor);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+  });
+
+  it('recovers work committed between owners despite a missing ref at registration and respects a later leader reset', async () => {
     config.instanceId = randomUUID();
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
@@ -387,7 +410,10 @@ describe('M6: restart recovery', () => {
     await drain(initial);
     const sha = await fixture.commitFile(worker.name, 'worker.txt', 'previously accepted work\n');
     const successor = await start();
+    git(config.repoRoot, 'update-ref', '-d', 'refs/heads/' + worker.branch);
     await successor.registerWorker(worker.name);
+    git(config.repoRoot, 'update-ref', 'refs/heads/' + worker.branch, sha);
+    expect(savedState().verified?.bases[worker.name]).toBe(reset);
     await successor.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(await drain(successor)).toEqual({ unmerged: [] });
@@ -692,6 +718,7 @@ describe('M6: restart recovery', () => {
     { phase: 'pause marker', reason: 'worker-base-unknown' },
     { phase: 'apply rebase', reason: 'rebase-in-progress' },
   ])('holds worker work when a $phase starts during the merger checkout', async ({ phase, reason }) => {
+    config.instanceId = randomUUID();
     const [worker, other] = fixture.workers;
     const leader = fixture.getBranchSha(config.leaderBranch);
     const handle = await start();
@@ -710,6 +737,7 @@ describe('M6: restart recovery', () => {
     }
 
     const result = await drain(handle);
+    expect(savedState().verified?.bases[worker.name]).toBe(leader);
     if (phase === 'pause marker') {
       expect(existsSync(join(worker.worktreePath, '.hook-paused'))).toBe(true);
     } else {
