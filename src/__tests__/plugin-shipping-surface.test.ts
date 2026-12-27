@@ -127,6 +127,7 @@ afterEach(() => {
 type ShippingSurfaceModule = {
   inspectPluginShippingSurface(root: string): { requiredPaths: string[] };
   collectSkillScriptPaths(root: string): Set<string>;
+  OPTIONAL_GENERATED_PAYLOADS: Set<string>;
 };
 
 // bridge/ and dist/ hold build output, which a clean checkout lacks. The fixture writes a stand-in only at a path the
@@ -1011,7 +1012,9 @@ describe('dist loads in scripts keep their path literal', () => {
 describe('skill script references', () => {
   // A skill, command or agent runs ${CLAUDE_PLUGIN_ROOT}/scripts/<file> with the file named in its markdown. The shipping
   // closure starts from each such file, so it ships with the modules it imports, and a missing file fails verify.
-  const SKILL_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*\/scripts\/([A-Za-z0-9_./-]+)/g;
+  // Copy of SKILL_SCRIPT_REFERENCE in scripts/plugin-shipping-surface.mjs: the name must end in a script extension, and a placeholder
+  // (`<x>`, `*`, `{`, `$`, `...`) or a longer word after it is not a name.
+  const SKILL_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*"?\/scripts\/((?:[\w.-]+\/)*[\w.-]+\.(?:mjs|cjs|js|sh|py))(?!\.?[\w<*{$\/-])/g;
   const SKILL_DIRECTORIES = ['skills', 'commands', 'agents'].filter(dir => existsSync(join(REPO_ROOT, dir)));
 
   function namedScripts(dir: string): string[] {
@@ -1021,7 +1024,7 @@ describe('skill script references', () => {
       if (!entry.name.endsWith('.md')) return [];
       const names: string[] = [];
       for (const match of readFileSync(join(REPO_ROOT, path), 'utf8').matchAll(SKILL_REFERENCE)) {
-        names.push(`scripts/${match[1].replace(/\.+$/, '')}`);
+        names.push(`scripts/${match[1]}`);
       }
       return names;
     });
@@ -1031,6 +1034,26 @@ describe('skill script references', () => {
     git(root, ['add', '.']);
     git(root, ['commit', '--quiet', '-m', 'skill script']);
   }
+
+  it.each([
+    ['node "${CLAUDE_PLUGIN_ROOT}/scripts/session-guard-cli.mjs" x', ['session-guard-cli.mjs']],
+    ['node "$CLAUDE_PLUGIN_ROOT"/scripts/provider/provider-accounts.cjs <command>', ['provider/provider-accounts.cjs']],
+    ['cli="${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT:-}}/scripts/session-guard-cli.mjs"', ['session-guard-cli.mjs']],
+    ['Run ${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs.', ['perf-profile.mjs']],
+    ['bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save', ['setup-progress.sh']],
+    ['see ${CLAUDE_PLUGIN_ROOT}/scripts/setup-<x>.sh for details', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/lib/*.mjs', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/...', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs.bak', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjsx', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs-old', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/a.mjs/b', []],
+    ['$CLAUDE_SKILL_DIR/../../scripts/x.mjs', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.mjs', []],
+    ['"${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs"', ['x.mjs']],
+  ])('reads the script name from %s as %j', (text, expected) => {
+    expect([...text.matchAll(SKILL_REFERENCE)].map(match => match[1])).toEqual(expected);
+  });
 
   it('names only scripts that exist in this repository', () => {
     const names = SKILL_DIRECTORIES.flatMap(namedScripts);
@@ -1067,5 +1090,37 @@ describe('skill script references', () => {
     const result = run(fixture.root, 'verify');
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('scripts/no-such-tool.mjs');
+  });
+});
+
+describe('optional generated payloads have a source', () => {
+  // Each entry is a dist module that a script loads inside try/catch, so the build may omit it. The entry is only a permission
+  // for a missing file; it must name a module the build compiles from src, or the list would keep a name that no build produces.
+  // A bridge/*.cjs entry is built by a script, which names both the output and the source. This test reads the sources only,
+  // so it needs no build.
+  const CJS_BUILDERS = readdirSync(join(REPO_ROOT, 'scripts'))
+    .filter(name => /^build-.*\.mjs$/.test(name))
+    .map(name => ({ name, text: readFileSync(join(REPO_ROOT, 'scripts', name), 'utf8') }));
+
+  it('gives each dist/**/*.js entry a src twin with the same path', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const jsEntries = [...module.OPTIONAL_GENERATED_PAYLOADS].filter(path => path.endsWith('.js'));
+    expect(jsEntries.length).toBeGreaterThan(0);
+    const missing = jsEntries
+      .map(path => `src/${path.slice('dist/'.length, -'.js'.length)}.ts`)
+      .filter(source => !existsSync(join(REPO_ROOT, source)));
+    expect(missing).toEqual([]);
+  });
+
+  it('names a source for each bridge/*.cjs entry and the build script that writes it', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const cjsEntries = [...module.OPTIONAL_GENERATED_PAYLOADS].filter(path => path.endsWith('.cjs'));
+    for (const path of cjsEntries) {
+      const builder = CJS_BUILDERS.find(script => script.text.includes(`const outfile = '${path}'`));
+      expect(builder, `no build script writes ${path}`).toBeDefined();
+      const entry = /entryPoints: \['([^']+)'\]/.exec(builder!.text)?.[1];
+      expect(entry, `${builder!.name} names no entry point`).toBeDefined();
+      expect(existsSync(join(REPO_ROOT, entry!)), `${builder!.name} entry ${entry} is missing`).toBe(true);
+    }
   });
 });
