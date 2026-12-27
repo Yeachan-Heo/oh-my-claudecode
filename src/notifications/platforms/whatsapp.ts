@@ -29,6 +29,8 @@ const OPEN_TIMEOUT_MS = 30_000;
 const QR_FILE = "pairing-qr.txt";
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
+// A connection must stay open this long before a close restarts the reconnect pause from one second.
+const STABLE_CONNECTION_MS = 60_000;
 
 export interface WhatsAppSettings {
   authDir: string;
@@ -46,7 +48,7 @@ export function whatsAppSettings(env: NodeJS.ProcessEnv = process.env): WhatsApp
 export interface BaileysModule {
   makeWASocket(options: Record<string, unknown>): BaileysSocket;
   useMultiFileAuthState(folder: string): Promise<{ state: unknown; saveCreds: () => Promise<void> }>;
-  DisconnectReason: { loggedOut: number; restartRequired: number };
+  DisconnectReason: { loggedOut: number; restartRequired: number; forbidden: number; multideviceMismatch: number };
 }
 
 export interface BaileysSocket {
@@ -67,9 +69,10 @@ interface ConnectionUpdate {
   lastDisconnect?: { error?: { output?: { statusCode?: number } } };
 }
 
-/** How one socket ended: whether it reached open, and the close code when it closed on its own. */
+/** How one socket ended: whether it reached open, whether it stayed open long enough to be stable, and the close code when it closed on its own. */
 interface ConnectionEnd {
   opened: boolean;
+  stable: boolean;
   statusCode?: number;
 }
 
@@ -194,25 +197,24 @@ async function connectOnce(
     removePairingQr(qrFile);
   };
   const end = await new Promise<ConnectionEnd>((resolve) => {
-    let opened = false;
-    const finish = (result: ConnectionEnd) => {
+    let openedAt: number | undefined;
+    const finish = (statusCode?: number) => {
       signal.removeEventListener("abort", onAbort);
       dropQr();
       closeSocket(socket);
-      resolve(result);
+      const openedFor = openedAt === undefined ? 0 : Date.now() - openedAt;
+      resolve({ opened: openedAt !== undefined, stable: openedFor >= STABLE_CONNECTION_MS, statusCode });
     };
-    const onAbort = () => finish({ opened });
+    const onAbort = () => finish();
     socket.ev.on("creds.update", credentials.save);
     socket.ev.on("connection.update", (update) => {
       const status = update as ConnectionUpdate;
       if (typeof status.qr === "string") void showQr(status.qr);
       if (status.connection === "open") {
-        opened = true;
+        if (openedAt === undefined) openedAt = Date.now();
         dropQr();
       }
-      if (status.connection === "close") {
-        finish({ opened, statusCode: status.lastDisconnect?.error?.output?.statusCode });
-      }
+      if (status.connection === "close") finish(status.lastDisconnect?.error?.output?.statusCode);
     });
     socket.ev.on("messages.upsert", (payload) => {
       const upsert = payload as { messages?: RawWhatsAppMessage[]; type?: unknown };
@@ -231,9 +233,11 @@ async function connectOnce(
 }
 
 /**
- * Keeps the Baileys session connected until the signal aborts or WhatsApp logs the session out. A close with any other
- * code reconnects after a pause that doubles with each failed connection; a logout is not retried. Baileys closes the
- * socket after a scan and expects a new one at once, so the first of such closes in a row has no pause.
+ * Keeps the Baileys session connected until the signal aborts or WhatsApp refuses it: a logout (401), a forbidden (403)
+ * or a multidevice mismatch (411) is not retried. A close with any other code reconnects after a pause that doubles with
+ * each failed connection, and the pause starts again at one second only after a connection that stayed open for a minute.
+ * Baileys closes the socket after a scan and expects a new one at once, so a restart request (515) has no pause when it is
+ * the first of such closes in a row or follows a connection that opened.
  */
 export async function runWhatsAppInbound(options: {
   settings: WhatsAppSettings;
@@ -249,18 +253,25 @@ export async function runWhatsAppInbound(options: {
   // Synchronous on abort: the daemon exits right after an abort, so the finally below may not run.
   signal.addEventListener("abort", () => removePairingQr(join(settings.authDir, QR_FILE)), { once: true });
   let failures = 0;
-  let restarted = false;
+  let previousRestart = false;
   try {
     while (!signal.aborted) {
       const end = await connectOnce(baileys, settings, onMessage, signal, log, options.renderQr ?? renderQrText);
-      if (end.opened) failures = 0;
+      if (end.stable) failures = 0;
       if (signal.aborted) return;
       if (end.statusCode === baileys.DisconnectReason.loggedOut) {
-        log("ERROR: WhatsApp session was logged out; not reconnecting. Delete the session files in OMC_WHATSAPP_AUTH_DIR and restart to pair again");
+        log("ERROR: WhatsApp session was logged out; not reconnecting. Delete the session files in OMC_WHATSAPP_AUTH_DIR and restart the reply listener to pair again");
         return;
       }
-      restarted = end.statusCode === baileys.DisconnectReason.restartRequired && !restarted;
-      if (restarted) continue;
+      const { forbidden, multideviceMismatch } = baileys.DisconnectReason;
+      if (end.statusCode === forbidden || end.statusCode === multideviceMismatch) {
+        log(`ERROR: WhatsApp closed the connection (status ${end.statusCode}); not reconnecting. Restart the reply listener to try again`);
+        return;
+      }
+      const restart = end.statusCode === baileys.DisconnectReason.restartRequired;
+      const immediate = restart && (end.opened || !previousRestart);
+      previousRestart = restart;
+      if (immediate) continue;
       const delay = whatsAppReconnectDelay(failures++);
       log(`WARN: WhatsApp connection closed (status ${end.statusCode ?? "unknown"}); reconnecting in ${delay / 1000} s`);
       await pause(delay, signal);

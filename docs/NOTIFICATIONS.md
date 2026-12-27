@@ -363,18 +363,57 @@ Behaviour:
   in `pairing-qr.txt` in the auth directory (file mode 0600; the directory is created with 0700 and an existing one keeps
   its mode) and logs the path, never the code. Print the file in a terminal and scan it in WhatsApp under Linked devices.
   The file is removed when the connection opens or closes. WhatsApp closes the connection after a scan; OMC opens the next
-  one at once.
+  one at once (see Reconnects).
   Baileys' terminal QR output is no longer used.
 - Inbound: text messages from one-to-one chats go to the listener (phone-number, privacy-identifier and hosted addresses).
   Only one-to-one chats are received: group, status, broadcast and newsletter messages are dropped, so a group set as the
   home channel gets notifications but its replies are not received. The listener's sender gate and pairing decide who gets
   an answer, as for the other chat adapters.
-- Reconnects: a connection that closes for any reason other than a logout reconnects after a pause that starts at one
-  second and doubles up to one minute. A logout (status 401) is not retried; the log says so. To pair again, delete the
-  session files in the auth directory and restart OMC.
+- Reconnects: a connection that closes reconnects after a pause that starts at one second and doubles up to one minute.
+  The pause starts again at one second only after a connection that stayed open for a minute, so a second listener on the
+  same session (status 440) does not reconnect every few seconds. A restart request (status 515) reconnects at once when it
+  is the first in a row or follows a connection that opened; a further 515 waits the pause. A logout (status 401), a
+  forbidden (403) or a multidevice mismatch (411) is not retried; the log says so. To pair again, delete the session files
+  in the auth directory and restart the reply listener.
 - Limit of sending: a send opens a second connection on the same auth directory. WhatsApp allows one connection per
   session. Baileys (7.0.0-rc14 source) maps the resulting stream conflict to status 440, so the listener closes and
   reconnects after its pause, and that reconnect can replace the send connection if it is still open. Inbound is down
   during that pause; whether messages sent in that window arrive after reconnect was not checked. Neither was the conflict
   on a live account. OMC has no IPC between sends and the
   listener, so sends and inbound share one session without coordination.
+
+## Zalo personal (zca-js)
+
+[zca-js](https://www.npmjs.com/package/zca-js) (pinned at 2.2.0) is an unofficial client for the personal Zalo API. It is an
+optional dependency, off unless `OMC_ZALO_PERSONAL=1`. It is not an official Zalo API: Zalo can restrict an account that
+automates it, so use a dedicated account.
+
+Setup:
+
+```bash
+export OMC_ZALO_PERSONAL=1
+export OMC_ZALO_PERSONAL_AUTH_DIR="/path/to/auth"      # optional: default is the OMC state directory (notify/zalo-personal)
+export OMC_ZALO_PERSONAL_HOME_CHANNEL="<thread id>"    # the thread that notifications go to; needed to send
+export OMC_ZALO_PERSONAL_HOME_TYPE="user"              # "user" or "group", any case; any other value means "user"
+export OMC_ZALO_PERSONAL_ALLOWED_USERS="<user id>"     # senders allowed to get an answer
+```
+
+Behaviour:
+
+- Pairing: without `credentials.json` in the auth directory, the listener pairs when it starts the adapter. The QR code is
+  written to `pairing-qr.png` in the auth directory (file mode 0600; the directory is created with 0700) and the log names
+  the path, never the code. Scan the code with the Zalo app. An expired code is replaced by a new one in the same file.
+  A scan declined in the app stops the pairing, and the log says so. The file is removed when pairing ends.
+- After pairing, the login credentials (`imei`, `cookie` and `userAgent`) are written to `credentials.json` (mode 0600).
+  Later starts log in from that file without a scan. Sending is refused until the file exists.
+- Inbound: text messages from user and group threads go to the listener. Messages sent by the account itself and
+  non-text content are dropped.
+- Outbound: text to `OMC_ZALO_PERSONAL_HOME_CHANNEL`, in the thread type set by `OMC_ZALO_PERSONAL_HOME_TYPE`.
+
+Who can answer:
+
+- The sender is the Zalo user id of the message (`uidFrom`). `senderAllowed` in `platforms/inbound.ts` lets a sender
+  through only when it is listed in `OMC_ZALO_PERSONAL_ALLOWED_USERS` or in `allow-zalo-personal.json`. Any other sender
+  is dropped, and a pairing code for that sender is sent to `OMC_ZALO_PERSONAL_HOME_CHANNEL`.
+- Approve a code with `omc notify pair approve zalo-personal <code>`. The code is sent through the stored session, so the
+  account must be paired before an unknown sender can get one.
