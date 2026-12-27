@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, afterAll } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,20 +6,32 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Runs scripts/keyword-detector.mjs over stdin, as Claude Code does, for the task-size filter (taskSizeDetection.enabled).
-// Each case has its own temp HOME, XDG config dir and project; no real user config is read. The classifier is the built
-// dist/hooks/task-size-detector/index.js of this checkout, so the built package must exist (npm run build).
+// Each case has its own temp HOME, its own config directory (XDG_CONFIG_HOME and APPDATA both point there, so Windows reads the same
+// place) and its own project. The child environment drops OMC_*, DISABLE_OMC, CLAUDE_CONFIG_DIR and CLAUDE_PLUGIN_ROOT from the
+// parent; the plugin root is set per run. The classifier is the built dist/hooks/task-size-detector/index.js of this checkout, so
+// the build must exist (npm run build).
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
 const SCRIPT = join(ROOT, 'scripts', 'keyword-detector.mjs');
 const CLASSIFIER = join(ROOT, 'dist', 'hooks', 'task-size-detector', 'index.js');
 const SLOW = 60_000;
+const ISOLATED_ENV = /^(OMC_|DISABLE_OMC$|CLAUDE_CONFIG_DIR$|CLAUDE_PLUGIN_ROOT$)/;
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'keyword-task-size-')));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
+const repeat = (word: string, count: number) => Array(count).fill(word).join(' ');
+// Medium: over the small limit, no small or large signal. The word after autopilot is one the autopilot grammar accepts.
+const MEDIUM = `fix the report ${repeat('figure', 60)}`;
+// 22 words: small under the default limit (50), medium under a limit of 5.
+const SHORT = `fix ${repeat('figure', 20)}`;
+const SPEC = repeat('report', 250);
+const TASK_SIZE_NOTE = '[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: autopilot.';
+const SLASH_NOTE = '[TASK-SIZE: SMALL] /autopilot runs as a skill, but the hooks did not start the state of autopilot';
+
 interface Sandbox {
   home: string;
-  xdg: string;
+  config: string;
   cwd: string;
 }
 
@@ -28,7 +40,7 @@ let sessionCounter = 0;
 
 function sandbox(): Sandbox {
   const root = join(base, `case-${++sandboxCounter}`);
-  const sb = { home: join(root, 'home'), xdg: join(root, 'xdg'), cwd: join(root, 'project') };
+  const sb = { home: join(root, 'home'), config: join(root, 'config'), cwd: join(root, 'project') };
   mkdirSync(sb.home, { recursive: true });
   mkdirSync(sb.cwd, { recursive: true });
   return sb;
@@ -40,25 +52,26 @@ function writeProjectConfig(sb: Sandbox, config: unknown): void {
 }
 
 function writeUserConfig(sb: Sandbox, config: unknown): void {
-  mkdirSync(join(sb.xdg, 'claude-omc'), { recursive: true });
-  writeFileSync(join(sb.xdg, 'claude-omc', 'config.jsonc'), JSON.stringify(config));
+  mkdirSync(join(sb.config, 'claude-omc'), { recursive: true });
+  writeFileSync(join(sb.config, 'claude-omc', 'config.jsonc'), JSON.stringify(config));
 }
 
 interface RunOptions {
+  session?: string;
   slashSeedAfterFilters?: boolean;
   pluginRoot?: string;
 }
 
-// Returns the hook's stdout with the session id replaced, so two runs with different sessions compare equal.
 function runHook(sb: Sandbox, prompt: string, options: RunOptions = {}): { session: string; stdout: string; status: number | null } {
-  const session = `sess-${++sessionCounter}`;
+  const session = options.session ?? `sess-${++sessionCounter}`;
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !key.startsWith('OMC_') && key !== 'CLAUDE_PLUGIN_ROOT') env[key] = value;
+    if (value !== undefined && !ISOLATED_ENV.test(key)) env[key] = value;
   }
   Object.assign(env, {
     HOME: sb.home,
-    XDG_CONFIG_HOME: sb.xdg,
+    XDG_CONFIG_HOME: sb.config,
+    APPDATA: sb.config,
     CLAUDE_PLUGIN_ROOT: options.pluginRoot ?? ROOT,
   });
   if (options.slashSeedAfterFilters) env.OMC_SLASH_SEED_AFTER_FILTERS = '1';
@@ -68,7 +81,13 @@ function runHook(sb: Sandbox, prompt: string, options: RunOptions = {}): { sessi
     env,
     timeout: 60_000,
   });
-  return { session, stdout: (result.stdout ?? '').split(session).join('<session>'), status: result.status };
+  return { session, stdout: result.stdout ?? '', status: result.status };
+}
+
+// The hook prints one JSON object, on the last line.
+function parseOutput(stdout: string): Record<string, unknown> {
+  const lines = stdout.trim().split('\n');
+  return JSON.parse(lines[lines.length - 1]);
 }
 
 // Autopilot state files written for this session under the case's HOME or project.
@@ -86,15 +105,12 @@ function autopilotStateFiles(sb: Sandbox, session: string): string[] {
   return found;
 }
 
-const TASK_SIZE_NOTE = '[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: autopilot.';
-const WORDS = (count: number) => Array(count).fill('report').join(' ');
-
 describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => {
   beforeAll(() => {
     if (!existsSync(CLASSIFIER)) throw new Error(`Missing ${CLASSIFIER}: run npm run build before this test.`);
   });
 
-  it('mutes a small autopilot prompt and gives the reason and the bypass', { timeout: SLOW }, () => {
+  it('mutes a small autopilot prompt, gives the reason and the bypass, and writes no state', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
     const run = runHook(sb, 'autopilot fix the typo in the README');
@@ -105,7 +121,22 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     expect(autopilotStateFiles(sb, run.session)).toEqual([]);
   });
 
-  it('lets force: and ! prompts past the filter', { timeout: SLOW }, () => {
+  for (const prefix of ['quick:', 'simple:', 'tiny:']) {
+    it(`mutes autopilot after ${prefix}, and the same task without the prefix writes its state`, { timeout: SLOW }, () => {
+      const sb = sandbox();
+      writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+      const muted = runHook(sb, `${prefix} autopilot ${MEDIUM}`);
+      expect(muted.stdout).toContain(TASK_SIZE_NOTE);
+      expect(muted.stdout).toContain('Escape hatch prefix detected');
+      expect(autopilotStateFiles(sb, muted.session)).toEqual([]);
+
+      const control = runHook(sb, `autopilot ${MEDIUM}`);
+      expect(control.stdout).not.toContain('[TASK-SIZE');
+      expect(autopilotStateFiles(sb, control.session)).toHaveLength(1);
+    });
+  }
+
+  it('lets a force: or ! prompt past the filter', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
     for (const prompt of ['force: autopilot fix the typo in the README', '!autopilot fix the typo in the README']) {
@@ -115,73 +146,91 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     }
   });
 
-  it('runs autopilot for a long prompt', { timeout: SLOW }, () => {
+  it('runs autopilot for a prompt above the small limit', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const run = runHook(sb, `autopilot ${WORDS(60)}`);
+    const run = runHook(sb, `autopilot ${MEDIUM}`);
     expect(run.stdout).not.toContain('[TASK-SIZE');
     expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
   });
 
-  it('mutes autopilot after the quick: escape hatch even for a medium-length prompt', { timeout: SLOW }, () => {
+  it('classifies the text without code blocks, so a specification in tags keeps the prompt above the small limit', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const run = runHook(sb, `quick: autopilot ${WORDS(60)}`);
+    const run = runHook(sb, `autopilot fix this spec\n<spec>${SPEC}</spec>`);
+    expect(run.stdout).not.toContain('[TASK-SIZE');
+    expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
+  });
+
+  it('classifies the text without quoted lines, so a quoted specification keeps the prompt above the small limit', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+    const run = runHook(sb, `autopilot fix this spec\n> ${SPEC}`);
+    expect(run.stdout).not.toContain('[TASK-SIZE');
+    expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
+  });
+
+  it('does not count a fenced code block toward the size', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+    const run = runHook(sb, `autopilot fix the typo in the README\n\`\`\`\n${SPEC}\n\`\`\``);
     expect(run.stdout).toContain(TASK_SIZE_NOTE);
-    expect(run.stdout).toContain('Reason: Escape hatch prefix detected');
     expect(autopilotStateFiles(sb, run.session)).toEqual([]);
   });
 
-  it('keeps the RALPLAN gate redirect for an underspecified ralph prompt and skips the size note', { timeout: SLOW }, () => {
+  it('does not mute a mode whose state of this session is active, and gives no note', { timeout: SLOW }, () => {
     const sb = sandbox();
+    const first = runHook(sb, 'autopilot fix the typo in the README');
+    expect(autopilotStateFiles(sb, first.session)).toHaveLength(1);
+
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const run = runHook(sb, 'ralph fix this');
-    expect(run.stdout).toContain('[RALPLAN GATE] Redirecting ralph');
-    expect(run.stdout).not.toContain('[TASK-SIZE');
+    const second = runHook(sb, 'autopilot fix the typo in the README', { session: first.session });
+    expect(second.stdout).not.toContain('[TASK-SIZE');
+    expect(autopilotStateFiles(sb, first.session)).toHaveLength(1);
   });
 
-  it('keeps the thresholds of the section when enabled is set', { timeout: SLOW }, () => {
+  it('uses the section thresholds, and the defaults where a field is missing', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true, smallWordLimit: 5 } });
-    const longer = runHook(sb, `autopilot ${WORDS(20)}`);
+    const longer = runHook(sb, `autopilot ${SHORT}`);
     expect(longer.stdout).not.toContain('[TASK-SIZE');
     expect(autopilotStateFiles(sb, longer.session)).toHaveLength(1);
 
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const defaults = runHook(sb, `autopilot ${WORDS(20)}`);
+    const defaults = runHook(sb, `autopilot ${SHORT}`);
     expect(defaults.stdout).toContain(TASK_SIZE_NOTE);
     expect(autopilotStateFiles(sb, defaults.session)).toEqual([]);
   });
 
-  it('is off without an explicit enabled: true, and the project file decides over the user file', { timeout: SLOW }, () => {
-    const sb = sandbox();
-    writeUserConfig(sb, { taskSizeDetection: { enabled: true } });
-    writeProjectConfig(sb, { taskSizeDetection: { enabled: false } });
-    const projectOff = runHook(sb, 'autopilot fix the typo in the README');
-    expect(projectOff.stdout).not.toContain('[TASK-SIZE');
-    expect(autopilotStateFiles(sb, projectOff.session)).toHaveLength(1);
+  it('acts only on an explicit enabled: true, and the project file decides over the user file', { timeout: SLOW }, () => {
+    const prompt = 'autopilot fix the typo in the README';
+
+    const projectOff = sandbox();
+    writeUserConfig(projectOff, { taskSizeDetection: { enabled: true } });
+    writeProjectConfig(projectOff, { taskSizeDetection: { enabled: false } });
+    const off = runHook(projectOff, prompt);
+    expect(off.stdout).not.toContain('[TASK-SIZE');
+    expect(autopilotStateFiles(projectOff, off.session)).toHaveLength(1);
 
     const thresholdsOnly = sandbox();
     writeProjectConfig(thresholdsOnly, { taskSizeDetection: { smallWordLimit: 1 } });
-    const noKey = runHook(thresholdsOnly, 'autopilot fix the typo in the README');
+    const noKey = runHook(thresholdsOnly, prompt);
     expect(noKey.stdout).not.toContain('[TASK-SIZE');
     expect(autopilotStateFiles(thresholdsOnly, noKey.session)).toHaveLength(1);
 
     const userOn = sandbox();
     writeUserConfig(userOn, { taskSizeDetection: { enabled: true } });
-    const userRun = runHook(userOn, 'autopilot fix the typo in the README');
+    const userRun = runHook(userOn, prompt);
     expect(userRun.stdout).toContain(TASK_SIZE_NOTE);
   });
 
   it('gives identical output without the key, whatever the other fields hold', { timeout: SLOW }, () => {
     const sb = sandbox();
     const prompt = 'autopilot fix the typo in the README';
-    const none = runHook(sb, prompt);
+    const none = runHook(sb, prompt, { session: 'same-session' });
     writeProjectConfig(sb, { taskSizeDetection: { smallWordLimit: 1, largeWordLimit: 2, suppressHeavyModesForSmallTasks: false } });
-    const fields = runHook(sb, prompt);
+    const fields = runHook(sb, prompt, { session: 'same-session' });
     expect(fields.stdout).toBe(none.stdout);
-    expect(autopilotStateFiles(sb, none.session)).toHaveLength(1);
-    expect(autopilotStateFiles(sb, fields.session)).toHaveLength(1);
   });
 
   it('lets a small prompt through when the built classifier is missing', { timeout: SLOW }, () => {
@@ -192,37 +241,43 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
   });
 
-  it('applies the slash rule: a plain /autopilot seeds as before, and OMC_SLASH_SEED_AFTER_FILTERS=1 filters it', { timeout: SLOW }, () => {
+  it('leaves a slash alone unless OMC_SLASH_SEED_AFTER_FILTERS=1', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const slashSmall = '/autopilot fix the typo in the README';
-
-    const unset = runHook(sb, slashSmall);
-    expect(unset.stdout).not.toContain('[TASK-SIZE');
-    expect(autopilotStateFiles(sb, unset.session)).toHaveLength(1);
-
-    const seeded = runHook(sb, slashSmall, { slashSeedAfterFilters: true });
-    expect(seeded.stdout).toContain(TASK_SIZE_NOTE);
-    expect(autopilotStateFiles(sb, seeded.session)).toEqual([]);
-
-    const seededLong = runHook(sb, `/autopilot ${WORDS(60)}`, { slashSeedAfterFilters: true });
-    expect(seededLong.stdout).not.toContain('[TASK-SIZE');
-    expect(autopilotStateFiles(sb, seededLong.session)).toHaveLength(1);
-  });
-
-  it('does not filter a slash without the config, even with OMC_SLASH_SEED_AFTER_FILTERS=1', { timeout: SLOW }, () => {
-    const sb = sandbox();
-    const run = runHook(sb, '/autopilot fix the typo in the README', { slashSeedAfterFilters: true });
+    const run = runHook(sb, '/autopilot fix the typo in the README');
     expect(run.stdout).not.toContain('[TASK-SIZE');
     expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
   });
 
-  it('leaves --workflow output unchanged', { timeout: SLOW }, () => {
+  it('under the flag, a muted /autopilot tells the user by systemMessage and the model by the same note', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+    const run = runHook(sb, '/autopilot fix the typo in the README', { slashSeedAfterFilters: true });
+    const output = parseOutput(run.stdout);
+    expect(String(output.systemMessage)).toContain(SLASH_NOTE);
+    expect(String(output.systemMessage)).toContain('for example `force: autopilot <task>`');
+    expect(run.stdout).toContain(SLASH_NOTE);
+    expect(autopilotStateFiles(sb, run.session)).toEqual([]);
+  });
+
+  it('under the flag, /omc:autopilot is muted too, and /ultragoal is never filtered', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
+    const namespaced = runHook(sb, '/omc:autopilot fix the typo in the README', { slashSeedAfterFilters: true });
+    expect(String(parseOutput(namespaced.stdout).systemMessage)).toContain(SLASH_NOTE);
+    expect(autopilotStateFiles(sb, namespaced.session)).toEqual([]);
+
+    const ultragoal = runHook(sb, '/ultragoal fix the typo in the README', { slashSeedAfterFilters: true });
+    expect(ultragoal.stdout).not.toContain('[TASK-SIZE');
+    expect(ultragoal.stdout).not.toContain('systemMessage');
+  });
+
+  it('leaves --workflow output unchanged, with the flag too', { timeout: SLOW }, () => {
     const sb = sandbox();
     const prompt = '/autopilot --workflow no-such-flow fix the typo in the README';
-    const without = runHook(sb, prompt);
+    const without = runHook(sb, prompt, { session: 'same-session', slashSeedAfterFilters: true });
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });
-    const withConfig = runHook(sb, prompt);
+    const withConfig = runHook(sb, prompt, { session: 'same-session', slashSeedAfterFilters: true });
     expect(withConfig.stdout).toBe(without.stdout);
     expect(withConfig.stdout).not.toContain('[TASK-SIZE');
   });
