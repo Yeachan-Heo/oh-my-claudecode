@@ -147,6 +147,8 @@ class FastSession implements LiveCall {
   private cutHeard: string | undefined = undefined;
   /** Twilio says the agent is speaking, until it says it has stopped. */
   private speaking = false;
+  /** Set when Twilio's off event came after the last text sent; cleared when text goes out or the agent speaks again. */
+  private offAfterText = false;
   /** Estimated end of the agent's speech, used when Twilio does not report it. */
   private speechDeadline = 0;
   private speechTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -206,6 +208,7 @@ class FastSession implements LiveCall {
     this.flushUnrecorded();
     this.greetingOpen = false;
     this.ownerLines.push(text);
+    this.offAfterText = false;
     this.send({ type: 'text', token: text, last: true, interruptible: false });
     this.extendSpeech(text.length);
     this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
@@ -328,9 +331,11 @@ class FastSession implements LiveCall {
   private onSpeaking(on: boolean): void {
     if (on) {
       this.speaking = true;
+      this.offAfterText = false;
       this.extendSpeech(0);
     } else {
       this.speaking = false;
+      this.offAfterText = true;
       this.stopSpeech();
       // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
       if (this.turn === undefined && !this.hangupPending) this.flushUnrecorded();
@@ -414,6 +419,7 @@ class FastSession implements LiveCall {
     if (reply.firstSentAt === undefined) reply.firstSentAt = Date.now();
     if (reply.opening) this.greetingOpen = false;
     reply.sent += token;
+    this.offAfterText = false;
     this.send({ type: 'text', token, last: false, interruptible: !reply.opening });
     this.extendSpeech(token.length);
   }
@@ -446,12 +452,12 @@ class FastSession implements LiveCall {
   }
 
   /**
-   * Starts the grace time once the farewell is no longer being spoken: Twilio's off event has come, or no estimate of text is
-   * still running. A farewell whose end Twilio never reports is ended by the margin after its estimate instead.
+   * Starts the end of a farewell once it is no longer being spoken. Twilio's off event after the last text sends the grace
+   * time. Without that event the estimate ran out, so the margin applies: a farewell Twilio never reports as over is not cut.
    */
   private endAfterFarewell(): void {
     if (!this.hangupPending || this.speaking || this.speechTimer !== undefined) return;
-    this.scheduleHangup(this.limits.hangupGraceMs);
+    this.scheduleHangup(this.offAfterText ? this.limits.hangupGraceMs : this.limits.hangupMarginMs);
   }
 
   /** Ends the call after the delay. A later schedule replaces the pending one. */

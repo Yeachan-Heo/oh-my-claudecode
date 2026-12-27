@@ -136,6 +136,14 @@ const farewell: Script = async (input, context) => {
   return { ...reply('Do widzenia.'), hangup: true };
 };
 
+/** Says the farewell, then waits past the estimate of its speech before the reply closes with the hang-up. */
+const lateFarewell: Script = async (input, context) => {
+  if (input.opening) return reply('');
+  context.say('Do widzenia.');
+  await sleep(1500);
+  return { ...reply('Do widzenia.'), hangup: true };
+};
+
 function reply(spoken: string, totalMs = 10): FastReply {
   return { spoken, truncated: false, firstTextMs: 5, totalMs };
 }
@@ -579,6 +587,41 @@ describe('fast call relay', () => {
     expect(current.writer.ended).toEqual([]);
     await waitUntil(() => current.writer.ended.length === 1);
     expect(Date.now() - sentAt).toBeGreaterThanOrEqual(1900);
+  });
+
+  it('a late farewell whose speech ran out without the end event ends the call after the margin, not the grace time', async () => {
+    const current = await startRig(lateFarewell, { hangupMarginMs: 1000 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes('Do widzenia.'));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    // The estimate of the farewell runs out after one second; the reply closes with the hang-up at 1.5 s, and no off event comes.
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    const closedAt = Date.now();
+    await sleep(600);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+    await waitUntil(() => current.writer.ended.length === 1);
+    expect(Date.now() - closedAt).toBeGreaterThanOrEqual(900);
+  });
+
+  it('a late farewell whose end event came before the close ends the call after the grace time, not the margin', async () => {
+    const current = await startRig(lateFarewell, { hangupMarginMs: 1000 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes('Do widzenia.'));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    const closedAt = Date.now();
+    await waitUntil(() => current.writer.ended.length === 1);
+    const delay = Date.now() - closedAt;
+    expect(delay).toBeGreaterThanOrEqual(350);
+    expect(delay).toBeLessThan(900);
   });
 
   it('a callee line before the farewell is spoken keeps the call open', async () => {
