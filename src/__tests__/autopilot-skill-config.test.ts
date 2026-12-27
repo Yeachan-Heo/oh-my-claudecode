@@ -72,6 +72,13 @@ describe('autopilot skill config keys', () => {
     expect(SKILL).not.toContain('Count iterations yourself');
     expect(SKILL).toContain('A value of 20 or more leaves the built-in cap of 20 in place');
     expect(SKILL).toContain('`--workflow` runs do not use this key');
+    expect(SKILL).toContain('A Stop that arrives with `stop_hook_active` true is a re-entry of a continuation');
+    expect(SKILL).toContain('names itself as the last one before the cap');
+    expect(SKILL).toContain('Raising the key works while the autopilot state is current');
+    expect(SKILL).toContain('older than 2 hours, so after that run `/autopilot` again to resume');
+    expect(SKILL).toContain('A value the hook does not take (0, a negative number, a fraction, a string) sets nothing');
+    expect(SKILL).toContain('a bad project value gives the user file its say');
+    expect(SKILL).toContain('`/oh-my-claudecode:cancel` ends the resumptions');
   });
 
   it('says who counts verification.maxIterations and what a pass is', () => {

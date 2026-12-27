@@ -122,7 +122,7 @@ export interface AutopilotState {
 }
 
 export interface AutopilotConfig {
-  maxIterations?: number;              // default: 10
+  maxIterations?: number;              // no default: no user cap; the built-in Stop cap of 20 applies
   maxExpansionIterations?: number;     // default: 2
   maxArchitectIterations?: number;     // default: 5
   maxQaCycles?: number;                // default: 5

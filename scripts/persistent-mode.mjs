@@ -3289,6 +3289,7 @@ async function main() {
               emit({
                 decision: "block",
                 reason: reason,
+                ...(userCap !== null && newCount === userCap ? { systemMessage: `[AUTOPILOT] Last resumption before autopilot.maxIterations (${userCap}): after this block, a fresh Stop (stop_hook_active false) releases autopilot.` } : {}),
               });
               return;
             }

@@ -68,11 +68,16 @@ function makeWorld(files: { project?: string; user?: string }): World {
 }
 
 async function stateRootOf(world: World): Promise<string> {
+  const saved = { DISABLE_OMC: process.env.DISABLE_OMC, CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT };
+  delete process.env.DISABLE_OMC;
+  delete process.env.CLAUDE_PLUGIN_ROOT;
   process.env.OMC_STATE_DIR = world.stateDir;
   try {
     return await resolveOmcStateRoot(world.projectRoot);
   } finally {
     delete process.env.OMC_STATE_DIR;
+    if (saved.DISABLE_OMC !== undefined) process.env.DISABLE_OMC = saved.DISABLE_OMC;
+    if (saved.CLAUDE_PLUGIN_ROOT !== undefined) process.env.CLAUDE_PLUGIN_ROOT = saved.CLAUDE_PLUGIN_ROOT;
   }
 }
 
@@ -109,16 +114,16 @@ async function startMode(world: World, sid: string, fileName: string, state: Rec
 }
 
 // One Stop through the real hook, with the configured inputs on stdin. The environment is isolated from the caller's OMC_* settings.
-function stop(hook: HookCommand, world: World, sid: string): StopOutput {
+function stop(hook: HookCommand, world: World, sid: string, reentry = false): StopOutput {
   const inherited: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !key.startsWith('OMC_')) inherited[key] = value;
+    if (value !== undefined && !key.startsWith('OMC_') && key !== 'DISABLE_OMC') inherited[key] = value;
   }
   const out = execFileSync(hook.command, hook.args, {
     input: JSON.stringify({
       cwd: world.projectRoot,
       session_id: sid,
-      stop_hook_active: false,
+      stop_hook_active: reentry,
       last_assistant_message: '',
       transcript_path: world.transcriptPath,
     }),
@@ -129,6 +134,7 @@ function stop(hook: HookCommand, world: World, sid: string): StopOutput {
       CLAUDE_PLUGIN_ROOT: join(world.root, 'plugin'),
       HOME: join(world.root, 'home'),
       XDG_CONFIG_HOME: world.xdg,
+      APPDATA: world.xdg,
       OMC_STATE_DIR: world.stateDir,
       OMC_JEV_LOG_DIR: join(world.root, 'logs'),
       OMC_JEV_QUIET: '1',
@@ -183,6 +189,22 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
     expect(state.reinforcement_count).toBe(2);
     expect(state.active).toBe(true);
     expect(state.phase).toBe('execution');
+  }, TIMEOUT);
+
+  it('the last resumption says so in its block; a re-entry Stop after the cap is released without a count', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 2 } }' });
+    const sid = 'cap-reentry-pair';
+    const file = await startAutopilot(world, sid);
+    const first = stop(hook(), world, sid);
+    expectResumed(first, 'Iteration 1 of 2');
+    expect(first.systemMessage).toBeUndefined();
+    const last = stop(hook(), world, sid);
+    expectResumed(last, 'Iteration 2 of 2');
+    expect(last.systemMessage).toContain('Last resumption before autopilot.maxIterations (2)');
+    const reentry = stop(hook(), world, sid, true);
+    expect(reentry.decision).toBeUndefined();
+    expect(reentry.continue).toBe(true);
+    expect(readCount(file)).toBe(2);
   }, TIMEOUT);
 
   it('the user config sets the cap when no project file exists', async () => {
@@ -242,6 +264,18 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
       await startAutopilot(world, sid);
       for (let i = 0; i < 3; i++) expectResumed(stop(hook(), world, sid));
     }
+  }, TIMEOUT);
+
+  it('a project value the hook does not take gives the user file its say', async () => {
+    const world = makeWorld({
+      project: '{ "autopilot": { "maxIterations": 0 } }',
+      user: '{ "autopilot": { "maxIterations": 2 } }',
+    });
+    const sid = 'cap-bad-project-user-wins';
+    await startAutopilot(world, sid);
+    expectResumed(stop(hook(), world, sid), 'Iteration 1 of 2');
+    expectResumed(stop(hook(), world, sid), 'Iteration 2 of 2');
+    expectReleased(stop(hook(), world, sid), 2);
   }, TIMEOUT);
 
   it('an unreadable project file is skipped, and the user file still applies', async () => {
