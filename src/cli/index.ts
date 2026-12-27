@@ -1161,8 +1161,9 @@ Examples:
   $ omc update --standalone      Force npm update in plugin context`)
   .action(async (options) => {
     if (options.background) {
-      // Started detached by the standalone SessionStart hook. silentAutoUpdate() repeats the opt-in and security checks.
-      await silentAutoUpdate();
+      // Started detached by the standalone SessionStart hook: prints nothing, and silentAutoUpdate() writes its own log.
+      // It repeats the opt-in and security checks and takes the update lock.
+      await silentAutoUpdate().catch(() => null);
       return;
     }
     if (!options.quiet) {

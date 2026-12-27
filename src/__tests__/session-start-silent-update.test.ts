@@ -22,6 +22,7 @@ const HOOK_TIMEOUT_MS = 10_000;
 const SETTLE_MS = 1_500;
 const CASE_TIMEOUT_MS = 30_000;
 const INSTALL_TIMEOUT_MS = 120_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_TEST_LOG', 'PATH'] as const;
 const ROOT = mkdtempSync(join(tmpdir(), 'omc-silent-update-'));
 const CLAUDE_DIR = join(ROOT, 'claude');
@@ -148,9 +149,17 @@ function writeOmcConfig(fixture: Fixture, config: unknown): void {
   writeFileSync(join(fixture.configDir, '.omc-config.json'), typeof config === 'string' ? config : JSON.stringify(config));
 }
 
+function writeVersionFile(fixture: Fixture, lastCheckAt: string): void {
+  writeFileSync(join(fixture.configDir, '.omc-version.json'), JSON.stringify({ version: '1.0.0', installMethod: 'npm', lastCheckAt }));
+}
+
+function writeSettings(fixture: Fixture, settings: unknown): void {
+  writeFileSync(join(fixture.configDir, 'settings.json'), JSON.stringify(settings));
+}
+
 function runHook(fixture: Fixture, options: { env?: Record<string, string>; path?: string } = {}): string {
   const base: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of ['OMC_SECURITY', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR', 'OMC_HOOK_BACKGROUND_CHILD', 'OMC_STATE_DIR']) {
+  for (const key of ['OMC_SECURITY', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR', 'OMC_HOOK_BACKGROUND_CHILD', 'OMC_STATE_DIR', 'DISABLE_OMC', 'OMC_SKIP_HOOKS']) {
     delete base[key];
   }
   return execFileSync(process.execPath, [HOOK], {
@@ -272,6 +281,27 @@ describeUnix('standalone SessionStart hook: silentAutoUpdate', () => {
     expect(await startedCalls(fixture)).toEqual([]);
   }, CASE_TIMEOUT_MS);
 
+  // U8: a security file that exists and cannot be parsed blocks the update, because its disableAutoUpdate cannot be read.
+  it('starts nothing when an existing project omc.jsonc cannot be parsed', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    mkdirSync(join(fixture.project, '.claude'), { recursive: true });
+    writeFileSync(join(fixture.project, '.claude', 'omc.jsonc'), '{ "security": { "disableAutoUpdate": true, ');
+
+    expect(runHook(fixture)).toContain('"continue":true');
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
+  it('starts nothing when an existing user config cannot be parsed', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    mkdirSync(join(fixture.xdg, 'claude-omc'), { recursive: true });
+    writeFileSync(join(fixture.xdg, 'claude-omc', 'config.jsonc'), '{ "security": ');
+
+    runHook(fixture);
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
   it('still answers the hook when omc is not on PATH', async () => {
     const fixture = newFixture();
     writeOmcConfig(fixture, { silentAutoUpdate: true });
@@ -284,11 +314,121 @@ describeUnix('standalone SessionStart hook: silentAutoUpdate', () => {
     expect(stdout).toContain('"continue":true');
     expect(await startedCalls(fixture)).toEqual([]);
   }, CASE_TIMEOUT_MS);
+
+  // U2: DISABLE_OMC and OMC_SKIP_HOOKS=session-start switch the update off, as they switch the other OMC hooks off.
+  it.each([
+    ['DISABLE_OMC=1', { DISABLE_OMC: '1' }],
+    ['DISABLE_OMC=true', { DISABLE_OMC: 'true' }],
+    ['OMC_SKIP_HOOKS=session-start', { OMC_SKIP_HOOKS: 'session-start' }],
+    ['OMC_SKIP_HOOKS listing session-start among others', { OMC_SKIP_HOOKS: 'post-tool-use, session-start' }],
+  ])('starts nothing with %s', async (_name, env) => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+
+    runHook(fixture, { env });
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
+  it('starts the update when OMC_SKIP_HOOKS names other hooks only', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+
+    runHook(fixture, { env: { OMC_SKIP_HOOKS: 'post-tool-use', DISABLE_OMC: '0' } });
+    expect(await startedCalls(fixture)).toEqual(['omc update --background']);
+  }, CASE_TIMEOUT_MS);
+
+  // U5: with the OMC plugin enabled, the plugin updates OMC, so the standalone hook starts nothing.
+  it('starts nothing while the OMC plugin is enabled in settings.json', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    writeSettings(fixture, { enabledPlugins: { 'oh-my-claudecode@omc': true } });
+
+    runHook(fixture);
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
+  it('starts nothing when CLAUDE_PLUGIN_ROOT is set', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+
+    runHook(fixture, { env: { CLAUDE_PLUGIN_ROOT: join(ROOT, 'plugin-root') } });
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
+  it('starts the update when the OMC plugin entry is explicitly disabled', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    writeSettings(fixture, { enabledPlugins: { 'oh-my-claudecode@omc': false } });
+
+    runHook(fixture);
+    expect(await startedCalls(fixture)).toEqual(['omc update --background']);
+  }, CASE_TIMEOUT_MS);
+
+  // U6: a check within the last 24 h means the hook starts no process at all.
+  it('starts nothing when lastCheckAt is less than 24 h old', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    writeVersionFile(fixture, new Date(Date.now() - 60 * 60 * 1000).toISOString());
+
+    runHook(fixture);
+    expect(await startedCalls(fixture)).toEqual([]);
+  }, CASE_TIMEOUT_MS);
+
+  it('starts the update when lastCheckAt is more than 24 h old', async () => {
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    writeVersionFile(fixture, new Date(Date.now() - DAY_MS - 60 * 60 * 1000).toISOString());
+
+    runHook(fixture);
+    expect(await startedCalls(fixture)).toEqual(['omc update --background']);
+  }, CASE_TIMEOUT_MS);
+});
+
+// The hook's omcPluginEnabled() mirrors hasEnabledOmcPlugin() in src/installer/index.ts. The installer reads its SETTINGS_FILE, which is
+// this layout's CLAUDE_DIR/settings.json. Each case writes the same settings to that file and to the hook's config dir, asks the
+// installer, and checks that the real hook starts the update exactly when the installer finds no enabled OMC plugin.
+describeUnix('omcPluginEnabled in the hook agrees with hasEnabledOmcPlugin in the installer', () => {
+  const SETTINGS_PATH = join(CLAUDE_DIR, 'settings.json');
+  const PLUGIN_ID = 'oh-my-claudecode@omc';
+  const cases: Array<[string, string | undefined, boolean]> = [
+    ['plugin enabled', JSON.stringify({ enabledPlugins: { [PLUGIN_ID]: true } }), true],
+    ['plugin disabled', JSON.stringify({ enabledPlugins: { [PLUGIN_ID]: false } }), false],
+    ['plugin listed as an array', JSON.stringify({ enabledPlugins: [PLUGIN_ID] }), true],
+    ['legacy plugins field enabled', JSON.stringify({ plugins: { [PLUGIN_ID]: true } }), true],
+    ['no settings file', undefined, false],
+    ['malformed settings file', '{ "enabledPlugins": ', false],
+  ];
+  let originalSettings: string | undefined;
+
+  beforeAll(() => {
+    originalSettings = existsSync(SETTINGS_PATH) ? readFileSync(SETTINGS_PATH, 'utf-8') : undefined;
+  });
+
+  afterAll(() => {
+    if (originalSettings === undefined) rmSync(SETTINGS_PATH, { force: true });
+    else writeFileSync(SETTINGS_PATH, originalSettings);
+  });
+
+  it.each(cases)('%s: hook and installer agree', async (_name, settingsText, pluginEnabled) => {
+    if (settingsText === undefined) rmSync(SETTINGS_PATH, { force: true });
+    else writeFileSync(SETTINGS_PATH, settingsText);
+    const installerSaysEnabled = installer.hasEnabledOmcPlugin();
+    expect(installerSaysEnabled).toBe(pluginEnabled);
+
+    const fixture = newFixture();
+    writeOmcConfig(fixture, { silentAutoUpdate: true });
+    if (settingsText !== undefined) writeFileSync(join(fixture.configDir, 'settings.json'), settingsText);
+
+    runHook(fixture);
+
+    expect(await startedCalls(fixture)).toEqual(installerSaysEnabled ? [] : ['omc update --background']);
+  }, CASE_TIMEOUT_MS);
 });
 
 describe('plugin session-start message on silentAutoUpdate', () => {
-  it('says the Claude Code marketplace updates the plugin', () => {
+  it('says the Claude Code marketplace updates the plugin, with two separate commands', () => {
     const source = readFileSync(join(TEST_DIR, '..', '..', 'scripts', 'session-start.mjs'), 'utf-8');
     expect(source).toContain('updates the plugin through its marketplace');
+    expect(source).not.toContain('marketplace update omc && /omc-setup');
   });
 });

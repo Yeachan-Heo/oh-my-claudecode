@@ -709,8 +709,38 @@ async function runUpdateChecks() {
 }
 
 // Standalone silent update. The hook starts `omc update --background` detached only when the user wrote silentAutoUpdate: true in
-// the OMC config. The disableAutoUpdate reads are raw, as in scripts/lib/external-llm.mjs; the CLI repeats the check through
-// isSilentAutoUpdateEnabled(), and a config the hook cannot read starts nothing.
+// the OMC config. Every gate is read raw, as in scripts/lib/external-llm.mjs. The CLI repeats the opt-in and security checks and
+// takes the update lock (src/features/auto-update.ts), so two sessions never install at once.
+
+// Mirrors hasEnabledOmcPlugin() in src/installer/index.ts. This .mjs ships without dist and cannot import that TypeScript function.
+// With the plugin enabled, the plugin updates OMC, so this hook starts nothing.
+function omcPluginEnabled() {
+  if (process.env.CLAUDE_PLUGIN_ROOT?.trim()) return true;
+  const settings = readJsonFile(join(configDir, 'settings.json'));
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isOmc = (id) => id.toLowerCase().includes('oh-my-claudecode');
+  if (isObject(settings.enabledPlugins)) {
+    const omcValues = Object.entries(settings.enabledPlugins).filter(([id]) => isOmc(id)).map(([, value]) => value);
+    if (omcValues.length > 0 && omcValues.every((value) => value === false)) return false;
+  }
+  for (const candidate of [settings.enabledPlugins, settings.plugins]) {
+    if (Array.isArray(candidate)) {
+      if (candidate.some((plugin) => typeof plugin === 'string' && isOmc(plugin))) return true;
+    } else if (isObject(candidate)) {
+      if (Object.entries(candidate).some(([id, value]) => isOmc(id) && value !== false)) return true;
+    }
+  }
+  return false;
+}
+
+// The OMC hook switches: DISABLE_OMC=1|true, or OMC_SKIP_HOOKS with the token session-start (read as the other templates read them).
+function updateHookSwitchedOff() {
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
+  return process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true' || skipHooks.includes('session-start');
+}
+
+// A security file that exists but cannot be parsed blocks the update: its disableAutoUpdate cannot be read. A missing file says nothing.
 function autoUpdateDisabledInConfig(projectDir) {
   if (process.env.OMC_SECURITY === 'strict') return true;
   const xdgConfig = process.platform === 'win32'
@@ -721,20 +751,30 @@ function autoUpdateDisabledInConfig(projectDir) {
     try {
       return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8')))?.security?.disableAutoUpdate === true;
     } catch {
-      return false;
+      return true;
     }
   });
 }
 
+// The CLI allows one check per 24 h after lastCheckAt in .omc-version.json. The hook checks that first, so a session does not start
+// a process that would only exit. The CLI checks it again under the lock.
+function updateCheckedWithinDay() {
+  const lastCheckAt = Date.parse(readJsonFile(join(configDir, '.omc-version.json'))?.lastCheckAt);
+  return Number.isFinite(lastCheckAt) && Date.now() - lastCheckAt < 24 * 60 * 60 * 1000;
+}
+
 function startSilentAutoUpdateInBackground(projectDir) {
   try {
+    if (updateHookSwitchedOff()) return;
     if (readJsonFile(join(configDir, '.omc-config.json'))?.silentAutoUpdate !== true) return;
-    if (autoUpdateDisabledInConfig(projectDir)) return;
+    if (omcPluginEnabled() || autoUpdateDisabledInConfig(projectDir) || updateCheckedWithinDay()) return;
     const child = spawn('omc', ['update', '--background'], {
-      detached: true,
+      // A detached child gets a console window of its own on Windows (bridge-manager.ts, research-runner.ts), so detached is Unix only.
+      // windowsHide keeps the child and the cmd shell that starts omc.cmd hidden. Not checked on Windows.
+      detached: process.platform !== 'win32',
       stdio: 'ignore',
       windowsHide: true,
-      // On Windows npm installs omc as omc.cmd, which only the shell starts. The arguments are constants.
+      // npm installs omc as omc.cmd on Windows, and only the shell starts it. The arguments are constants.
       shell: process.platform === 'win32',
     });
     child.on('error', () => {});

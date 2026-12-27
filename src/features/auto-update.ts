@@ -28,6 +28,7 @@ import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
+import { acquireFileLock, lockPathFor, releaseFileLock } from '../lib/file-lock.js';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 // Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
@@ -1572,15 +1573,12 @@ function silentLog(message: string, logFile?: string): void {
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Callers:
+ * - `omc update --background` (src/cli/index.ts), which the standalone SessionStart hook starts detached when silentAutoUpdate is true.
+ * - initSilentAutoUpdate, which the session-start path of src/hooks/bridge.ts calls. scripts/session-start.mjs (the plugin hook) does not.
  */
 export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise<UpdateResult | null> {
-  const {
-    checkIntervalHours = 24,
-    autoApply = true,
-    logFile = join(getClaudeConfigDir(), '.omc-update.log'),
-    maxRetries = 3
-  } = config;
+  const { logFile = join(getClaudeConfigDir(), '.omc-update.log') } = config;
 
   // SECURITY: Check if silent auto-update is enabled in configuration
   // Default is disabled - users must explicitly opt-in during installation
@@ -1588,6 +1586,29 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     silentLog('Silent auto-update is disabled (run installer to enable, or use /update)', logFile);
     return null;
   }
+
+  // One session at a time runs the 24 h check, the backoff and the install. A session that does not get the lock ends here,
+  // with no install and no state write. The lock helper reaps it only when its holder is dead; a live holder, npm included, keeps it.
+  const lock = await acquireFileLock(lockPathFor(getSilentUpdateStateFile()));
+  if (!lock) {
+    silentLog('Silent auto-update is already running in another session', logFile);
+    return null;
+  }
+  try {
+    return await runSilentAutoUpdate(config);
+  } finally {
+    releaseFileLock(lock);
+  }
+}
+
+// Runs under the silent update lock, so the rate limit is checked again here, after any session that held the lock before us.
+async function runSilentAutoUpdate(config: SilentUpdateConfig): Promise<UpdateResult | null> {
+  const {
+    checkIntervalHours = 24,
+    autoApply = true,
+    logFile = join(getClaudeConfigDir(), '.omc-update.log'),
+    maxRetries = 3
+  } = config;
 
   const state = getSilentUpdateState();
 
