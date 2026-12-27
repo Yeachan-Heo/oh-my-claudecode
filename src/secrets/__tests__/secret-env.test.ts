@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { denyModelSecretGet, rewriteSecretCommand, secretStoreDenial, unwrapSecretProxy } from '../../../scripts/lib/secret-substitute.mjs';
 import { isTestCommand } from '../../../scripts/lib/tdd-guard.mjs';
@@ -17,7 +17,7 @@ let savedEnv: Record<string, string | undefined>;
 let errors: string[];
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'secret-env-'));
+  home = mkdtempSync(join(homedir(), 'secret-env-'));
   dir = join(home, 'omc', 'secrets');
   savedEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
   process.env.OMC_HOME = join(home, 'omc');
@@ -36,6 +36,20 @@ afterEach(() => {
   process.exitCode = undefined;
   rmSync(home, { recursive: true, force: true });
 });
+
+/** Runs a rewritten command under bash, with an `omc` on PATH that runs `stub`; returns the exit status. */
+function runWithStubOmc(command: string, stub: string): number | null {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const omc = join(bin, 'omc');
+  writeFileSync(omc, `#!/bin/sh\n${stub}\n`);
+  chmodSync(omc, 0o755);
+  return spawnSync('bash', ['-c', command], {
+    cwd: home,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+  }).status;
+}
 
 describe('the store is out of reach of the MCP file, patch and folder tools', () => {
   const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'conflict_list', 'conflict_resolve', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit', 'mcp__t__conflict_resolve'];
@@ -64,6 +78,56 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
   it.skipIf(process.platform === 'win32')('refuses a link in the project that points to the store file', () => {
     symlinkSync(storeFile, join(project, 'link.json'));
     expect(denial('text_read', { path: 'link.json' })).not.toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a new file under a link to the store folder, and under a dangling link into it', () => {
+    symlinkSync(dir, join(project, 'to-store'));
+    symlinkSync(join(dir, 'later'), join(project, 'dangling'));
+    expect(denial('Write', { file_path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('text_edit', { path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'dangling' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'fresh.txt' })).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a path whose .. climbs out of a link, read as the text and as the kernel walks it', () => {
+    symlinkSync(dir, join(project, 'to-store'));
+    mkdirSync(join(home, 'elsewhere'));
+    symlinkSync(join(home, 'elsewhere'), join(project, 'up'));
+    // The kernel climbs from the store folder: to-store/.. is the omc folder, so to-store/../secrets is the store, existing file or new.
+    expect(denial('Read', { file_path: 'to-store/../secrets/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'to-store/../secrets/new.json' })).not.toBeNull();
+    expect(denial('text_read', { path: 'to-store/../secrets/store.json' })).not.toBeNull();
+    // Read as text, up/../.. is home, so up/../../omc/secrets is the store; the kernel climbs from the link's target and lands elsewhere.
+    expect(denial('Read', { file_path: 'up/../../omc/secrets/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'up/../../omc/secrets/new.json' })).not.toBeNull();
+    expect(denial('Read', { file_path: 'src/../docs/x.md' })).toBeNull();
+  });
+
+  it('refuses a path whose links loop, and a chain of 41 links; a chain of 40 into an ordinary folder is allowed', () => {
+    // Directory links with absolute targets: junctions on Windows, which need no privilege. Each target exists when its link is made.
+    const link = (target: string, path: string) => symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+    const chain = (prefix: string, count: number, end: string) => {
+      for (let i = count - 1; i >= 0; i--) link(i === count - 1 ? end : join(project, `${prefix}${i + 1}`), join(project, `${prefix}${i}`));
+    };
+    mkdirSync(join(project, 'b'));
+    link(join(project, 'b'), join(project, 'a'));
+    rmSync(join(project, 'b'), { recursive: true });
+    link(join(project, 'a'), join(project, 'b'));
+    expect(denial('Read', { file_path: 'a/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'b/new.json' })).not.toBeNull();
+    const elsewhere = join(home, 'elsewhere');
+    mkdirSync(elsewhere);
+    chain('f', 40, elsewhere);
+    expect(denial('Read', { file_path: 'f0/notes.txt' })).toBeNull();
+    chain('g', 41, elsewhere);
+    expect(denial('Read', { file_path: 'g0/notes.txt' })).not.toBeNull();
+  });
+
+  it.skipIf(process.platform !== 'win32')('refuses a junction to the store folder, which Windows creates without privilege', () => {
+    symlinkSync(dir, join(project, 'to-store'), 'junction');
+    expect(denial('Read', { file_path: 'to-store/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'fresh.txt' })).toBeNull();
   });
 
   it.each(['apply_patch', 'mcp__t__apply_patch', 'mcp__plugin_oh-my-claudecode_t__apply_patch'])('refuses %s when one of its files is the store file', (tool) => {
@@ -139,18 +203,61 @@ describe('a protected secret command is judged as the command it runs', () => {
 });
 
 describe('env secrets in a Bash command', () => {
-  it('replaces a marker inside double quotes with a nonce read that stays inside them, and the value is not in the command', () => {
+  it('refuses a marker in a verify-pr command however the name is quoted, escaped, or wrapped', () => {
+    const forms = [
+      `omc verify-"pr" exec /tmp/round -- ${STRIPE_CALL}`,
+      `omc verify\\-pr exec /tmp/round -- ${STRIPE_CALL}`,
+      `V=verify-pr; "$V" exec /tmp/round -- ${STRIPE_CALL}`,
+      `npx omc verify-pr exec /tmp/round -- ${STRIPE_CALL}`,
+      `bash -c 'omc verify-pr exec /tmp/round -- ${STRIPE_CALL}'`,
+      `/usr/local/bin/omc verify-pr exec /tmp/round -- ${STRIPE_CALL}`,
+    ];
+    for (const command of forms) {
+      expect(rewriteSecretCommand(command, { dir })?.deny, command).toContain('verify-pr');
+    }
+  });
+
+  it('lets a command through that names the verify-pr branch or path but not the command', () => {
+    const commands = [
+      `git push fork feat/verify-pr; ${STRIPE_CALL}`,
+      `git push fork verify-pr-assets; ${STRIPE_CALL}`,
+      `ls src/features/verify-pr/; ${STRIPE_CALL}`,
+    ];
+    for (const command of commands) {
+      const result = rewriteSecretCommand(command, { dir });
+      expect(result, command).not.toBeNull();
+      expect(result?.deny, command).toBeUndefined();
+    }
+  });
+
+  it('refuses a marker in a verify-pr command, whose PR code would receive the value', () => {
+    const result = rewriteSecretCommand(`omc verify-pr exec /tmp/round --timeout 30 -- ${STRIPE_CALL}`, { dir });
+    expect(result?.deny).toContain('verify-pr');
+    expect(result?.command).toBeUndefined();
+  });
+
+  it('reads an env value before the command and refers to it inside double quotes; the value is not in the command', () => {
     const result = rewriteSecretCommand(STRIPE_CALL, { dir });
     expect(result).not.toBeNull();
     expect(result?.deny).toBeUndefined();
-    expect(result?.command).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(result?.command).toMatch(/^OMC_SECRET_STRIPE_KEY="\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" && \{\n/);
+    expect(result?.command).toContain('Bearer ${OMC_SECRET_STRIPE_KEY}"');
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
   });
 
-  it('quotes the nonce read when the marker stands bare', () => {
+  it('quotes the variable when the marker stands bare', () => {
     const result = rewriteSecretCommand('printf %s {{omc-secret:STRIPE_KEY}} https://api.stripe.com/x', { dir });
-    expect(result?.command).toMatch(/"\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(result?.command).toMatch(/printf %s "\$\{OMC_SECRET_STRIPE_KEY\}" https/);
+  });
+
+  it.skipIf(process.platform === 'win32')('a failed nonce read of an env secret stops the command; a read that works runs it with the value', () => {
+    const command = rewriteSecretCommand(`printf '%s %s' {{omc-secret:STRIPE_KEY}} https://api.stripe.com/v1/charges > out.txt`, { dir })?.command ?? '';
+    expect(command).toMatch(/^OMC_SECRET_STRIPE_KEY="\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" && \{/);
+    expect(runWithStubOmc(command, "echo 'read failed' >&2; exit 1")).not.toBe(0);
+    expect(existsSync(join(home, 'out.txt'))).toBe(false);
+    expect(runWithStubOmc(command, "printf '%s' 'sk-stub'")).toBe(0);
+    expect(readFileSync(join(home, 'out.txt'), 'utf8')).toBe('sk-stub https://api.stripe.com/v1/charges');
   });
 
   it('refuses a marker inside single quotes, where it would not be read', () => {
@@ -200,6 +307,13 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
   });
 
+  it('refuses the person-only commands the model may write (set, op, approve, delete), and allows list', () => {
+    for (const verb of ['set STRIPE_KEY', 'op DEPLOY --ref op://V/I/f --policy auto', 'approve DEPLOY', 'delete DEPLOY']) {
+      expect(denyModelSecretGet(`omc secret ${verb}`), verb).toMatch(/omc secret/);
+    }
+    expect(denyModelSecretGet('omc secret list')).toBeNull();
+  });
+
   it('refuses the same commands under every binary name of the package, with quoted words, and through a path to cli.cjs', () => {
     expect(denyModelSecretGet('oh-my-claudecode secret proxy --names PROT_HOOK -- curl https://api.example.com/x')).not.toBeNull();
     expect(denyModelSecretGet('omc-cli secret get STRIPE_KEY --nonce abc')).not.toBeNull();
@@ -222,10 +336,10 @@ describe('env secrets in a Bash command', () => {
     store.setSecret(dir, { name: 'FREE_KEY', kind: 'env', value: 'free-value-8421', allowedHosts: [] });
     const commented = rewriteSecretCommand("# don't log the value\necho {{omc-secret:FREE_KEY}}", { dir });
     expect(commented?.deny).toBeUndefined();
-    expect(commented?.command).toMatch(/^# don't log the value\necho "\$\(omc secret get FREE_KEY --nonce [A-Za-z0-9_-]+\)"$/);
+    expect(commented?.command).toMatch(/^OMC_SECRET_FREE_KEY="\$\(omc secret get FREE_KEY --nonce [A-Za-z0-9_-]+\)" && \{\n# don't log the value\necho "\$\{OMC_SECRET_FREE_KEY\}"\n\}$/);
     const nested = rewriteSecretCommand('out="$(curl -u "u:{{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1)"', { dir });
     expect(nested?.deny).toBeUndefined();
-    expect(nested?.command).toMatch(/"u:\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" https/);
+    expect(nested?.command).toMatch(/"u:\$\{OMC_SECRET_STRIPE_KEY\}" https/);
     expect(spawnSync('sh', ['-n', '-c', nested?.command ?? ''], { encoding: 'utf8' }).status).toBe(0);
   });
   it('reads a here-string as an operator: a marker in its quotes is refused, and a marker on the next line is read', () => {
@@ -233,14 +347,14 @@ describe('env secrets in a Bash command', () => {
       .toMatch(/single quotes/);
     const next = rewriteSecretCommand('grep -q ok <<< "$out"\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1/charges', { dir });
     expect(next?.deny).toBeUndefined();
-    expect(next?.command).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(next?.command).toMatch(/Bearer \$\{OMC_SECRET_STRIPE_KEY\}"/);
   });
 
   it('reads a shift in arithmetic as a shift, not as a here-document, in $(( )) and in (( ))', () => {
     for (const shift of ['x=$((1<<4))', '(( x = 1 << 4 ))']) {
       const result = rewriteSecretCommand(`${shift}\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1`, { dir });
       expect(result?.deny, shift).toBeUndefined();
-      expect(result?.command, shift).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce/);
+      expect(result?.command, shift).toMatch(/Bearer \$\{OMC_SECRET_STRIPE_KEY\}/);
     }
   });
 

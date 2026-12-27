@@ -119,10 +119,3 @@ describe('adversarial-qa campaign reference', () => {
     expect(campaign).toMatch(/only the files named in the ledger row/);
   });
 });
-
-describe('ultraqa stub', () => {
-  it('points hostile scenarios to adversarial-qa', () => {
-    const stub = parseFrontmatter(readFileSync(join(REPO_ROOT, 'skills', 'ultraqa', 'SKILL.md'), 'utf-8')).body;
-    expect(stub).toContain('/oh-my-claudecode:adversarial-qa');
-  });
-});

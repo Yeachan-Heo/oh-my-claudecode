@@ -62,6 +62,7 @@ const memSearchSchema = {
   query: z.string().min(1).describe('Words to find in prior transcripts'),
   since: z.string().optional().describe('Only rows since a duration (7d, 24h) or a date'),
   limit: z.number().int().min(1).max(20).optional().describe('Rows to return, 1 to 20 (default 10)'),
+  layer: z.enum(['observation', 'summary']).optional().describe('Search observer rows instead of transcripts'),
 };
 
 const memTimelineSchema = {
@@ -95,7 +96,8 @@ export function createMemTools(workingDirectory?: string) {
       }
       try {
         return withIndex(workingDirectory, (store, root) => {
-          const hits = searchMem(store, root, { query: input.query, since, limit: input.limit });
+          const limit = input.limit ?? 10;
+          const hits = searchMem(store, root, { query: input.query, kind: input.layer, since, limit });
           if (hits.length === 0) return ok('mem_search', 'no rows match', LIST_BYTES);
           return ok('mem_search', hits.map((hit) => listLine(hit, hit.title)).join('\n'), LIST_BYTES);
         });

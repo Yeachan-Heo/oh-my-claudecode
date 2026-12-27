@@ -13,7 +13,10 @@
  */
 
 import * as fs from 'fs';
-import { dirname, join } from 'path';
+import { join } from 'path';
+
+import { getStateSessionOwner, writeStateFileLockedIf } from '../../lib/mode-state-io.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 
 export const RALPH_CLOSEOUT_FILENAME = 'ralph-closeout.json';
 
@@ -34,7 +37,10 @@ export function isDeslopStatus(value: unknown): value is DeslopStatus {
 }
 
 export function closeoutPath(stateRoot: string, sessionId: string): string {
-  return join(stateRoot, 'state', 'sessions', sessionId, RALPH_CLOSEOUT_FILENAME);
+  return resolveSessionStatePaths('ralph-closeout', sessionId, undefined, {
+    omcRoot: stateRoot,
+    fileName: RALPH_CLOSEOUT_FILENAME,
+  }).sessionScoped;
 }
 
 export function readCloseout(path: string): RalphCloseout | null {
@@ -72,27 +78,20 @@ export function writeCloseout(
 }
 
 /**
- * A recorded closeout ends the run. Mark the sibling session-scoped
- * ralph-state.json inactive so a guard that resolves state from the repo root
- * does not keep treating a finished run as live.
+ * A verified closeout ends the run: the sibling ralph-state.json of the same session becomes inactive. The state is rewritten
+ * under its lock and atomically, and only while it is still this session's active ralph state.
  */
-export function deactivateRalphStateForCloseout(closeoutFile: string, now: Date = new Date()): boolean {
-  const statePath = join(dirname(closeoutFile), 'ralph-state.json');
-  try {
-    if (!fs.existsSync(statePath)) return false;
-    const parsed: unknown = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const state = parsed as Record<string, unknown>;
-    if (state.active !== true) return false;
-    fs.writeFileSync(
-      statePath,
-      `${JSON.stringify({ ...state, active: false, completed_at: now.toISOString() }, null, 2)}\n`,
-      'utf8',
-    );
-    return true;
-  } catch {
-    return false;
-  }
+export function deactivateRalphStateForCloseout(
+  stateRoot: string,
+  sessionId: string,
+  now: Date = new Date(),
+): ReturnType<typeof writeStateFileLockedIf> {
+  const statePath = resolveSessionStatePaths('ralph', sessionId, undefined, { omcRoot: stateRoot }).effectiveWrite;
+  return writeStateFileLockedIf(
+    statePath,
+    (current) => current.active === true && getStateSessionOwner(current) === sessionId,
+    (current) => ({ ...current, active: false, completed_at: now.toISOString() }),
+  );
 }
 
 /**

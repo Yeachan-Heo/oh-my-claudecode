@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { CONFLICT_WRITE_TOOL, patchTargetsOf, patchWriterRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
+import { CONFLICT_WRITE_TOOL, OFFLOAD_WRITE_TOOL, offloadTargetsOf, offloadWriteRoot, patchTargetsOf, patchWriterRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
 import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitWords,
@@ -98,6 +98,8 @@ function writeTargetsOf(toolName, toolInput) {
   if (toolInput === null || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const fields = WRITE_PATH_FIELDS.map((field) => toolInput[field]).filter((value) => typeof value === 'string' && value.trim() !== '');
   if (PATCH_WRITE_TOOL.test(toolName)) return [...fields, ...patchTargetsOf(toolInput)];
+  // offload_task replaces the entry at its target (rename), so the directory of the entry counts as well as what a link there leads to.
+  if (OFFLOAD_WRITE_TOOL.test(toolName)) return offloadTargetsOf(toolInput).flatMap((target) => [target, dirname(target)]);
   if (isEditFileTool(toolName)) return typeof toolInput.input === 'string' ? [...fields, ...editFileTargets(toolInput.input)] : fields;
   return WRITE_TOOLS.has(toolName) || CONFLICT_WRITE_TOOL.test(toolName) ? fields : [];
 }
@@ -112,8 +114,9 @@ export function freezeVerdict(toolName, toolInput, cwd, guard) {
   // The patch, text and edit_file tools write to resolve(root, value) and conflict_resolve to resolve(cwd, value), the paths the
   // writers take: `..` is taken before a link is followed.
   const rooted = PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName);
-  const lexical = rooted || CONFLICT_WRITE_TOOL.test(toolName);
-  const base = rooted ? patchWriterRoot(cwd) : cwd;
+  const offload = OFFLOAD_WRITE_TOOL.test(toolName);
+  const lexical = rooted || offload || CONFLICT_WRITE_TOOL.test(toolName);
+  const base = offload ? offloadWriteRoot(cwd) : rooted ? patchWriterRoot(cwd) : cwd;
   for (const value of writeTargetsOf(toolName, toolInput)) {
     const real = walkKernelPath(lexical ? resolve(base, value) : value, base);
     if (real === null || !insideDirectory(real, guard.freeze)) return { path: value, frozen: guard.freeze };

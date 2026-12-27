@@ -8,8 +8,9 @@
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { ZodError } from 'zod';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
   canonicalJson,
   GraphDescriptorValidationError,
@@ -17,6 +18,7 @@ import {
   sealGraphDescriptor,
 } from '../graph/descriptor.js';
 import type { SealedGraphDescriptor } from '../graph/types.js';
+import type { AgentSpend } from '../graph/runtime/executors/agent.js';
 import {
   EXIT_CODES,
   FenceError,
@@ -47,6 +49,15 @@ import {
   readContainedFileNoFollow,
   readFileNoFollow,
 } from '../graph/runtime/safe-fs.js';
+import {
+  addGraphTarget,
+  assertGraphTargetsEnabled,
+  graphTargetRegistryPath,
+  listGraphTargets,
+  prepareGraphTarget,
+  removeGraphTarget,
+} from '../graph/runtime/targets.js';
+import type { ResolvedGraphTarget } from '../graph/runtime/targets.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -181,6 +192,16 @@ function validateDescriptor(descriptorPath: string): void {
   }
 }
 
+/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
+function targetAction(operation: () => void): void {
+  try {
+    assertGraphTargetsEnabled(process.env);
+    operation();
+  } catch (error) {
+    fail(errorMessage(error), 1);
+  }
+}
+
 async function loadSealedDescriptor(
   descriptorPath: string,
   runsRoot: string,
@@ -259,6 +280,7 @@ async function runAction(
     approvalTimeoutPolicy: string;
     checkpoint: boolean;
     suspendWhenBlocked: boolean;
+    target?: string;
   } = { approvalMode: 'stdin', approvalTimeoutPolicy: 'deny', checkpoint: false, suspendWhenBlocked: false },
 ): Promise<void> {
   try {
@@ -272,6 +294,22 @@ async function runAction(
   }
   const sealed = await loadSealedDescriptor(descriptorPath, runsRoot);
   if (sealed === null) return;
+
+  // A named target runs command nodes on the committed revision; without one the run is local.
+  let resolvedTarget: ResolvedGraphTarget | undefined;
+  try {
+    resolvedTarget = prepareGraphTarget({
+      env: process.env,
+      ...(approvalOptions.target === undefined ? {} : { targetName: approvalOptions.target }),
+      runsRoot,
+      runId: sealed.run_id,
+      repoDir: process.cwd(),
+      registryPath: graphTargetRegistryPath(process.cwd()),
+    });
+  } catch (error) {
+    fail(errorMessage(error), 1);
+    return;
+  }
 
   // Optional pre-run safety net: snapshot the working tree so a denied or
   // failed run can be rolled back. Best-effort — a checkpoint failure must
@@ -375,10 +413,19 @@ async function runAction(
     },
   });
 
+  const stateRoot = budgetOmcRoot(process.cwd());
+  const startedAt = new Date().toISOString();
+  const limit = graphRunLimit(stateRoot, startedAt);
+  const spend = new GraphRunSpend(limit.enforce === 'hard' ? limit.usd : null, graphRunSpentBefore(stateRoot, sealed.run_id), (spentUsd) =>
+    setGraphRunState(stateRoot, sealed.run_id, true, spentUsd, startedAt),
+  );
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
-    executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
+    executors: [
+      new CommandNodeExecutor(process.cwd(), resolvedTarget),
+      new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
+    ],
     prompter,
     askPrompter,
     gatePrompter,
@@ -388,6 +435,8 @@ async function runAction(
     ...(signal === undefined ? {} : { signal }),
   };
 
+  // A run that a signal kills keeps active: true, but its pid is dead by then, so the unattended modes do not count it.
+  setGraphRunState(stateRoot, sealed.run_id, true, spend.spent, startedAt);
   try {
     const result: RunResult = await runGraph(sealed, options);
     process.exitCode = result.exit_code;
@@ -402,7 +451,101 @@ async function runAction(
       return;
     }
     fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
+  } finally {
+    if (spend.exhausted()) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
+    setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
   }
+}
+
+// The same window as RUN_LIMIT_SLACK_MS in scripts/lib/run-budget.mjs.
+const RUN_LIMIT_SLACK_MS = 10 * 60 * 1000;
+
+/**
+ * One state file per run: <state>/state/graph-runs/<run_id>.json. The budget hooks read it as an unattended mode
+ * (GUARDED_MODES in scripts/lib/unattended-mode.mjs) while `active` is set and `pid` is alive. spent_usd carries the
+ * spend over a resume. The field names are shared with scripts/lib/unattended-mode.mjs and src/cli/commands/budget.ts.
+ */
+function setGraphRunState(stateRoot: string, runId: string, active: boolean, spentUsd: number, startedAt: string): void {
+  const dir = join(stateRoot, 'state', 'graph-runs');
+  mkdirSync(dir, { recursive: true });
+  const state = {
+    active,
+    run_id: runId,
+    pid: process.pid,
+    started_at: startedAt,
+    updated_at: new Date().toISOString(),
+    spent_usd: spentUsd,
+  };
+  writeFileSync(join(dir, `${encodeURIComponent(runId)}.json`), `${JSON.stringify(state)}\n`);
+}
+
+function graphRunSpentBefore(stateRoot: string, runId: string): number {
+  try {
+    const path = join(stateRoot, 'state', 'graph-runs', `${encodeURIComponent(runId)}.json`);
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    return typeof state.spent_usd === 'number' && state.spent_usd >= 0 ? state.spent_usd : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** The USD limit of this run and whether it is enforced: OMC_RUN_BUDGET_USD and a run limit file for mode graph, the lower one. */
+function graphRunLimit(stateRoot: string, startedAt: string): { usd: number | null; enforce: string } {
+  const amounts: number[] = [];
+  const envUsd = Number(process.env.OMC_RUN_BUDGET_USD);
+  if (Number.isFinite(envUsd) && envUsd > 0) amounts.push(envUsd);
+  let fileApplies = false;
+  try {
+    const file = JSON.parse(readFileSync(join(stateRoot, 'state', 'run-limit.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const setAt = Date.parse(file?.started_at);
+    fileApplies = file?.mode === 'graph' && Number.isFinite(setAt) && setAt >= Date.parse(startedAt) - RUN_LIMIT_SLACK_MS;
+    if (fileApplies && typeof file.usd === 'number' && file.usd > 0) amounts.push(file.usd);
+  } catch {
+    // no run limit file
+  }
+  return {
+    usd: amounts.length > 0 ? Math.min(...amounts) : null,
+    enforce: process.env.OMC_BUDGET_ENFORCE || (fileApplies ? 'hard' : 'shadow'),
+  };
+}
+
+/** Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced. */
+class GraphRunSpend implements AgentSpend {
+  private spentUsd: number;
+
+  constructor(
+    readonly limitUsd: number | null,
+    spentUsd: number,
+    private readonly persist: (spentUsd: number) => void,
+  ) {
+    this.spentUsd = spentUsd;
+  }
+
+  get spent(): number {
+    return this.spentUsd;
+  }
+
+  exhausted(): boolean {
+    return this.limitUsd !== null && this.spentUsd >= this.limitUsd;
+  }
+
+  add(usd: number): void {
+    this.spentUsd += usd;
+    this.persist(this.spentUsd);
+  }
+}
+
+/** The report the budget hooks point to. Agent nodes that had not started failed without a model call. */
+function writeGraphBudgetReport(stateRoot: string, runId: string, spend: GraphRunSpend): void {
+  const lines = [
+    `# Budget report: graph run ${runId}`,
+    '',
+    `Spent ~${spend.spent.toFixed(4)} USD of ${spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
+    '',
+    'To continue: raise the limit with `omc budget usd <amount>`, then run the same run id again.',
+    '',
+  ];
+  writeFileSync(join(stateRoot, 'state', 'budget-report.md'), lines.join('\n'));
 }
 
 /**
@@ -444,6 +587,10 @@ export function graphCommand(): Command {
       'Exit 22 when nothing runs and only human-ask questions wait; rerun with the same run id to resume',
       false,
     )
+    .option(
+      '--target <name>',
+      'Run command nodes on a named graph target at the committed revision, as a git archive (requires OMC_GRAPH_TARGETS=1)',
+    )
     .addHelpText(
       'after',
       `
@@ -471,6 +618,7 @@ Exit codes:
           approvalTimeoutPolicy: string;
           checkpoint: boolean;
           suspendWhenBlocked: boolean;
+          target?: string;
         },
       ) => {
         if (!['stdin', 'remote'].includes(options.approvalMode)) {
@@ -729,6 +877,55 @@ Exit codes:
           process.stderr,
         );
       },
+    );
+
+  const target = command
+    .command('target')
+    .description('Manage named graph execution targets (requires OMC_GRAPH_TARGETS=1)');
+
+  target
+    .command('add <name>')
+    .description('Add a named target that runs command nodes in a container or a Kubernetes pod')
+    .requiredOption('--kind <kind>', 'docker, podman or kubernetes')
+    .requiredOption('--image <image>', 'container image with the tools the command nodes need')
+    .option('--namespace <name>', 'Kubernetes namespace (kubernetes only)')
+    .option('--context <name>', 'kubectl context (kubernetes only)')
+    .action(
+      (
+        name: string,
+        options: { kind: string; image: string; namespace?: string; context?: string },
+      ) =>
+        targetAction(() => {
+          addGraphTarget(graphTargetRegistryPath(process.cwd()), name, options);
+          console.log(`Added graph target ${chalk.bold(name)}.`);
+        }),
+    );
+
+  target
+    .command('list')
+    .description('List registered graph targets')
+    .action(() =>
+      targetAction(() => {
+        const targets = listGraphTargets(graphTargetRegistryPath(process.cwd()));
+        const names = Object.keys(targets);
+        if (names.length === 0) {
+          console.log('No graph targets registered.');
+          return;
+        }
+        for (const name of names) {
+          console.log(`${chalk.bold(name)}  ${JSON.stringify(targets[name])}`);
+        }
+      }),
+    );
+
+  target
+    .command('remove <name>')
+    .description('Remove a named graph target')
+    .action((name: string) =>
+      targetAction(() => {
+        removeGraphTarget(graphTargetRegistryPath(process.cwd()), name);
+        console.log(`Removed graph target ${chalk.bold(name)}.`);
+      }),
     );
 
   return command;

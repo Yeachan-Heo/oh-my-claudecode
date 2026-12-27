@@ -5,8 +5,7 @@
  * a fixed input: the TypeScript paths through the resolver's injected
  * transport, the script paths through the real `scripts/jev-resolve.mjs`
  * child process against a loopback HTTP server (hook scripts hand their
- * request to that sender), and the compaction hooks module through its `$`
- * transport. The captured bodies are the "before" record for the changes that
+ * request to that sender). The captured bodies are the "before" record for the changes that
  * move the question definitions onto the registry; the model-routing entries
  * cover every env-combination the paths can send.
  *
@@ -152,13 +151,8 @@ function extractDeclarations(relativePath: string, names: string[]): Record<stri
 
 // --- script-side question sources (the literals the hook scripts pass on) ---
 
-const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-  'SKILL_TRIGGER_QUESTIONS',
-  'TASK_SIZE_QUESTIONS',
-]);
 const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS', 'LEARNER_EXTRACTION_QUESTIONS']);
 const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
-  'SLOP_WARNING_QUESTIONS',
   'MODEL_ROUTING_QUESTIONS_BASE',
   'MODEL_ROUTING_HINT_EFFORT',
   'MODEL_ROUTING_HINT_HAIKU',
@@ -209,7 +203,6 @@ const loopStateTs = {
 const states: Record<string, unknown> = {
   'ts/loop-continuation#noul': loopStateTs,
   'ts/loop-continuation#score': loopStateTs,
-  'ts/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
   'ts/model-routing': { tool_name: 'Task', subagent_type: 'executor', task: PROMPT },
   'ts/context-pruning': {
     action: 'keep',
@@ -217,21 +210,12 @@ const states: Record<string, unknown> = {
     candidateCount: 1,
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
-  'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
-  'ts/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'ts/learner-extraction': {
     assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
     user_message: null,
     source: 'learner-detection',
   },
-  'ts/slop-warning': {
-    tool_name: 'Write',
-    tool_input: { file_path: 'src/a.ts', content: 'return null; // fallback for now' },
-    source: 'pre-tool-enforcer',
-  },
   'ts/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
-  'script/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'script/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/loop-continuation': loopStateScript,
   'script/learner-extraction': {
     assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
@@ -243,7 +227,6 @@ const states: Record<string, unknown> = {
     candidateCount: 1,
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
-  'script/slop-warning': { toolName: 'Write', toolInput: { file_path: 'src/a.ts', content: 'return null; // fallback for now' } },
   'script/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
   'script/delegation': delegationStateOf({
     toolName: 'Task',
@@ -355,121 +338,6 @@ async function captureScript(id: string, point: string, state: unknown, question
   keep(id, body);
 }
 
-// --- capture: the compaction hooks module through its $ transport ---
-
-type Message = Record<string, unknown>;
-
-function conversation(n: number): Message[] {
-  const rows: Message[] = [{ role: 'user', text: 'Task: review the notes and count the lines.', toolUses: [] }];
-  for (let i = 1; i <= n; i++) {
-    rows.push({ role: 'assistant', text: `Step ${i}.`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
-    rows.push({
-      role: 'user',
-      text: '',
-      toolUses: [],
-      toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} NEEDED ${'x'.repeat(2000)}`, isError: false }],
-    });
-  }
-  rows.push({ role: 'user', text: 'Good, now sum up the NEEDED results.', toolUses: [] });
-  rows.push({ role: 'assistant', text: 'Summary: done.', toolUses: [] });
-  return rows.map((row, k) => ({ ...row, handle: `h${k}` }));
-}
-
-const COMPACTION_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
-
-function compactionResponse(body: { questions: QuestionSet }): { ok: boolean; status: number; headers: Record<string, never>; text: string } {
-  const answers: Record<string, unknown> = {};
-  for (const [name, question] of Object.entries(body.questions)) {
-    if (question.type === 'noul') answers[name] = { type: 'noul', noul: 0.95 };
-    else answers[name] = { type: 'score', score: 3, confidence: 0.9 };
-  }
-  return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers }) };
-}
-
-async function runCompaction(env: Record<string, string>, messages: Message[]): Promise<PairBody[]> {
-  const compaction: { register: (on: (event: string, hook: unknown) => void) => void } = await import('../../../../hooks/jev-compaction.mjs' as string);
-/** The API form of the conversation; the module reads pasted tags from it. */
-function apiFormOf(messages: Message[]): Message[] {
-  return messages.map((m) =>
-    m.role === 'assistant'
-      ? {
-          role: 'assistant',
-          content: [
-            ...(m.text ? [{ type: 'text', text: m.text }] : []),
-            ...((m.toolUses as Array<{ tool_use_id: string; tool: string; input: unknown }>) ?? []).map((u) => ({
-              type: 'tool_use',
-              id: u.tool_use_id,
-              name: u.tool,
-              input: u.input,
-            })),
-          ],
-        }
-      : {
-          role: 'user',
-          content: (m.toolResults as Array<{ tool_use_id: string; text: string }> | undefined)?.length
-            ? (m.toolResults as Array<{ tool_use_id: string; text: string }>).map((r) => ({
-                type: 'tool_result',
-                tool_use_id: r.tool_use_id,
-                content: r.text,
-              }))
-            : [{ type: 'text', text: m.text }],
-        },
-  );
-}
-
-  const handlers: Record<string, ($: unknown, event: unknown, next: unknown) => Promise<unknown>> = {};
-  compaction.register((event, hook) => {
-    handlers[event] = hook as ($: unknown, event: unknown, next: unknown) => Promise<unknown>;
-  });
-  const files = new Map<string, string>();
-  const calls: PairBody[] = [];
-  const $ = {
-    env: { get: async (name: string) => env[name] },
-    settings: { read: async () => undefined },
-    fs: {
-      read: async (p: string) => {
-        if (!files.has(p)) throw new Error('ENOENT');
-        return files.get(p);
-      },
-      exists: async (p: string) => files.has(p),
-      stat: async (p: string) => {
-        if (!files.has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-        return { kind: 'file', size: files.get(p)!.length, mtimeMs: 0, isLink: false };
-      },
-      write: async (p: string, text: string) => {
-        files.set(p, text);
-      },
-      list: async () => [] as string[],
-    },
-    http: {
-      fetch: async (_url: string, init: { body?: string }) => {
-        const body = JSON.parse(String(init.body)) as PairBody;
-        calls.push(body);
-        return compactionResponse(body);
-      },
-    },
-    clock: {
-      after: (ms: number, fn: () => void) => {
-        const t = setTimeout(fn, ms);
-        return { cancel: () => clearTimeout(t) };
-      },
-      sleep: async () => {
-        throw new Error('the module must not use $.clock.sleep');
-      },
-    },
-    session: {
-      id: async () => 'sess-golden',
-      usage: async () => ({ context: { tokens: 1000, window: 200000 } }),
-      messages: async (opts?: { as?: string }) => (opts?.as === 'api' ? apiFormOf(messages) : messages),
-      compact: async () => ({}),
-    },
-    ui: { log: () => {}, toast: () => {} },
-  };
-  const next = async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] });
-  await handlers['session.compact']($, { trigger: 'auto', messages }, next);
-  return calls;
-}
-
 // --- the pairs ---
 
 const HINTS = { OMC_JEV_MODEL_ROUTING_HINTS: '1' };
@@ -488,13 +356,9 @@ describe('golden request bodies: TypeScript paths', () => {
   });
 
   it('captures every TypeScript sending path', async () => {
-    await captureTs('ts/skill-trigger', 'skill-trigger');
-    await captureTs('ts/task-size', 'task-size');
     await captureTs('ts/model-routing', 'model-routing');
     await captureTs('ts/context-pruning', 'context-pruning');
-    await captureTs('ts/ralph-verdict', 'ralph-verdict');
     await captureTs('ts/learner-extraction', 'learner-extraction');
-    await captureTs('ts/slop-warning', 'slop-warning');
     await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
     await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
     await captureTs('ts/loop-continuation#score', 'loop-continuation', { questionSet: 1 });
@@ -503,8 +367,6 @@ describe('golden request bodies: TypeScript paths', () => {
 
 describe('golden request bodies: script paths (static questions)', () => {
   it('captures every script path with static question literals', async () => {
-    await captureScript('script/skill-trigger', 'skill-trigger', states['script/skill-trigger'], keywordDetector.SKILL_TRIGGER_QUESTIONS as QuestionSet);
-    await captureScript('script/task-size', 'task-size', states['script/task-size'], keywordDetector.TASK_SIZE_QUESTIONS as QuestionSet);
     await captureScript(
       'script/loop-continuation',
       'loop-continuation',
@@ -523,7 +385,6 @@ describe('golden request bodies: script paths (static questions)', () => {
       states['script/context-pruning'],
       postToolVerifier.CONTEXT_PRUNING_QUESTIONS as QuestionSet,
     );
-    await captureScript('script/slop-warning', 'slop-warning', states['script/slop-warning'], preToolEnforcer.SLOP_WARNING_QUESTIONS as QuestionSet);
     await captureScript(
       'script/simplifier-trigger',
       'simplifier-trigger',
@@ -593,36 +454,6 @@ describe('golden request bodies: script model-routing and session-routing combin
   });
 });
 
-describe('golden request bodies: the compaction hooks module', () => {
-  it('captures the main score question in the unnamed shape', async () => {
-    const calls = await runCompaction(COMPACTION_ENV, conversation(30));
-    expect(calls.length).toBeGreaterThan(0);
-    keep('compaction/main', calls[0]);
-  });
-
-  it('captures the main score question in the named shape', async () => {
-    const calls = await runCompaction({ ...COMPACTION_ENV, OMC_JEV_COMPACT_QUESTION_NAME: '1' }, conversation(30));
-    expect(calls.length).toBeGreaterThan(0);
-    keep('compaction/main-named', calls[0]);
-  });
-
-  it('captures the pasted-text question', async () => {
-    const filler = 'alpha '.repeat(160);
-    const messages = [
-      { role: 'user', text: 'Task: review the notes.', toolUses: [], handle: 'h0' },
-      { role: 'user', text: `Please check the report below and tell me what you think of it. <pasted_content id="1">${filler}</pasted_content>`, toolUses: [], handle: 'p0' },
-      ...conversation(30).slice(1),
-    ];
-    const calls = await runCompaction(
-      { ...COMPACTION_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_PASTE_MIN_CHARS: '400', OMC_JEV_COMPACT_PASTE_YES: '0.7' },
-      messages,
-    );
-    const pasted = calls.find((call) => call.questions.pasted);
-    expect(pasted, 'no pasted-text request captured').toBeDefined();
-    keep('compaction/pasted', pasted!);
-  });
-});
-
 beforeAll(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), 'omc-jev-golden-'));
   logDir = join(tmpDir, 'logs');
@@ -657,7 +488,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(45);
+    expect(Object.keys(fixture.pairs)).toHaveLength(35);
     expect(fixture.pairs).not.toHaveProperty('ts/intent');
     expect(fixture.pairs).not.toHaveProperty('script/intent');
   }

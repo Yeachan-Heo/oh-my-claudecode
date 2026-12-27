@@ -8,7 +8,7 @@ import { percentile } from '../../tools/diagnostics/hook_latency_p95.mjs';
 
 // Tests for tools/diagnostics/hook_latency_p95.mjs on synthetic logs (temp directory only, never the real state logs).
 // Covers n, p50, p95 (nearest rank), max, the per-hook, process and total limits, window filtering (days, rotated files, future
-// rows), skipped rows (bad JSON, no time, negative time, other point), kind model excluded from limits and total, the hook listing
+// rows), skipped rows (bad JSON, no time, negative time, other point), the hook listing
 // (command text and exec form), hook-timing.jsonl rows from scripts/run.cjs, empty data and bad arguments.
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
@@ -50,7 +50,6 @@ function run(args: string[], env: Record<string, string> = {}, cwd?: string) {
 const runDirs = (args: string[] = [], env: Record<string, string> = {}) => run(['--dir', dir, '--shell-checks-dir', shell, '--now', NOW, ...args], env);
 
 const ENFORCER = 'PreToolUse:pre-tool-enforcer';
-const COMPACT = 'PreCompact:jev-compaction';
 const check = (daysAgo: number, durationMs: unknown, extra: Row = {}) => ({ ts: iso(daysAgo), point: 'shell-check', durationMs, ...(extra as object) });
 const hundred = Array.from({ length: 100 }, (_, i) => check(1, i + 1));
 
@@ -65,7 +64,7 @@ describe('percentile', () => {
   });
 });
 
-describe('checks.jsonl and compaction.jsonl', () => {
+describe('checks.jsonl', () => {
   it('n, p50, p95 and max for 1..100 ms; a hook over the limit is flagged', () => {
     writeFileSync(join(shell, 'checks.jsonl'), lines(hundred));
     const r = runDirs();
@@ -84,12 +83,10 @@ describe('checks.jsonl and compaction.jsonl', () => {
     expect(runDirs(['--hook-max-ms', '94.9']).rows[ENFORCER][7]).toBe('OVER');
   });
 
-  it('total is the sum of the p95 of the measured hooks; the model hook is shown but not limited or summed', () => {
+  it('total is the sum of the p95 of the measured hooks', () => {
     writeFileSync(join(shell, 'checks.jsonl'), lines([check(1, 5.5), check(1, 10.5)]));
-    writeFileSync(join(dir, 'compaction.jsonl'), lines([{ ts: iso(1), event: 'compact', duration_ms: 9000 }]));
     const r = runDirs();
     expect(r.rows[ENFORCER].slice(3)).toEqual(['2', '5.5', '10.5', '10.5', 'LOWER_BOUND_ONLY']);
-    expect(r.rows[COMPACT].slice(2)).toEqual(['model', '1', '9000', '9000', '9000', 'n/a']);
     expect(r.rows.TOTAL[5]).toBe('10.5');
     expect(r.rows.TOTAL[3], 'n of the total row is not a call count').toBe('-');
     expect(r.rows.TOTAL[1]).toMatch(/not a call p95 and not a bound; 1 measured hooks, coverage unknown without --hooks-json$/);
@@ -116,10 +113,8 @@ describe('checks.jsonl and compaction.jsonl', () => {
 
   it('skipped rows: bad JSON, no ts, no time, negative or non-numeric time, other point, other event', () => {
     writeFileSync(join(shell, 'checks.jsonl'), lines(['{not json', { point: 'shell-check', durationMs: 5 }, { ts: iso(1), point: 'shell-check' }, check(1, -3), check(1, '12'), check(1, 12), { ts: iso(1), point: 'other', durationMs: 99 }]));
-    writeFileSync(join(dir, 'compaction.jsonl'), lines([{ ts: iso(1), event: 'after', duration_ms: 99 }]));
     const r = runDirs();
     expect(r.rows[ENFORCER].slice(3)).toEqual(['1', '12', '12', '12', 'LOWER_BOUND_ONLY']);
-    expect(r.rows[COMPACT][3]).toBe('0');
     expect(r.stderr).toMatch(/unparsable rows 2/);
     expect(r.stderr).toMatch(/rows without a usable time 3/);
     writeFileSync(join(shell, 'checks.jsonl'), lines([{ ts: 123, point: 'shell-check', durationMs: 5 }, { ts: null, point: 'shell-check', durationMs: 5 }, check(1, 5)]));
@@ -212,11 +207,6 @@ describe('configuration and bad input', () => {
     const fileShell = run(['--dir', dir, '--shell-checks-dir', file, '--now', NOW]);
     expect(fileShell.code).toBe(2);
     expect(fileShell.stderr).toMatch(/not a directory/);
-    const logs = join(dir, 'logs');
-    mkdirSync(join(logs, 'compaction.jsonl'), { recursive: true });
-    const r2 = run(['--dir', logs, '--shell-checks-dir', shell, '--now', NOW]);
-    expect(r2.code).toBe(2);
-    expect(r2.stderr).not.toMatch(/\n\s+at /);
   });
 
   it('default directories are the state root of the hooks: <home>/.omc without OMC_STATE_DIR, <OMC_STATE_DIR>/non-git with it', () => {
@@ -228,7 +218,6 @@ describe('configuration and bad input', () => {
     const put = (root: string) => {
       mkdirSync(join(root, 'state', 'jev'), { recursive: true });
       mkdirSync(join(root, 'state', 'shell-checks'), { recursive: true });
-      writeFileSync(join(root, 'state', 'jev', 'compaction.jsonl'), lines([{ ts: iso(1), event: 'compact', duration_ms: 33 }]));
       writeFileSync(join(root, 'state', 'shell-checks', 'checks.jsonl'), lines([check(1, 8)]));
     };
     const r0 = run(['--now', NOW], env, work);
@@ -237,7 +226,6 @@ describe('configuration and bad input', () => {
     put(join(home, '.omc'));
     const r = run(['--now', NOW], env, work);
     expect(r.code, r.stderr).toBe(0);
-    expect(r.rows[COMPACT].slice(3, 6)).toEqual(['1', '33', '33']);
     expect(r.rows[ENFORCER].slice(3, 6)).toEqual(['1', '8', '8']);
     const stateDir = join(dir, 'state');
     put(join(stateDir, 'non-git'));
@@ -289,12 +277,10 @@ describe('directories of hook-timing.jsonl without --dir', () => {
     put(projectJev(), 'hook-timing.jsonl', timingRows('a.mjs', [10, 20]));
     put(homeJev(), 'hook-timing.jsonl', timingRows('a.mjs', [40]).concat(timingRows('b.mjs', [30])));
     put(homeJev(), 'hook-timing-20261117-000000-4242.jsonl', timingRows('b.mjs', [50]));
-    put(homeJev(), 'compaction.jsonl', [{ ts: iso(1), event: 'compact', duration_ms: 99 }]);
     const r = run(['--now', NOW], { ...env, OMC_STATE_DIR: stateDir }, work);
     expect(r.code, r.stderr).toBe(0);
     expect(r.rows['a.mjs'].slice(3, 7), 'rows of both directories are counted').toEqual(['3', '20', '40', '40']);
     expect(r.rows['b.mjs'].slice(3, 4)).toEqual(['2']);
-    expect(r.rows[COMPACT][3], 'only hook-timing files are read from the home directory').toBe('0');
     expect(r.stderr).toContain(`directories 2: ${realpathSync(projectJev())} ${realpathSync(homeJev())}`);
     expect(r.stderr).toContain(join(projectJev(), 'hook-timing.jsonl'));
     expect(r.stderr).toContain(join(homeJev(), 'hook-timing.jsonl'));
@@ -450,9 +436,7 @@ describe('hook-timing.jsonl', () => {
   it('a log dir whose name contains hook-timing does not change which rows are grouped', () => {
     const odd = join(dir, 'hook-timing-dir');
     mkdirSync(odd);
-    writeFileSync(join(odd, 'compaction.jsonl'), lines([{ ts: iso(1), event: 'compact', duration_ms: 20 }]));
     const r = run(['--dir', odd, '--shell-checks-dir', shell, '--now', NOW]);
-    expect(r.rows[COMPACT][3]).toBe('1');
     expect(r.rows.TOTAL_PROCESS).toBeUndefined();
   });
 

@@ -4,7 +4,7 @@ import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { teamCommand, parseTeamArgs, buildStartupTasks, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
+import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -777,51 +777,52 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
 });
 
 
-describe('buildStartupTasks', () => {
-  it('adds owner-aware fanout for explicit per-worker roles', () => {
-    const parsed = parseTeamArgs(['1:codex:architect,1:gemini:writer', 'draft launch plan']);
-    expect(buildStartupTasks(parsed)).toEqual([
+describe('buildTeamLaunchTasks per-worker fanout', () => {
+  const launchTasks = (args: string[]) => {
+    const parsed = parseTeamArgs(args);
+    return buildTeamLaunchTasks(parsed, splitTaskString(parsed.task), parsed.workerCount);
+  };
+
+  it('labels each subject with its explicit per-worker role', () => {
+    expect(launchTasks(['1:codex:architect,1:gemini:writer', 'draft launch plan'])).toEqual([
       {
         subject: 'Worker 1 (architect): draft launch plan',
         description: 'draft launch plan',
         owner: 'worker-1',
+        role: 'architect',
       },
       {
         subject: 'Worker 2 (writer): draft launch plan',
         description: 'draft launch plan',
         owner: 'worker-2',
+        role: 'writer',
       },
     ]);
   });
 
-  it('keeps simple fanout unchanged when no explicit roles are provided', () => {
-    const parsed = parseTeamArgs(['2:codex', 'fix tests']);
-    expect(buildStartupTasks(parsed)).toEqual([
-      { subject: 'Worker 1: fix tests', description: 'fix tests' },
-      { subject: 'Worker 2: fix tests', description: 'fix tests' },
+  it('gives a narrow role-free task owners and no role or delegation plan', () => {
+    expect(launchTasks(['2:codex', 'fix tests'])).toEqual([
+      { subject: 'Worker 1: fix tests', description: 'fix tests', owner: 'worker-1' },
+      { subject: 'Worker 2: fix tests', description: 'fix tests', owner: 'worker-2' },
     ]);
   });
 
-  it('attaches delegation evidence guard plans for broad startup tasks', () => {
-    const parsed = parseTeamArgs(['2:codex', 'investigate flaky runtime behavior']);
-    expect(buildStartupTasks(parsed)).toEqual([
+  it('attaches delegation evidence guard plans for broad tasks', () => {
+    const guard = expect.objectContaining({
+      mode: 'auto',
+      required_parallel_probe: true,
+      skip_allowed_reason_required: true,
+    });
+    expect(launchTasks(['2:codex', 'investigate flaky runtime behavior'])).toEqual([
       expect.objectContaining({
         subject: 'Worker 1: investigate flaky runtime behavior',
         description: 'investigate flaky runtime behavior',
-        delegation: expect.objectContaining({
-          mode: 'auto',
-          required_parallel_probe: true,
-          skip_allowed_reason_required: true,
-        }),
+        delegation: guard,
       }),
       expect.objectContaining({
         subject: 'Worker 2: investigate flaky runtime behavior',
         description: 'investigate flaky runtime behavior',
-        delegation: expect.objectContaining({
-          mode: 'auto',
-          required_parallel_probe: true,
-          skip_allowed_reason_required: true,
-        }),
+        delegation: guard,
       }),
     ]);
   });

@@ -1,6 +1,6 @@
 ---
 name: what-did-i-get-done
-description: "Summarize authored commits over a period, grouped by theme with commit-range evidence, mechanical churn separated, and unfinished branches named. For standups and 'what did I get done'."
+description: "Summarize my commits over a period, grouped by theme. For standups and 'what did I get done'."
 aliases: []
 metadata:
   credits:

@@ -4,7 +4,9 @@
 // Uses real git via git-fixture helper.
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -352,5 +354,58 @@ describe('M4: dirty-tree audit on rebase resolution', () => {
       // If git operations fail in this test context, skip — this is best-effort
       // integration testing of a complex multi-step flow
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Worker whose .git names a foreign worktree: its commit must not reach the merge branch
+// ---------------------------------------------------------------------------
+
+describe('merge skips a worker whose .git points at a foreign worktree', () => {
+  let fixture: GitFixture;
+  let handle: OrchestratorHandle;
+  let foreignRoot: string;
+
+  beforeEach(async () => {
+    fixture = await createGitFixture({ workerCount: 2 });
+    process.env.OMC_RUNTIME_V2 = '1';
+    foreignRoot = mkdtempSync(join(tmpdir(), 'foreign-repo-'));
+  });
+
+  afterEach(async () => {
+    try { await handle.drainAndStop(); } catch { /* ignore */ }
+    await fixture.cleanup();
+    rmSync(foreignRoot, { recursive: true, force: true });
+  });
+
+  it('keeps the commit of the worker with the foreign .git out of the merge branch', async () => {
+    handle = await startMergeOrchestrator(makeConfig(fixture, { pollIntervalMs: 3_600_000 }));
+    await handle.registerWorker('worker-1');
+    await handle.registerWorker('worker-2');
+
+    await fixture.commitFile('worker-1', 'worker-1/foreign.ts', '// foreign\n');
+    await fixture.commitFile('worker-2', 'worker-2/own.ts', '// own\n');
+
+    // Repoint worker-1's .git at a worktree of an unrelated repository, after its commit exists.
+    const foreignRepo = join(foreignRoot, 'repo');
+    const foreignWt = join(foreignRoot, 'wt');
+    const gitIdentity = ['-c', 'user.email=test@example.invalid', '-c', 'user.name=test', '-c', 'commit.gpgsign=false'];
+    execFileSync('git', ['init', '-q', '-b', 'main', foreignRepo]);
+    execFileSync('git', ['-C', foreignRepo, ...gitIdentity, 'commit', '-q', '--allow-empty', '-m', 'init']);
+    execFileSync('git', ['-C', foreignRepo, 'worktree', 'add', '-q', '-b', 'foreign', foreignWt]);
+    const worker1 = fixture.workers.find((w) => w.name === 'worker-1')!;
+    writeFileSync(join(worker1.worktreePath, '.git'), readFileSync(join(foreignWt, '.git'), 'utf-8'));
+
+    await handle.pollOnce();
+    await waitForEventInLog({
+      eventLogPath: orchestratorEventLogPath(fixture.repoRoot, fixture.teamName),
+      eventType: 'merge_succeeded',
+      worker: 'worker-2',
+      timeoutMs: 8000,
+    });
+
+    const mergedFiles = execFileSync('git', ['-C', fixture.repoRoot, 'ls-tree', '-r', '--name-only', fixture.leaderBranch], { encoding: 'utf-8' });
+    expect(mergedFiles).toContain('worker-2/own.ts');
+    expect(mergedFiles).not.toContain('worker-1/foreign.ts');
   });
 });

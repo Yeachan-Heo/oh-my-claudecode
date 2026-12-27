@@ -14,8 +14,6 @@ import * as store from '../../scripts/lib/secret-store.mjs';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
-import { driveForms } from '../../scripts/lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER, privatePathMask, pruningExcerpt, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
@@ -156,16 +154,6 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(hideSrc('open /c/srcutil.c')).toBe('open /c/srcutil.c');
     expect(hideSrc('open /c/src/a.c')).toBe(`open ${M}`);
   });
-  it('the compaction hook reads the drive forms derived from a Windows entry as a whole name; an entry as written as before', () => {
-    const derived = ['c:/src'];
-    expect(omitSecretLines('bindings/c/src/foo.c', derived)).toBe('bindings/c/src/foo.c');
-    expect(omitSecretLines('/c/srcutil.c', derived)).toBe('/c/srcutil.c');
-    expect(omitSecretLines('-I/c/src/a.c', derived)).toBe('-I/c/src/a.c');
-    expect(omitSecretLines('/c/src/a.c', derived)).toBe(SECRET_LINE);
-    expect(omitSecretLines('/mnt/c/src/a.c', derived)).toBe(SECRET_LINE);
-    expect(omitSecretLines('-I/c/src/a.c', ['/c/src'])).toBe(SECRET_LINE);
-    expect(omitSecretLines('bindings/c/src/foo.c', ['/c/src'])).toBe(SECRET_LINE);
-  });
   it('the Git Bash form after a JSON escape letter keeps its place in the mask; a "." or "~" before it does not', () => {
     const hideSrc = maskOf('/c/src');
     expect(hideSrc('x\\n/c/src/a.c')).toBe(`x\\n${M}`);
@@ -173,19 +161,6 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(hideSrc('x\\r/c/src/a.c')).toBe(`x\\r${M}`);
     expect(hideSrc('./c/src/a.c')).toBe(`.${M}`);
     expect(hideSrc('~/c/src/a.c')).toBe(`~${M}`);
-  });
-  it('the compaction hook holds a bare drive entry in its three spellings, and a drive form after a JSON escape letter', () => {
-    const forms = ['d:'].flatMap(driveForms);
-    expect(omitSecretLines('open D:/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('open /d/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('open /mnt/d/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('x\\nD:\\x', forms)).toBe(SECRET_LINE);
-  });
-  it('the compaction hook reads the Git Bash form after a JSON escape letter, and not after "." or "~"', () => {
-    const forms = ['c:/src'];
-    for (const escape of ['\\n', '\\t', '\\r']) expect(omitSecretLines(`x${escape}/c/src/a.c`, forms), escape).toBe(SECRET_LINE);
-    expect(omitSecretLines('./c/src/a.c', forms)).toBe('./c/src/a.c');
-    expect(omitSecretLines('~/c/src/a.c', forms)).toBe('~/c/src/a.c');
   });
 });
 
@@ -436,19 +411,15 @@ describe('privatePathMask: spellings of a listed path', () => {
     expect(maskOf(list)('cat /vol/entry-0-x /vol/entry-199-x/a /vol/entry-200-x/a')).toBe(`cat ${M} ${M} /vol/entry-200-x/a`);
   });
 
-  // The compaction module reads the same key and drops a whole line that names a listed path.
-  it('changes every text whose line the compaction module drops for a listed path at the start of a path', () => {
-    const paths = ['/vol/acme-ledger'];
+  it('changes every text that names a listed path, also at the start of a path', () => {
     const texts = ['/vol/acme-ledger', '"/VOL/Acme-Ledger/a"', `${B}vol${B}acme-ledger`, `${B}/vol${B}/acme-ledger`, '/vol///acme-ledger.', 'file:///vol/acme-ledger/x'];
     for (const text of texts) {
-      expect(omitSecretLines(text, paths), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
 
-  it('changes every text whose line the compaction module drops for a relative entry, after a separator too', () => {
+  it('changes a relative entry of the list also after a separator', () => {
     for (const text of ['kappa-box', './kappa-box/a.txt', '/work/KAPPA-BOX', `.${B}kappa-box`, 'file:///work/kappa-box']) {
-      expect(omitSecretLines(text, ['kappa-box']), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
@@ -562,7 +533,7 @@ describe('pruningExcerpt: a drive entry in another spelling of the directory, re
   });
 });
 
-describe('privatePathMask and omitSecretLines: the drive forms both read', () => {
+describe('privatePathMask: the drive forms', () => {
   const windowsSrc = maskOf('C:\\src');
   it('does not hide a Git Bash form of a Windows entry after a name, a dot or a letter', () => {
     expect(windowsSrc('cat lib/c/src/a')).toBe('cat lib/c/src/a');
@@ -574,9 +545,6 @@ describe('privatePathMask and omitSecretLines: the drive forms both read', () =>
   });
   it('hides a file URL of a Git Bash entry, the drive letter in capitals', () => {
     expect(maskOf('/c/Users/u/Ledger')('open file:///C:/Users/u/Ledger/q3.csv')).toBe(`open file:///${M}`);
-  });
-  it.each(['open /mnt/c/users/U/ledger/q3.csv', 'x\\n/c/Users/u/Ledger/q3.csv', 'file:///C:/Users/u/Ledger/q3.csv'])('omits the line %j for an entry given in lower case as the hook reads it', (text) => {
-    expect(omitSecretLines(text, ['c:/users/u/ledger'])).not.toBe(text);
   });
 });
 

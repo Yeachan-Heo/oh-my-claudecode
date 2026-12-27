@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  PAIRING_MAX_PENDING,
   approvePairing,
   issuePairingCode,
   PAIRING_CODE_LENGTH,
@@ -10,6 +11,7 @@ import {
   type PairingPaths,
 } from "../../platforms/pairing.js";
 import { senderAllowed } from "../../platforms/inbound.js";
+import { ntfyAdapter } from "../../platforms/ntfy.js";
 import type { PlatformAdapter } from "../../platforms/registry.js";
 import type { NotificationPayload, NotificationResult } from "../../types.js";
 
@@ -138,5 +140,54 @@ describe("pairing", () => {
     const result = approvePairing("fake-chat", code, paths, T0);
     expect(result.ok).toBe(false);
     expect(readFileSync(paths.allowFile, "utf-8")).toBe('{"senders": ["amy",]}');
+  });
+
+  it("refuses a pending entry without a sender id and writes no allow file", () => {
+    writeFileSync(paths.pendingFile, JSON.stringify({ codes: { ABCDEF: { createdAt: T0 } } }));
+
+    expect(approvePairing("fake-chat", "ABCDEF", paths, T0).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("requests no pairing code for an adapter that disallows pairing", async () => {
+    const send = vi.fn(async () => ({ platform: "ntfy" as const, success: true }));
+
+    expect(await requestPairing({ ...ntfyAdapter, send }, "alice", paths, T0)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps the other top-level keys of the allow file when approving", () => {
+    const { code } = issuePairingCode("fake-chat", "gina", paths, T0)!;
+    writeFileSync(paths.allowFile, JSON.stringify({ senders: ["alice"], note: "keep" }));
+
+    expect(approvePairing("fake-chat", code, paths, T0).ok).toBe(true);
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice", "gina"], note: "keep" });
+  });
+
+  it("cuts a long sender id in the owner's message and stores the id unchanged", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const longId = "y".repeat(100);
+
+    await requestPairing({ id: "fake-chat", send }, longId, paths, T0);
+
+    const message = send.mock.calls[0][0].message;
+    expect(message).toContain(`sender ${"y".repeat(64)}: `);
+    expect(message).not.toContain("y".repeat(65));
+    const { code } = issuePairingCode("fake-chat", longId, paths, T0)!;
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code].senderId).toBe(longId);
+  });
+
+  it("refuses a code older than one hour and writes no allow file", () => {
+    const issued = issuePairingCode("fake-chat", "alice", paths, 0)!;
+
+    expect(approvePairing("fake-chat", issued.code, paths, 60 * 60 * 1000 + 1).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("keeps at most PAIRING_MAX_PENDING pending codes", () => {
+    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);
   });
 });
