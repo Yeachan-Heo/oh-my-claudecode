@@ -367,10 +367,11 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    Other blocks: `discord-bot` needs `enabled`, `botToken` and `channelId`. `slack-bot` needs `enabled`, `botToken` and `channelId`; for replies from Slack it also needs `appToken`, and the connector needs Node 22 or later.
 
 2. Make the file readable by you only: `chmod 600 ~/relay-connector.json`. On Linux and macOS the connector refuses to start if anyone else can read the file.
-3. Choose a one-time token, and put it in a variable (use this exact line, then keep the variable in the same terminal):
+3. Make a one-time token, put it in a variable and print it. Copy the printed value now: step 4 takes over this terminal, and step 5 needs the value.
 
    ```bash
    export RELAY_ENROLL_TOKEN="$(openssl rand -hex 24)"
+   echo "$RELAY_ENROLL_TOKEN"
    ```
 
 4. Start the connector. It keeps this terminal busy, so leave it running:
@@ -379,11 +380,11 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    omc relay connector serve --config ~/relay-connector.json --enroll-token-env RELAY_ENROLL_TOKEN
    ```
 
-   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. Its secret is stored in `state/relay-connector/` under the OMC state directory. The connector refuses to start without a stored secret unless the variable from step 3 is set.
+   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. Its secret is the file `connector-secret.json` in its state directory: `~/.local/state/omc/relay-connector/` on Linux (under `$XDG_STATE_HOME` when that is set), `~/.omc/state/relay-connector/` on macOS and Windows, or `$OMC_HOME/state/relay-connector/` when `OMC_HOME` is set. The connector refuses to start without a stored secret unless the variable from step 3 is set.
 
 ### Agent machine
 
-5. Run step 6 in a second terminal on this machine. Set the same token there first, with the value you exported in step 3. Copy the value, do not generate a new one:
+5. Run step 6 in a second terminal on this machine. Set the same token there first, with the value that step 3 printed. Do not generate a new one:
 
    ```bash
    export RELAY_ENROLL_TOKEN="<the same token as in step 3>"
@@ -395,7 +396,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    omc relay enroll --url http://127.0.0.1:25295 --token "$RELAY_ENROLL_TOKEN"
    ```
 
-   For a different machine, use `https://…` instead. The output says `relay enroll: the secret is stored in the 0600 relay secret file` on success. A second enrollment is refused with "refused by the connector (HTTP 403)", because the connector already holds its secret. To enroll again, stop the connector, delete `connector-secret.json` in its state directory, and start step 4 again.
+   For a different machine, use `https://…` instead. The output says `relay enroll: the secret is stored in the 0600 relay secret file` on success. A second enrollment is refused with "refused by the connector (HTTP 403)", because the connector already holds its secret. The same HTTP 403 appears on a first enrollment when the token differs from the one in the connector's terminal. To enroll again, stop the connector, delete `connector-secret.json` in its state directory, and start step 4 again.
 
 7. Add the `notifications` block to `.omc-config.json`. Its location is `~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set. Both `enabled` and the `url` are required. `enabled` must be `true` or `false`; a `notifications` block without it turns all notifications off, not only the relay:
 
@@ -425,14 +426,15 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    On success it prints `relay: sent` and exits with 0. On failure it prints `relay: <cause>` and exits with 1. The causes you will see:
 
    - `relay is not enrolled: run omc relay enroll`: step 6 was not done on this machine.
-   - `adapters.relay.url is not set`: the `url` is missing from step 7.
-   - `No notification config: set the notifications block …` (exit 2): the block is missing, or `enabled` is not `true`/`false`.
-   - `HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
-   - `HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
+   - `adapters.relay.url is not set`: the block from step 7 is missing, is not valid JSON, or has no `url`.
+   - `No notification config: set the notifications block …` (exit 2): `enabled` in the block is not `true`/`false`.
+   - `relay send failed: TypeError: fetch failed`: the connector is not running, or the `url` is wrong.
+   - `relay send failed: HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
+   - `relay send failed: HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
-10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; then a failed send is kept and `omc relay flush` sends it again.
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; then a send that fails on the way is kept, and `omc relay flush` sends it again. An HTTP 400 refusal, a missing `url` and a missing enrollment are not queued.
 
 ### Limits
 
