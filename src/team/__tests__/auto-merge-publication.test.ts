@@ -380,4 +380,62 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'rev-parse', 'HEAD^')).toBe(current);
   });
+
+  it('preserves an ignored file recreated by a hook after a failed fast-forward', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    git(worker.worktreePath, 'rm', '--', 'README.md');
+    git(worker.worktreePath, 'commit', '-m', 'delete readme');
+    commit(repoRoot, '.gitignore', 'README.md\n');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const marker = join(repoRoot, '.git', 'ignored-recreated');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-index-change', [
+      `[ "$(git branch --show-current)" = "${leaderBranch}" ] || exit 0`,
+      `[ -f "${marker}" ] && exit 0`,
+      `touch "${marker}"`,
+      `printf 'hook recreated\\n' > README.md`,
+      `: > "${lock}"`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('hook recreated\n');
+    rmSync(lock);
+  });
+
+  it('reads merge configuration in the target leader context when repoRoot is on another branch', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const policy = join(repoRoot, '.git', 'parked-policy');
+    git(repoRoot, 'config', 'includeIf.onbranch:parked.path', policy);
+    git(repoRoot, 'config', '--file', policy, 'merge.renormalize', 'true');
+    git(repoRoot, 'config', '--file', policy, 'filter.normalize.clean', 'sed s/old/new/g');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const base = readFileSync(join(repoRoot, 'README.md'), 'utf8');
+    await fixture.commitFile('worker-1', 'README.md', base + 'old worker\n');
+    commit(repoRoot, '.gitattributes', 'README.md filter=normalize\n');
+    commit(repoRoot, 'README.md', 'leader\n' + base);
+    git(repoRoot, 'checkout', '-b', 'parked');
+
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:README.md`)).toBe('leader\n' + base + 'old worker');
+  });
+
+  it('runs post-merge once after ref-only publication of an unchecked-out leader', async () => {
+    const { repoRoot } = config;
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', 'pwd >> "$0.calls"');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(hook + '.calls', 'utf8')).toBe(repoRoot + '\n');
+  });
 });

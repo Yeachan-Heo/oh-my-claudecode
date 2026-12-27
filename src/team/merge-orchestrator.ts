@@ -289,11 +289,38 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+function gitNulPaths(cwd: string, ...args: string[]): string[] {
+  const output = execFileSync('git', [...args, '-z'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  return output.split('\0').filter(Boolean);
+}
+
+function isDetachedHead(cwd: string): boolean {
+  try {
+    gitOutput(cwd, 'symbolic-ref', '--quiet', 'HEAD');
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function currentBranch(cwd: string): string | undefined {
+  try {
+    return gitOutput(cwd, 'branch', '--show-current') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
-function leaderMergeConfig(repoRoot: string): string[] {
+function readMergeConfig(cwd: string): string[] {
   try {
-    return gitOutput(repoRoot, 'config', '--null', '--get-regexp',
+    return gitOutput(cwd, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
@@ -303,6 +330,29 @@ function leaderMergeConfig(repoRoot: string): string[] {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
     throw err;
   }
+}
+
+/**
+ * Checkout whose effective configuration belongs to the target leader branch.
+ * A detached HEAD skips onbranch includes, so never read from whichever branch
+ * happens to occupy repoRoot when no worktree holds the leader.
+ */
+function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFallback?: string): string {
+  try {
+    const leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
+    if (leaderWt) return leaderWt;
+  } catch {
+    // A leader being rebased or held by several worktrees has no single checkout context.
+  }
+  if (isDetachedHead(repoRoot)) return repoRoot;
+  if (detachedFallback && (currentBranch(detachedFallback) === leaderBranch || isDetachedHead(detachedFallback))) {
+    return detachedFallback;
+  }
+  return detachedFallback ?? repoRoot;
+}
+
+function leaderMergeConfig(repoRoot: string, leaderBranch: string, detachedFallback?: string): string[] {
+  return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback));
 }
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
@@ -355,8 +405,31 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 // detached HEAD; the merge commit reaches the leader through its own worktree.
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
   ensureDirWithMode(dirname(mergerPath));
-  const conversions = conversionArgs(leaderMergeConfig(repoRoot));
-  if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
+  const registered = existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath);
+  let leaderContext: string | undefined;
+  try {
+    leaderContext = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch {
+    leaderContext = undefined;
+  }
+  if (!registered && !leaderContext && !isDetachedHead(repoRoot)) {
+    // No worktree holds the leader and repoRoot is on another branch. Create the
+    // detached merger first so its configuration is not read from repoRoot's branch.
+    execFileSync('git', ['worktree', 'add', '--force', '--detach', '--no-checkout', mergerPath, leaderBranch], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    const conversions = conversionArgs(leaderMergeConfig(repoRoot, leaderBranch, mergerPath));
+    execFileSync('git', [...conversions, 'checkout', '--detach', '--force', leaderBranch], {
+      cwd: mergerPath,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return;
+  }
+  const conversions = conversionArgs(leaderMergeConfig(repoRoot, leaderBranch, registered ? mergerPath : undefined));
+  if (registered) {
     // A merger left on the leader branch by an older build would move that ref.
     // Detaching moves no ref.
     let attached = true;
@@ -460,6 +533,44 @@ function gitErrorText(err: unknown): string {
 }
 
 /**
+ * Publication through update-ref has no merge step, so run the leader's
+ * post-merge hook once after the fast-forward ref update. Git's `hook run`
+ * supplies the hook environment and configuration; older Git falls back to
+ * executing the resolved hook directly.
+ */
+function runPostMergeHook(cwd: string, settings: string[]): void {
+  const configArgs = settings.flatMap(setting => ['-c', setting]);
+  try {
+    execFileSync('git', [...configArgs, 'hook', 'run', 'post-merge', '--', '0'], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return;
+  } catch (err) {
+    if (!/is not a git command/i.test(String((err as { stderr?: unknown }).stderr ?? ''))) return;
+  }
+  let hookPath: string;
+  try {
+    hookPath = gitOutput(cwd, ...configArgs, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-merge');
+  } catch {
+    return;
+  }
+  const stat = statSync(hookPath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) return;
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('sh', [hookPath, '0'], { cwd, stdio: 'pipe', windowsHide: true });
+    } else {
+      execFileSync(hookPath, ['0'], { cwd, stdio: 'pipe', windowsHide: true });
+    }
+  } catch {
+    // A post-merge hook cannot change the result of an already published merge.
+  }
+}
+
+/**
  * Move the leader branch from `leaderSha` to `mergeCommit`, or move nothing.
  * `moved`: the branch no longer points at `leaderSha` (it was reset or moved during the merge), or the
  * compare-and-swap lost a race. `blocked`: the leader cannot take the commit. With a leader worktree,
@@ -473,6 +584,7 @@ function advanceLeader(
   leaderBranch: string,
   leaderSha: string,
   mergeCommit: string,
+  hookConfig: string[] = [],
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -489,6 +601,7 @@ function advanceLeader(
       gitOutput(leaderWt, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
     } else {
       gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
+      runPostMergeHook(repoRoot, hookConfig);
     }
   } catch (err) {
     if (!leaderWt) return { status: 'moved' };
@@ -498,7 +611,15 @@ function advanceLeader(
       gitOutput(leaderWt, 'diff', '--cached', '--quiet', mergeCommit, '--');
       gitOutput(leaderWt, 'diff', '--quiet', '--');
       if (gitOutput(leaderWt, 'branch', '--show-current') === leaderBranch && gitOutput(leaderWt, 'rev-parse', 'HEAD') === leaderSha) {
-        gitOutput(leaderWt, 'read-tree', '-m', '-u', mergeCommit, leaderSha);
+        // Never overwrite a removed path that a hook or concurrent process recreated
+        // (even as an ignored file): it is untracked in the candidate index.
+        const restored = gitNulPaths(leaderWt, 'diff-tree', '-r', '--diff-filter=A', '--name-only', '--no-renames', mergeCommit, leaderSha);
+        const untracked = [
+          ...gitNulPaths(leaderWt, 'ls-files', '--others', '--exclude-standard'),
+          ...gitNulPaths(leaderWt, 'ls-files', '--others', '--ignored', '--exclude-standard'),
+        ];
+        const collides = restored.some(path => untracked.some(other => other === path || other.startsWith(`${path}/`)));
+        if (!collides) gitOutput(leaderWt, 'read-tree', '-m', '-u', mergeCommit, leaderSha);
       }
     } catch {
       // A mismatch or refused rollback leaves the original publication error actionable.
@@ -1067,7 +1188,8 @@ export async function startMergeOrchestrator(
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // The conflict preview reads attributes from the merger worktree.
-        const mergeConfig = leaderMergeConfig(config.repoRoot);
+        const configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        const mergeConfig = readMergeConfig(configContext);
         const conversions = conversionArgs(mergeConfig);
         let leaderWtBefore: string | undefined;
         try {
@@ -1104,7 +1226,7 @@ export async function startMergeOrchestrator(
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
-          mergeOptions: gitOutput(config.repoRoot, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
+          mergeOptions: gitOutput(configContext, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
           mergeConfig,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
@@ -1153,7 +1275,7 @@ export async function startMergeOrchestrator(
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
-        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate);
+        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig);
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
