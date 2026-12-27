@@ -13,6 +13,24 @@ import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observatio
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
+const copy = vi.hoisted(() => ({ file: '', mutationsLeft: 0, mutations: 0 }));
+vi.mock('node:fs', async (original) => {
+  const actual = await original<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      const data = (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+      const file = args[0];
+      if (typeof file === 'string' && file === copy.file && copy.mutationsLeft > 0) {
+        copy.mutationsLeft--;
+        copy.mutations++;
+        actual.appendFileSync(file, '.');
+      }
+      return data;
+    }) as typeof actual.readFileSync,
+  };
+});
+
 const engine = vi.hoisted(() => ({ missing: false }));
 vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
   const actual = await original<typeof import('../../../../scripts/lib/observation-store.mjs')>();
@@ -71,6 +89,9 @@ describe('omc memory backup', () => {
 
   afterEach(() => {
     engine.missing = false;
+    copy.file = '';
+    copy.mutationsLeft = 0;
+    copy.mutations = 0;
     vi.restoreAllMocks();
   });
 
@@ -212,6 +233,42 @@ describe('omc memory backup', () => {
     } finally {
       restored?.close();
     }
+  });
+
+  it('retries a raw database copy whose write-ahead log changed while it was read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.file = wal;
+    copy.mutationsLeft = 1;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(copy.mutations).toBe(1);
+    copy.mutationsLeft = 0;
+
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'changed after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(readFileSync(wal, 'utf8')).toBe('wal bytes.');
+  });
+
+  it('publishes no snapshot when the raw database copy keeps changing through every attempt', async () => {
+    const db = eventsDbPath(omcRoot);
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    engine.missing = true;
+    copy.file = db;
+    copy.mutationsLeft = Number.POSITIVE_INFINITY;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(1);
+    expect(copy.mutations).toBe(5);
+    expect(errored.join('\n')).toContain('kept changing while it was copied; no snapshot was taken');
+    expect(snapshotFiles()).toEqual([]);
+    expect(existsSync(snapshotDir()) ? readdirSync(snapshotDir()) : []).toEqual([]);
   });
 
   it('reports status 1 when the newest snapshot fails its verification', async () => {
