@@ -32,7 +32,10 @@ export interface AutopilotWorkflowProfileV1 {
 }
 
 export interface AutopilotConfigBlock {
-  /** Maximum total iterations across all phases. */
+  /**
+   * Resumptions the Stop hook allows for an autopilot run (scripts/persistent-mode.mjs). No default: unset means no user cap and
+   * the built-in Stop cap of 20 applies. A positive integer below 20 sets the cap; 20 or more keeps the built-in cap.
+   */
   maxIterations?: number;
   /** Maximum QA test-fix cycles. */
   maxQaCycles?: number;

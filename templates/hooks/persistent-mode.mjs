@@ -1984,6 +1984,7 @@ async function main() {
               JSON.stringify({
                 decision: "block",
                 reason,
+                ...(userCap !== null && newCount === userCap ? { systemMessage: `[AUTOPILOT] Last resumption before autopilot.maxIterations (${userCap}): after this block, a fresh Stop (stop_hook_active false) releases autopilot.` } : {}),
               }),
             );
             return;
