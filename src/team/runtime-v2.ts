@@ -811,6 +811,7 @@ export async function reconcileCommittedTeamServices(
       if (!(await assertLifecycleStillActive())) return "repair_required";
       orchestrator = await startMergeOrchestrator({
         teamName: config.name,
+        instanceId: config.instance_id,
         repoRoot: descriptor.workspace_root,
         leaderBranch: descriptor.leader_branch,
         cwd,
@@ -8888,6 +8889,7 @@ export async function startTeamV2(
 
         const orchestrator = await startMergeOrchestrator({
           teamName: sanitized,
+          instanceId: teamConfig.instance_id,
           repoRoot: leaderCwd,
           leaderBranch: autoMergeLeaderBranch,
           cwd: leaderCwd,

@@ -38,6 +38,22 @@ describe('auto-merge publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('renormalizes worker content using the leader branch clean filter', async () => {
+    const { repoRoot } = config;
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.renormalize', 'true');
+    git(repoRoot, 'config', '--file', policy, 'filter.normalize.clean', 'sed s/old/new/g');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const base = readFileSync(join(repoRoot, 'README.md'), 'utf8');
+    await fixture.commitFile('worker-1', 'README.md', base + 'old worker\n');
+    commit(repoRoot, '.gitattributes', 'README.md filter=normalize\n');
+    commit(repoRoot, 'README.md', 'leader\n' + base);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'show', 'HEAD:README.md')).toBe('leader\n' + base + 'new worker');
+  });
+
   it('signs detached candidates using the leader branch signing configuration', async () => {
     const { repoRoot } = config;
     const policy = leaderPolicy();
@@ -67,10 +83,13 @@ describe('auto-merge publication', () => {
     expect(fixture.getBranchSha(receiver.branch)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   });
 
-  it('resumes fan-out when the leader checkout is restored', async () => {
+  it.each([false, true])('resumes fan-out after restoring the checkout (restart: %s)', async restart => {
     const { repoRoot, leaderBranch } = config;
     const [worker, receiver] = fixture.workers;
-    const handle = await start();
+    config.instanceId = 'same-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'launch';
+    let handle = await start();
     await handle.registerWorker(worker.name);
     await handle.registerWorker(receiver.name);
     const base = fixture.getBranchSha(receiver.branch);
@@ -81,6 +100,14 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
     expect(fixture.getBranchSha(receiver.branch)).toBe(base);
+    if (restart) {
+      await drain(handle);
+      config.serviceGeneration = 2;
+      config.serviceAttemptId = 'recovery';
+      handle = await start();
+      await handle.registerWorker(receiver.name);
+      await handle.registerWorker(worker.name);
+    }
     git(repoRoot, 'checkout', leaderBranch);
     await handle.pollOnce();
     await handle.pollOnce();

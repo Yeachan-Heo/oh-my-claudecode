@@ -84,6 +84,7 @@ import {
 
 export interface OrchestratorConfig {
   teamName: string;
+  instanceId?: string;
   repoRoot: string;
   leaderBranch: string;
   cwd: string;
@@ -122,6 +123,7 @@ export interface OrchestratorHandle {
 interface PersistedState {
   lastShas: Record<string, string>;
   service?: { generation: number; attemptId: string };
+  pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -141,8 +143,9 @@ interface WorkerEntry {
   rebase?: { originalSha: string; onto?: string };
   consecutiveFailures: number;
   publicationBlocker?: string;
-  pendingFanOut?: WorkerTips & { candidate: string };
 }
+
+type PendingPublication = WorkerTips & { candidate: string };
 
 interface WorkerTips {
   workerSha: string;
@@ -284,6 +287,7 @@ function leaderMergeConfig(repoRoot: string): string[] {
   try {
     return gitOutput(repoRoot, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile)|commit\\.gpgsign|gpg\\..*|' +
+      'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
       'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
       .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
@@ -414,6 +418,24 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
+  // Registration writes state one worker at a time. Keep pending publications
+  // independently so registering a receiver first cannot erase the sender.
+  const pendingFanOut = new Map<string, PendingPublication>();
+  if (existsSync(persistedPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
+      const pending = saved.pendingFanOut;
+      if (pending?.leaderBranch === leaderBranchName && pending.instanceId === config.instanceId) {
+        for (const [name, tips] of Object.entries(pending.workers)) {
+          if (tips && [tips.leaderSha, tips.workerSha, tips.candidate].every(
+            sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
+          )) pendingFanOut.set(name, tips);
+        }
+      }
+    } catch {
+      // Missing or unreadable state cannot establish a pending publication.
+    }
+  }
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
@@ -424,11 +446,14 @@ export async function startMergeOrchestrator(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
       ...(service ? { service } : {}),
+      ...(pendingFanOut.size ? {
+        pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
+      } : {}),
     };
     try {
       atomicWriteJson(persistedPath, payload);
     } catch {
-      // Observations on disk are diagnostic. A write failure cannot change eligibility.
+      // Retain in-memory retries even when the state directory is unavailable.
     }
   }
 
@@ -665,10 +690,12 @@ export async function startMergeOrchestrator(
   ): Promise<PendingReason | undefined> {
     // A hook may amend the merge, replacing its SHA while retaining both histories.
     const published = gitRevParseHead(config.repoRoot, leaderBranchName);
-    const integrated = published === candidate
+    const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
       || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
-    entry.pendingFanOut = undefined;
-    if (!integrated) return 'worker-base-unknown';
+    if (!integrated) {
+      if (pendingFanOut.delete(entry.workerName)) persistState();
+      return 'worker-base-unknown';
+    }
     entry.baseSha = tips.workerSha;
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
@@ -686,6 +713,7 @@ export async function startMergeOrchestrator(
       entry.baseSha = current.workerSha;
     } else {
       await fanOutRebase(entry.workerName);
+      if (canProcess(entry) && pendingFanOut.delete(entry.workerName)) persistState();
     }
     return undefined;
   }
@@ -712,7 +740,7 @@ export async function startMergeOrchestrator(
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
       try {
         // Resume before idle/integrated checks can skip the already published worker.
-        const pending = entry.pendingFanOut;
+        const pending = pendingFanOut.get(entry.workerName);
         if (pending && !draining) {
           if (gitOutput(config.repoRoot, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           return await finishPublication(entry, pending, pending.candidate);
@@ -829,7 +857,10 @@ export async function startMergeOrchestrator(
         entry.baseSha = undefined;
         const branch = gitOutput(config.repoRoot, 'branch', '--show-current');
         if (branch !== leaderBranchName) {
-          if (!draining) entry.pendingFanOut = { ...tips, candidate };
+          if (!draining) {
+            pendingFanOut.set(entry.workerName, { ...tips, candidate });
+            persistState();
+          }
           const head = gitOutput(config.repoRoot, 'rev-parse', 'HEAD');
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
@@ -939,6 +970,7 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
+      pendingFanOut.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },
 
