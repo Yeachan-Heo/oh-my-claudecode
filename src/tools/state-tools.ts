@@ -1775,17 +1775,30 @@ function recoverAutopilotEmergencyTransactions(root: string, sessionId?: string)
   }
 }
 
-// Prompt prerequisites are per session: state_clear ends them for the session it names, else for every session of the root.
-function clearPromptPrerequisitesForStateClear(root: string, sessionId: string | undefined): void {
+// Prompt prerequisites are per session. state_clear ends them for the session it names. Without a session it ends them for every session of
+// the root, and only for ralph and autopilot, the modes whose runs the prerequisites belong to; another mode leaves every session alone.
+// A session with no state file is not touched: nothing is created, locked or removed there, and a symlink is never removed.
+function clearPromptPrerequisitesForStateClear(root: string, mode: StateToolMode, sessionId: string | undefined): void {
   const sessionIds = sessionId
     ? [sessionId]
-    : [...new Set([...getConvergedOmcRoots(root), getOmcRoot(root)].flatMap((omcRoot) => listSessionIdsUnderOmcRoot(omcRoot)))];
+    : mode === 'ralph' || mode === 'autopilot'
+      ? [...new Set([...getConvergedOmcRoots(root), getOmcRoot(root)].flatMap((omcRoot) => listSessionIdsUnderOmcRoot(omcRoot)))]
+      : [];
   for (const sid of sessionIds) {
     try {
+      if (!isRegularStateFile(resolveSessionStatePaths('prompt-prerequisites', sid, root).sessionScoped)) continue;
       clearPromptPrerequisiteState(root, sid);
     } catch {
-      // An id that is not a state session has no prompt prerequisites to clear.
+      // An id that is not a valid session has no prompt prerequisites to clear.
     }
+  }
+}
+
+function isRegularStateFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -1811,7 +1824,6 @@ export const stateClearTool: ToolDefinition<{
     try {
       const root = resolveStateClearRoot(mode, workingDirectory, session_id);
       const sessionId = session_id as string | undefined;
-      clearPromptPrerequisitesForStateClear(root, sessionId);
       // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
       // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
       const signalsCancel = mode !== 'spec-approval';
@@ -1825,6 +1837,8 @@ export const stateClearTool: ToolDefinition<{
         }
       }
 
+      // Runs after the ultrawork symlink guard above, so a symlinked state root is not written through by that path.
+      clearPromptPrerequisitesForStateClear(root, mode, sessionId);
       if (mode === 'autopilot') recoverAutopilotEmergencyTransactions(root, sessionId);
       const teamCleanup: TeamCleanupBookkeeping = {
         blocked: false,
