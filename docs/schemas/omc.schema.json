@@ -84,7 +84,11 @@
       "type": "object",
       "description": "Feature toggles.",
       "properties": {
-        "parallelExecution": { "type": "boolean" },
+        "parallelExecution": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use permissions.maxBackgroundTasks. It does not limit parallel agents in the foreground. Only the plugin applies it; standalone installs do not."
+        },
         "lspTools": { "type": "boolean" },
         "astTools": { "type": "boolean" },
         "continuationEnforcement": { "type": "boolean" },
@@ -163,21 +167,35 @@
       "type": "object",
       "description": "Intelligent model routing.",
       "properties": {
-        "enabled": { "type": "boolean", "description": "Enable intelligent model routing." },
+        "enabled": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. No single switch turns routing off, because routing.enabled is not read. To set one agent's model, use agents.<name>.model (plugin only, and not while routing.forceInherit is on)."
+        },
         "defaultTier": {
           "enum": ["LOW", "MEDIUM", "HIGH"],
-          "description": "Default tier when no rules match."
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
         },
         "forceInherit": {
           "type": "boolean",
-          "description": "Force all agents to inherit the parent model instead of OMC model routing. Env: OMC_ROUTING_FORCE_INHERIT=true."
+          "description": "omc serve and ACP: agents use the session model (CLAUDE_MODEL or ANTHROPIC_MODEL, else the OMC tier model variables) and agents.<name>.model is ignored there. Plugin: the hook sets no model. It refuses some Agent calls that pass a model parameter, and each agent keeps the model in its definition. The hook reads this key from OMC_ROUTING_FORCE_INHERIT=true or .omc-config.json, not from omc.jsonc."
         },
-        "escalationEnabled": { "type": "boolean", "description": "Enable automatic escalation on failure." },
-        "maxEscalations": { "type": "number", "description": "Maximum escalation attempts." },
+        "escalationEnabled": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+        },
+        "maxEscalations": {
+          "type": "number",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+        },
         "tierModels": { "$ref": "#/definitions/tierModels" },
         "agentOverrides": {
           "type": "object",
-          "description": "Agent-specific tier overrides, keyed by agent name.",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not.",
           "additionalProperties": {
             "type": "object",
             "properties": {
@@ -198,8 +216,18 @@
           },
           "additionalProperties": false
         },
-        "escalationKeywords": { "type": "array", "items": { "type": "string" }, "description": "Keywords that force escalation to a higher tier." },
-        "simplificationKeywords": { "type": "array", "items": { "type": "string" }, "description": "Keywords that suggest a lower tier." }
+        "escalationKeywords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+        },
+        "simplificationKeywords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use agents.<name>.model. No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not."
+        }
       },
       "additionalProperties": false
     },
@@ -223,12 +251,14 @@
         "defaults": { "$ref": "#/definitions/externalModelsDefaults" },
         "rolePreferences": {
           "type": "object",
-          "description": "Provider and model per agent role.",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use team.roleRouting. It works only in /team and picks by role, not by task type.",
           "additionalProperties": { "$ref": "#/definitions/externalModelPreference" }
         },
         "taskPreferences": {
           "type": "object",
-          "description": "Provider and model per task type.",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use team.roleRouting. It works only in /team and picks by role, not by task type.",
           "additionalProperties": { "$ref": "#/definitions/externalModelPreference" }
         },
         "fallbackPolicy": { "$ref": "#/definitions/externalFallbackPolicy" }
@@ -277,11 +307,20 @@
       "properties": {
         "roles": {
           "type": "object",
-          "description": "Route per role name.",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use /team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude. Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Only the plugin applies agents.<name>.model.",
           "additionalProperties": { "$ref": "#/definitions/delegationRoute" }
         },
-        "defaultProvider": { "$ref": "#/definitions/delegationProvider" },
-        "enabled": { "type": "boolean" }
+        "defaultProvider": {
+          "$ref": "#/definitions/delegationProvider",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use /team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude. Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Only the plugin applies agents.<name>.model."
+        },
+        "enabled": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use /team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude. Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Only the plugin applies agents.<name>.model."
+        }
       },
       "additionalProperties": false
     },
@@ -512,7 +551,7 @@
       "type": "object",
       "description": "/autopilot pipeline and team execution configuration.",
       "properties": {
-        "maxIterations": { "type": "number", "description": "Maximum total iterations across all phases." },
+        "maxIterations": { "type": "number", "description": "Resumptions the Stop hook allows for an autopilot run. No default: unset means no user cap, and the built-in Stop cap of 20 applies. A positive integer below 20 sets the cap; 20 or more keeps the built-in cap." },
         "maxQaCycles": { "type": "number", "description": "Maximum QA test-fix cycles." },
         "maxValidationRounds": { "type": "number", "description": "Maximum validation rounds before giving up." },
         "pauseAfterExpansion": { "type": "boolean", "description": "Pause for user confirmation after expansion." },
@@ -626,10 +665,26 @@
       "type": "object",
       "description": "Startup codebase map injection on session start.",
       "properties": {
-        "enabled": { "type": "boolean", "description": "Default: true." },
-        "maxFiles": { "type": "number", "description": "Maximum files in the map. Default: 200." },
-        "maxDepth": { "type": "number", "description": "Maximum directory depth to scan. Default: 4." },
-        "skipSymlinks": { "type": "boolean", "description": "Leave symbolic links out of the map. Default: false." }
+        "enabled": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1. The replacement has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not."
+        },
+        "maxFiles": {
+          "type": "number",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1. The replacement has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not."
+        },
+        "maxDepth": {
+          "type": "number",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1. The replacement has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not."
+        },
+        "skipSymlinks": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Deprecated: no effect. Use OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1. The replacement has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not."
+        }
       },
       "additionalProperties": false
     },

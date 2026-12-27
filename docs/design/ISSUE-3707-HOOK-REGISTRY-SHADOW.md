@@ -12,7 +12,7 @@ This issue ships exactly two things:
 1. **A declarative hook registry** (`src/hooks/registry/registry.ts`) covering every installed hook entrypoint with contract fields: `event`, `order`, `timeoutMs`, `riskClass`, `failMode` — plus `matcher`, `entrypoint`, `args`, `async`. Risk classes are derived by convention from the entrypoint name.
 2. **A shadow-mode dispatcher** (`src/hooks/registry/dispatcher.ts`, `shadow.ts`): parses each event once, selects only applicable entries in declared order, enforces per-hook timeouts, applies declared fail-modes, and produces shadow-vs-legacy comparison records — without changing any runtime decision.
 
-Non-goals (owned by successors): dispatcher cutover by event family (#3708), gate rationalization (#3709), hook entrypoint/module reduction (epic targets are measured after cutover, not in shadow mode).
+Non-goals (owned by successors): dispatcher cutover by event family (#3708, merged as `src/hooks/registry/cutover.ts`; it does not run through this shadow dispatcher), gate rationalization (#3709), hook entrypoint/module reduction (epic targets are measured after cutover, not in shadow mode).
 
 ## Design
 
@@ -32,7 +32,7 @@ The installed registration (`hooks/hooks.json`) remains the runtime SSOT. `build
 - Emits one structured `DispatchRecord` per hook: id, event, duration, status, error class, risk class, fail mode, applied decision source.
 - Latency budget (plan §6.3) is tested: no-op events p95 ≤ 50 ms, ordinary advisory events p95 ≤ 200 ms.
 
-Shadow mode only: dry-run handlers execute and produce records, but no output is ever merged into a runtime decision — behavior change is impossible by construction. Active-mode dispatch is #3708.
+Shadow mode only: dry-run handlers execute and produce records, but no output is ever merged into a runtime decision — behavior change is impossible by construction. The active cutover (#3708, `src/hooks/registry/cutover.ts`) is separate and is not wired to this dispatcher.
 
 ### Shadow comparison
 
@@ -52,7 +52,7 @@ Shadow observation is fully fail-open: any internal error produces an `unmapped`
 
 - **#3702 (inventory manifest) — merged.** The registry is derived from `hooks/hooks.json` and covered by the drift test; `inventory/inventory-graph.json` inventories `src/hooks/**`.
 - **#3703 (workflow registry) — merged.** Risk classes, `FailMode`, and `failModeForRisk` are imported directly from `src/workflow/registry.ts`; no parallel taxonomy exists.
-- **#3708 (cutover) — successor.** Consumes the registry entries and the shadow buffer's `deferred`/`divergent` verdicts as per-family cutover evidence.
+- **#3708 (cutover) — merged, independent of this registry.** `src/hooks/registry/cutover.ts` reads the dispatcher and rollback variables (`OMC_HOOK_DISPATCHER`, `OMC_HOOK_CUTOVER`, `OMC_HOOK_ROLLBACK`, `OMC_HOOK_DISPATCHER_ROLLBACK`) and writes bounded dispatch telemetry. It does not read the registry entries or the shadow buffer's `deferred`/`divergent` verdicts.
 
 ## Tests and acceptance evidence
 
@@ -70,4 +70,4 @@ Shadow observation is fully fail-open: any internal error produces an `unmapped`
 ## Rollback
 
 1. `OMC_HOOK_SHADOW` is unset/off by default — shadow code is inert.
-2. Remove the shadow observation call in `src/hooks/bridge.ts` (`processHook` wrapper) and optionally delete `src/hooks/registry/`. No other runtime surface references the registry.
+2. Remove the shadow observation call in `src/hooks/bridge.ts` (`processHook` wrapper) and its import from `./registry/index.js`. Do not delete `src/hooks/registry/` as a whole: `bridge.ts` also imports `./registry/cutover.js` (#3708), which is a separate, active path.
