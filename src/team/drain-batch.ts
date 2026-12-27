@@ -240,7 +240,13 @@ export function parseBatchRefs(input: string, format = 'text'): Map<string, stri
       /^(?:update|create|delete|verify|option|start|prepare|commit|abort)(?: |$)/.test(token);
     for (let index = 0; index < tokens.length;) {
       const head = tokens[index++];
-      if (/^(?:start|prepare|commit|abort)$/.test(head) || head.startsWith('option ')) continue;
+      if (head === 'start' || head === 'prepare' || head === 'commit' || head === 'abort') {
+        // Locks recorded by an aborted or committed transaction must not be
+        // attributed to a later prepared transaction in the same stdin stream.
+        if (head !== 'prepare') refs.clear();
+        continue;
+      }
+      if (head.startsWith('option ')) continue;
       const separator = head.indexOf(' ');
       const command = separator === -1 ? head : head.slice(0, separator);
       const name = separator === -1 ? '' : head.slice(separator + 1);
@@ -263,6 +269,12 @@ export function parseBatchRefs(input: string, format = 'text'): Map<string, stri
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const [command, name, value] = line.split(/\s+/);
+    if (command === 'start' || command === 'prepare' || command === 'commit' || command === 'abort') {
+      // Locks recorded by an aborted or committed transaction must not be
+      // attributed to a later prepared transaction in the same stdin stream.
+      if (command !== 'prepare') refs.clear();
+      continue;
+    }
     record(command, name, value);
   }
   return refs;
@@ -287,6 +299,53 @@ function intentWriterPids(intent: string): number[] | undefined {
     // A recorded but exited writer still leaves an incomplete batch intent.
     return [];
   }
+}
+
+/**
+ * Find stopped Git children of recorded batch writers. Resuming one only to
+ * reach its prepared hook records positive lock ownership without deleting
+ * any lock before reservation cleanup.
+ */
+export function stoppedBatchWriters(scratch: string): number[] {
+  let files: string[];
+  try {
+    files = readdirSync(scratch);
+  } catch {
+    return [];
+  }
+  const stopped = new Set<number>();
+  for (const file of files) {
+    if (!/^transaction-\d+\.input$/.test(file)) continue;
+    const pids = intentWriterPids(join(scratch, file));
+    if (!pids) continue;
+    for (const pid of pids) {
+      try {
+        if (basename(readlinkSync(`/proc/${pid}/exe`)) !== 'git') continue;
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (fields[0] === 'T' || fields[0] === 't') stopped.add(pid);
+      } catch { /* The writer may have exited while scanning. */ }
+    }
+  }
+  return [...stopped];
+}
+
+export function resumeBatchWriters(pids: number[]): void {
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGCONT'); } catch { /* Already exited. */ }
+  }
+}
+
+export function batchWriterAlive(pids: number[]): boolean {
+  return pids.some(pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const state = stat.slice(stat.lastIndexOf(')') + 2)[0];
+      return state !== 'Z' && state !== 'X';
+    } catch {
+      return false;
+    }
+  });
 }
 
 function removeIntentMetadata(intent: string): void {
@@ -472,6 +531,105 @@ export function hasPendingBatches(scratch: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function ownedBatchRefs(scratch: string): number {
+  let total = 0;
+  try {
+    for (const file of readdirSync(scratch)) {
+      if (!/^transaction-\d+\.owned$/.test(file)) continue;
+      const lines = readFileSync(join(scratch, file), 'utf8').trimEnd();
+      if (lines) total += lines.split('\n').length;
+    }
+  } catch { /* The reservation may already be gone. */ }
+  return total;
+}
+
+/**
+ * Persist inode evidence for ref locks recorded by a prepared update-ref
+ * hook. The writer is paused in the hook, so linking the current lock inodes
+ * keeps later cleanup from touching a replacement lock at the same path.
+ */
+export function captureOwnedLocks(scratch: string, leader?: string): void {
+  let files: string[];
+  try {
+    files = readdirSync(scratch);
+  } catch {
+    return;
+  }
+  let common: string;
+  try {
+    common = commonDir(dirname(scratch));
+  } catch {
+    return;
+  }
+  for (const file of files) {
+    if (!/^transaction-\d+\.owned$/.test(file)) continue;
+    const id = file.replace(/\.owned$/, '');
+    let prefix: string;
+    try {
+      prefix = readFileSync(join(scratch, id + '.writer'), 'utf8');
+    } catch {
+      continue;
+    }
+    if (prefix && prefix !== 'main/' && !/^worktrees\/(?!\.{1,2}\/)[^/\\]+\/$/.test(prefix)) continue;
+    const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dirname(scratch);
+    const openRoot = join(scratch, 'open', id);
+    const ensured = new Set<string>();
+    const pin = (source: string) => {
+      const relativePath = relative(common, source);
+      if (relativePath.startsWith('..') || relativePath.startsWith('/')) return;
+      const target = join(openRoot, relativePath);
+      try {
+        const current = lstatSync(source, { bigint: true, throwIfNoEntry: false });
+        if (!current?.isFile() || !current.ino) return;
+        const dir = dirname(target);
+        if (!ensured.has(dir)) {
+          mkdirSync(dir, { recursive: true });
+          ensured.add(dir);
+        }
+        const pinned = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+        if (pinned?.isFile()) {
+          if (pinned.dev === current.dev && pinned.ino === current.ino) return;
+          unlinkSync(target);
+        }
+        linkSync(source, target);
+      } catch { /* The lock vanished or cannot be pinned. */ }
+    };
+    let lines: string[];
+    try {
+      lines = readFileSync(join(scratch, file), 'utf8').trimEnd().split('\n');
+    } catch {
+      continue;
+    }
+    for (const line of lines) {
+      const name = line.split(' ')[2];
+      if (!name) continue;
+      const operation = operationRefs.includes(name);
+      if (!operation && !name.startsWith('refs/')) continue;
+      const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
+      const source = checkoutFile(operation || privateRef ? writer : common, name + '.lock');
+      if (source) pin(source);
+      let headPointsLeader = !prefix;
+      if (!headPointsLeader) {
+        try { headPointsLeader = readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`; } catch { /* No leader HEAD. */ }
+      }
+      if (!operation && name === leader && headPointsLeader && existsSync(join(writer, 'HEAD.lock'))) {
+        pin(join(writer, 'HEAD.lock'));
+      }
+    }
+  }
+}
+
+export function promoteOwnedBatches(scratch: string): void {
+  try {
+    for (const file of readdirSync(scratch)) {
+      if (!/^transaction-\d+\.owned$/.test(file)) continue;
+      const owned = join(scratch, file);
+      const pending = owned.replace(/\.owned$/, '.pending');
+      if (!existsSync(pending)) renameSync(owned, pending);
+    }
+  } catch { /* Recovery keeps the marker when promotion cannot finish. */ }
 }
 
 export function hasBatchIntents(scratch: string): boolean {

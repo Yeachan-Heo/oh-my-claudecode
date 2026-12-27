@@ -220,6 +220,14 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(false);
 
     resetConfig();
+    git(repoRoot, 'config', 'pull.twohead', 'subtree ort');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(true);
+
+    resetConfig();
+    git(repoRoot, 'config', 'pull.twohead', 'ort subtree');
+    expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(true);
+
+    resetConfig();
     git(repoRoot, 'config', 'pull.twohead', 'subtree');
     git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-s recursive');
     expect((await candidatesFor()).has('subdir/a-first.txt')).toBe(false);

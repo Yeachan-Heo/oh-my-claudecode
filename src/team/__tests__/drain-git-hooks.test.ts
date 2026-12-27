@@ -1,7 +1,7 @@
 import { startWindowsDrainGit } from '../windows-drain-git.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -9,6 +9,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { installDrainHooks } from '../drain-hook-proxy.js';
 
 describe('Team drain Git hook configuration', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -379,6 +380,60 @@ describe('Team drain Git hook configuration', () => {
     expect(existsSync(transaction + '.ready')).toBe(true);
     expect(readFileSync(lock, 'utf8')).toBe('foreign');
   }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('journals only the regular-file stdin remaining after a hook read', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const sha = git(repoRoot, 'rev-parse', 'HEAD');
+    const scratch = join(common, 'stdin-offset-scratch');
+    mkdirSync(scratch);
+    const skippedRef = 'refs/heads/consumed-before-update-ref';
+    const actualRef = 'refs/heads/actual-update-ref';
+    const skippedLine = `create ${skippedRef} ${sha}\n`;
+    const actualLine = `create ${actualRef} ${sha}\n`;
+    const batch = join(repoRoot, 'offset.batch');
+    writeFileSync(batch, skippedLine + actualLine);
+    const observed = join(repoRoot, 'observed-intent');
+    const originalHooks = join(common, 'hooks');
+    mkdirSync(originalHooks, { recursive: true });
+    writeFileSync(join(originalHooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      'if [ "$1" = prepared ]; then',
+      '  cat >/dev/null',
+      '  for input in "$SCRATCH"/transaction-*.input; do',
+      '    [ -f "$input" ] && cat "$input" > "$OBSERVED"',
+      '  done',
+      'fi',
+      'exit 0',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const { bin } = installDrainHooks(
+      common, originalHooks, scratch, `refs/heads/${leaderBranch}`, join(common, `refs/heads/${leaderBranch}.lock`),
+    );
+    const fd = openSync(batch, 'r');
+    const skippedBytes = Buffer.from(skippedLine);
+    const consumed = Buffer.alloc(skippedBytes.length);
+    expect(readSync(fd, consumed, 0, consumed.length, null)).toBe(consumed.length);
+    try {
+      const child = spawn(join(bin, 'git'), ['update-ref', '--stdin'], {
+        cwd: repoRoot,
+        stdio: [fd, 'pipe', 'pipe'],
+        env: { ...process.env, OMC_DRAIN_RESERVATION: scratch, SCRATCH: scratch, OBSERVED: observed },
+      });
+      let stderr = '';
+      child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      child.stdout?.resume();
+      const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
+      });
+      expect(code, stderr || String(signal)).toBe(0);
+      expect(readFileSync(observed, 'utf8')).toBe(actualLine);
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', actualRef).trim()).toBe(actualRef);
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', skippedRef)).toBe('');
+    } finally {
+      closeSync(fd);
+    }
+  });
 
   it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single', 'leader', 'primary', 'linked'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;

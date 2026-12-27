@@ -72,7 +72,9 @@ export async function addSubtreeCandidates(
   if (strategies.length === 0) {
     const twohead = await run(cwd, ['config', '--default', '', '--get', 'pull.twohead']);
     checkDeadline();
-    strategies.push(twohead.replace(/['"]/g, '').trim());
+    // Git splits pull.twohead on whitespace and tries each strategy in order.
+    // A later strategy can still run when an earlier one fails.
+    strategies.push(...twohead.replace(/['"]/g, '').trim().split(/\s+/).filter(Boolean));
   }
   // Git accepts subtree as either a strategy or a strategy option, with an
   // optional explicit prefix for the latter, including quoted arguments.

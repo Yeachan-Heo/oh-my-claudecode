@@ -90,7 +90,14 @@ esac`;
                 printf %s "$capture_owner_line" > "$capture_owner" 2>/dev/null || rm -f "$capture_owner"
               fi
               if [ -f /proc/$$/fd/0 ]; then
-                cat /proc/$$/fd/0 > "$capture_intent" 2>/dev/null || :
+                # Reopening a regular-file stdin starts at offset zero. Copy
+                # only the remainder Git will read without advancing fd 0.
+                capture_pos=0
+                if [ -r "/proc/$$/fdinfo/0" ]; then
+                  capture_pos=$(awk '$1 == "pos:" { print $2; exit }' "/proc/$$/fdinfo/0" 2>/dev/null) || capture_pos=0
+                  case "$capture_pos" in ''|*[!0-9]*) capture_pos=0 ;; esac
+                fi
+                tail -c "+$((capture_pos + 1))" /proc/$$/fd/0 > "$capture_intent" 2>/dev/null || :
                 git "$@"
                 capture_status=$?
                 rm -f "$capture_intent" "$capture_intent.prefix" "$capture_intent.format" "$capture_intent.start" "$capture_owner"
@@ -399,6 +406,14 @@ exec git -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${
   fi
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
+  if [ "$1" = prepared ]; then
+    printf %s "$PPID" > "$input.prepared" || exit 1
+  fi
+  if [ "$1" = prepared ] && [ "$OMC_DRAIN_WRITER" = update-ref ] && [ -e "$scratch/hold" ]; then
+    printf %s "$private_prefix" > "$input.writer" || exit 1
+    ln "$input" "$input.owned" || exit 1
+    while :; do sleep 0.05; done
+  fi
   # Drivers inherit the proxy but can bypass the hook's git shim.
   case "\${GIT_TRACE2_PARENT_NAME##*/}" in
     pack-refs|update-ref|branch|tag|fetch|remote|pull) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;

@@ -8,8 +8,9 @@ import {
 export { pidScanRange };
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import {
-  DrainTimeout, captureBatchIntents, captureBatches, checkoutFile, commonDir, countPins, hasBatchIntents,
-  hasPendingBatches, releaseRefPins, remaining, sameFile,
+  batchWriterAlive, captureBatchIntents, captureBatches, captureOwnedLocks, checkoutFile, commonDir,
+  countPins, DrainTimeout, hasBatchIntents, hasPendingBatches, ownedBatchRefs, promoteOwnedBatches,
+  releaseRefPins, remaining, resumeBatchWriters, sameFile, stoppedBatchWriters,
 } from './drain-batch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
@@ -140,6 +141,7 @@ export function recoverDrainReservation(dir: string, leaderRef: string, deadline
       remaining(deadline);
       const budget = { pins: 0, exhausted: false };
       const reservedLeader = reservedLeaderRef(scratch) ?? leaderRef;
+      promoteOwnedBatches(scratch);
       captureBatches(scratch, reservedLeader, deadline, budget, true);
       captureBatchIntents(scratch, reservedLeader, deadline, budget, true);
       if (budget.exhausted || hasPendingBatches(scratch) || hasBatchIntents(scratch)) throw new DrainTimeout();
@@ -255,10 +257,30 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
+      let awaitingProof: number[] = [];
       if (scratch) {
+        const reservation = scratch;
         try {
-          captureOpenLocks(scratch, pid);
-          captureActiveGitLocks(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid, resolvedCache);
+          const stopped = stoppedBatchWriters(reservation);
+          // A batch stopped before prepared has no proof yet. Resume only that
+          // case to its proxy hook so it can record lock ownership instead of
+          // committing after the drain deadline. Prepared handoffs already have
+          // a pending marker and must finish under the normal cleanup path.
+          const prepared = readdirSync(reservation).some(name => {
+            if (/^transaction-\d+\.(?:pending|pinned|owned)$/.test(name)) return true;
+            if (!/^transaction-\d+\.prepared$/.test(name)) return false;
+            try {
+              return stopped.includes(Number(readFileSync(join(reservation, name), 'utf8')));
+            } catch {
+              return false;
+            }
+          });
+          if (stopped.length > 0 && !prepared) {
+            awaitingProof = stopped;
+            writeFileSync(join(reservation, 'hold'), '');
+          }
+          captureOpenLocks(reservation, pid);
+          captureActiveGitLocks(reservation, leaderRef, Math.max(deadline, Date.now() + 250), cleanup, pid, resolvedCache);
         } catch { /* Best-effort capture must never block termination. */ }
       }
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
@@ -284,21 +306,54 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
           try { signalTrackedWriters(scratch, 'SIGKILL', pid); } catch { /* Best-effort termination. */ }
         }
       };
-      if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
-      else force();
-      if (scratch) signalTrackedWriters(scratch, 'SIGTERM', pid);
-      // An overdue finish retry can run before an overdue escalation. Only
-      // start the reap window once SIGKILL has actually been dispatched.
-      const escalation = setTimeout(() => {
-        force();
-        terminationDeadline = Date.now() + 50;
-      }, 50);
+      let escalation: ReturnType<typeof setTimeout> | undefined;
+      const terminate = () => {
+        if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
+        else force();
+        if (scratch) signalTrackedWriters(scratch, 'SIGTERM', pid);
+        // An overdue finish retry can run before an overdue escalation. Only
+        // start the reap window once SIGKILL has actually been dispatched.
+        escalation = setTimeout(() => {
+          force();
+          terminationDeadline = Date.now() + 50;
+        }, 50);
+      };
       child.stdout.destroy();
       child.stderr.destroy();
       finishTimeout = () => {
-        clearTimeout(escalation);
+        if (escalation) clearTimeout(escalation);
         resolve('drain-timeout');
       };
+      if (scratch && awaitingProof.length > 0) {
+        const reservation = scratch;
+        try { resumeBatchWriters(awaitingProof); } catch { /* Best effort. */ }
+        // Let a stopped batch reach prepared so the hook publishes ownership
+        // proof. Then freeze it so termination leaves the locks for dispose.
+        const proofDeadline = Date.now() + 5000;
+        const poll = () => {
+          let proved = false;
+          try {
+            proved = readdirSync(reservation).some(name => /^transaction-\d+\.(?:owned|pending|pinned)$/.test(name));
+          } catch { /* Reservation removed. */ }
+          if (proved) {
+            try { captureOwnedLocks(reservation, leaderRef); } catch { /* Keep recovery best effort. */ }
+            for (const stoppedPid of awaitingProof) {
+              try { process.kill(stoppedPid, 'SIGSTOP'); } catch { /* Exited after proof. */ }
+            }
+            terminate();
+            return;
+          }
+          if (batchWriterAlive(awaitingProof) && Date.now() < proofDeadline) {
+            const skipped = setTimeout(poll, 5);
+            skipped.unref();
+            return;
+          }
+          terminate();
+        };
+        poll();
+      } else {
+        terminate();
+      }
     }, Math.max(0, deadline - Date.now()));
     timer.unref();
   });
@@ -532,6 +587,15 @@ exec git "$@"`;
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      // A prepared batch may have recorded ownership before the timeout. Large
+      // settlements defer to restart recovery instead of spending the shutdown
+      // budget pinning thousands of locks. Small ones settle now.
+      const owned = ownedBatchRefs(scratch);
+      if (owned > 4096 && Date.now() >= deadline) {
+        linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+        return;
+      }
+      if (owned > 0) promoteOwnedBatches(scratch);
       // Settle residual handoffs with a bounded cleanup budget. Keep their
       // metadata when the budget expires so restart recovery can resume.
       const hadPending = hasPendingBatches(scratch);

@@ -707,6 +707,86 @@ describe('Team drain Git batch recovery', () => {
     expect(readFileSync(headLock, 'utf8')).toBe('foreign writer\n');
   });
 
+  it.skipIf(process.platform !== 'linux')('excludes aborted stdin transactions from batch ownership evidence', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'aborted-intent-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(repoRoot, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const hooks = join(repoRoot, 'aborted-intent-hooks');
+    const ready = join(repoRoot, 'aborted-intent.ready');
+    const release = join(repoRoot, 'aborted-intent.release');
+    const scriptPath = join(repoRoot, 'aborted-intent.batch');
+    const activeRef = 'refs/heads/active-transaction';
+    const abortedRef = 'refs/heads/aborted-transaction';
+    const script = [
+      'start',
+      `create ${abortedRef} ${sha}`,
+      'prepare',
+      'abort',
+      'start',
+      `create ${activeRef} ${sha}`,
+      'prepare',
+    ].join('\n') + '\n';
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      `grep -q " ${activeRef}$" || exit 0`,
+      'cat >/dev/null',
+      'touch "$ACTIVE_READY"',
+      'while [ ! -e "$ACTIVE_RELEASE" ]; do sleep 0.01; done',
+    ].join('\n') + '\n', { mode: 0o755 });
+    writeFileSync(scriptPath, script);
+    const scratch = join(dir, 'omc-drain-ABORT1');
+    mkdirSync(scratch);
+    const abortedLock = join(common, abortedRef + '.lock');
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    const inputFd = openSync(scriptPath, 'r');
+    const child = spawn(realGit, ['-c', `core.hooksPath=${hooks}`, 'update-ref', '--stdin'], {
+      cwd: repoRoot, detached: true, stdio: [inputFd, 'ignore', 'ignore'],
+      env: { ...process.env, ACTIVE_READY: ready, ACTIVE_RELEASE: release },
+    });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    let foreignFd: number | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000, interval: 10 });
+      // The aborted transaction released its lock before the later transaction
+      // was prepared; a different writer may now own that lock name.
+      writeFileSync(abortedLock, `${sha}\n`);
+      foreignFd = openSync(abortedLock, 'r+');
+      const foreignIno = statSync(abortedLock, { bigint: true }).ino;
+      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const intent = join(scratch, 'transaction-1.input');
+      writeFileSync(intent, script);
+      writeFileSync(intent + '.prefix', '');
+      writeFileSync(intent + '.format', 'text');
+      writeFileSync(intent + '.start', '0');
+      writeFileSync(intent + '.owner', `${child.pid} ${start}`);
+      const budget = { pins: 0, exhausted: false };
+
+      captureBatchIntents(scratch, `refs/heads/${leaderBranch}`, Date.now() + 5000, budget, false);
+
+      expect(existsSync(join(scratch, activeRef + '.lock'))).toBe(true);
+      expect(existsSync(join(scratch, abortedRef + '.lock'))).toBe(false);
+      expect(statSync(abortedLock, { bigint: true }).ino).toBe(foreignIno);
+      releaseRefPins(scratch, Date.now() + 5000);
+      expect(existsSync(abortedLock)).toBe(true);
+      expect(statSync(abortedLock, { bigint: true }).ino).toBe(foreignIno);
+    } finally {
+      writeFileSync(release, '');
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already exited. */ }
+      }
+      await closed;
+      closeSync(inputFd);
+      if (foreignFd !== undefined) closeSync(foreignFd);
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('preserves and resumes a recorded dead writer intent', async () => {
     const { repoRoot, leaderBranch } = config;
     const leaderRef = `refs/heads/${leaderBranch}`;
