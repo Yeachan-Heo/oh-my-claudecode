@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Buffer } from 'node:buffer';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { messageRefContext } from '../../scripts/lib/message-ref.mjs';
 
 globalThis.h = (tag, props, ...children) => ({ tag, props, children });
 const hooksDir = join(import.meta.dirname, '..', '..', 'hooks');
@@ -85,7 +87,7 @@ describe('message-ref UI module', () => {
     const button = menu.children[1];
     expect(button.children[0]).toBe('Reply to this (#bdrk001)');
     await button.props.onPress();
-    expect(calls.fill).toEqual(['#bdrk001 ']);
+    expect(calls.fill).toEqual([' #bdrk001 ']);
   });
 
   it('reads only the last 4 MiB of an oversized transcript', async () => {
@@ -117,7 +119,123 @@ describe('message-ref UI module', () => {
     expect(button.children[0]).toBe('Reply to this (#a3f9c21)');
     await button.props.onPress();
     await hooks['command.run:msg-id']($, {}, async () => ({}));
-    expect(calls.fill).toEqual(['#a3f9c21 ', '#a3f9c21 ']);
+    expect(calls.fill).toEqual([' #a3f9c21 ', ' #a3f9c21 ']);
+  });
+
+  it('inserts references that the real REF_PATTERN matches after a non-space draft', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'message-ref-ui-'));
+    try {
+      const transcript = join(directory, 'transcript.jsonl');
+      writeFileSync(transcript, [
+        line('user', undefined, 'ffffffff-0000', [{ type: 'text', text: 'q' }]),
+        line('assistant', 'msg_A', UUID, [{ type: 'text', text: 'hello' }]),
+      ].join('\n') + '\n');
+      const { $, calls } = fakeDollar();
+      const menu = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_A-t0' } } }, async () => 'MENU');
+      await menu.children[1].props.onPress();
+      await hooks['command.run:msg-id']($, {}, async () => ({}));
+      expect(calls.fill).toHaveLength(2);
+      for (const inserted of calls.fill) {
+        const context = messageRefContext({ prompt: `expand${inserted}please`, transcript_path: transcript }, 9500);
+        expect(context).toContain('#a3f9c21 is your last reply');
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('shows the /msg-id denial and leaves the prompt alone', async () => {
+    const { $, calls } = fakeDollar();
+    $.session.messages = async () => ({ deny: 'Message history is not available.' });
+    const result = await hooks['command.run:msg-id']($, {}, async () => ({}));
+    expect(result).toEqual({ text: 'Message history is not available.', isTextDisplayOnly: true });
+    expect(calls.fill).toEqual([]);
+  });
+
+  it.each([
+    ['an empty history', []],
+    ['no eligible assistant reply', [
+      { role: 'user', text: 'hi', uuid: UUID },
+      { role: 'assistant', text: '', uuid: UUID },
+      { role: 'assistant', text: 'no id' },
+    ]],
+  ])('says there is no earlier reply and leaves the prompt alone for %s', async (_name, rows) => {
+    const { $, calls } = fakeDollar();
+    $.session.messages = async () => rows;
+    const result = await hooks['command.run:msg-id']($, {}, async () => ({}));
+    expect(result).toEqual({ text: 'No earlier reply.', isTextDisplayOnly: true });
+    expect(calls.fill).toEqual([]);
+  });
+
+  it('leaves the menu alone when the assistant reply id is not mapped', async () => {
+    const { $, calls } = fakeDollar();
+    const menu = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_MISSING-t0' } } }, async () => 'EXISTING');
+    expect(menu).toBe('EXISTING');
+    expect(calls.fill).toEqual([]);
+  });
+
+  it.each([
+    ['a summary row', { isSummary: true, text: 'hello' }],
+    ['a row without text', { text: undefined }],
+    ['a whitespace-only row', { text: ' \n ' }],
+  ])('does not tag %s', async (_name, props) => {
+    const { $, calls } = fakeDollar();
+    expect(await hooks['ui.render:AssistantMessage']($, { requestId: 'msg_A-t0', props }, async () => 'ROW')).toBe('ROW');
+    expect(calls.reads).toBe(0);
+  });
+
+  it('leaves a row untagged when the session has no transcript path', async () => {
+    const { $, calls } = fakeDollar();
+    $.session.info = async () => ({});
+    expect(await draw($, 'msg_A-t0')).toBe('ROW');
+    expect(calls.reads).toBe(0);
+  });
+
+  it('leaves a row untagged when reading the transcript fails', async () => {
+    const { $, calls } = fakeDollar();
+    $.fs.stat = async () => { throw new Error('EACCES'); };
+    expect(await draw($, 'msg_A-t0')).toBe('ROW');
+    expect(calls.timers).toHaveLength(1);
+  });
+
+  it('leaves a row untagged when the transcript read returns no text', async () => {
+    const { $, calls } = fakeDollar();
+    $.fs.read = async () => { calls.reads += 1; return null; };
+    expect(await draw($, 'msg_A-t0')).toBe('ROW');
+    expect(calls.reads).toBe(1);
+  });
+
+  it('skips damaged lines and keeps the first id of a repeated message', async () => {
+    const transcript = [
+      '{"bad":"text",',
+      line('assistant', 'msg_A', 'first00-0000', [{ type: 'text', text: 'first' }]),
+      line('assistant', 'msg_A', 'second0-0000', [{ type: 'text', text: 'second' }]),
+      line('user', 'msg_U', 'user000-0000', [{ type: 'text', text: 'not a reply' }]),
+    ].join('\n');
+    const { $, calls } = fakeDollar({ transcript });
+    expect(tagOf(await draw($, 'msg_A-t0'))).toBe('#first00');
+    expect(calls.reads).toBe(1);
+  });
+
+  it('passes session.start on when the command API cannot register', async () => {
+    const { $ } = fakeDollar();
+    $.command = { register: async () => { throw new Error('no commands'); } };
+    expect(await hooks['session.start']($, { cwd: '/x' }, async (e) => e.cwd)).toBe('/x');
+  });
+
+  it('passes turn.complete on without reading when no reply is missing', async () => {
+    const { $, calls } = fakeDollar();
+    expect(await hooks['turn.complete']($, 'E', async (e) => e)).toBe('E');
+    expect(calls.reads).toBe(0);
+  });
+
+  it('draws nothing and adds no command when reading the switches fails', async () => {
+    const { $, calls } = fakeDollar();
+    $.env.get = async () => { throw new Error('no env'); };
+    expect(await draw($, 'msg_A-t0')).toBe('ROW');
+    await hooks['session.start']($, {}, async () => {});
+    expect(calls.commands).toEqual([]);
+    expect(calls.reads).toBe(0);
   });
 
   it('adds no second tag to a row another copy already tagged', async () => {
@@ -161,6 +279,14 @@ describe('message-ref UI module', () => {
       expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
     });
 
+    it('does not read again for another missing row within the read gap', async () => {
+      const { $, calls } = fakeDollar();
+      await draw($, 'msg_OLD-t0');
+      await draw($, 'msg_OTHER-t0');
+      expect(calls.reads).toBe(1);
+      expect(calls.timers).toHaveLength(2);
+    });
+
     it('gets its id when the transcript has it, while another row is still missing', async () => {
       const { $, calls, state } = fakeDollar();
       await Promise.all([draw($, 'msg_OLD-t0'), draw($, 'msg_B-t0')]);
@@ -175,7 +301,9 @@ describe('message-ref UI module', () => {
   it.each([
     ['OMC_MESSAGE_REF is not set', { OMC_MESSAGE_REF: undefined }],
     ['DISABLE_OMC=1', { DISABLE_OMC: '1' }],
+    ['DISABLE_OMC=true', { DISABLE_OMC: 'true' }],
     ['OMC_SKIP_HOOKS has message-ref', { OMC_SKIP_HOOKS: 'foo, message-ref' }],
+    ['OMC_SKIP_HOOKS has skill-injector', { OMC_SKIP_HOOKS: 'skill-injector' }],
   ])('draws nothing and adds no command when %s, also for rows drawn at once', async (_name, env) => {
     const { $, calls } = fakeDollar({ env });
     expect(await Promise.all([draw($, 'msg_A-t0'), draw($, 'msg_A-t0')])).toEqual(['ROW', 'ROW']);

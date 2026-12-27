@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error - plain .mjs module without type declarations
-import { replyList } from '../../scripts/lib/message-ref.mjs';
+import { messageRefContext, replyList } from '../../scripts/lib/message-ref.mjs';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'skill-injector.mjs');
 const tempDirs: string[] = [];
@@ -22,6 +22,11 @@ function makeTempDir(prefix: string) {
 const prompt = (text = 'question') => ({ type: 'user', message: { content: text } });
 const said = (uuid: string, text: string, extra: Record<string, unknown> = {}) =>
   ({ type: 'assistant', uuid, message: { content: [{ type: 'text', text }] }, ...extra });
+const linkedRecord = (entry: Record<string, unknown>, uuid: string, parentUuid: string | null) => ({ ...entry, uuid, parentUuid });
+const assistantRecord = (uuid: string, text: string, stopReason: string, parentUuid: string) =>
+  linkedRecord({ type: 'assistant', message: { stop_reason: stopReason, content: [{ type: 'text', text }] } }, uuid, parentUuid);
+const summaryRecord = (uuid: string, parentUuid: string) =>
+  linkedRecord({ type: 'user', isCompactSummary: true, message: { content: 'Summary of earlier turns' } }, uuid, parentUuid);
 
 // A typed prompt and the reply to it.
 function reply(uuid: string, text: string) {
@@ -102,6 +107,60 @@ describe('message-ref hook script', () => {
     expect(ctx).toContain('<referenced-reply id="eeeeeee">\nThe final answer.\n\nOne more note.\n</referenced-reply>');
     // the ID of the first entry still names the whole reply
     expect(run('#aaaaaaa', file).hookSpecificOutput?.additionalContext).toContain('<referenced-reply id="aaaaaaa">\nNarration x');
+  });
+
+  it('keeps one reply across a mid-turn compaction with an isCompactSummary continuation', () => {
+    const ANSWER = 'ddddddd4-0000-4000-8000-000000000004';
+    const file = writeTranscript([
+      linkedRecord(prompt(), 'u1', null),
+      assistantRecord(OLD, 'Narration before compaction.', 'tool_use', 'u1'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: OLD },
+      summaryRecord('u2', 'b1'),
+      assistantRecord(ANSWER, 'Final answer after compaction.', 'end_turn', 'u2'),
+      linkedRecord(prompt('next'), 'u3', ANSWER),
+      assistantRecord(LAST, 'Last reply body', 'end_turn', 'u3'),
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#aaaaaaa  Narration before compaction.');
+    expect(list).toContain('#ccccccc  Last reply body');
+    expect(list).not.toContain('#ddddddd');
+    expect(list).not.toContain('Final answer after compaction.');
+    const before = run('#aaaaaaa', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(before).toContain('<referenced-reply id="aaaaaaa">\nNarration before compaction.\n\nFinal answer after compaction.\n</referenced-reply>');
+    expect(before).toContain('from before compaction');
+    expect(before).not.toContain('the one starting');
+    const after = run('#ccccccc', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(after).toContain('#ccccccc is your last reply, the one starting "Last reply body".');
+  });
+
+  it('keeps an id from before the first compaction able to recover the whole reply after a second compaction', () => {
+    const ANSWER = 'ddddddd4-0000-4000-8000-000000000004';
+    const FRESH = 'fffffff6-0000-4000-8000-000000000006';
+    const file = writeTranscript([
+      linkedRecord(prompt(), 'u1', null),
+      assistantRecord(OLD, 'Narration before compaction.', 'tool_use', 'u1'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: OLD },
+      summaryRecord('u2', 'b1'),
+      assistantRecord(ANSWER, 'Final answer after compaction.', 'end_turn', 'u2'),
+      linkedRecord(prompt('next'), 'u3', ANSWER),
+      assistantRecord(LAST, 'Last reply body', 'end_turn', 'u3'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b2', parentUuid: null, logicalParentUuid: LAST },
+      summaryRecord('u4', 'b2'),
+      linkedRecord(prompt('again'), 'u5', 'u4'),
+      assistantRecord(FRESH, 'Fresh reply after second compaction.', 'end_turn', 'u5'),
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#aaaaaaa  Narration before compaction.');
+    expect(list).toContain('#ccccccc  Last reply body');
+    expect(list).toContain('#fffffff  Fresh reply after second compaction.');
+    expect(list).not.toContain('#ddddddd');
+    const old = run('#aaaaaaa', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(old).toContain('<referenced-reply id="aaaaaaa">\nNarration before compaction.\n\nFinal answer after compaction.\n</referenced-reply>');
+    const last = run('#ccccccc', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(last).toContain('<referenced-reply id="ccccccc">\nLast reply body\n</referenced-reply>');
+    expect(last).not.toContain('the one starting');
+    const fresh = run('#fffffff', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(fresh).toContain('#fffffff is your last reply, the one starting "Fresh reply after second compaction."');
   });
 
   it('does not inject when the prefix matches two replies', () => {
@@ -185,10 +244,126 @@ describe('message-ref hook script', () => {
     expect(run(prompt, compacted())).toEqual({ continue: true, suppressOutput: true });
   });
 
+  it('resolves a repeated reference once', () => {
+    const ctx = run('#bbbbbbb2 #bbbbbbb2', compacted()).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('#bbbbbbb2 is your reply 1 replies ago');
+    expect(ctx.match(/#bbbbbbb2 is/g)).toHaveLength(1);
+  });
+
+  it('does not inject a reference when there is no transcript', () => {
+    expect(run('see #bbbbbbb2')).toEqual({ continue: true, suppressOutput: true });
+    expect(run('see #bbbbbbb2', join(makeTempDir('message-ref-missing-'), 'missing.jsonl'))).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('contributes no references when the transcript cannot be read, and still answers', () => {
+    const directory = makeTempDir('message-ref-unreadable-');
+    expect(run('see #bbbbbbb2', directory)).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('returns no context for a non-string prompt or a room too small for the reference', () => {
+    const file = compacted();
+    expect(messageRefContext({ prompt: null, transcript_path: file }, 9500)).toBe('');
+    expect(messageRefContext({ prompt: '#aaaaaaa', transcript_path: file }, 10)).toBe('');
+  });
+
+  it('accepts a #? list prompt with surrounding whitespace', () => {
+    const out = run('  #?  ', compacted());
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('#ccccccc  Last reply body');
+  });
+
+  it('shortens a long preview line in the #? list', () => {
+    const long = 'word '.repeat(30).trim();
+    const file = writeTranscript([reply(OLD, long)]);
+    const reason = run('#?', file).reason ?? '';
+    expect(reason).toContain(`#aaaaaaa  ${long.slice(0, 79)}…`);
+    expect(reason).not.toContain(long);
+  });
+
+  it('ignores a damaged line and a record without a uuid', () => {
+    const file = join(makeTempDir('message-ref-damaged-'), 'transcript.jsonl');
+    const records = [
+      linkedRecord(prompt(), 'u1', null),
+      '{"uuid":"broken","text":',
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'No uuid here' }] } }),
+      linkedRecord(said(NEW, 'Kept reply'), NEW, 'u1'),
+    ];
+    writeFileSync(file, records.map(record => (typeof record === 'string' ? record : JSON.stringify(record))).join('\n') + '\n');
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#bbbbbbb  Kept reply');
+    expect(list).not.toContain('No uuid here');
+  });
+
+  it('leaves out API-error and synthetic replies, and matches an uppercase uuid by its lowercase id', () => {
+    const UPPER = 'ABCDEF11-0000-4000-8000-000000000001';
+    const file = writeTranscript([
+      reply(UPPER, 'Real reply body'),
+      prompt('second'),
+      { type: 'assistant', uuid: 'eeeeeee5-0000-4000-8000-000000000005', isApiErrorMessage: true, message: { content: [{ type: 'text', text: 'API error body' }] } },
+      prompt('third'),
+      { type: 'assistant', uuid: 'fffffff6-0000-4000-8000-000000000006', message: { model: '<synthetic>', content: [{ type: 'text', text: 'Synthetic reply body' }] } },
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#abcdef1  Real reply body');
+    expect(list).not.toContain('API error body');
+    expect(list).not.toContain('Synthetic reply body');
+    const ctx = run('#abcdef1', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('#abcdef1 is your last reply');
+  });
+
+  it('starts a new reply at a typed image prompt', () => {
+    const file = writeTranscript([
+      prompt(),
+      said(OLD, 'First part'),
+      { type: 'user', message: { content: [{ type: 'image' }] } },
+      said(NEW, 'Second reply'),
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#aaaaaaa  First part');
+    expect(list).toContain('#bbbbbbb  Second reply');
+  });
+
+  it('follows the earlier turn when a parent link is missing from a whole transcript', () => {
+    const file = writeTranscript([
+      linkedRecord(prompt(), 'u1', null),
+      linkedRecord(said(OLD, 'Earlier reply'), OLD, 'u1'),
+      linkedRecord(prompt(), 'u2', 'missing-parent'),
+      linkedRecord(said(NEW, 'Current reply'), NEW, 'u2'),
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#aaaaaaa  Earlier reply');
+    expect(list).toContain('#bbbbbbb  Current reply');
+  });
+
+  it('lists the recent replies from the 8 MiB tail when the transcript is larger than the tail', () => {
+    const file = join(makeTempDir('message-ref-tail-list-'), 'transcript.jsonl');
+    const records: Record<string, unknown>[] = [
+      linkedRecord(prompt(), 'u1', null),
+      linkedRecord(said(OLD, 'Old reply body'), OLD, 'u1'),
+      { type: 'system', uuid: 'pad1', content: 'x'.repeat(8 * 1024 * 1024 + 1024) },
+    ];
+    let parent = 'pad1';
+    for (let index = 0; index < 10; index += 1) {
+      const id = `${String(1000000 + index)}0-0000-4000-8000-000000000001`;
+      records.push(linkedRecord(prompt(`q${index}`), `q${index}`, parent));
+      records.push(linkedRecord(said(id, `Reply ${index}`), id, `q${index}`));
+      parent = id;
+    }
+    writeFileSync(file, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('#1000000  Reply 0');
+    expect(list).toContain('#1000009  Reply 9');
+    expect(list).not.toContain('Old reply body');
+  });
+
   it('blocks #? also without a transcript, or with one that cannot be read', () => {
     expect(run('#?')).toEqual({ decision: 'block', reason: 'No earlier replies in this session.' });
+    expect(run('#?', join(makeTempDir('message-ref-empty-'), 'missing.jsonl'))).toEqual({ decision: 'block', reason: 'No earlier replies in this session.' });
     const unreadable = { prompt: '#?', get transcript_path() { throw new Error('EACCES'); } };
     expect(replyList(unreadable)).toBe('Could not read the earlier replies: EACCES');
+    const empty = join(makeTempDir('message-ref-empty-file-'), 'transcript.jsonl');
+    writeFileSync(empty, '');
+    expect(replyList({ prompt: '#?', transcript_path: empty })).toBe('No earlier replies in this session.');
   });
 
   it('leaves out the replies of a branch that was rewound', () => {
@@ -266,6 +441,7 @@ describe('message-ref hook script', () => {
     ['OMC_SKIP_HOOKS has message-ref', { OMC_SKIP_HOOKS: 'other,message-ref' }],
     ['OMC_SKIP_HOOKS has skill-injector', { OMC_SKIP_HOOKS: 'skill-injector' }],
     ['DISABLE_OMC=1', { DISABLE_OMC: '1' }],
+    ['DISABLE_OMC=true', { DISABLE_OMC: 'true' }],
   ])('does nothing when %s', (_name, env) => {
     for (const text of ['#?', 'see #aaaaaaa1']) {
       const out = run(text, compacted(), env);

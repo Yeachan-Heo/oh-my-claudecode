@@ -120,7 +120,7 @@ async function msgIdCommand($) {
   if ('deny' in rows) return { text: rows.deny, isTextDisplayOnly: true };
   const last = rows.findLast((row) => row.role === 'assistant' && row.text && row.uuid);
   if (!last?.uuid) return { text: 'No earlier reply.', isTextDisplayOnly: true };
-  await $.prompt.fill({ text: `#${last.uuid.slice(0, 7)} `, mode: 'insert' });
+  await $.prompt.fill({ text: ` #${last.uuid.slice(0, 7)} `, mode: 'insert' });
   return {};
 }
 
@@ -139,7 +139,7 @@ async function replyMenu($, e, next) {
   const id = row?.component === 'AssistantMessage' ? await shortId($, row.requestId) : undefined;
   if (id === undefined) return menu;
   const { Box, Button } = $.ui.resolve(e);
-  return h(Box, { flexDirection: 'column' }, menu, h(Button, { key: 'reply', onPress: () => $.prompt.fill({ text: `#${id} `, mode: 'insert' }) }, `Reply to this (#${id})`));
+  return h(Box, { flexDirection: 'column' }, menu, h(Button, { key: 'reply', onPress: () => $.prompt.fill({ text: ` #${id} `, mode: 'insert' }) }, `Reply to this (#${id})`));
 }
 
 export function register(on) {

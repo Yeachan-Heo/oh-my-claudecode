@@ -13,6 +13,7 @@
  *               gets the reply text, from the text entry with that ID on.
  */
 
+import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { entriesOf } from './transcript-reader.mjs';
 
@@ -103,9 +104,9 @@ const isPrompt = record => entriesOf(record).some(entry => entry.kind === 'user'
  * one. An injected record (isMeta, task notification) starts one only when the assistant had ended
  * its turn, as with /loop; in the middle of a turn it does not split the reply. The ID is the uuid of its first text entry, and the uuid of any of its
  * text entries also names it (a mod can tag each text block). Subagent, API-error and
- * synthetic entries are not replies. `inContext` is false for replies written
- * before the last `compact_boundary` entry; with no boundary every reply
- * counts as in context.
+ * synthetic entries are not replies. `inContext` is false for replies that
+ * start before the last `compact_boundary` entry, including one that continues
+ * past it; with no boundary every reply counts as in context.
  */
 function parseReplies(text, whole) {
   const replies = [];
@@ -114,7 +115,8 @@ function parseReplies(text, whole) {
   let lastBoundary = -1;
   for (const record of activeBranch(parseRecords(text), whole)) {
     if (record.subtype === 'compact_boundary') {
-      current = null;
+      // The boundary moves context availability only: a mid-turn compaction with no new
+      // typed prompt keeps the narration and the answer in one reply.
       lastBoundary = replies.length;
     } else if (record.type === 'user') {
       if (ended || isPrompt(record)) current = null;
