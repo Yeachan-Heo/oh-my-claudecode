@@ -148,6 +148,16 @@ function eventsDbFiles(db: string): BackupFile[] {
   }
 }
 
+/** The bytes of a file, or none when it does not exist: a checkpoint can remove the log at any moment. */
+function readIfPresent(file: string): Buffer {
+  try {
+    return readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return Buffer.alloc(0);
+    throw error;
+  }
+}
+
 /** The bytes of the database and its write-ahead log from one moment: read again while a writer or a checkpoint changes them. */
 function rawEventsDbFiles(db: string): BackupFile[] {
   const wal = `${db}-wal`;
@@ -158,7 +168,7 @@ function rawEventsDbFiles(db: string): BackupFile[] {
   for (let attempt = 0; attempt < RAW_COPY_ATTEMPTS; attempt++) {
     const before = stamp();
     const data = readFileSync(db);
-    const log = existsSync(wal) ? readFileSync(wal) : Buffer.alloc(0);
+    const log = readIfPresent(wal);
     if (stamp() !== before) continue;
     const files: BackupFile[] = [{ path: EVENTS_DB, mode: 0o600, data }];
     if (log.length > 0) files.push({ path: EVENTS_DB_WAL, mode: 0o600, data: log });

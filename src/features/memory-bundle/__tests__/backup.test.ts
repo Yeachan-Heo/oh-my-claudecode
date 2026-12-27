@@ -13,14 +13,18 @@ import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observatio
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
-const copy = vi.hoisted(() => ({ file: '', mutationsLeft: 0, mutations: 0 }));
+const copy = vi.hoisted(() => ({ file: '', mutationsLeft: 0, mutations: 0, vanishing: '' }));
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
   return {
     ...actual,
     readFileSync: ((...args: unknown[]) => {
-      const data = (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
       const file = args[0];
+      if (file === copy.vanishing) {
+        copy.vanishing = '';
+        actual.unlinkSync(file as string);
+      }
+      const data = (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
       if (typeof file === 'string' && file === copy.file && copy.mutationsLeft > 0) {
         copy.mutationsLeft--;
         copy.mutations++;
@@ -92,6 +96,7 @@ describe('omc memory backup', () => {
     copy.file = '';
     copy.mutationsLeft = 0;
     copy.mutations = 0;
+    copy.vanishing = '';
     vi.restoreAllMocks();
   });
 
@@ -254,6 +259,24 @@ describe('omc memory backup', () => {
     expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
     expect(readFileSync(db, 'utf8')).toBe('not a database');
     expect(readFileSync(wal, 'utf8')).toBe('wal bytes.');
+  });
+
+  it('retries a raw database copy whose write-ahead log is removed just before it is read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.vanishing = wal;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(existsSync(wal)).toBe(false);
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'written after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(existsSync(wal)).toBe(false);
   });
 
   it('publishes no snapshot when the raw database copy keeps changing through every attempt', async () => {
