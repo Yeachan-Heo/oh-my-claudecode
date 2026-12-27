@@ -660,8 +660,7 @@ export async function runPersistentRecoveryOwnerLoop(
           && snapshot.workers.every(worker => worker.liveness === 'dead' && worker.providerLiveness === 'dead')) {
           const target = await observeTeamSessionTargetPresence({
             sessionName: config.tmux_session,
-            sessionMode: options.sessionMode === 'dedicated-window'
-              ? 'dedicated-window' : 'detached-session',
+            sessionMode: options.sessionMode ?? 'detached-session',
             leaderPaneId: config.leader_pane_id, tmuxServerIdentity: config.tmux_server_identity,
           });
           if (target.kind === 'absent') evidence = 'all_dead';

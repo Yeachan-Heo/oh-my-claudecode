@@ -439,26 +439,29 @@ describe('killTeamSession safeguards', () => {
     expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-window')))).toBe(false);
   });
 
-  it.skipIf(!supportsStrictTmuxFixture)('observes dedicated-window absence when inventory has no matching window', async () => {
+  it.skipIf(!supportsStrictTmuxFixture).each(['dedicated-window', 'split-pane'] as const)('observes %s absence when inventory has no matching window', async sessionMode => {
     mocked.listedPanes = '';
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@6\t$1\tleader-session\t1\n';
     await expect(observeTeamSessionTargetPresence({
       sessionName: 'leader-session:3',
-      sessionMode: 'dedicated-window',
+      sessionMode,
       leaderPaneId: '%10',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toEqual({ kind: 'absent' });
   });
 
-  it.skipIf(!supportsStrictTmuxFixture)('observes dedicated-window ownership when the leader pane remains', async () => {
+  it.skipIf(!supportsStrictTmuxFixture).each([
+    ['dedicated-window', 'owned'],
+    ['split-pane', 'present_unowned'],
+  ] as const)('observes %s ownership when the leader pane remains', async (sessionMode, kind) => {
     mocked.listedPanes = '%10\n%11\n';
     mocked.listedWindows = '@3\t$1\tleader-session\t3\n';
     await expect(observeTeamSessionTargetPresence({
       sessionName: 'leader-session:3',
-      sessionMode: 'dedicated-window',
+      sessionMode,
       leaderPaneId: '%10',
       tmuxServerIdentity: strictTmuxIdentity(),
-    })).resolves.toEqual({ kind: 'owned' });
+    })).resolves.toEqual({ kind });
   });
 
   it.skipIf(!supportsStrictTmuxFixture)('observes a remaining dedicated window without the leader pane as present and unowned', async () => {

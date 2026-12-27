@@ -241,7 +241,7 @@ describe('runtime-cli persistent owner bootstrap', () => {
     expect((await readTeamEvents(TEAM, cwd)).filter(event => event.reason === 'auto_merge_repair_required')).toHaveLength(2);
   });
 
-  it.each(['detached-session', 'dedicated-window'] as const)('drains a completed team after %s grace', async mode => {
+  it.each(['detached-session', 'dedicated-window', 'split-pane'] as const)('drains a completed team after %s grace', async mode => {
     const path = await writeServiceOwner();
     vi.useFakeTimers({ toFake: ['Date'] });
     const observe = vi.spyOn(tmux, 'observeTeamSessionTargetPresence')

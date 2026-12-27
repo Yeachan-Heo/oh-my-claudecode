@@ -6078,7 +6078,7 @@ export type TeamSessionTargetPresence =
  */
 export async function observeTeamSessionTargetPresence(args: {
   sessionName: string;
-  sessionMode: Exclude<TeamSessionMode, "split-pane">;
+  sessionMode: TeamSessionMode;
   leaderPaneId: string;
   tmuxServerIdentity?: TmuxServerIdentity;
 }): Promise<TeamSessionTargetPresence> {
@@ -6103,7 +6103,10 @@ export async function observeTeamSessionTargetPresence(args: {
       ? { tmuxServerIdentity: args.tmuxServerIdentity }
       : {}),
   } as MailboxNotificationTarget);
-  if (ownership.kind === "owned") return { kind: "owned" };
+  if (ownership.kind === "owned") {
+    // The leader pane proves presence, but a split-pane window is shared.
+    return { kind: args.sessionMode === "split-pane" ? "present_unowned" : "owned" };
+  }
   if (
     provider !== "tmux" ||
     !isValidTmuxServerIdentity(args.tmuxServerIdentity)
@@ -6111,7 +6114,7 @@ export async function observeTeamSessionTargetPresence(args: {
     return { kind: "unknown" };
   }
 
-  if (args.sessionMode === "dedicated-window") {
+  if (args.sessionMode === "dedicated-window" || args.sessionMode === "split-pane") {
     const target = parseDedicatedWindowTarget(args.sessionName);
     if (!target) return { kind: "unknown" };
     const windows = await listTmuxWindowsForCleanup(args.tmuxServerIdentity);
