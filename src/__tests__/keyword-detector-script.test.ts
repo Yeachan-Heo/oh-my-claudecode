@@ -17,6 +17,8 @@ const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-template-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+// The standalone install places bundled skills at <config>/skills, two levels above hooks/lib.
+cpSync(join(root, 'skills'), join(TEMPLATE_ROOT, 'skills'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
 
@@ -1994,6 +1996,19 @@ describe.each([
     expect(ultragoalState).toBe(false);
   });
 
+  it('does not start ultragoal for a maintenance request that only names it', () => {
+    const { context, ultragoalState } = detectInFreshRepo('rename the ultragoal settings label in src/ui.ts', 'session-ultragoal-mention');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    expect(ultragoalState).toBe(false);
+  });
+
+  it('starts ultragoal for an explicit invocation', () => {
+    const { context } = detectInFreshRepo('use ultragoal to finish this', 'session-ultragoal-explicit');
+
+    expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+  });
+
   it('keeps ralph for a backtick-quoted path, as for the same prompt without backticks', () => {
     const quoted = detectInFreshRepo('ralph fix `src/auth.ts`', 'session-ralph-gate-inline-code');
     const plain = detectInFreshRepo('ralph fix src/auth.ts', 'session-ralph-gate-inline-plain');
@@ -2013,7 +2028,7 @@ describe.each([
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
       mkdirSync(join(cwd, '.omc'));
       writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
-      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off', {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       expect(context).not.toContain('MAGIC KEYWORD');
       expect(context).not.toContain('Redirecting');
       expect(context).toContain('[RALPLAN GATE] Planning is disabled.');

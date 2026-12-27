@@ -192,12 +192,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -979,6 +980,45 @@ function hasActionableKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+function hasExplicitWorkflowInvocationContext(text, position, keywordLength, keywordText) {
+  const prefix = text.slice(0, position);
+  if (/^\s*(?:[$/!]\s*|force:\s*|oh-my-(?:claudecode|codex):\s*)$/i.test(prefix)) {
+    return true;
+  }
+
+  const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
+  const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
+  const context = text.slice(start, end);
+  return hasActivationIntentNearKeyword(context, keywordText);
+}
+
+function hasExplicitActionableKeyword(text, pattern) {
+  const searchText = looksLikeSystemEcho(text)
+    ? stripSystemEchoes(text)
+    : text;
+
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const globalPattern = new RegExp(pattern.source, flags);
+
+  for (const match of searchText.matchAll(globalPattern)) {
+    if (match.index === undefined) {
+      continue;
+    }
+
+    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
 
@@ -2104,7 +2144,7 @@ async function main() {
     }
 
     // Ultragoal keywords
-    if (hasActionableKeyword(cleanPrompt, /\b(ultragoal)\b/i)) {
+    if (hasExplicitActionableKeyword(cleanPrompt, /\b(ultragoal)\b/i)) {
       matches.push({ name: 'ultragoal', args: '' });
     }
 
@@ -2201,7 +2241,7 @@ async function main() {
     // RALPLAN gate (issue #997): redirect an underspecified ralph prompt to ralplan.
     // Applied before state activation so ralph is never armed on a gated prompt.
     let gateNote = '';
-    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillDenied('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
       gateNote = `${ralphGated.note}\n\n`;
