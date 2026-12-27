@@ -2084,7 +2084,10 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
     // The existing state was kept, not written: a named workflow run owns it, or it is unreadable. The mode then starts no run here.
     let stateNotWritten = false;
     const locked = withStateFileLockSync(writePath, () => {
-      if (!recoverEmergencyStateFile(writePath)) return;
+      if (!recoverEmergencyStateFile(writePath)) {
+        stateNotWritten = true;
+        return;
+      }
       // A legacy autopilot activation must never replace named state. Own
       // markers are authoritative even when their values are falsy.
       if (stateName === 'autopilot' && existsSync(writePath)) {
@@ -2106,7 +2109,7 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
     if (!locked.acquired) return getStateFileLockFailureMessage();
     if (workflowIntegrityFailure) return 'workflow_descriptor_integrity_failed';
     return stateNotWritten ? 'state_not_written' : null;
-  } catch { return null; }
+  } catch { return 'state_not_written'; }
 }
 
 function retireStaleWorkflowCancelSignal(statePath, workflowRunId) {
@@ -3315,6 +3318,8 @@ async function main() {
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
+          // A paused named run is active again: it saves the prompt's prerequisites as a new start does.
+          await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
@@ -3363,6 +3368,8 @@ async function main() {
         )));
         return;
       }
+      // The explicit /ralplan run is started here, so it saves the prompt's prerequisites like the keyword path does.
+      await startPromptPrerequisites(directory, sessionId, prompt, ['ralplan']);
       commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(
         workContextNoteText +
