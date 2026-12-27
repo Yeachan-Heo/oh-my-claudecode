@@ -242,7 +242,7 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 
 ## Importing a provider
 
-`node scripts/provider/provider-import.cjs <link>` writes a provider from a deep link (`omc://provider?...` or `ccr://provider?...`, the format of claude-code-router, MIT). The command is off unless `OMC_PROVIDER_IMPORT=1` is set.
+`node scripts/provider/provider-import.cjs <link>` writes a provider from a deep link (`omc://provider?...` or `ccr://provider?...`, the format of claude-code-router, MIT). The command is off unless `OMC_PROVIDER_IMPORT=1` is set. The panel switch works in a Claude session; in a plain shell, set `OMC_PROVIDER_IMPORT=1` on the command itself.
 
 - Sources: one link (`name`, `base_url`, `protocol`, `models`, or `payload` as JSON or base64url JSON, or `manifest`), `--manifest URL` (https, no redirects, 10 s, 128 KiB) or `--file PATH`.
 - A key is never read from the input. An `api_key` field in a link, payload or manifest is refused. Give the key with `--key-env NAME` or `--key-file PATH` (providers), or `--key-slot N` (endpoints).
@@ -259,7 +259,7 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 
 `node scripts/provider/provider-copilot.mjs login --allow-plaintext` signs in with a GitHub account that has a Copilot subscription, by the device-code page (`https://github.com/login/device`), and writes the `copilot` profile. `start` runs a loopback gateway on 127.0.0.1 and then `provider-proxy.mjs start --profile copilot`; the profile sends Chat Completions to the gateway (`wireApi: chat-completions`). The port is 33178 unless `--port N` is given to `login` or `start`. A given port is written to the `copilot` profile once the gateway answers on it and before the proxy starts, so the gateway and the proxy use the same port; a port that does not start leaves the profile as it was. A command without `--port` keeps the port the profile names. `login` also sets `proxy.retryMaxAttempts` to 3 in the `copilot` profile, unless the profile already sets it (0 included): a permanent adapter error is answered with 502, and the proxy retries a 502 until that limit, while the default 0 means no limit. `stop` ends the background gateway.
 
-- Off unless `OMC_COPILOT_GATEWAY=1`. `OMC_COPILOT_PYTHON` names the Python 3.11 or newer interpreter that has `microsoft-copilot-sdk==2.0.6`.
+- Off unless `OMC_COPILOT_GATEWAY=1`. `OMC_COPILOT_PYTHON` names the Python 3.11 or newer interpreter that has `microsoft-copilot-sdk==2.0.6`. The panel switch works in a Claude session; in a plain shell, set `OMC_COPILOT_GATEWAY=1` on each `provider-copilot.mjs` command itself.
 - Commands: `login [--port N] [--opus M] [--sonnet M] [--haiku M]` (a model defaults to `auto`; a model that is not given keeps the id the profile has), `logout`, `status`, `models`, `start [--port N]`, `stop`. A login keeps a `contextWindow` that the profile sets by hand.
 - Without a terminal `login` needs `--allow-plaintext`: the SDK may keep the sign-in in a file under the gateway state directory, and only with your consent. OMC never reads or copies the OAuth token.
 - Each answered request is one premium request on the account. `status` prints the number of calls and warns when the profile `contextWindow` is larger than the window Copilot reports for a model.

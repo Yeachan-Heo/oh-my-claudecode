@@ -14,7 +14,7 @@ import {
   type ScanResult,
   type SourceFile,
 } from './coverage-scan.js';
-import { FEATURE_REGISTRY } from '../registry.js';
+import { FEATURE_REGISTRY, variableOf } from '../registry.js';
 // registry.ts must load before builtin.ts: the other order fails at start.
 import { platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { BUILTIN_PLATFORM_ADAPTERS } from '../../../notifications/platforms/builtin.js';
@@ -33,10 +33,13 @@ const missing = scope.filter((file) => !existsSync(join(FEATURE_DIR, 'entries', 
 const complete = requested === undefined;
 
 let scan: ScanResult = { names: [], unsourced: [] };
+let production: readonly SourceFile[] = [];
 const loaded = new Map<EntryFile, GroupFile>();
 
 beforeAll(async () => {
-  scan = scanNames(await readInputs(REPO_ROOT));
+  const inputs = await readInputs(REPO_ROOT);
+  production = inputs.production;
+  scan = scanNames(inputs);
   for (const file of scope) {
     if (missing.includes(file)) continue;
     const module = (await import(`../entries/${file}.js`)) as { default: GroupFile };
@@ -59,6 +62,19 @@ describe('feature coverage', () => {
 
   it('places every name of the checked files in its file, exactly once', () => {
     expect(coverageProblems(scan.names, loaded)).toEqual([]);
+  });
+
+  it('gives the switch of every command-line feature a reader in src outside the feature panel', () => {
+    // A command-line feature's switch is read by omc itself. A variable that only a script under scripts/ reads is not seen by
+    // omc, and the panel would show it on or off for the wrong place; such a feature is a session feature.
+    const readers = production.filter((file) => file.path.startsWith('src/'));
+    const unread = FEATURE_REGISTRY.flatMap((entry) => {
+      const name = entry.surface === 'cli' ? variableOf(entry.switch) : undefined;
+      if (name === undefined || !/^OMC_[A-Z0-9_]+$/.test(name)) return [];
+      const word = new RegExp(`\\b${name}\\b`);
+      return readers.some((file) => word.test(file.text)) ? [] : [`${entry.id}: ${name}`];
+    });
+    expect(unread).toEqual([]);
   });
 
   it('keeps the entries well formed: ids, effects, lengths, docs and needs', () => {

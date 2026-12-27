@@ -185,9 +185,8 @@ const file: GroupFile = {
           text: 'Changes the pull request on GitHub.',
         },
       ],
-      surface: 'cli',
-      // skills/pr/attachments.md runs scripts/pr-evidence-upload.mjs from the session, which supplies settings.json values.
-      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }],
+      surface: 'session',
+      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
       docs: 'skills/pr/attachments.md',
     },
     {
