@@ -140,15 +140,25 @@ const features: FeatureEntry[] = [
   {
     id: 'finalize',
     group: 'long-running',
-    title: 'Completion checks before stop',
-    summary: 'Block completion claims until finalize commands pass; requirePr and requireReview are set in the project file.',
+    title: 'Finalize gate for armed sessions',
+    summary: 'Stop gate for sessions armed by omc finalize require or ultragoal; releases after 3 blocks per commit.',
     switch: { kind: 'env', env: 'OMC_FINALIZE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A completion claim is blocked until the finalize receipts for HEAD are valid.',
+        text: 'A completion claim is blocked until the finalize receipts for HEAD are valid, in a session armed by omc finalize require or during an active ultragoal run.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'The stop is let through after 3 blocks for the same commit, and on the stop right after a finalize block.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'With OMC_FINALIZE=1, omc ultragoal refuses its final checkpoint or an aggregate completion without finalize receipts for HEAD, when finalize commands are configured.',
       },
       {
         kind: 'writes-files',
@@ -157,7 +167,10 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'session',
-    needs: [{ kind: 'command', run: 'omc finalize init' }],
+    needs: [
+      { kind: 'command', run: 'omc finalize init' },
+      { kind: 'command', run: 'omc finalize require' },
+    ],
     docs: 'docs/REFERENCE.md',
   },
   {
@@ -293,15 +306,20 @@ const features: FeatureEntry[] = [
   {
     id: 'bg-jobs-gate',
     group: 'long-running',
-    title: 'Hold stops while background jobs run',
-    summary: 'Keep a subagent or team leader working while its background jobs or teammates still wait.',
+    title: 'Background jobs at stop',
+    summary: 'Subagent job hold needs OMC_SUBAGENT_STOP_GATE=1. The main Stop passes while host jobs run. Plugin only.',
     switch: { kind: 'env', env: 'OMC_BG_JOBS_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A stop is held while the host lists background work or teammates wait for the leader.',
+        text: 'A subagent stop is held while a background job it started still runs, as the host lists it.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'While the host lists background work, the main Stop passes. The team stop block only names the teammates that wait for the leader.',
       },
       {
         kind: 'writes-files',
@@ -310,17 +328,27 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'session',
-    needs: [],
+    needs: [{ kind: 'env', anyOf: ['OMC_SUBAGENT_STOP_GATE'] }],
     docs: 'docs/HOOKS.md',
   },
   {
     id: 'ultragoal-boundary-review',
     group: 'long-running',
-    title: 'Lock the ultragoal review records',
-    summary: 'Require reviewer records at every ultragoal checkpoint, not only the final; guards review-records.jsonl.',
+    title: 'Review each ultragoal checkpoint',
+    summary: 'Refuses a complete checkpoint without reviewer records for its tree; guards the record file. Plugin only.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_BOUNDARY_REVIEW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A complete checkpoint is refused without reviewer records for the current tree: code-reviewer and architect, unless OMC_ULTRAGOAL_STRICT_REVIEWERS names other roles.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'Reviewer agents must run at each complete checkpoint, which uses usage.',
+      },
       {
         kind: 'blocks',
         when: 'on',
@@ -334,7 +362,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Agents may write review-records.jsonl directly again.',
+        text: 'Agents may write review-records.jsonl directly again, unless OMC_ULTRAGOAL_STRICT_GATE=1 or OMC_ULTRAGOAL_STRICT_REVIEWERS still guards it.',
       },
     ],
     surface: 'session',
@@ -475,14 +503,19 @@ const features: FeatureEntry[] = [
     id: 'reward-guard',
     group: 'long-running',
     title: 'Guard the human reward record',
-    summary: 'Refuse agent writes to decisions.jsonl and agent runs of omc ultragoal reward apply.',
+    summary: 'Refuses common writes to decisions.jsonl and reward apply by text match; a script gets past it. Plugin only.',
     switch: { kind: 'env', env: 'OMC_REWARD_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Agents cannot write decisions.jsonl or run omc ultragoal reward apply.',
+        text: 'Write tools and recognised Bash or PowerShell commands that write decisions.jsonl, or run omc ultragoal reward apply, are refused.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'A script file, a path built at run time or a pty wrapper is not seen, so a write through it gets through.',
       },
       {
         kind: 'removes-protection',
@@ -566,7 +599,7 @@ const features: FeatureEntry[] = [
     id: 'graph-waits',
     group: 'long-running',
     title: 'Waiting graph gates and questions',
-    summary: 'Let graph nodes wait for a timer, a GitHub run, a pull request or a human answer.',
+    summary: 'Graph nodes wait on a timer, GitHub or a person; human questions go to your notification channels.',
     switch: { kind: 'env', env: 'OMC_GRAPH_WAITS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -579,6 +612,11 @@ const features: FeatureEntry[] = [
         kind: 'writes-files',
         when: 'on',
         text: 'A human-ask gate writes its pending question file in the run directory until it is answered.',
+      },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'A human-ask question is sent to your notification channels; an escalating gate that fails or expires posts one line to them.',
       },
     ],
     surface: 'cli',
@@ -653,8 +691,8 @@ const features: FeatureEntry[] = [
   {
     id: 'standing-consents',
     group: 'long-running',
-    title: 'Standing consents guard',
-    summary: 'Keep the consent log out of the agent reach, so advance approvals cannot be forged.',
+    title: 'Advance approvals without a prompt',
+    summary: 'Allows requests you granted in advance without a prompt; the log guard is name checks only. Plugin only.',
     switch: { kind: 'env', env: 'OMC_STANDING_CONSENTS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -666,7 +704,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Writes to the consent log and consent grant commands are refused for the agent.',
+        text: 'A write to the consent log, and a Bash, PowerShell, Monitor or sandbox command that names it or runs consent grant, is refused.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'The log guard matches names only: a glob, a variable or a script the agent writes can reach the log.',
       },
       {
         kind: 'removes-protection',
@@ -778,7 +821,7 @@ const features: FeatureEntry[] = [
     id: 'role-bash-guard',
     group: 'safety',
     title: 'Bash guard for read-only roles',
-    summary: 'Log, or refuse, shell commands that change files for the roles that must not write.',
+    summary: 'Logs shell writes of read-only roles; deny refuses most Bash writes. Not a sandbox. Plugin only.',
     switch: {
       kind: 'env',
       env: 'OMC_ROLE_BASH_GUARD',
@@ -800,12 +843,17 @@ const features: FeatureEntry[] = [
         kind: 'blocks',
         when: 'on',
         mode: 'deny',
-        text: 'A command that writes is refused for the roles in the role map.',
+        text: 'In deny mode, a Bash command that writes is refused for the roles in the role map; a PowerShell call is only logged.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'The verify profile (verifier, scientist) lets test runners and scripts run, so a file they write is not refused.',
       },
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Roles that must not write may change files through Bash again.',
+        text: 'Judging stops and no rows are logged. The default shadow mode refused nothing either.',
       },
     ],
     surface: 'session',
@@ -816,14 +864,14 @@ const features: FeatureEntry[] = [
     id: 'restricted-surface',
     group: 'safety',
     title: 'Restricted surface for side runs',
-    summary: 'Switch off MCP servers, web search and subagents in read-only team workers and omc ask --read-only runs.',
+    summary: 'Cuts MCP in read-only Claude/Codex runs (Codex: also web, subagents); team workers only when guarded.',
     switch: { kind: 'env', env: 'OMC_RESTRICTED_SURFACE', on: '1', off: '0' },
-    whenUnset: { state: 'depends', note: 'Off for omc ask --read-only, on for read-only team workers.' },
+    whenUnset: { state: 'depends', note: 'Off for omc ask --read-only; on only for guarded read-only team workers.' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; Claude runs lose their MCP servers.',
+        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; read-only Claude runs lose their MCP servers. Team workers are restricted only under OMC_TEAM_WORKER_PERMISSIONS=guarded; the default bypass ignores this switch.',
       },
       {
         kind: 'removes-protection',
