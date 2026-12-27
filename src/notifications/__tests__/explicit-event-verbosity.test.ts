@@ -10,6 +10,7 @@ vi.mock("../dispatcher.js", () => ({
   sendSlack: vi.fn(),
   sendSlackBot: vi.fn(),
   sendWebhook: vi.fn(),
+  replyMessageIds: () => [],
 }));
 
 const mockGetNotificationConfig = vi.fn();

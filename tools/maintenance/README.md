@@ -5,7 +5,6 @@ in the npm package (`tools/` is not in the `files` list of `package.json`). Ever
 
 - [Settings drift check](#settings-drift-check) (`settings_drift.mjs`)
 - [Plugin install smoke test](#plugin-install-smoke-test) (`plugin_install_smoke.sh`)
-- [Compaction review](#compaction-review) (`compaction_review.mjs`)
 - [Worktree report](#worktree-report) (`worktree_report.mjs`)
 
 ## Settings drift check
@@ -97,41 +96,6 @@ Safety: the script refuses (exit 2) to run when the target configuration directo
 contains it. Without `--config-dir` the same check is made for the default work directory under `$TMPDIR` or `/tmp`. The real directories are `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` and `$HOME/.claude`; paths are resolved first, so a symbolic link to
 them is caught too. The commands you supply are your own code: they run with your user rights, so keep them pointed at
 `$CLAUDE_CONFIG_DIR`.
-
-## Compaction review
-
-`compaction_review.mjs` checks the compaction journal against the session transcripts: after a compaction that kept
-thinking blocks in the tail of the messages (`kept_thinking > 0` in the record), did the host answer with API errors (400
-among them) or with placeholder tool results? It reads files only.
-
-```
-node tools/maintenance/compaction_review.mjs --from <time> [--log <compaction.jsonl>] [--projects <dir>] [--json] [--full]
-```
-
-| Option | Meaning |
-|---|---|
-| `--from <time>` | start of the record window (required): local time such as `2026-01-01T10:00:00`, or ISO with `Z` |
-| `--log <file>` | compaction journal (default `$OMC_JEV_LOG_DIR/compaction.jsonl`, else `state/jev/compaction.jsonl` under the state root of the current directory, so run the tool from the project root; the state root is resolved with `scripts/lib/state-root.mjs`, the resolver the hooks use, so it follows `OMC_STATE_DIR`, and if it cannot be resolved the tool exits with `2` and asks for `--log` or `OMC_JEV_LOG_DIR`) |
-| `--projects <dir>` | transcripts directory (default `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`) |
-| `--json` | also print the result as one JSON line |
-| `--full` | print every file; by default only files with a record or with an error after the boundary (the rest is in the sums) |
-
-Exit codes: `0` no 400 errors and no placeholder results after the boundaries, `1` at least one, `2` input error.
-
-This tool and `denial_log_summary.mjs` resolve the state root for the default journal directory; the `compaction_*.py` diagnostics do not (they use `.omc/state/jev` under the current directory).
-
-What it counts. From the journal it takes the `event: compact` records with `kept_thinking > 0` from `--from` on. For every
-transcript file (main session `<project>/<session>.jsonl`, agents `<project>/<session>/subagents/agent-<agent>.jsonl`) it counts
-the rows after the earliest boundary of a record of that file, or, for the other agents of the session, after the earliest boundary of the
-session, and for comparison the rows before the boundary:
-
-- API errors: assistant rows with `isApiErrorMessage` true, or model `<synthetic>` and text starting with `API Error`
-  (among them `400`, and of those the ones that mention thinking or invalid), and system rows with an API error;
-- placeholder results: user rows with a `tool_result` whose content starts with `[Tool result missing`.
-
-Rows of type `api-request-blob`, `attachment` and `queue-operation` are skipped because they quote text; placeholder results in
-request blobs are counted separately, over the whole file, as information. Rows without a timestamp are not counted. The tool prints only
-counts, 8-character ids and file names. The transcript layout comes from the host and can change between host versions.
 
 ## Worktree report
 

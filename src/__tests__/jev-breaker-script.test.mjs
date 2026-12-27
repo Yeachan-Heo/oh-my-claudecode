@@ -547,10 +547,6 @@ describe('jev-breaker library', () => {
     writeFileSync(lock, JSON.stringify({ token: 'dead', ts: Date.now() - 2000 }));
     expect(recordFailure(settings, classifyFailure({ status: 429 }))).toMatchObject({ reason: 'http-429' });
     expect(existsSync(lock)).toBe(false);
-    // The compaction module cannot remove files and marks its lock released: removed as well.
-    writeFileSync(lock, JSON.stringify({ token: 'module', ts: Date.now(), released: true }));
-    expect(recordFailure(settings, classifyFailure({ status: 402 }))).toMatchObject({ reason: 'http-402' });
-    expect(existsSync(lock)).toBe(false);
     expect(readdirSync(settings.dir).filter((name) => name.includes('.lock'))).toEqual([]);
   });
 

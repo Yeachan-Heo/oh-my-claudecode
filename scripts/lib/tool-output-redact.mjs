@@ -1,7 +1,7 @@
 /**
  * Masking of tool results for the PostToolUse hook (OMC_REDACT_TOOL_OUTPUT=1). The result keeps its shape: a string stays a
  * string, an array stays an array and an object keeps its keys and their types. Only the text leaves are masked, with the
- * narrow profile of maskHighConfidenceSecrets.
+ * narrow profile of maskHighConfidenceSecrets and the stored secret literals found on the same text.
  *
  * A long text is masked in parts that end at line ends (the profile matches within a line, so the parts mask the same as
  * the whole). The time for one call is bounded: a part that is not scanned when the time runs out is replaced by
@@ -12,7 +12,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
-import { maskSecretLiterals } from './secret-mask.mjs';
+import { maskSecretLiterals, secretLiteralParts } from './secret-mask.mjs';
 
 export const WITHHELD_MARKER = '[output withheld: not scanned]';
 export const REDACT_BUDGET_MS = 3000;
@@ -33,11 +33,46 @@ function segmentEnd(text, start) {
   return newline === -1 ? text.length : newline + 1;
 }
 
-// Masks one text leaf. The private key blocks and the stored secret literals are masked on the whole text first, so a block or a
-// literal is never cut between parts. The credential patterns apply when ctx.patterns is set (the C1-04 switch).
+// Masks one text leaf. The private key blocks are masked on the whole text first, so a block is never cut between parts; the
+// stored secret literals and the credential patterns are found on the same text and their union is masked per part, so a
+// stored literal that holds a separator is not broken by a credential replacement in front of it (PASS in PASSWORD=...).
+// The credential patterns apply when ctx.patterns is set (the C1-04 switch).
 function maskText(text, ctx) {
   ctx.chars += text.length;
-  const body = maskSecretLiterals(ctx.patterns ? maskPrivateKeys(text) : text, ctx.literals);
+  if (text.length === 0) return text;
+  if (Date.now() >= ctx.deadline) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
+  if (!ctx.patterns) {
+    const body = maskSecretLiterals(text, ctx.literals, { deadline: ctx.deadline });
+    if (body === null) {
+      ctx.unscanned += text.length;
+      return WITHHELD_MARKER;
+    }
+    let out = '';
+    for (let start = 0; start < body.length;) {
+      if (Date.now() >= ctx.deadline) {
+        ctx.unscanned += body.length - start;
+        return out + WITHHELD_MARKER;
+      }
+      const end = segmentEnd(body, start);
+      out += body.slice(start, end);
+      start = end;
+    }
+    return out;
+  }
+  const body = maskPrivateKeys(text);
+  if (Date.now() >= ctx.deadline) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
+  const literalParts = ctx.literals.length > 0 ? secretLiteralParts(body, ctx.literals, { deadline: ctx.deadline }) : [];
+  if (literalParts === null) {
+    ctx.unscanned += text.length;
+    return WITHHELD_MARKER;
+  }
+  let literalAt = 0;
   let out = '';
   for (let start = 0; start < body.length;) {
     if (Date.now() >= ctx.deadline) {
@@ -46,7 +81,20 @@ function maskText(text, ctx) {
     }
     const end = segmentEnd(body, start);
     const part = body.slice(start, end);
-    out += ctx.patterns ? maskHighConfidenceSecrets(part) : part;
+    if (literalParts.length === 0) {
+      out += maskHighConfidenceSecrets(part);
+    } else {
+      while (literalAt < literalParts.length && literalParts[literalAt][1] <= start) literalAt++;
+      const localParts = [];
+      for (let j = literalAt; j < literalParts.length && literalParts[j][0] < end; j++) {
+        const [from, to, replacement] = literalParts[j];
+        if (to <= start || from >= end) continue;
+        const localFrom = Math.max(from, start) - start;
+        const localTo = Math.min(to, end) - start;
+        if (localFrom < localTo) localParts.push([localFrom, localTo, replacement]);
+      }
+      out += localParts.length > 0 ? maskHighConfidenceSecrets(part, { extraParts: localParts }) : maskHighConfidenceSecrets(part);
+    }
     start = end;
   }
   return out;

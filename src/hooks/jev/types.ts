@@ -17,7 +17,6 @@ export type JudgmentPointName =
   | 'learner-extraction'
   | 'slop-warning'
   | 'simplifier-trigger'
-  | 'compaction'
   | 'content-rule-judge';
 
 /**

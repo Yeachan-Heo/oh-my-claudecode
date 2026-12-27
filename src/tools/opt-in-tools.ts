@@ -19,6 +19,7 @@ import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
+import { voiceCallEnabled } from '../voice/calls/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
@@ -39,8 +40,11 @@ import { xSearchKeyConfigured, xSearchTools } from './x-search-tools.js';
 import { codeIndexTools } from './code-index-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { ctxCompressTool, ctxStatsTool } from './compress-tools.js';
+import { outputFetchTool } from './output-tools.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
+import { roomTools } from './room-tools.js';
 import { jqTools } from './jq-tools.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
@@ -56,9 +60,12 @@ import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
 import { visionTools } from './vision/index.js';
+import { homeassistantTools } from './homeassistant-tools.js';
+import { voiceTools } from './voice-call-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
+
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
@@ -142,6 +149,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CHANNELS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.JQ, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(jqTools, TOOL_CATEGORIES.JQ) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -170,6 +180,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.COMPRESS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? compressGroupTools(env) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
       : []),
@@ -188,6 +200,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
+    ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
+      ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
+      : []),
+    ...(groupOn(TOOL_CATEGORIES.VOICE, env) ? tagCategory(voiceTools, TOOL_CATEGORIES.VOICE) : []),
   ];
 }
 
@@ -211,13 +227,30 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
 }
 
 /**
- * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
+ * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1, the meetings group needs
+ * OMC_MEETINGS=1, and the voice group the voice switch OMC_VOICE_CALL=1. The homeassistant group is also switched on by
+ * OMC_HOMEASSISTANT=1.
  */
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
-  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  const enableList =
+    group === TOOL_CATEGORIES.HOMEASSISTANT && env.OMC_HOMEASSISTANT === '1'
+      ? `${env.OMC_ENABLE_TOOLS ?? ''},${group}`
+      : env.OMC_ENABLE_TOOLS;
+  if (!isToolGroupEnabled(group, enableList, env.OMC_DISABLE_TOOLS)) return false;
   if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
   if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
+  if (group === TOOL_CATEGORIES.VOICE) return voiceCallEnabled(env);
   return true;
+}
+
+// The compress group: ctx_compress, ctx_stats (left out by OMC_COMPRESS_STATS=off) and output_fetch, which reads the originals back
+// by their hash. output_fetch keeps the output category, and it is left out when OMC_OUTPUT_INDEX=1 or the sandbox-run group
+// already registers it.
+function compressGroupTools(env: NodeJS.ProcessEnv): ToolDef[] {
+  return [
+    ...tagCategory([ctxCompressTool, ...(env.OMC_COMPRESS_STATS === 'off' ? [] : [ctxStatsTool])], TOOL_CATEGORIES.COMPRESS),
+    ...(outputToolsEnabled(env) ? [] : tagCategory([outputFetchTool], TOOL_CATEGORIES.OUTPUT)),
+  ] as unknown as ToolDef[];
 }
 
 /**

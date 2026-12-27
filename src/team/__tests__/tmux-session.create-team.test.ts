@@ -15,6 +15,8 @@ const mockedCalls = vi.hoisted(() => ({
   tmuxSplitError: null as { stdout: string; stderr: string; message: string } | null,
   newWindowStdouts: [] as string[],
   newWindowError: null as { stdout: string; stderr: string; message: string } | null,
+  keepaliveError: '',
+  failExplicitSocketIdentityQuery: false,
   freshServerAlive: false,
   freshServerKillCount: 0,
   freshSessionInventory: [] as string[],
@@ -149,6 +151,9 @@ vi.mock('child_process', async (importOriginal) => {
 
     if (tmuxArgs[0] === 'display-message' && tmuxArgs.some(arg => arg.includes('#{socket_path}'))) {
       if (!socket && !process.env.TMUX) return { stdout: '', stderr: '' };
+      if (mockedCalls.failExplicitSocketIdentityQuery && socket) {
+        return { stdout: '', stderr: 'identity query failed\n' };
+      }
       return { stdout: `${socket ?? mockedCalls.identitySocketPath}\t${process.pid}\n`, stderr: '' };
     }
 
@@ -177,6 +182,9 @@ vi.mock('child_process', async (importOriginal) => {
     }
 
     if (tmuxArgs[0] === 'start-server') {
+      if (mockedCalls.keepaliveError) {
+        throw Object.assign(new Error(mockedCalls.keepaliveError), { stderr: mockedCalls.keepaliveError });
+      }
       mockedCalls.freshServerAlive = true;
       mockedCalls.freshSessionInventory = [];
       return { stdout: '', stderr: '' };
@@ -300,6 +308,8 @@ describe('createTeamSession context resolution', () => {
   beforeEach(() => {
     mockedCalls.strictIdentityUnavailable = false;
     mockedCalls.forceWindowsStrictIdentity = false;
+    mockedCalls.keepaliveError = '';
+    mockedCalls.failExplicitSocketIdentityQuery = false;
     mockedCalls.omitGuardMarkerForCreationOutput = false;
     mockedCalls.execFileArgs = [];
     mockedCalls.splitCount = 0;
@@ -320,6 +330,7 @@ describe('createTeamSession context resolution', () => {
   afterEach(() => {
     mockedCalls.strictIdentityUnavailable = false;
     mockedCalls.forceWindowsStrictIdentity = false;
+    mockedCalls.failExplicitSocketIdentityQuery = false;
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
@@ -373,6 +384,52 @@ describe('createTeamSession context resolution', () => {
       process_started_at: strictProcessStartedAt,
     });
     expect(session.tmuxServerIdentity?.socket_path).toBe(keepaliveCall?.[1]);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture).each(['tmux: unknown option -- C', 'no current target'])(
+    'guards team creation and bootstrap cleanup after %s', async (stderr) => {
+      vi.stubEnv('TMUX', '');
+      vi.stubEnv('TMUX_PANE', '');
+      vi.stubEnv('CMUX_SURFACE_ID', '');
+      mockedCalls.keepaliveError = stderr;
+
+      const session = await createTeamSession('race-team', 0, '/tmp');
+
+      const socket = session.tmuxServerIdentity?.socket_path;
+      expect(socket).toMatch(/^\/tmp\/o-/);
+      const calls = mockedCalls.execFileArgs.filter(args => args[0] === '-S' && args[1] === socket);
+      const bootstrap = calls.find(args => args.includes('new-session'));
+      expect(bootstrap).toEqual(expect.arrayContaining(['-d', '-s', '-c', '/', 'sleep', '15']));
+      const name = bootstrap![bootstrap!.indexOf('-s') + 1];
+      const guarded = calls.filter(args => args.includes('if-shell')).map(args => args.join(' '));
+      expect(guarded.find(cmd => cmd.includes('new-session'))).toContain('omc-team-race-team-');
+      expect(guarded.find(cmd => cmd.includes('kill-session'))).toContain(name);
+    },
+  );
+
+  it.skipIf(!supportsStrictTmuxFixture).each([
+    ['delayed', '', 'run-shell -b -C -d 15 set-option -g exit-empty on ; set-option -g exit-empty off'],
+    ['bootstrap', 'no current target', 'sleep 15 ; set-option -g exit-empty on'],
+  ])('keeps %s expiry when post-start identity capture fails', async (_, keepaliveError, expiry) => {
+    vi.stubEnv('TMUX', '');
+    vi.stubEnv('TMUX_PANE', '');
+    vi.stubEnv('CMUX_SURFACE_ID', '');
+    mockedCalls.keepaliveError = keepaliveError;
+    mockedCalls.failExplicitSocketIdentityQuery = true;
+
+    const error = await createTeamSession('race-team', 0, '/tmp').catch((err: unknown) => err);
+    if (!(error instanceof TeamSessionCreationError)) throw error;
+    expect(error).toMatchObject({
+      message: 'tmux_creation_cleanup_unverified:tmux_server_identity_unavailable',
+      cleanupStatus: 'unknown',
+      creationEvidence: { operation: 'start-server', socketPath: expect.stringMatching(/^\/tmp\/o-/) },
+    });
+
+    expect(destructiveProviderCalls()).toEqual([]);
+    const calls = mockedCalls.execFileArgs.map(args => args.join(' '));
+    expect(calls.some(cmd => cmd.includes('omc-team-'))).toBe(false);
+    const socket = `-S ${error.creationEvidence?.socketPath} `;
+    expect(calls.some(cmd => cmd.startsWith(socket) && cmd.includes(expiry))).toBe(true);
   });
 
   it.skipIf(!supportsStrictTmuxFixture)('accepts matching creation records when psmux omits trailing guard markers', async () => {

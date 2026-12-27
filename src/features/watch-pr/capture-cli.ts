@@ -6,7 +6,8 @@
  * pipe the output to the existing `cli.ts --status-only` for a verdict.
  */
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { isSameEntryRealpath } from '../../utils/entry-realpath.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { captureGithubObservation, createGhProcessExecutor, type GhTarget } from './github-reader.js';
 import { MAX_OBSERVATION_BYTES, type WatchObservation } from './snapshots.js';
@@ -77,7 +78,6 @@ export async function runCaptureCli(
   args: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   now: () => number = Date.now,
-  signal?: AbortSignal,
 ): Promise<number> {
   let options: CaptureCliOptions;
   try {
@@ -91,15 +91,18 @@ export async function runCaptureCli(
     });
     return 1;
   }
+  const shutdown = new AbortController();
+  const interrupt = () => shutdown.abort();
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
   try {
     const ghBinary = env.GH_BINARY?.trim() || 'gh';
     const executor = createGhProcessExecutor({
-      ghBinary, timeoutMs: (options.timeoutSeconds ?? 60) * 1000, ...(signal ? { signal } : {}),
+      ghBinary, timeoutMs: (options.timeoutSeconds ?? 60) * 1000,
     });
     const observation = await captureGithubObservation({
-      targets: options.targets, mode: options.mode, now, executor, ...(signal ? { signal } : {}),
+      targets: options.targets, mode: options.mode, now, executor, signal: shutdown.signal,
     });
-    if (signal?.aborted) throw Object.assign(new Error('capture cancelled'), { failure: { kind: 'command-exit', retryable: true, code: 130, detail: 'capture cancelled by signal' } });
     const output = `${JSON.stringify(observation)}\n`;
     if (Buffer.byteLength(output, 'utf8') > MAX_OBSERVATION_BYTES) {
       emit({
@@ -120,18 +123,11 @@ export async function runCaptureCli(
       ...(failure ? { failure } : {}),
     });
     return 1;
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const controller = new AbortController();
-  const abort = (): void => controller.abort();
-  process.on('SIGINT', abort);
-  process.on('SIGTERM', abort);
-  try {
-    process.exitCode = await runCaptureCli(process.argv.slice(2), process.env, Date.now, controller.signal);
-  } finally {
-    process.off('SIGINT', abort);
-    process.off('SIGTERM', abort);
-  }
-}
+if (process.argv[1] && isSameEntryRealpath(pathToFileURL(resolve(process.argv[1])).href, import.meta.url))
+  process.exitCode = await runCaptureCli(process.argv.slice(2));

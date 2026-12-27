@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.29.1",
+  "version": "5.30.0",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -20,6 +20,7 @@
     "./skills/actions-audit/",
     "./skills/adversarial-qa/",
     "./skills/agent-doc-discipline/",
+    "./skills/agent-mailbox/",
     "./skills/agent-quality/",
     "./skills/agent-reproduce-align/",
     "./skills/agent-reproduce-feature/",
@@ -56,6 +57,7 @@
     "./skills/configure-notifications/",
     "./skills/connectors/",
     "./skills/content-anatomy/",
+    "./skills/contribute-fix/",
     "./skills/correct/",
     "./skills/council/",
     "./skills/create-formal-verification-skill/",
@@ -107,6 +109,7 @@
     "./skills/ketchup/",
     "./skills/ketchup-video/",
     "./skills/km/",
+    "./skills/knowledge-agent/",
     "./skills/launch/",
     "./skills/learn-codebase/",
     "./skills/learner/",
@@ -118,6 +121,7 @@
     "./skills/mcp-call/",
     "./skills/mcp-setup/",
     "./skills/mem-search/",
+    "./skills/memory-review/",
     "./skills/merge-gate/",
     "./skills/merge-readiness/",
     "./skills/migrate-config/",
