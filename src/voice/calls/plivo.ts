@@ -12,10 +12,10 @@ import { xmlEscape } from './twilio.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 /**
- * Plivo hangs up when it runs out of instructions, so the answer ends with a silent wait that keeps the call open for later
- * lines. The length is Plivo's default limit for a whole call.
+ * Plivo hangs up when it runs out of instructions, so the answer ends with a wait that keeps the call open for later lines.
+ * The length is Plivo's default limit for a whole call. Never add silence="true": Plivo then ends the wait at the first pause.
  */
-const HOLD = '<Wait length="14400" silence="true"/>';
+const HOLD = '<Wait length="14400"/>';
 
 /** The V3 signature for one request. `params` is the form body of a POST; a GET has none. */
 export function plivoSignature(

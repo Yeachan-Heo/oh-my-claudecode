@@ -198,12 +198,12 @@ describe('Plivo answer webhook', () => {
     const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
     expect(result.status).toBe(200);
     // Plivo hangs up at the end of the instructions, so a wait must follow the opening line.
-    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak><Wait length="14400" silence="true"/></Response>');
+    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak><Wait length="14400"/></Response>');
     expect(manager.get('call-1')).toMatchObject({ state: 'answered', providerCallId: 'u1' });
 
     // Plivo can send the same callback again. The call stays open and the line is not repeated.
     const again = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
-    expect(again.body).toContain('<Response><Wait length="14400" silence="true"/></Response>');
+    expect(again.body).toContain('<Response><Wait length="14400"/></Response>');
   });
 
   it.each([
