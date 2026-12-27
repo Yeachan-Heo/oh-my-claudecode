@@ -263,6 +263,7 @@ export function mergeWorkerBranch(
         return undefined;
       }
 
+      if (target.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
       const postMerge = execFileSync('git', [...mergeConfig, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-merge'], {
         cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
       }).trim();
@@ -277,13 +278,17 @@ export function mergeWorkerBranch(
           const stat = statSync(hook, { throwIfNoEntry: false });
           if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) continue;
           const wrapper = join(candidateHooks, name);
-          writeFileSync(wrapper, `#!/bin/sh\nexec ${shellQuote(hook)} "$@"\n`, { mode: 0o700 });
+          // Drop only the final -c override so child Git commands see the original hooksPath.
+          writeFileSync(wrapper, [
+            '#!/bin/sh',
+            `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
+            `exec ${shellQuote(hook)} "$@"\n`,
+          ].join('\n'), { mode: 0o700 });
           accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
         }
         mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
       }
     }
-    if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,

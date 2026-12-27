@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -30,8 +30,13 @@ describe('auto-merge publication', () => {
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
     const hook = installGitHook('pre-merge-commit', [
       'target=${OMC_TEAM_MERGE_TARGET_BRANCH:-$(git branch --show-current)}',
-      `[ "$target" = "${config.leaderBranch}" ] && touch "$0.called" && exit 1`,
+      `[ "$target" = "${config.leaderBranch}" ] || exit 0`,
+      'touch "$0.called"',
+      'check="$(git config --get core.hooksPath)/pre-merge-commit.d/check"',
+      'if [ -x "$check" ]; then exec "$check"; fi',
     ].join('\n'), '--file', leaderPolicy());
+    mkdirSync(hook + '.d');
+    writeFileSync(join(hook + '.d', 'check'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     writeFileSync(join(config.repoRoot, 'fixture-hooks', 'post-merge'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
     await handle.pollOnce();
