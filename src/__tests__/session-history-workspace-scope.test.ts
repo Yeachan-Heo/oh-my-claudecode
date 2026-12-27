@@ -507,6 +507,29 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it.each([
+    ['workspace root', 'sessions'], ['workspace root', 'state'],
+    ['HOME', 'sessions'], ['HOME', 'state'],
+    ['central', 'sessions'], ['central', 'state'],
+  ])('does not claim state when only the %s %s directory links to it', async (kind, name) => {
+    fs.writeFileSync(join(main, '.omc-workspace'), '{}');
+    const central = join(home, 'central');
+    if (kind === 'central') vi.stubEnv('OMC_STATE_DIR', central);
+    const shared = kind === 'central' ? join(central, getProjectIdentifier(active))
+      : join(kind === 'HOME' ? home : main, '.omc');
+    const summary = writeJson(join(active, '.omc', 'sessions', 'sibling.json'), { session_id: 'sibling', summary: query });
+    writeJson(join(active, '.omc', 'state', 'agent-replay-replayed.jsonl'), { t: 0, agent: 'a', event: 'agent_start', task: query });
+    fs.mkdirSync(shared, { recursive: true });
+    expect((await search()).results).toHaveLength(2);
+
+    canaries.push(summary);
+    fs.symlinkSync(join(active, '.omc', name), join(shared, name), 'junction');
+    clearReadEvidence();
+
+    expect((await search()).results).toEqual([]);
+    expectNoForeignReads();
+  });
+
   it('never opens the transcripts of an excluded session', async () => {
     transcript(active, 'own');
     const excluded = transcript(active, 'excluded');

@@ -49,28 +49,33 @@ function fileSessionId(name: string, replay: boolean): string | undefined {
   }
 }
 
+// A shared directory can link to all of another .omc, or only to its sessions or state.
+function stateDirectoryIdentities(root: string): string[] {
+  return [root, join(root, 'sessions'), join(root, 'state')].flatMap((directory) => {
+    const stat = statSync(directory, { bigint: true, throwIfNoEntry: false });
+    return stat ? [`${stat.dev}:${stat.ino}`] : [];
+  });
+}
+
 /**
- * True for a real directory that is not a shared state directory under another name:
- * the .omc of HOME or of a parent directory, or one of `sharedDirectories`.
+ * True for a real directory that shares no storage, under any name, with the .omc of HOME
+ * or of a parent directory, or with one of `sharedDirectories`.
  */
 export function isUnsharedStateDirectory(root: string, sharedDirectories: string[] = []): boolean {
   try {
-    const state = lstatSync(root, { bigint: true, throwIfNoEntry: false });
-    if (!state?.isDirectory()) return false;
+    if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return false;
 
     // Non-Git sessions share ~/.omc even when HOME is a Git repository, and other
     // repositories write to the .omc of a parent such as a workspace anchor.
-    // Compare directory identities so aliases of the same location also match.
     const shared = [...sharedDirectories, join(homedir(), OmcPaths.ROOT)];
     let parent = realpathSync(dirname(root));
     while (dirname(parent) !== parent) {
       parent = dirname(parent);
       shared.push(join(parent, OmcPaths.ROOT));
     }
-    return shared.every((directory) => {
-      const other = statSync(directory, { bigint: true, throwIfNoEntry: false });
-      return !other || state.dev !== other.dev || state.ino !== other.ino;
-    });
+    // Compare directory identities so aliases of the same location also match.
+    const own = new Set(stateDirectoryIdentities(root));
+    return !shared.some(directory => stateDirectoryIdentities(directory).some(identity => own.has(identity)));
   } catch {
     return false; // Inaccessible paths cannot establish ownership.
   }
