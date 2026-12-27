@@ -35,6 +35,15 @@ describe('disableExternalLLM and the embedding endpoint', () => {
     expect(readEmbedConfig(REMOTE_ENV)).toBeNull();
   });
 
+  it('reads the switch of the project directory it is given, not only the working directory', () => {
+    const project = '/work/repo';
+    vi.mocked(isExternalLLMDisabled).mockImplementation(dir => dir === project);
+
+    expect(readEmbedConfig(REMOTE_ENV, project)).toBeNull();
+    expect(readEmbedConfig(REMOTE_ENV, '/work/other')?.baseUrl).toBe('https://embeddings.example.test/v1');
+    expect(isExternalLLMDisabled).toHaveBeenLastCalledWith('/work/other');
+  });
+
   it('keeps memory on a loopback endpoint, with the switch set', () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
 
