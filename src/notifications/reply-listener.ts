@@ -4489,8 +4489,9 @@ async function pollLoop(): Promise<void> {
   const adapterAbort = new AbortController();
   startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
-  // Scheduled chat turns: checked once a minute while the group persona is on.
-  startScheduledChatTurns(log, adapterAbort.signal);
+  // Scheduled chat turns: checked once a minute while the group persona is on. A relay-only daemon runs none: its config
+  // is read once at start and never reloaded, so this one check covers the whole run.
+  if (!config.relayOnly) startScheduledChatTurns(log, adapterAbort.signal);
 
   // Graceful shutdown handlers
   const shutdown = () => {
