@@ -1,18 +1,20 @@
 /**
  * Voice calls over a Twilio media stream with live speech both ways: the call session of the stream mode. The ears (speech
- * in), the mouth (speech out) and the agent are passed in; this module joins them into one call. Twilio's media messages
- * carry the callee's audio in and the speech out, and the marks say when speech has been heard. Speech sounds in queue order,
- * and only the head of the queue is on the line, so at most one utterance is open there. The session changes the call only
- * through the LiveCallWriter; the manager writes the record. A connection is admitted once per call, while the call is open,
- * with the unguessable secret of the path, and its start message must carry the call sid of the record.
+ * in), the mouth (speech out) and the agent are passed in; this module joins them into one call. Twilio's media messages carry
+ * the callee's audio in and the speech out, and the marks say when speech has been heard. Speech sounds in queue order, and
+ * only the head of the queue is on the line, so at most one utterance is open there. The ears give the whole callee line since
+ * its start: the line in progress is replaced by its next text, and only the words of lines that ended without a reply are
+ * owed. The session changes the call only through the LiveCallWriter; the manager writes the record. A connection is admitted
+ * once per call, while the call is open, with the unguessable secret of the path, and its start message must carry the call sid
+ * of the record.
  */
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { CallRecord, LiveCall, LiveCallWriter, LiveRest, SpokenLine, TurnTiming } from './core.js';
 import { reason } from './core.js';
 import type { FastAgent, FastReply, FastTurn, FastTurnInput, StartFastAgent } from './fast-agent.js';
-import type { Ears, EarsEvents, Mouth, OpenEars, Utterance as Speech } from './stream-ports.js';
 import { openStreamLine, type StreamLine } from './stream-line.js';
+import type { Ears, EarsEvents, Mouth, OpenEars, Utterance as Speech } from './stream-ports.js';
 import { STREAM_PATH_PREFIX } from './twilio.js';
 import { acceptWebSocket, type WsConnection } from './ws.js';
 
@@ -43,6 +45,8 @@ const DEFAULT_HANDOVER_MS = 15_000;
 const DEFAULT_MAX_CALL_MS = 600_000;
 /** Silent periods in a row that end the call. */
 const SILENT_PERIODS_LIMIT = 3;
+/** Speech rate used to estimate how much of a reply the callee heard while the mouth still speaks. */
+const SPEECH_CHARS_PER_SECOND = 12;
 const CLOSE_NORMAL = 1000;
 /** Close code for a connection whose start message names another call. */
 const CLOSE_POLICY = 1008;
@@ -57,13 +61,23 @@ interface Limits {
   maxCallMs: number;
 }
 
-/** One piece of speech in the queue: the greeting, a reply to callee words, or an owner line. Speech sounds in queue order. */
+/**
+ * One piece of speech in the queue: the greeting, a reply to callee words, or an owner line. Speech sounds in queue order. A
+ * reply is a probe while its callee line is in progress (`go` false): it may still be given back, and it sounds once the line
+ * has ended (`go` true).
+ */
 interface Turn {
   readonly kind: TurnKind;
-  /** The callee words this turn answers. Null for the greeting and owner lines. */
+  /** Words of earlier lines that ended without a reply. They are owed again if the turn is given back. */
+  readonly carried: string | null;
+  /** The callee line this turn answers, as the ears last gave it. Null for the greeting and owner lines. */
+  readonly calleeLine: string | null;
+  /** What the agent is told was heard: the carried words, then the callee line. */
   readonly heard: string | null;
-  /** May sound: the greeting and owner lines at once, a reply once the callee's line has ended. */
   go: boolean;
+  /** Notes and owner lines given to the agent in this turn. They go back with the turn if it is stopped before it sounds. */
+  readonly notes: string[];
+  readonly ownerLines: string[];
   readonly speech: Speech;
   fast?: FastTurn;
   /** Text written to the mouth, in order. */
@@ -81,7 +95,7 @@ interface Turn {
   markSent: boolean;
   result?: FastReply;
   firstSentAt?: number;
-  /** The previous cut the agent was told about in this turn. Given back when the turn is stopped before it sounds. */
+  /** The cut the agent was told about in this turn. Given back with the turn if it is stopped before it sounds. */
   previousHeard?: string;
   readonly startedAt: number;
 }
@@ -89,7 +103,11 @@ interface Turn {
 /** One call's session: the agent, the mouth, the ears and the Twilio connection. The manager holds it as the live call. */
 class StreamSession implements LiveCall {
   private readonly queue: Turn[] = [];
-  private readonly ownerLines: string[] = [];
+  /** Owner lines not yet given to an agent turn. */
+  private ownerLines: string[] = [];
+  /** Notes given back by a stopped turn. They go to the next turn before the new notes. */
+  private pendingNotes: string[] = [];
+  private notesSeen = 0;
   /** Callee audio that came before the ears were open. */
   private readonly pendingAudio: Buffer[] = [];
   private readonly events: EarsEvents;
@@ -100,13 +118,12 @@ class StreamSession implements LiveCall {
   private failure: string | undefined = undefined;
   private line: StreamLine | undefined = undefined;
   private ears: Ears | undefined = undefined;
-  /** Callee words with no reply yet. */
+  /** Words of callee lines that ended without a reply. They are joined in front of the next reply. */
   private owed: string | null = null;
   /** What the callee heard of the last reply that was cut. Given to the next agent turn. */
   private cutHeard: string | undefined = undefined;
   private calleeSpeaking = false;
   private silentPeriods = 0;
-  private notesSeen = 0;
   private greetingSpoken = false;
   private silenceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private maxTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -137,7 +154,7 @@ class StreamSession implements LiveCall {
 
   /** Starts the greeting. Its audio waits for the start of the stream. */
   greet(): void {
-    this.startAgentTurn('greeting', null, true);
+    this.startAgentTurn('greeting', null, null, true);
   }
 
   /** Whether a Twilio connection may attach now: one only, and only while the call is open. */
@@ -154,33 +171,42 @@ class StreamSession implements LiveCall {
     connection.on('close', () => this.onConnectionClosed());
   }
 
-  /** Says an owner line. It sounds after the speech already on the line; callee words over it are answered after it. */
+  /**
+   * Says an owner line. It sounds after the speech already on the line, and before every reply that has not sounded, so a
+   * probe or a waiting reply does not hold it back. The replies stay queued and are answered after it.
+   */
   say(text: string): void {
     if (this.closed) throw new Error('the call has ended');
     if (this.failure !== undefined) throw new Error('the call has failed');
     if (!this.ready) throw new Error('the call is not connected yet');
     if (text.trim() === '') throw new Error('the line is empty');
-    for (const turn of [...this.queue]) {
-      if (turn.kind === 'answer' && !turn.sounding) this.giveBack(turn);
-    }
     this.ownerLines.push(text);
-    const turn = this.newTurn('owner', null, true);
+    const turn = this.newTurn('owner', null, null, true);
     turn.text = text;
     turn.speech.write(text);
     turn.speech.end();
+    const at = this.queue.findIndex((item) => !item.sounding && item.kind !== 'owner');
+    if (at === -1) this.queue.push(turn);
+    else this.queue.splice(at, 0, turn);
+    this.answerOwed();
     this.advance();
     this.refresh();
   }
 
-  /** Stops the call here. Synchronous and idempotent. The rest is what was said and is not recorded yet, the callee words with no reply, and whether the greeting was not spoken. */
+  /**
+   * Stops the call here. Synchronous and idempotent. The rest is what was said and is not recorded yet, the callee words with
+   * no reply, and whether the greeting was not spoken. The agent, the ears and the mouth are closed.
+   */
   close(): LiveRest {
     if (this.closed) return { lines: [], unanswered: null, opening: false };
     this.closed = true;
+    const head = this.queue[0];
+    // Only the head can be on the line. Its audio is cleared once, and what it made the callee hear is recorded below.
+    const report = head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
     const lines: SpokenLine[] = [];
     for (const turn of this.queue.splice(0)) {
-      if (turn.sounding && turn.audioSent) {
-        const report = this.line?.clear() ?? SILENT;
-        lines.push(...spokenLines(turn, heardWords(turn.text, report)));
+      if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
+        lines.push(...spokenLines(turn, heardWords(turn, report)));
       } else if (turn.kind === 'owner') {
         lines.push(...spokenLines(turn, turn.text));
       } else if (turn.kind === 'answer') {
@@ -194,6 +220,7 @@ class StreamSession implements LiveCall {
     this.stopEars();
     this.line?.close();
     this.agent.close();
+    this.mouth.close();
     this.connection?.close(CLOSE_NORMAL);
     this.forget();
     return { lines, unanswered, opening: !this.greetingSpoken };
@@ -316,81 +343,110 @@ class StreamSession implements LiveCall {
     this.pendingAudio.length = 0;
   }
 
-  /** Callee words began, or the callee resumed. A sounding reply is cut at once; replies that have not sounded give their words back. */
+  /**
+   * Callee words began, or the callee resumed. A sounding reply is cut at once. Replies that have not sounded give their words
+   * back: a probe's words are a line still in progress and are dropped, since the next event carries the whole line again.
+   */
   private onCalleeSpeaking(): void {
     if (this.closed || this.failure !== undefined) return;
     this.calleeSpeaking = true;
     const head = this.queue[0];
-    if (head !== undefined && head.kind === 'answer' && head.sounding) {
-      if (head.audioSent) this.cut(head);
-      else this.giveBack(head);
-    }
+    if (head !== undefined && head.kind === 'answer' && head.sounding && head.audioSent) this.cut(head);
     for (const turn of [...this.queue]) {
-      if (turn.kind === 'answer' && !turn.sounding) this.giveBack(turn);
+      if (turn.kind === 'answer' && !turn.audioSent) this.giveBack(turn);
     }
     this.advance();
     this.refresh();
   }
 
-  /** The callee's line has probably ended: the reply starts, but its speech does not sound until `ended`. */
+  /** The callee's line has probably ended: its reply starts, but its speech does not sound until `ended`. */
   private onLikelyEnded(text: string): void {
     if (this.closed || this.failure !== undefined) return;
-    // A reply that waits for its line already runs; the new estimate of the same line does not replace it.
-    if (this.queue.some((turn) => turn.kind === 'answer' && !turn.go)) return;
-    const heard = joinWords(this.owed, text);
-    if (heard === null) return;
+    const probe = this.queue.find((turn) => turn.kind === 'answer' && !turn.go);
+    if (probe !== undefined) {
+      if (probe.calleeLine === text) return;
+      this.giveBack(probe);
+    }
+    const line = text === '' ? null : text;
+    const carried = this.owed;
     this.owed = null;
-    this.startAgentTurn('answer', heard, false);
+    if (carried === null && line === null) return;
+    this.startAgentTurn('answer', carried, line, false);
     this.refresh();
   }
 
+  /** The callee's line has ended: the reply sounds once the queue reaches it. A probe for the same line is kept. */
   private onEnded(text: string): void {
     if (this.closed || this.failure !== undefined) return;
     this.calleeSpeaking = false;
     this.silentPeriods = 0;
     const probe = this.queue.find((turn) => turn.kind === 'answer' && !turn.go);
-    if (probe !== undefined) {
+    if (probe !== undefined && probe.calleeLine === text) {
       probe.go = true;
+      this.advance();
     } else {
-      const heard = joinWords(this.owed, text);
+      if (probe !== undefined) this.giveBack(probe);
+      const line = text === '' ? null : text;
+      const carried = this.owed;
       this.owed = null;
-      if (heard !== null) this.startAgentTurn('answer', heard, true);
+      if (carried !== null || line !== null) this.startAgentTurn('answer', carried, line, true);
     }
-    this.advance();
     this.refresh();
   }
 
+  /** A line that started and ended without words. The owed words that no reply took are answered now. */
   private onDropped(): void {
     if (this.closed || this.failure !== undefined) return;
     this.calleeSpeaking = false;
+    this.answerOwed();
     this.refresh();
   }
 
-  /** The head is on the line and has sent audio: clear the line, stop the reply and record what was heard. One synchronous step. */
+  /** Starts a reply to the owed words, unless a reply that may sound is already queued. */
+  private answerOwed(): void {
+    if (this.owed === null || this.queue.some((turn) => turn.kind === 'answer' && turn.go)) return;
+    const carried = this.owed;
+    this.owed = null;
+    this.startAgentTurn('answer', carried, null, true);
+  }
+
+  /**
+   * The head is on the line and has sent audio: clear the line, stop the reply and record what was heard. One synchronous step.
+   * The heard part is taken before the stop, while the mouth still runs.
+   */
   private cut(turn: Turn): void {
     const report = this.line?.clear() ?? SILENT;
+    const heard = heardWords(turn, report);
     stopTurn(turn);
     this.drop(turn);
-    const heard = heardWords(turn.text, report);
     this.cutHeard = heard;
     this.record(turn, heard, true);
   }
 
-  /** Stops a reply that has not sounded. Its callee words go back to the owed words, and the agent is told of any earlier cut again. */
+  /**
+   * Stops a reply that has not sounded. A reply to an ended line gives its words back to the owed words; a probe gives back only
+   * the words it carried, because its own line is still in progress. Its notes, owner lines and any earlier cut go back to the
+   * next turn: an agent that is told twice is better than one that is never told.
+   */
   private giveBack(turn: Turn): void {
     stopTurn(turn);
     this.drop(turn);
+    this.owed = joinWords(turn.go ? turn.heard : turn.carried, this.owed);
+    this.ownerLines.unshift(...turn.ownerLines);
+    this.pendingNotes.unshift(...turn.notes);
     if (turn.previousHeard !== undefined) this.cutHeard = turn.previousHeard;
-    this.owed = joinWords(this.owed, turn.heard);
   }
 
-  private startAgentTurn(kind: 'greeting' | 'answer', heard: string | null, go: boolean): void {
-    const turn = this.newTurn(kind, heard, go);
+  private startAgentTurn(kind: 'greeting' | 'answer', carried: string | null, calleeLine: string | null, go: boolean): void {
+    const turn = this.newTurn(kind, carried, calleeLine, go);
+    this.queue.push(turn);
+    turn.notes.push(...this.takeNotes());
+    turn.ownerLines.push(...this.ownerLines.splice(0));
     const input: FastTurnInput = {
-      heard,
+      heard: turn.heard,
       opening: kind === 'greeting',
-      notes: this.newNotes(),
-      ownerLines: this.ownerLines.splice(0),
+      notes: [...turn.notes],
+      ownerLines: [...turn.ownerLines],
     };
     if (this.cutHeard !== undefined) {
       input.previousHeard = this.cutHeard;
@@ -406,11 +462,15 @@ class StreamSession implements LiveCall {
     this.advance();
   }
 
-  private newTurn(kind: TurnKind, heard: string | null, go: boolean): Turn {
+  private newTurn(kind: TurnKind, carried: string | null, calleeLine: string | null, go: boolean): Turn {
     const turn: Turn = {
       kind,
-      heard,
+      carried,
+      calleeLine,
+      heard: joinWords(carried, calleeLine),
       go,
+      notes: [],
+      ownerLines: [],
       speech: this.mouth.speak((pcm) => this.onAudio(turn, pcm)),
       text: '',
       held: [],
@@ -425,15 +485,17 @@ class StreamSession implements LiveCall {
       () => this.onSpeechDone(turn),
       (error: unknown) => this.onSpeechError(turn, error),
     );
-    this.queue.push(turn);
     return turn;
   }
 
-  private newNotes(): string[] {
+  /** The notes the next agent turn is given: the ones given back, then the ones added since the last turn. */
+  private takeNotes(): string[] {
     const notes = this.deps.manager.get(this.callId).notes;
     const fresh = notes.slice(this.notesSeen);
     this.notesSeen = notes.length;
-    return fresh;
+    const taken = [...this.pendingNotes, ...fresh];
+    this.pendingNotes = [];
+    return taken;
   }
 
   private onChunk(turn: Turn, chunk: string): void {
@@ -455,6 +517,7 @@ class StreamSession implements LiveCall {
   }
 
   private onSpeechDone(turn: Turn): void {
+    if (turn.stopped) return;
     turn.done = true;
     this.markIfDone(turn);
   }
@@ -590,16 +653,24 @@ function timingOf(turn: Turn, interrupted: boolean): TurnTiming {
   return timing;
 }
 
-/** The part of the text that was heard, from the audio heard and the audio sent. Cut down to the last whole word. */
-function heardWords(text: string, report: Report): string {
+/**
+ * The part of the text the callee heard. Once the mouth has finished, the share of the audio heard is the share of the text.
+ * While it still speaks, the share of the audio can count text not yet voiced, so the heard part is estimated from the time heard
+ * and never exceeds the share. The result is cut to the last whole word.
+ */
+function heardWords(turn: Turn, report: Report): string {
   if (report.sentMs <= 0) return '';
-  return wordsWithin(text, Math.min(1, report.heardMs / report.sentMs));
+  const share = Math.floor(turn.text.length * Math.min(1, report.heardMs / report.sentMs));
+  if (turn.done) return wordsWithin(turn.text, share);
+  const estimate = Math.floor((report.heardMs / 1000) * SPEECH_CHARS_PER_SECOND);
+  return wordsWithin(turn.text, Math.min(share, estimate));
 }
 
-function wordsWithin(text: string, fraction: number): string {
-  if (fraction >= 1) return text.trim();
-  const head = text.slice(0, Math.floor(text.length * fraction));
-  if (/\s/.test(text.charAt(head.length))) return head.trim();
+/** The first `count` characters of the text, cut back to the last whole word unless the text ends exactly at a word. */
+function wordsWithin(text: string, count: number): string {
+  if (count >= text.length) return text.trim();
+  const head = text.slice(0, count);
+  if (/\s/.test(text.charAt(count))) return head.trim();
   const lastSpace = head.search(/\s\S*$/);
   return lastSpace === -1 ? '' : head.slice(0, lastSpace).trim();
 }
@@ -630,13 +701,8 @@ export function createStreamCalls(deps: StreamDeps): StreamCalls {
         if (mouth.status === 'fulfilled') mouth.value.close();
         throw agent.status === 'rejected' ? agent.reason : mouth.reason;
       }
-      const session = new StreamSession(
-        deps,
-        limits,
-        record.callId,
-        agent.value,
-        mouth.value,
-        () => sessions.delete(record.streamSecret),
+      const session = new StreamSession(deps, limits, record.callId, agent.value, mouth.value, () =>
+        sessions.delete(record.streamSecret),
       );
       sessions.set(record.streamSecret, session);
       session.greet();

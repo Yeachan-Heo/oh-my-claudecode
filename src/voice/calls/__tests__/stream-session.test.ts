@@ -9,8 +9,9 @@ import { STREAM_PATH_PREFIX } from '../twilio.js';
 import { connectWebSocket, type WsConnection } from '../ws.js';
 
 // Local stand-ins: the agent, the mouth and the ears are fakes that the test drives step by step; the Twilio side is a real
-// WebSocket client on a local server. The writer keeps the record in memory and closes the live call on a final state, as the
-// manager does. Phone numbers, call ids and secrets are invented.
+// WebSocket client on a local server. The fakes follow the real services where the session depends on them: the ears give the
+// whole callee line since its start, and the mouth may hold text it has not voiced yet. The writer keeps the record in memory and
+// closes the live call on a final state, as the manager does. Secrets and call ids are invented.
 const SECRET = 'stream-test-secret-0123456789abcdef';
 const CALL_ID = 'call-stream-test-1';
 const CALL_SID = 'CA-stream-test-1';
@@ -20,6 +21,11 @@ const TO = 'callee-test';
 type Message = Record<string, unknown>;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitUntil(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !check(); i += 1) await sleep(10);
+  if (!check()) throw new Error('condition not reached');
+}
 
 /** The start message of Twilio's media stream, in the shape Twilio sends. */
 function startEvent(callSid: string): Message {
@@ -48,11 +54,6 @@ function inboundMedia(payload: string): Message {
   };
 }
 
-async function waitUntil(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !check(); i += 1) await sleep(10);
-  if (!check()) throw new Error('condition not reached');
-}
-
 /** Records the calls of the session on one record. A final state closes the live call, as the manager's write does. */
 class FakeWriter implements LiveCallWriter {
   record: CallRecord;
@@ -61,7 +62,6 @@ class FakeWriter implements LiveCallWriter {
   readonly timings: TurnTiming[] = [];
   readonly states: Array<{ state: CallState; failure?: string }> = [];
   readonly ended: string[] = [];
-  readonly trims: string[] = [];
 
   constructor(record: CallRecord) {
     this.record = record;
@@ -104,16 +104,20 @@ class FakeWriter implements LiveCallWriter {
     if (timing !== undefined) this.timings.push(timing);
   }
 
-  trimLastLine(callId: string, sent: string): void {
-    this.trims.push(sent);
+  trimLastLine(): void {
+    return;
   }
 }
 
-/** One utterance of the fake mouth. Each text write makes one second of audio. */
+/**
+ * One utterance of the fake mouth. Each write is one second of audio, but the audio is sent only when `release` is called or the
+ * speech ends, so a test can hold the mouth back while the text is already written: the mouth may have text it has not voiced.
+ */
 class FakeSpeech implements Utterance {
   text = '';
   cancelled = false;
   finished = false;
+  private unvoiced = 0;
   private resolve: (value: 'finished' | 'cancelled') => void = () => undefined;
   private reject: (error: Error) => void = () => undefined;
   readonly done = new Promise<'finished' | 'cancelled'>((resolve, reject) => {
@@ -126,15 +130,27 @@ class FakeSpeech implements Utterance {
   write(text: string): void {
     if (this.cancelled || this.finished) return;
     this.text += text;
-    this.onAudio(new Int16Array(8000));
+    this.unvoiced += 1;
+  }
+
+  /** Sends the audio of the next `count` writes, or of all unvoiced text when no count is given. */
+  release(count = this.unvoiced): void {
+    if (this.cancelled) return;
+    const sent = Math.min(count, this.unvoiced);
+    for (let i = 0; i < sent; i += 1) {
+      this.unvoiced -= 1;
+      this.onAudio(new Int16Array(8000));
+    }
   }
 
   end(): void {
     if (this.cancelled) return;
+    this.release();
     this.finished = true;
     this.resolve('finished');
   }
 
+  /** No audio after this, as the real mouth promises. */
   cancel(): void {
     if (this.cancelled) return;
     this.cancelled = true;
@@ -148,6 +164,7 @@ class FakeSpeech implements Utterance {
 
 class FakeMouth implements Mouth {
   readonly speeches: FakeSpeech[] = [];
+  closed = false;
 
   speak(onAudio: (pcm: Int16Array) => void): Utterance {
     const speech = new FakeSpeech(onAudio);
@@ -156,11 +173,11 @@ class FakeMouth implements Mouth {
   }
 
   close(): void {
-    return;
+    this.closed = true;
   }
 }
 
-/** One turn of the fake agent. The test decides what it says and when it finishes; it does not stop speaking when cancelled. */
+/** One turn of the fake agent. The test decides what it says and when it finishes. It says nothing after it is cancelled. */
 class FakeTurn implements FastTurn {
   cancelled = false;
   private resolve: (value: FastReply | 'cancelled') => void = () => undefined;
@@ -174,7 +191,7 @@ class FakeTurn implements FastTurn {
   ) {}
 
   say(chunk: string): void {
-    this.onText(chunk);
+    if (!this.cancelled) this.onText(chunk);
   }
 
   finish(hangup = false): void {
@@ -230,7 +247,7 @@ class FakeEars implements Ears {
   }
 }
 
-/** The Twilio side of one connection: what it received, and the marks it plays back. */
+/** The Twilio side of the connection: what it received, and the marks it plays back. */
 class TwilioSide {
   readonly messages: Message[] = [];
   private readonly echoed = new Set<string>();
@@ -431,28 +448,40 @@ describe('stream session', () => {
 
     rig.events.ended('Ile kosztuje bilet?');
     await waitUntil(() => twilio.count('media') > media);
-    expect(twilio.count('mark')).toBeGreaterThan(0);
   });
 
-  it('resumed drops the reply and joins the callee words', async () => {
+  it('resumed drops the reply and joins the callee words of the whole line', async () => {
     const rig = await startRig();
     const twilio = await beginCall(rig);
-    const media = twilio.count('media');
 
     rig.events.likelyEnded('Ile kosztuje');
     rig.agent.turns[1]?.say('Dwieście');
-    rig.agent.turns[1]?.finish();
     rig.events.resumed();
     expect(rig.agent.turns[1]?.cancelled).toBe(true);
 
-    rig.events.ended('bilet');
+    rig.events.ended('Ile kosztuje bilet');
     expect(rig.agent.turns[2]?.input.heard).toBe('Ile kosztuje bilet');
     rig.agent.turns[2]?.say('Dwieście złotych.');
     rig.agent.turns[2]?.finish();
     await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
 
     expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet', 'Dwieście złotych.']);
-    expect(twilio.count('media')).toBeGreaterThan(media);
+  });
+
+  it('does not repeat the words of a line that resumed', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.started();
+    rig.events.likelyEnded('Test');
+    rig.events.resumed();
+    rig.events.likelyEnded('Test słyszecie');
+    rig.events.ended('Test słyszecie. Kto mówi?');
+
+    expect(rig.agent.turns).toHaveLength(4);
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+    expect(rig.agent.turns[3]?.input.heard).toBe('Test słyszecie. Kto mówi?');
   });
 
   it('cuts a reply that plays: clears the line, records the heard part and passes previousHeard', async () => {
@@ -460,18 +489,18 @@ describe('stream session', () => {
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
     const twilio = await beginCall(rig);
-    const media = twilio.count('media');
+    const marks = twilio.count('mark');
 
     rig.events.ended('Ile kosztuje bilet?');
     rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
-    // The audio sent is one second; half of it is heard, so the heard part is cut down to the word that is complete.
+    rig.agent.turns[1]?.finish();
+    // The mouth has ended the speech, so its audio is all sent and its mark goes out once it has played.
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    // Half of the one second of audio was heard when the callee speaks again.
     vi.setSystemTime(1_000_500);
     rig.events.started();
     expect(rig.agent.turns[1]?.cancelled).toBe(true);
-    rig.agent.turns[1]?.say(' ciąg dalszy');
     await waitUntil(() => twilio.count('clear') === 1);
-    await sleep(40);
-    expect(twilio.count('media')).toBe(media + 1);
 
     rig.events.ended('Nie.');
     expect(rig.agent.turns[2]?.input.previousHeard).toBe('Dwieście');
@@ -479,7 +508,26 @@ describe('stream session', () => {
     rig.agent.turns[2]?.finish();
     await waitUntil(() => (twilio.playAll(), texts(rig).includes('Rozumiem.')));
     expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?', 'Dwieście', 'Nie.', 'Rozumiem.']);
-    expect(rig.writer.trims).toEqual([]);
+  });
+
+  it('records only the part the mouth has voiced while it still speaks', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    // One second of audio is sent; the mouth has not ended, so the rest of its text is not voiced yet.
+    rig.mouth.speeches[1]?.release(1);
+    vi.setSystemTime(1_000_500);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    // Half a second heard is about six characters: no whole word, so nothing of the reply was heard.
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+    expect(texts(rig)).not.toContain('Dwieście');
   });
 
   it('lets callee words over the greeting and an owner line pass, and answers them after', async () => {
@@ -497,12 +545,81 @@ describe('stream session', () => {
     rig.events.ended('Ile?');
     rig.agent.turns[1]?.say('Tak.');
     rig.agent.turns[1]?.finish();
-    await sleep(40);
-    expect(twilio.count('clear')).toBe(0);
-
     await waitUntil(() => (twilio.playAll(), rig.writer.transcript.length === 4));
     expect(texts(rig)).toEqual(['Dzień dobry.', 'Proszę o miejsce.', 'Ile?', 'Tak.']);
     expect(twilio.count('clear')).toBe(0);
+  });
+
+  it('answers the owed words when a cough starts and drops', async () => {
+    const rig = await startRig();
+    await rig.open();
+    rig.agent.turns[0]?.say('Dzień dobry.');
+    rig.agent.turns[0]?.finish();
+    const twilio = await rig.connect();
+    twilio.start();
+    // The greeting sounds and is not yet played, so the reply below waits behind it.
+    await waitUntil(() => twilio.count('media') > 0);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    rig.events.dropped();
+    expect(rig.agent.turns[2]?.input.heard).toBe('Ile kosztuje bilet?');
+
+    rig.agent.turns[2]?.say('Dwieście złotych.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?', 'Dwieście złotych.']);
+  });
+
+  it('an owner line does not give back a reply that waits for its line', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.live?.say('Proszę o bilet.');
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.live?.say('Chwila.');
+    expect(rig.agent.turns[1]?.cancelled).toBe(false);
+
+    rig.agent.turns[1]?.say('Dwieście złotych.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Proszę o bilet.', 'Chwila.', 'Ile kosztuje bilet?', 'Dwieście złotych.']);
+  });
+
+  it('an owner line keeps a probe alive, and the callee line is answered once when it ends', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    const media = twilio.count('media');
+
+    rig.events.likelyEnded('Ile kosztuje bilet?');
+    rig.live?.say('Chwila.');
+    // The owner line sounds at once: it does not wait for the callee line to end.
+    await waitUntil(() => twilio.count('media') > media);
+    expect(rig.agent.turns[1]?.cancelled).toBe(false);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
+    expect(rig.agent.turns).toHaveLength(2);
+    expect(rig.agent.turns[1]?.input.heard).toBe('Ile kosztuje bilet?');
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Chwila.', 'Ile kosztuje bilet?', 'Dwieście złotych.']);
+  });
+
+  it('an owner line answers the owed words of a line that ended without a reply', async () => {
+    const rig = await startRig();
+    await rig.open();
+    rig.agent.turns[0]?.say('Dzień dobry.');
+    rig.agent.turns[0]?.finish();
+    const twilio = await rig.connect();
+    twilio.start();
+    await waitUntil(() => twilio.count('media') > 0);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.events.started();
+    rig.live?.say('Chwila.');
+    expect(rig.agent.turns[2]?.input.heard).toBe('Ile kosztuje bilet?');
   });
 
   it('passes the callee audio to the ears while the agent speaks', async () => {
@@ -512,6 +629,7 @@ describe('stream session', () => {
 
     rig.events.ended('Ile kosztuje bilet?');
     rig.agent.turns[1]?.say('Dwieście złotych');
+    rig.mouth.speeches[1]?.release();
     await waitUntil(() => twilio.count('media') > media);
     expect(rig.mouth.speeches[1]?.finished).toBe(false);
 
@@ -546,11 +664,15 @@ describe('stream session', () => {
   it('plays the farewell before the call ends', async () => {
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    const marks = twilio.count('mark');
+
     rig.events.ended('Dziękuję.');
     rig.agent.turns[1]?.say('Do widzenia.');
     rig.agent.turns[1]?.finish(true);
-    await sleep(60);
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    // The farewell has sounded, but Twilio has not played it back yet: the call is still open.
     expect(rig.writer.ended).toEqual([]);
+
     await waitUntil(() => (twilio.playAll(), rig.writer.ended.length === 1));
     expect(texts(rig)).toContain('Do widzenia.');
   });
@@ -558,13 +680,14 @@ describe('stream session', () => {
   it('does not hang up when the callee speaks over the farewell', async () => {
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    const marks = twilio.count('mark');
+
     rig.events.ended('Dziękuję.');
     rig.agent.turns[1]?.say('Do widzenia.');
     rig.agent.turns[1]?.finish(true);
+    await waitUntil(() => twilio.count('mark') === marks + 1);
     rig.events.started();
     await waitUntil(() => twilio.count('clear') === 1);
-    await sleep(60);
-    expect(rig.writer.ended).toEqual([]);
     expect(rig.writer.record.state).toBe('answered');
 
     rig.events.ended('Chwila.');
@@ -583,14 +706,18 @@ describe('stream session', () => {
     expect(rig.writer.record.state).toBe('answered');
 
     rig.events.ended('Długa, długa wypowiedź.');
+    rig.agent.turns[1]?.say('Dobrze.');
     rig.agent.turns[1]?.finish();
     await waitUntil(() => (twilio.playAll(), rig.writer.ended.length === 1));
-    expect(texts(rig)).toContain('Długa, długa wypowiedź.');
+    expect(texts(rig)).toContain('Dobrze.');
   });
 
   it('ends the call at the time limit', async () => {
     const rig = await startRig({ maxCallMs: 80 });
-    await beginCall(rig);
+    await rig.open();
+    const twilio = await rig.connect();
+    twilio.start();
+    await waitUntil(() => rig.writer.record.state === 'answered');
     await waitUntil(() => rig.writer.ended.length === 1);
     expect(rig.writer.record.state).toBe('completed');
   });
@@ -655,9 +782,45 @@ describe('stream session', () => {
 
     const other = await startRig();
     const twilio = await beginCall(other);
-    other.events.likelyEnded('Ile kosztuje');
+    other.events.likelyEnded('Ile kosztuje bilet');
     other.agent.turns[1]?.say('Dwieście');
-    expect(other.live?.close()).toEqual({ lines: [], unanswered: 'Ile kosztuje', opening: false });
+    expect(other.live?.close()).toEqual({ lines: [], unanswered: 'Ile kosztuje bilet', opening: false });
     await waitUntil(() => !twilio.open);
+  });
+
+  it('close ends the agent, the ears and the mouth', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+    expect(rig.agent.closed).toBe(false);
+    expect(rig.ears.closed).toBe(false);
+    expect(rig.mouth.closed).toBe(false);
+
+    rig.live?.close();
+    expect(rig.agent.closed).toBe(true);
+    expect(rig.ears.closed).toBe(true);
+    expect(rig.mouth.closed).toBe(true);
+  });
+
+  it('gives the notes and owner lines of a cancelled turn back to the next turn', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    rig.writer.record = { ...rig.writer.record, notes: ['Nie mów o cenie.'] };
+
+    rig.live?.say('Proszę o bilet.');
+    rig.events.likelyEnded('Ile kosztuje bilet?');
+    expect(rig.agent.turns[1]?.input.ownerLines).toEqual(['Proszę o bilet.']);
+    expect(rig.agent.turns[1]?.input.notes).toEqual(['Nie mów o cenie.']);
+
+    // The probe is cancelled before the agent speaks for it: its notes and owner line go back.
+    rig.events.resumed();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    rig.events.ended('Ile kosztuje bilet?');
+    expect(rig.agent.turns[2]?.input.heard).toBe('Ile kosztuje bilet?');
+    expect(rig.agent.turns[2]?.input.ownerLines).toEqual(['Proszę o bilet.']);
+    expect(rig.agent.turns[2]?.input.notes).toEqual(['Nie mów o cenie.']);
+
+    rig.agent.turns[2]?.say('Dwieście złotych.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
   });
 });
