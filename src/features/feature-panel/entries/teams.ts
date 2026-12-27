@@ -732,10 +732,10 @@ const features: FeatureEntry[] = [
     id: 'team-ops',
     group: 'teams',
     title: 'Team runtime limits',
-    summary: 'Worker cap, task-list interval, shutdown wait and cost mode of the team skill and of omc team.',
+    summary: 'Worker cap for omc team and the team skill; cost mode and review timings are model instructions.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Defaults: maxAgents 20, costMode normal, monitorIntervalMs 30000 ms, shutdownTimeoutMs 15000 ms. Only the keys you change are needed.',
+      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Defaults: maxAgents 20, costMode normal, monitorIntervalMs 30000 ms, shutdownTimeoutMs 15000 ms. Only the keys you change are needed. Of these four keys omc team reads only maxAgents; costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md.',
     },
     whenUnset: { state: 'depends', note: 'The defaults apply: 20 workers, normal cost mode, 30 s between task-list reviews, 15 s shutdown wait.' },
     effects: [

@@ -457,7 +457,7 @@ const settings: SettingEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'An advisor review is refused once the session has reached this spend.',
+        text: 'A review starts only while the session spend plus the reserved OMC_ADVISOR_MAX_USD (default 0.25) stays within this cap. A cap below that turns the advisor off.',
       },
     ],
   },

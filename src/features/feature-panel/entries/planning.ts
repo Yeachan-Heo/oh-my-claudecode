@@ -612,13 +612,13 @@ const file: GroupFile = {
       group: 'planning',
       title: 'Copy saved plans to a folder',
       summary: 'When the plan skill saves a plan, it also copies the file to planOutput.directory.',
-      switch: { kind: 'manual', howTo: 'Set planOutput.directory to a folder in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"planOutput": {"directory": "docs/plans"}}. Unset, no copy is made.' },
+      switch: { kind: 'manual', howTo: 'Set planOutput.directory to a folder in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"planOutput": {"directory": "docs/plans"}}. Unset, no copy is made. An absolute path, ~ or .. makes no copy, and an existing file with other content is not overwritten.' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'A copy of each saved plan is written to planOutput.directory, in the repository when it is a relative path.',
+          text: 'A copy of each saved plan is written to planOutput.directory, a relative folder inside the repository.',
         },
       ],
       surface: 'session',

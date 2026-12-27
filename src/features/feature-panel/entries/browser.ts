@@ -635,15 +635,15 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_ASK_REMOTE',
       feature: 'media-understanding',
-      title: 'Hold back a remote speech URL',
-      summary: 'A remote OMC_VOICE_STT_URL gets no audio unless OMC_MEDIA_REMOTE=1 is also set.',
+      title: 'Hold back remote speech for media',
+      summary: 'Holds back a remote speech URL for media reading only; voice notes and meetings still send audio.',
       switch: { kind: 'env', env: 'OMC_MEDIA_ASK_REMOTE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'With no OMC_VOICE_STT_CMD, a speech URL that is not on loopback is removed from the speech step, so no audio is sent, unless OMC_MEDIA_REMOTE=1 is set.',
+          text: 'For the media hook and media_read only: with no OMC_VOICE_STT_CMD, a speech URL that is not on loopback is removed from the speech step, so no audio is sent, unless OMC_MEDIA_REMOTE=1 is set. Voice notes, meetings, voice calls and media memory are not affected.',
         },
       ],
     },
@@ -659,7 +659,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With OMC_MEDIA_ASK_REMOTE=1 and no OMC_VOICE_STT_CMD, the audio of a media file goes to the remote OMC_VOICE_STT_URL.',
+          text: 'With OMC_MEDIA_ASK_REMOTE=1 and no OMC_VOICE_STT_CMD, the audio of a media file read by the hook or media_read goes to the remote OMC_VOICE_STT_URL. Voice notes, meetings, voice calls and media memory are not affected by these switches.',
         },
       ],
     },

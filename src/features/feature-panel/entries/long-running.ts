@@ -34,14 +34,14 @@ const features: FeatureEntry[] = [
     id: 'process-registry',
     group: 'long-running',
     title: 'Record the child processes OMC starts',
-    summary: 'Writes a record for each child process OMC starts, so omc doctor can find the ones left over.',
+    summary: 'Records the LSP servers and council seats OMC starts, so omc doctor can list leftovers.',
     switch: { kind: 'env', env: 'OMC_PROCESS_REGISTRY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Writes one 0600 record per child process (pid, start identity, kind and time; no command line or environment) under the global state folder, and removes it when the process is unregistered.',
+        text: 'Writes one 0600 record per LSP server and per council seat (pid, start identity, kind and time; no command line or environment) under the global state folder, and removes it when the process ends. omc doctor reads the records and stops no process.',
       },
     ],
     surface: 'both',
