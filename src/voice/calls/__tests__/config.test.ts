@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { readCallsConfig, voiceCallEnabled } from '../config.js';
+import { isLiveMode, readCallsConfig, voiceCallEnabled } from '../config.js';
 
 describe('calls.json', () => {
   let root: string;
@@ -94,6 +94,38 @@ describe('calls.json', () => {
     expect(readCallsConfig(file).voice).toBe('Polly.Jacek');
     writeFileSync(file, JSON.stringify({ provider: 'mock' }));
     expect(readCallsConfig(file).voice).toBeUndefined();
+  });
+
+  it('keeps the settings of a file without the stream keys, and takes the default Fish model', () => {
+    write({});
+    expect(readCallsConfig(file)).toEqual({
+      provider: 'mock',
+      port: 8787,
+      language: 'en-US',
+      defaultPolicy: 'none',
+      defaultMode: 'classic',
+      fastModel: 'haiku',
+      staleCallReaperSeconds: 600,
+      realtimeModel: 'gpt-live-1.2',
+      consultModel: 'gpt-6-luna',
+      fishModel: 's3-pro',
+    });
+  });
+
+  it('refuses a stream default mode without a Fish voice, by the key name, and takes the voice the file names', () => {
+    write({ defaultMode: 'stream' });
+    expect(() => readCallsConfig(file)).toThrow(/fishVoiceId/);
+    write({ defaultMode: 'stream', fishVoiceId: 'test-voice', fishModel: 's2' });
+    expect(readCallsConfig(file)).toMatchObject({ defaultMode: 'stream', fishVoiceId: 'test-voice', fishModel: 's2' });
+    write({ defaultMode: 'classic', fishVoiceId: 'test-voice' });
+    expect(readCallsConfig(file)).toMatchObject({ defaultMode: 'classic', fishVoiceId: 'test-voice' });
+  });
+
+  it('counts the fast and stream modes as live, and the classic and realtime modes as not live', () => {
+    expect(isLiveMode('fast')).toBe(true);
+    expect(isLiveMode('stream')).toBe(true);
+    expect(isLiveMode('classic')).toBe(false);
+    expect(isLiveMode('realtime')).toBe(false);
   });
 
   it('turns voice calls on only with OMC_VOICE_CALL=1', () => {

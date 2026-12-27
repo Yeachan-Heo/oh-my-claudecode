@@ -2,12 +2,12 @@
  * Voice calls: the call record, its store and the manager that drives a call through a provider. A call moves through
  * initiated, ringing, answered and ends as completed or failed. A call with no answer for the reaper time is failed with
  * the reason `stale`. Every change is appended to calls.jsonl as a full snapshot, so the file holds the whole history.
- * A fast call also holds a live session in this process. The manager closes it in the same write that sets a final state.
+ * A fast or stream call also holds a live session in this process. The manager closes it in the same write that sets a final state.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
-import type { CallMode, CallPolicy } from './config.js';
+import { isLiveMode, type CallMode, type CallPolicy } from './config.js';
 
 export type { CallMode };
 export type CallState = 'initiated' | 'ringing' | 'answered' | 'completed' | 'failed';
@@ -42,14 +42,14 @@ export interface CallRecord {
   silentRounds?: number;
   /** Set when the owner's pane got the report. A call with this mark gets no second report. */
   reportedAt?: string;
-  /** Set when a fast call moved to classic: why, and when. */
+  /** Set when a live call moved to classic: the mode it left, why, and when. */
   fallback?: Fallback;
-  /** The timing of each fast turn. Only calls that began in fast mode have it. */
+  /** The timing of each fast turn. Only calls that began in a live mode have it. */
   turns?: TurnTiming[];
 }
 
 export interface Fallback {
-  from: 'fast';
+  from: CallMode;
   at: string;
   reason: string;
 }
@@ -74,7 +74,7 @@ export interface LiveRest {
   opening: boolean;
 }
 
-/** The live session of a fast call: the claude process and the line of the call, held by this process. */
+/** The live session of a fast or stream call: the claude process and the line of the call, held by this process. */
 export interface LiveCall {
   /** The reason, once the session cannot go on. */
   readonly failed: string | undefined;
@@ -84,7 +84,7 @@ export interface LiveCall {
   close(): LiveRest;
 }
 
-/** What the live session of a fast call writes to its record. Implemented by CallManager. */
+/** What the live session of a fast or stream call writes to its record. Implemented by CallManager. */
 export interface LiveCallWriter {
   get(callId: string): CallRecord;
   list(): CallRecord[];
@@ -99,6 +99,9 @@ interface LiveEntry {
   live: LiveCall;
   timer: ReturnType<typeof setTimeout>;
 }
+
+/** The time limit of a stream call, in seconds, that the provider gets as its call length limit. Other calls get none. */
+export const STREAM_TIME_LIMIT_SECONDS = 660;
 
 const TERMINAL: readonly CallState[] = ['completed', 'failed'];
 const UNANSWERED: readonly CallState[] = ['initiated', 'ringing'];
@@ -133,7 +136,7 @@ export interface CallTarget {
 /** What a provider needs to place a call. The answer address is built by the provider from its own settings. */
 export interface CallProvider {
   readonly name: string;
-  initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }>;
+  initiate(request: { callId: string; to: string; from?: string; timeLimitSeconds?: number }): Promise<{ providerCallId: string }>;
   hangup(target: CallTarget): Promise<void>;
   say(target: CallTarget, text: string): Promise<void>;
 }
@@ -159,7 +162,7 @@ export interface CallManagerOptions {
   turnLimitMs?: number;
   /** Writes the next spoken line of the agent. Runs only when the policy allows the agent to answer on its own. */
   consult: (input: ConsultInput) => Promise<string>;
-  /** Opens the live session of a fast call. Runs after the record is written and before the number is dialled. */
+  /** Opens the live session of a fast or stream call. Runs after the record is written and before the number is dialled. */
   openLive?: (record: CallRecord) => Promise<LiveCall>;
   now?: () => number;
   newId?: () => string;
@@ -195,7 +198,9 @@ export class CallManager implements LiveCallWriter {
 
   async initiate(input: { to: string; task: string; policy?: CallPolicy; mode?: CallMode }): Promise<CallRecord> {
     this.reap();
-    if (input.mode === 'fast' && this.options.openLive === undefined) throw new Error('fast calls need the openLive option');
+    if (input.mode !== undefined && isLiveMode(input.mode) && this.options.openLive === undefined) {
+      throw new Error('live calls need the openLive option');
+    }
     const at = this.stamp();
     let record: CallRecord = {
       callId: this.newId(),
@@ -215,7 +220,7 @@ export class CallManager implements LiveCallWriter {
     this.options.store.save(record);
     let live: LiveCall | undefined;
     const openLive = this.options.openLive;
-    if (record.mode === 'fast' && openLive !== undefined) {
+    if (isLiveMode(record.mode) && openLive !== undefined) {
       try {
         live = await openLive(record);
       } catch (error) {
@@ -227,7 +232,7 @@ export class CallManager implements LiveCallWriter {
         record = this.write({
           ...this.get(record.callId),
           mode: 'classic',
-          fallback: { from: 'fast', at: this.stamp(), reason: reason(error) },
+          fallback: { from: record.mode, at: this.stamp(), reason: reason(error) },
         });
       }
     }
@@ -242,7 +247,8 @@ export class CallManager implements LiveCallWriter {
     }
     let placed: { providerCallId: string };
     try {
-      placed = await this.options.provider.initiate({ callId: record.callId, to: input.to, from: this.options.from });
+      const timeLimit = record.mode === 'stream' ? { timeLimitSeconds: STREAM_TIME_LIMIT_SECONDS } : {};
+      placed = await this.options.provider.initiate({ callId: record.callId, to: input.to, from: this.options.from, ...timeLimit });
     } catch (error) {
       const latest = this.get(record.callId);
       // A webhook that answered or ended the call proves that the provider placed it, although its reply was lost.
@@ -430,14 +436,14 @@ export class CallManager implements LiveCallWriter {
     const record = this.get(callId);
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
     if (record.mode === 'realtime') throw new Error(`call ${callId} is realtime: its live session does the talking, so no line can be spoken on it`);
-    if (record.mode === 'fast') throw new Error(`call ${callId} is fast: its live session does the talking, so no line can be spoken on it`);
+    if (isLiveMode(record.mode)) throw new Error(`call ${callId} is ${record.mode}: its live session does the talking, so no line can be spoken on it`);
     return record;
   }
 
-  /** Says the owner's own line on the call, verbatim, and records it as the owner's. A fast call says it through its live session. */
+  /** Says the owner's own line on the call, verbatim, and records it as the owner's. A live call says it through its live session. */
   async speak(callId: string, text: string): Promise<CallRecord> {
     const record = this.get(callId);
-    if (record.mode !== 'fast') {
+    if (!isLiveMode(record.mode)) {
       await this.sayOnCall(callId, text);
       return this.append(this.get(callId), 'owner', text);
     }
@@ -464,12 +470,12 @@ export class CallManager implements LiveCallWriter {
     return this.write({ ...latest, state: latest.state === 'failed' ? 'failed' : 'completed', hungUp: true });
   }
 
-  /** Why the live session of a fast call cannot go on. A fast call that this process holds no session for is reported too. */
+  /** Why the live session of a live call cannot go on. A live call that this process holds no session for is reported too. */
   liveFailure(callId: string): string | undefined {
     const entry = this.lives.get(callId);
     if (entry !== undefined) return entry.live.failed;
     const record = this.get(callId);
-    return record.mode === 'fast' && !TERMINAL.includes(record.state) ? 'no live session in this process' : undefined;
+    return isLiveMode(record.mode) && !TERMINAL.includes(record.state) ? 'no live session in this process' : undefined;
   }
 
   /** Adds the lines a fast turn spoke, with the turn's timing. */
@@ -494,19 +500,19 @@ export class CallManager implements LiveCallWriter {
   }
 
   /**
-   * Moves a fast call to classic. One write sets the mode, the fallback and the lines the live session left behind. Then a turn
+   * Moves a live call to classic. One write sets the mode, the fallback and the lines the live session left behind. Then a turn
    * starts: with the unanswered callee line, or as the opening when the greeting was not spoken. Otherwise the call only listens.
    * A call that is not fast, or has ended, is returned unchanged.
    */
   fallBackToClassic(callId: string, cause: string): CallRecord {
     const record = this.get(callId);
-    if (record.mode !== 'fast' || TERMINAL.includes(record.state)) return record;
+    if (!isLiveMode(record.mode) || TERMINAL.includes(record.state)) return record;
     const rest = this.closeLive(callId) ?? { lines: [], unanswered: null, opening: false };
     const at = this.stamp();
     const next = this.write({
       ...record,
       mode: 'classic',
-      fallback: { from: 'fast', at, reason: cause },
+      fallback: { from: record.mode, at, reason: cause },
       silentRounds: 0,
       transcript: [...record.transcript, ...toUtterances(rest.lines, at)],
     });
@@ -575,12 +581,12 @@ export class CallManager implements LiveCallWriter {
   }
 }
 
-/** The text the owner's panel receives: the state and the transcript, in order. Calls that began in fast mode add their fallback and turn times. */
+/** The text the owner's panel receives: the state and the transcript, in order. Live calls add their fallback and turn times. */
 export function formatCallReport(record: CallRecord): string {
   const state = record.failure !== undefined ? `${record.state}:${record.failure}` : record.state;
   const lines = [`Voice call ${record.callId} to ${record.to}: ${state}.`, `Task: ${record.task}`];
-  if (record.mode === 'fast' || record.fallback !== undefined) {
-    if (record.fallback !== undefined) lines.push(`Fallback: fast to classic at ${record.fallback.at}: ${record.fallback.reason}.`);
+  if (isLiveMode(record.mode) || record.fallback !== undefined) {
+    if (record.fallback !== undefined) lines.push(`Fallback: ${record.fallback.from} to classic at ${record.fallback.at}: ${record.fallback.reason}.`);
     lines.push(turnsLine(record.turns ?? []));
     lines.push('Turn times end at the first text sent to the provider. They do not include speech recognition or the voice of the provider.');
   }

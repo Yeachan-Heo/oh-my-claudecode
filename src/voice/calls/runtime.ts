@@ -10,15 +10,19 @@ import { startIngress, type IngressOptions, type IngressRoute, type IngressServe
 import { getCurrentHerdrPaneId } from '../../notifications/tmux.js';
 import { herdrSendPrompt } from '../../team/herdr-session.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import type { CallsConfig } from './config.js';
+import { isLiveMode, type CallsConfig } from './config.js';
 import { startFastAgent, type StartFastAgent } from './fast-agent.js';
 import { CallManager, CallStore, MockProvider, formatCallReport, type CallProvider, type CallRecord, type ConsultInput } from './core.js';
+import { openMouth } from './fish-speech.js';
+import { openFishSocket } from './fish-wire.js';
+import { fluxEars } from './flux-ears.js';
 import { PlivoProvider, handlePlivoWebhook } from './plivo.js';
 import { createRelay, type Relay } from './relay.js';
 import { mediaUpgradeHandler, type RealtimeSettings } from './realtime.js';
+import { createStreamCalls, type StreamCalls } from './stream-session.js';
 import { TelnyxProvider, handleTelnyxWebhook } from './telnyx.js';
 import { consultTurn } from './turn.js';
-import { RELAY_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
+import { RELAY_PATH_PREFIX, STREAM_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
 
 export interface VoiceRuntime {
   readonly config: CallsConfig;
@@ -47,7 +51,7 @@ export interface VoiceRuntimeOptions {
   consult?: (input: ConsultInput) => Promise<string>;
   deliver?: (pane: string, text: string) => Promise<void>;
   connect?: RealtimeSettings['connect'];
-  /** Starts the claude session of a fast call. Defaults to startFastAgent; the tests pass a stand-in. */
+  /** Starts the claude session of a fast or stream call. Defaults to startFastAgent; the tests pass a stand-in. */
   startFast?: StartFastAgent;
   now?: () => number;
 }
@@ -70,9 +74,10 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
   const { config, env } = options;
   const stateDir = options.stateDir ?? defaultVoiceStateDir();
   const provider = options.provider ?? buildProvider(config, env);
-  // The relay writes the records of fast calls through the manager, which opens their sessions through the relay: the relay is
+  // The relay and the stream calls write their records through the manager, which opens their sessions through them: both are
   // set right after the manager, before any call can be made.
   let relay: Relay | undefined;
+  let stream: StreamCalls | undefined;
   const manager = new CallManager({
     provider,
     store: new CallStore(join(stateDir, 'calls.jsonl')),
@@ -81,11 +86,17 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
     staleCallReaperSeconds: config.staleCallReaperSeconds,
     consult: options.consult ?? ((input) => consultTurn(input)),
     openLive: (record) => {
+      if (record.mode === 'stream') {
+        if (stream === undefined) throw new Error(`stream: needs the twilio provider, not ${config.provider}`);
+        streamSettings(config, env);
+        return stream.open(record);
+      }
       if (relay === undefined) throw new Error(`fast calls need the twilio provider, not ${config.provider}`);
       return relay.open(record);
     },
     now: options.now,
   });
+  const startAgent = withFastInstructions(config, options.startFast ?? startFastAgent);
   relay =
     config.provider === 'twilio'
       ? createRelay({
@@ -93,7 +104,22 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
           authToken: requiredSecret(env, 'OMC_TWILIO_AUTH_TOKEN', 'twilio'),
           publicBaseUrl: config.publicBaseUrl ?? '',
           model: config.fastModel,
-          startAgent: withFastInstructions(config, options.startFast ?? startFastAgent),
+          startAgent,
+        })
+      : undefined;
+  // The keys are read when a stream call opens, so a missing key does not stop the runtime or the other modes.
+  stream =
+    config.provider === 'twilio'
+      ? createStreamCalls({
+          manager,
+          model: config.fastModel,
+          language: config.language,
+          startAgent,
+          openMouth: () => {
+            const { voiceId, fishKey } = streamSettings(config, env);
+            return openMouth(openFishSocket(fishKey), { voiceId, model: config.fishModel, latency: 'low' });
+          },
+          openEars: (language, events) => fluxEars(streamSettings(config, env).deepgramKey)(language, events),
         })
       : undefined;
   const deliver = options.deliver ?? herdrDeliver;
@@ -109,9 +135,9 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
           port: config.port,
           routes: webhookRoutes(config, env, manager, provider),
           upgrade:
-            relay === undefined
+            relay === undefined || stream === undefined
               ? undefined
-              : twilioUpgrade(relay, mediaUpgradeHandler({ manager, settings: realtimeSettings(config, env, options.connect) })),
+              : twilioUpgrade(relay, stream, mediaUpgradeHandler({ manager, settings: realtimeSettings(config, env, options.connect) })),
         }).catch((error: unknown) => {
           receiver = undefined;
           throw error;
@@ -139,10 +165,10 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       }
     },
     async close(): Promise<void> {
-      // Each fast call that is still open holds a claude session. Ending it closes that session, so no process is left behind.
+      // Each live call that is still open holds a claude session. Ending it closes that session, so no process is left behind.
       for (const record of manager.list()) {
-        if (record.mode === 'fast' && record.state !== 'completed' && record.state !== 'failed') {
-          manager.setState(record.callId, 'failed', { failure: 'fast: the voice runtime closed' });
+        if (isLiveMode(record.mode) && record.state !== 'completed' && record.state !== 'failed') {
+          manager.setState(record.callId, 'failed', { failure: `${record.mode}: the voice runtime closed` });
         }
       }
       if (receiver === undefined) return;
@@ -153,12 +179,26 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
   };
 }
 
-/** The WebSocket upgrades of the twilio provider: the relay path goes to the relay of the fast calls, every other path to the media stream. */
-function twilioUpgrade(relay: Relay, media: Upgrade): Upgrade {
+/** The WebSocket upgrades of the twilio provider: the relay path goes to the relay of the fast calls, the stream path to the stream calls, every other path to the media stream. */
+function twilioUpgrade(relay: Relay, stream: StreamCalls, media: Upgrade): Upgrade {
   return (pathname, request, socket, head) => {
     if (pathname.startsWith(RELAY_PATH_PREFIX)) relay.upgrade(pathname, request, socket, head);
+    else if (pathname.startsWith(STREAM_PATH_PREFIX)) stream.upgrade(pathname, request, socket, head);
     else media(pathname, request, socket, head);
   };
+}
+
+/** The settings of a stream call, read when the call opens. An error names the setting or the variable, never its value. */
+function streamSettings(config: CallsConfig, env: NodeJS.ProcessEnv): { voiceId: string; fishKey: string; deepgramKey: string } {
+  const voiceId = config.fishVoiceId ?? '';
+  if (voiceId === '') throw new Error('stream: calls.json fishVoiceId is not set');
+  return { voiceId, fishKey: streamKey(env, 'OMC_FISH_API_KEY'), deepgramKey: streamKey(env, 'OMC_DEEPGRAM_API_KEY') };
+}
+
+function streamKey(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name] ?? '';
+  if (value === '') throw new Error(`stream: ${name} is not set in the environment`);
+  return value;
 }
 
 async function herdrDeliver(pane: string, text: string): Promise<void> {

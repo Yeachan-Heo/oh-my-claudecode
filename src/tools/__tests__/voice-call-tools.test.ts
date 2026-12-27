@@ -19,6 +19,18 @@ vi.mock('../../lib/security-config.js', async (importOriginal) => {
   return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
 });
 
+// The stream session is a stand-in: no media socket, speech service or agent is opened by these tests.
+vi.mock('../../voice/calls/stream-session.js', () => ({
+  createStreamCalls: () => ({
+    open: vi.fn(async () => ({
+      failed: undefined,
+      say: vi.fn(),
+      close: vi.fn(() => ({ lines: [], unanswered: null, opening: false })),
+    })),
+    upgrade: vi.fn(),
+  }),
+}));
+
 const TWILIO_TOKEN = 'twilio-test-token';
 const PUBLIC = 'https://voice.example.com';
 
@@ -298,6 +310,8 @@ describe('voice_call modes and the receiver', () => {
     runtimes = [];
     vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
     vi.stubEnv('OMC_VOICE_REALTIME_API_KEY', 'realtime-test-key');
+    vi.stubEnv('OMC_FISH_API_KEY', 'fish-test-key');
+    vi.stubEnv('OMC_DEEPGRAM_API_KEY', 'deepgram-test-key');
   });
 
   afterEach(async () => {
@@ -337,7 +351,7 @@ describe('voice_call modes and the receiver', () => {
     };
     const runtime = createVoiceRuntime({
       config,
-      env: { OMC_TWILIO_AUTH_TOKEN: TWILIO_TOKEN },
+      env: { OMC_TWILIO_AUTH_TOKEN: TWILIO_TOKEN, OMC_FISH_API_KEY: 'fish-test-key', OMC_DEEPGRAM_API_KEY: 'deepgram-test-key' },
       stateDir: join(root, `state-${runtimes.length}`),
       provider: new MockProvider('twilio'),
       deliver: async () => undefined,
@@ -439,6 +453,80 @@ describe('voice_call modes and the receiver', () => {
     const runtime = await twilioRuntime({ defaultMode: 'realtime', defaultPolicy: 'none' });
     expect(replyOf(await initiate(runtime))).toContain('realtime mode needs a policy other than none');
     expect(runtime.manager.list()).toEqual([]);
+  });
+
+  /** The agent start of a stream call is a stand-in: it answers no turn and starts no process. */
+  const agentStandIn: StartFastAgent = async () => ({
+    turn: () => ({ cancel: () => undefined, done: new Promise<never>(() => undefined) }),
+    onExit: () => undefined,
+    close: () => undefined,
+  });
+
+  /** A stream runtime on the twilio provider, with a voice set and the owner policy, so that a call is not refused for policy none. */
+  const streamRuntime = (overrides: Partial<CallsConfig> = {}) =>
+    twilioRuntime({ fishVoiceId: 'test-voice-id', defaultPolicy: 'owner', ...overrides }, agentStandIn);
+
+  it('refuses a named stream mode on the mock provider, and does not dial', async () => {
+    const runtime = mockRuntime({ fishVoiceId: 'test-voice-id' });
+    expect(replyOf(await initiate(runtime, { mode: 'stream' }))).toContain('stream mode needs the twilio provider.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a named stream mode without the Fish key, and does not dial', async () => {
+    const runtime = await streamRuntime();
+    vi.stubEnv('OMC_FISH_API_KEY', '');
+    expect(replyOf(await initiate(runtime, { mode: 'stream' }))).toContain('stream mode needs OMC_FISH_API_KEY in the environment.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a named stream mode without the Deepgram key, and does not dial', async () => {
+    const runtime = await streamRuntime();
+    vi.stubEnv('OMC_DEEPGRAM_API_KEY', '');
+    expect(replyOf(await initiate(runtime, { mode: 'stream' }))).toContain('stream mode needs OMC_DEEPGRAM_API_KEY in the environment.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a named stream mode without a fishVoiceId, and does not dial', async () => {
+    const runtime = await twilioRuntime({});
+    expect(replyOf(await initiate(runtime, { mode: 'stream' }))).toContain('stream mode needs fishVoiceId in calls.json.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a stream mode with external models disabled, and does not dial', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+    const runtime = await streamRuntime();
+    expect(replyOf(await initiate(runtime, { mode: 'stream' }))).toContain('stream mode is refused: external models are disabled for this project.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('places a stream call on the twilio provider and names the mode', async () => {
+    // The reply names policy none, so this call keeps that policy. The stand-in session does not refuse it.
+    const runtime = await streamRuntime({ defaultPolicy: 'none' });
+    const reply = replyOf(await initiate(runtime, { mode: 'stream' }));
+    expect(reply).toMatch(/Call [0-9a-f-]{36} initiated \(stream, policy none\)\./);
+    expect(reply).not.toContain('Fallback to classic');
+    expect(runtime.manager.list()).toEqual([expect.objectContaining({ mode: 'stream', state: 'initiated' })]);
+  });
+
+  it('refuses continue_call on a stream call and lets speak_to_user through', async () => {
+    const runtime = await streamRuntime();
+    const callId = idOf(replyOf(await initiate(runtime, { mode: 'stream' })));
+    const refused = await run(runtime, { action: 'continue_call', callId });
+    expect(refused).toHaveProperty('isError', true);
+    expect(replyOf(refused)).toContain('continue_call is not available on a stream call');
+    const speak = vi.spyOn(runtime.manager, 'speak').mockResolvedValueOnce(runtime.manager.get(callId));
+    expect(replyOf(await run(runtime, { action: 'speak_to_user', callId, text: 'Dzień dobry.' }))).toContain(`Said on call ${callId}.`);
+    expect(speak).toHaveBeenCalledWith(callId, 'Dzień dobry.');
+  });
+
+  it('says in the report that a stream call fell back to classic', async () => {
+    const runtime = await streamRuntime();
+    const callId = idOf(replyOf(await initiate(runtime, { mode: 'stream' })));
+    runtime.manager.fallBackToClassic(callId, 'stream: the line to Deepgram closed');
+    const status = replyOf(await run(runtime, { action: 'get_status', callId }));
+    expect(status).toContain('Fallback: stream to classic at');
+    expect(status).toContain('stream: the line to Deepgram closed.');
+    expect(runtime.manager.get(callId).mode).toBe('classic');
   });
 
   it('sends the relay path to the relay and every other upgrade to the media stream', async () => {

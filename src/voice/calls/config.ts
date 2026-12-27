@@ -1,8 +1,8 @@
 /**
  * Voice calls: the switch and the calls file. The switch is OMC_VOICE_CALL=1 and the voice group must also be named in
  * OMC_ENABLE_TOOLS. Provider settings live in `<claude config dir>/.omc/voice/calls.json`; provider secrets come from
- * the environment (OMC_TWILIO_AUTH_TOKEN, OMC_TELNYX_API_KEY, OMC_PLIVO_AUTH_TOKEN, OMC_VOICE_REALTIME_API_KEY) and are
- * never written to the file. A missing file means the `mock` provider, which places no real calls.
+ * the environment (OMC_TWILIO_AUTH_TOKEN, OMC_TELNYX_API_KEY, OMC_PLIVO_AUTH_TOKEN, OMC_VOICE_REALTIME_API_KEY, OMC_FISH_API_KEY,
+ * OMC_DEEPGRAM_API_KEY) and are never written to the file. A missing file means the `mock` provider, which places no real calls.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -15,9 +15,14 @@ export type CallProviderName = (typeof CALL_PROVIDERS)[number];
 export const CALL_POLICIES = ['none', 'safe-read-only', 'owner'] as const;
 export type CallPolicy = (typeof CALL_POLICIES)[number];
 
-/** How a call talks: `classic` gathers and says lines over REST, `realtime` streams audio to a model, `fast` runs one claude session per call over ConversationRelay. */
-export const CALL_MODES = ['classic', 'realtime', 'fast'] as const;
+/** How a call talks: `classic` gathers and says lines over REST, `realtime` streams audio to a model, `fast` runs one claude session per call over ConversationRelay, `stream` runs one live voice session per call over a Twilio media stream. */
+export const CALL_MODES = ['classic', 'realtime', 'fast', 'stream'] as const;
 export type CallMode = (typeof CALL_MODES)[number];
+
+/** The modes that hold a live session of claude in this process: a fast or a stream call. */
+export function isLiveMode(mode: CallMode): boolean {
+  return mode === 'fast' || mode === 'stream';
+}
 
 export interface CallsConfig {
   provider: CallProviderName;
@@ -51,6 +56,10 @@ export interface CallsConfig {
   realtimeModel: string;
   /** Responses model that answers the agent_consult calls of a realtime session. */
   consultModel: string;
+  /** Fish voice of a stream call. Required when defaultMode is stream. Kept here, never in code. */
+  fishVoiceId?: string;
+  /** Fish speech model of a stream call. */
+  fishModel: string;
 }
 
 export function voiceCallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -71,6 +80,7 @@ const DEFAULTS: CallsConfig = {
   staleCallReaperSeconds: 600,
   realtimeModel: 'gpt-live-1.2',
   consultModel: 'gpt-6-luna',
+  fishModel: 's3-pro',
 };
 
 /**
@@ -106,6 +116,10 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (!(CALL_MODES as readonly unknown[]).includes(defaultMode)) {
     throw new Error(`calls.json defaultMode must be one of ${CALL_MODES.join(', ')}`);
   }
+  const fishVoiceId = optionalString(raw, 'fishVoiceId');
+  if (defaultMode === 'stream' && fishVoiceId === undefined) {
+    throw new Error('calls.json fishVoiceId is required when defaultMode is stream');
+  }
   const stale = raw.staleCallReaperSeconds ?? DEFAULTS.staleCallReaperSeconds;
   if (!Number.isSafeInteger(stale) || (stale as number) < 1) {
     throw new Error('calls.json staleCallReaperSeconds must be a whole number of seconds, at least 1');
@@ -128,6 +142,8 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
     staleCallReaperSeconds: stale as number,
     realtimeModel: optionalString(raw, 'realtimeModel') ?? DEFAULTS.realtimeModel,
     consultModel: optionalString(raw, 'consultModel') ?? DEFAULTS.consultModel,
+    fishVoiceId,
+    fishModel: optionalString(raw, 'fishModel') ?? DEFAULTS.fishModel,
   };
 }
 

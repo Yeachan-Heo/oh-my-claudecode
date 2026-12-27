@@ -2,12 +2,14 @@
  * Twilio classic voice: the REST calls that place and steer a call, the X-Twilio-Signature check of the webhooks, the TwiML
  * that answers them, and the webhook handler. Speech recognition and speech synthesis run on the Twilio side: a Gather
  * with input speech returns what the callee said, and a Say speaks the agent's line. A fast call is answered with a
- * ConversationRelay instead, and the relay's end comes back to the same address with event=relay. Signature rule: HMAC-SHA1
+ * ConversationRelay instead, and a stream call with a live media stream; the end of either comes back to the same address
+ * with event=relay. Signature rule: HMAC-SHA1
  * over the public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
  * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
+import { isLiveMode } from './config.js';
 import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -19,7 +21,9 @@ const POLL_PAUSE_SECONDS = 1;
 const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
 /** The path prefix of the relay WebSocket of a fast call. The call's stream secret follows it. */
 export const RELAY_PATH_PREFIX = '/voice/relay/';
-/** The longest reason a fast call keeps, in characters. */
+/** The path prefix of the media stream WebSocket of a stream call. The call's stream secret follows it. */
+export const STREAM_PATH_PREFIX = '/voice/stream/';
+/** The longest reason a live call keeps, in characters. */
 const REASON_MAX = 120;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 
@@ -97,6 +101,16 @@ export function relayUrl(publicBaseUrl: string, streamSecret: string): string {
   return publicBaseUrl.replace(/^http/, 'ws') + RELAY_PATH_PREFIX + streamSecret;
 }
 
+/** The WebSocket address of the live stream of a stream call: the public base with the wss scheme and the stream path. */
+export function streamUrl(publicBaseUrl: string, streamSecret: string): string {
+  return publicBaseUrl.replace(/^http/, 'ws') + STREAM_PATH_PREFIX + streamSecret;
+}
+
+/** The TwiML that connects a stream call to the live stream at `url`. When the stream ends, Twilio calls `actionUrl`. */
+export function liveStreamTwiml(url: string, actionUrl: string): string {
+  return twiml(`<Connect action="${xmlEscape(actionUrl)}"><Stream url="${xmlEscape(url)}"/></Connect>`);
+}
+
 /** The address Twilio sends the end of a relay session to: the answer address, marked as a relay report. */
 export function twilioRelayActionPath(callId: string): string {
   return `${twilioAnswerPath(callId)}&event=relay`;
@@ -137,7 +151,13 @@ export class TwilioProvider implements CallProvider {
     this.fetchFn = settings.fetchFn ?? fetch;
   }
 
-  async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
+  async initiate(request: {
+    callId: string;
+    to: string;
+    from?: string;
+    /** Longest the call may last, in seconds. Sent to Twilio only when given. */
+    timeLimitSeconds?: number;
+  }): Promise<{ providerCallId: string }> {
     const answer = this.settings.publicBaseUrl + twilioAnswerPath(request.callId);
     // The end of the call, including a hangup by the callee, comes back to the signed status address.
     const body = await this.post('/Calls.json', {
@@ -147,6 +167,7 @@ export class TwilioProvider implements CallProvider {
       Method: 'POST',
       StatusCallback: this.settings.publicBaseUrl + twilioStatusPath(request.callId),
       StatusCallbackMethod: 'POST',
+      ...(request.timeLimitSeconds === undefined ? {} : { TimeLimit: String(request.timeLimitSeconds) }),
     });
     const sid = body.sid;
     if (typeof sid !== 'string') throw new Error('twilio returned no call sid');
@@ -196,8 +217,9 @@ export interface TwilioWebhookDeps {
  * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
  * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. The status of an ended
  * call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
- * A fast call is answered with the relay TwiML, unless its session cannot go on: then it continues as classic. The relay's
- * end (event=relay) continues a fast call as classic, and a call that is classic already is only listened to.
+ * A fast call is answered with the relay TwiML, and a stream call with the live stream TwiML, unless its session cannot go
+ * on: then it continues as classic. The end of the session (event=relay) continues a live call as classic, and a call that
+ * is classic already is only listened to.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -232,24 +254,33 @@ export async function handleTwilioWebhook(
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
   const firstHit = record.state === 'initiated' || record.state === 'ringing';
-  if (record.mode === 'fast') {
+  if (isLiveMode(record.mode)) {
+    // A stream call with policy none would have the live session speak for the agent: it is refused like a realtime one.
+    if (record.mode === 'stream' && record.policy === 'none') {
+      deps.manager.setState(callId, 'failed', { failure: 'provider: stream call with policy none', hungUp: true });
+      return xml(hangupTwiml());
+    }
     if (url.searchParams.get('event') === 'relay') {
-      // The relay session ended while the call goes on: the call continues as classic. A repeated report finds it classic.
+      // The live session ended while the call goes on: the call continues as classic. A repeated report finds it classic.
       if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
-      deps.manager.fallBackToClassic(callId, fastReason(deps.manager.liveFailure(callId), params));
+      deps.manager.fallBackToClassic(callId, liveReason(deps.manager.liveFailure(callId), params));
     } else {
-      // The answer binds the call. A session that cannot go on hands the call to classic; otherwise the call connects to the relay.
+      // The answer binds the call. A session that cannot go on hands the call to classic; otherwise the call connects to its live media.
       deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
       const failure = deps.manager.liveFailure(callId);
       if (failure === undefined) {
+        const actionUrl = deps.publicBaseUrl + twilioRelayActionPath(callId);
+        if (record.mode === 'stream') {
+          return xml(liveStreamTwiml(streamUrl(deps.publicBaseUrl, record.streamSecret), actionUrl));
+        }
         return xml(
-          relayTwiml(relayUrl(deps.publicBaseUrl, record.streamSecret), deps.publicBaseUrl + twilioRelayActionPath(callId), {
+          relayTwiml(relayUrl(deps.publicBaseUrl, record.streamSecret), actionUrl, {
             language: deps.language,
             transcriptionProvider: deps.transcriptionProvider,
           }),
         );
       }
-      deps.manager.fallBackToClassic(callId, fastReason(failure, params));
+      deps.manager.fallBackToClassic(callId, liveReason(failure, params));
     }
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
@@ -295,19 +326,19 @@ function statusReport(manager: CallManager, callId: string, params: Readonly<Rec
   const status = params.CallStatus ?? '';
   const ended = { providerCallId: params.CallSid, hungUp: true };
   if (ENDED_STATUSES.includes(status) && params.SessionStatus === 'failed') {
-    // The relay session of a fast call failed and the call ended with it. A final call stays as it is.
-    const failure = record.mode === 'fast' ? manager.liveFailure(callId) : undefined;
-    manager.setState(callId, 'failed', { ...ended, failure: `fast: ${fastReason(failure, params)}` });
+    // The live session of a fast or stream call failed and the call ended with it. A final call stays as it is.
+    const failure = isLiveMode(record.mode) ? manager.liveFailure(callId) : undefined;
+    manager.setState(callId, 'failed', { ...ended, failure: `${record.mode}: ${liveReason(failure, params)}` });
   } else if (status === 'completed') manager.setState(callId, 'completed', ended);
   else if (ENDED_STATUSES.includes(status)) manager.setState(callId, 'failed', { ...ended, failure: `provider: ${status}` });
   return { status: 200 };
 }
 
 /**
- * Why a fast call's relay session ended: the live session first, then the handoff data, the error and the session status that
+ * Why a live session ended: the live session first, then the handoff data, the error and the session status that
  * Twilio sends with the end. Those are text from outside, so the reason is kept short and in one line.
  */
-function fastReason(failure: string | undefined, params: Readonly<Record<string, string>>): string {
+function liveReason(failure: string | undefined, params: Readonly<Record<string, string>>): string {
   const chosen = failure || handoffReason(params.HandoffData) || params.ErrorCode || params.ErrorMessage || params.SessionStatus || '';
   return shortReason(chosen) || 'no reason given';
 }

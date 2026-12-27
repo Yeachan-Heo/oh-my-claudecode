@@ -202,6 +202,16 @@ describe('voice call manager', () => {
     expect(manager.setState('call-1', 'failed', { failure: 'late' }).state).toBe('completed');
   });
 
+  it('refuses to speak a line on a realtime call and leaves the call and its transcript alone', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime' });
+    manager.setState('call-1', 'answered');
+    await expect(manager.speak('call-1', 'Dzień dobry.')).rejects.toThrow('is realtime');
+    await expect(manager.hear('call-1', null)).rejects.toThrow('is realtime');
+    expect(provider.calls.get('mock-call-1')?.said).toEqual([]);
+    expect(manager.get('call-1')).toMatchObject({ state: 'answered', transcript: [] });
+  });
+
   it('records the owner line verbatim, and speaks it through the provider', async () => {
     const manager = build();
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
@@ -469,6 +479,58 @@ describe('voice call manager', () => {
       expect(manager.liveFailure('call-1')).toBe('claude exited with code 1');
       const elsewhere = build('safe-read-only');
       expect(elsewhere.liveFailure('call-1')).toBe('no live session in this process');
+    });
+  });
+
+  describe('stream calls', () => {
+    const TO = '+48500000000';
+    const TASK = 'umów wizytę';
+    const openLiveCall = (live: FakeLive) => vi.fn(async (_record: CallRecord): Promise<LiveCall> => live);
+
+    it('gives the provider the 660 s time limit for a stream call', async () => {
+      const manager = build('safe-read-only', openLiveCall(fakeLive()));
+      const initiate = vi.spyOn(provider, 'initiate');
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      expect(initiate.mock.calls[0][0]).toEqual({ callId: 'call-1', to: TO, from: '+48500000001', timeLimitSeconds: 660 });
+    });
+
+    it('gives the provider no time limit for a fast or a classic call', async () => {
+      const fast = build('safe-read-only', openLiveCall(fakeLive()));
+      const initiate = vi.spyOn(provider, 'initiate');
+      await fast.initiate({ to: TO, task: TASK, mode: 'fast' });
+      expect(initiate.mock.calls[0][0]).not.toHaveProperty('timeLimitSeconds');
+      const classic = build();
+      await classic.initiate({ to: TO, task: TASK });
+      expect(initiate.mock.calls[1][0]).not.toHaveProperty('timeLimitSeconds');
+    });
+
+    it('records the owner line on a stream call and speaks it through its live session', async () => {
+      const live = fakeLive();
+      const manager = build('safe-read-only', openLiveCall(live));
+      live.writer = manager;
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      manager.setState('call-1', 'answered');
+      await manager.speak('call-1', 'Dzień dobry.');
+      expect(live.said).toEqual(['Dzień dobry.']);
+      expect(manager.get('call-1').transcript).toEqual([expect.objectContaining({ who: 'owner', text: 'Dzień dobry.' })]);
+    });
+
+    it('refuses agent lines and continue on a stream call, and runs no turn for it', async () => {
+      const manager = build('safe-read-only', openLiveCall(fakeLive()));
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      await expect(manager.continueCall('call-1')).rejects.toThrow('is stream');
+      await expect(manager.hear('call-1', 'Dzień dobry')).rejects.toThrow('is stream');
+      expect(consult).not.toHaveBeenCalled();
+    });
+
+    it('falls back from stream to classic with the reason, dials without the time limit, and the report names stream', async () => {
+      const reason = 'stream: OMC_FISH_API_KEY is not set in the environment';
+      const manager = build('safe-read-only', vi.fn(async (): Promise<LiveCall> => { throw new Error(reason); }));
+      const initiate = vi.spyOn(provider, 'initiate');
+      const record = await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      expect(record).toMatchObject({ mode: 'classic', fallback: { from: 'stream', reason } });
+      expect(initiate.mock.calls[0][0]).not.toHaveProperty('timeLimitSeconds');
+      expect(formatCallReport(record)).toContain(`Fallback: stream to classic at ${record.fallback?.at}: ${reason}.\n`);
     });
   });
 });

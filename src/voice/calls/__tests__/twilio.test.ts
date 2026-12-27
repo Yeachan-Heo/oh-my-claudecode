@@ -9,9 +9,11 @@ import {
   TwilioProvider,
   gatherTwiml,
   handleTwilioWebhook,
+  liveStreamTwiml,
   mediaUrl,
   relayTwiml,
   relayUrl,
+  streamUrl,
   twilioRelayActionPath,
   verifyTwilioSignature,
   xmlEscape,
@@ -234,6 +236,27 @@ describe('TwilioProvider REST calls', () => {
     expect(form.get('From')).toBe('+48500000001');
     expect(form.get('Url')).toBe('https://voice.example.com/voice/twilio?callId=call-1');
     expect(form.get('StatusCallback')).toBe('https://voice.example.com/voice/twilio?callId=call-1&event=status');
+    expect(form.has('TimeLimit')).toBe(false);
+  });
+
+  it('sends the time limit to Twilio only when the call gives one', async () => {
+    const forms: URLSearchParams[] = [];
+    const provider = new TwilioProvider({
+      accountSid: 'AC123',
+      authToken: TOKEN,
+      from: '+48500000001',
+      publicBaseUrl: PUBLIC,
+      language: 'pl-PL',
+      apiBase: 'https://api.test',
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        forms.push(new URLSearchParams(String(init?.body)));
+        return new Response(JSON.stringify({ sid: 'CA999' }), { status: 201 });
+      }) as typeof fetch,
+    });
+    await provider.initiate({ callId: 'call-1', to: '+48500000000', timeLimitSeconds: 660 });
+    await provider.initiate({ callId: 'call-2', to: '+48500000000' });
+    expect(forms[0].get('TimeLimit')).toBe('660');
+    expect(forms[1].has('TimeLimit')).toBe(false);
   });
 
   it('reports a failed request by its status, without the credentials', async () => {
@@ -253,7 +276,7 @@ describe('TwilioProvider REST calls', () => {
   });
 });
 
-describe('Twilio fast voice', () => {
+describe('Twilio fast and stream voice', () => {
   const target = '/voice/twilio?callId=call-fast';
   const relayTarget = `${target}&event=relay`;
   const answer = { CallSid: 'CA7', CallStatus: 'in-progress' };
@@ -289,6 +312,8 @@ describe('Twilio fast voice', () => {
   });
 
   const startFast = () => manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'fast' });
+  const startStream = (policy: 'none' | 'safe-read-only' = 'safe-read-only') =>
+    manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'stream', policy });
 
   const post = (params: Record<string, string>, path = target, signature?: string) =>
     handleTwilioWebhook(
@@ -427,6 +452,50 @@ describe('Twilio fast voice', () => {
     await post({ CallSid: 'CA7', CallStatus: 'failed', SessionStatus: 'failed', HandoffData: '{"reason":"late"}' }, relayTarget);
     expect(manager.get('call-fast')).toMatchObject({ state: 'completed' });
     expect(manager.get('call-fast').failure).toBeUndefined();
+  });
+
+  it('builds the stream TwiML with the action address and the escaped wss address', () => {
+    expect(streamUrl(PUBLIC, 'abc')).toBe('wss://voice.example.com/voice/stream/abc');
+    expect(liveStreamTwiml('wss://x/voice/stream/a?b=1&c=2', 'https://x/voice/twilio?callId=c&event=relay')).toBe(
+      '<?xml version="1.0" encoding="UTF-8"?><Response><Connect action="https://x/voice/twilio?callId=c&amp;event=relay"><Stream url="wss://x/voice/stream/a?b=1&amp;c=2"/></Connect></Response>',
+    );
+  });
+
+  it('answers a stream call with the live stream TwiML and the action address', async () => {
+    const record = await startStream();
+    expect(await post(answer)).toEqual({
+      status: 200,
+      body: liveStreamTwiml(streamUrl(PUBLIC, record.streamSecret), `${PUBLIC}${twilioRelayActionPath('call-fast')}`),
+      contentType: 'text/xml',
+    });
+    expect(manager.get('call-fast')).toMatchObject({ mode: 'stream', state: 'answered', providerCallId: 'CA7' });
+  });
+
+  it('refuses a stream call with policy none with a hangup and names the mode in the reason', async () => {
+    await startStream('none');
+    const result = await post(answer);
+    expect(result.body).toContain('<Hangup/>');
+    expect(manager.get('call-fast')).toMatchObject({ state: 'failed', failure: 'provider: stream call with policy none', hungUp: true });
+  });
+
+  it('continues a stream call as classic with the reason of the live session when the stream ends', async () => {
+    await startStream();
+    await post(answer);
+    failed = 'agent: claude exited';
+    const result = await post({ ...answer, SessionStatus: 'failed' }, relayTarget);
+    expect(result.body).toContain('<Gather');
+    expect(manager.get('call-fast')).toMatchObject({
+      mode: 'classic',
+      state: 'answered',
+      fallback: { reason: 'agent: claude exited' },
+    });
+  });
+
+  it('fails a stream call with the stream reason when the session failed and the call ended', async () => {
+    await startStream();
+    await post(answer);
+    await post({ CallSid: 'CA7', CallStatus: 'completed', SessionStatus: 'failed', HandoffData: '{"reason":"socket closed"}' }, relayTarget);
+    expect(manager.get('call-fast')).toMatchObject({ state: 'failed', failure: 'stream: socket closed', hungUp: true });
   });
 
   it('refuses a relay report with a bad signature with 403, and changes nothing', async () => {

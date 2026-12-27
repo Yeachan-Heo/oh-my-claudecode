@@ -2603,18 +2603,22 @@ Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` 
 | `classic` (default) | Twilio recognises the callee's speech; each reply is one agent turn, spoken in one piece when it is ready | `twilio`, `telnyx` or `plivo` | the provider's settings and secret, as above | the provider's charge for the call, and one `claude` run for each reply unless the policy is `none` | none |
 | `realtime` | Twilio streams the call audio to a live voice session (`realtimeModel`), which asks the agent through `agent_consult`; `consultModel` writes the answer | `twilio` only | `OMC_VOICE_REALTIME_API_KEY` in the environment or from the secrets helper, external models enabled for the project, and a policy other than `none` | the provider's charge for the call, and the model | `continue_call`, `speak_to_user` |
 | `fast` | One `claude` session per call writes each line; Twilio ConversationRelay does the speech recognition and the speech output | `twilio` only | `OMC_TWILIO_AUTH_TOKEN`, the `claude` program on the PATH unless the policy is `none`, and the Predictive and Generative AI/ML Features Addendum accepted in the Twilio console | the provider's charge for the call, Twilio Conversation Relay at 0.07 USD per minute on top of the call price (price seen on the Twilio page on 2026-12-27), and the model (`fastModel`) | `continue_call` |
+| `stream` | A Twilio media stream: Deepgram Flux recognises the callee's speech, and Fish Audio speaks each agent line as it is written; a call lasts at most 10 minutes | `twilio` only | `OMC_FISH_API_KEY` and `OMC_DEEPGRAM_API_KEY` in the environment or from the secrets helper, `fishVoiceId` in calls.json, and external models enabled for the project | the provider's charge for the call, the Deepgram and Fish Audio charges, and the model (`fastModel`) | `continue_call` |
 
 Choosing a mode:
 
-- `defaultMode` in calls.json sets the mode of a call that names none. Values: `classic`, `realtime`, `fast`. Default `classic`.
+- `defaultMode` in calls.json sets the mode of a call that names none. Values: `classic`, `realtime`, `fast`, `stream`. Default `classic`.
 - The `mode` of `initiate_call` sets the mode of that call and overrides `defaultMode`.
 - The option *Fast phone calls* (`voice-calls:defaultMode`) of the `voice-call` feature in `omc features` writes `fast` when it is on and `classic` when it is off. It cannot set `realtime`.
-- A named `fast` on a provider other than `twilio` is refused. A `defaultMode` of `fast` on another provider runs the call as `classic`, and the result says why.
+- A named `fast` or `stream` on a provider other than `twilio` is refused. A `defaultMode` of `fast` or `stream` on another provider runs the call as `classic`, and the result says why.
 - A realtime call is refused before the number is dialled when the provider is not `twilio`, external models are disabled for the project, the realtime key is missing, or the policy is `none`.
+- A stream call is refused before the number is dialled when external models are disabled for the project. A named stream is also refused when the Fish key, the Deepgram key or `fishVoiceId` is missing. From the settings, a missing key or voice runs the call as `classic` and the result gives the reason.
 
 Keys added for the modes:
 
-- `defaultMode`: `classic`, `realtime` or `fast`. Default `classic`.
+- `defaultMode`: `classic`, `realtime`, `fast` or `stream`. Default `classic`. `defaultMode: "stream"` without `fishVoiceId` is rejected by name when the file loads.
+- `fishVoiceId`: the Fish Audio voice of a stream call. Required for `stream`; not set by default. It lives only in calls.json.
+- `fishModel`: the Fish Audio model of a stream call. Default `s3-pro`.
 - `fastModel`: the model of the `claude` session of a fast call. Default `haiku`.
 - `fastInstructionsFile`: absolute path of a text file (up to 16 KB) with your standing instructions for every fast call: who the agent is, how it talks, what it must not say. It is read when a call starts and goes to Claude with the first message. If the file is missing, empty or too large, the call runs as `classic` and the result gives the reason. Not set by default.
 - `fastTranscriptionProvider`: the transcription provider that Twilio uses on a fast call, such as `Google`. Unset: Twilio's default.
@@ -2633,7 +2637,17 @@ Keys added for the modes:
 - Where the data goes: the callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude. Twilio speaks the owner's lines. The `claude` sessions of fast and classic calls do not load CLAUDE.md files or auto memory.
 - The report of a call that began in `fast` has a `Turns` line: the number of turns, then, when a turn sent text, the median and the 95th percentile of the time to the first text sent to Twilio. Each time runs from the start of the turn, when the callee's line reaches the call. It does not include the speech recognition or the voice of the provider, and the report says so. A call that moved to `classic` also has a `Fallback` line with the time and the reason. Reports of `classic` and `realtime` calls have neither line.
 - A change to calls.json takes effect after the MCP server is restarted: the server reads the file on its first `voice_call` action and keeps it.
-- Fast mode has not yet been tried on a live call. The tests do not cover the signature of the WebSocket address with a live Twilio, the start flags and input format of the real `claude`, whether the last line is spoken before a hang-up, or speech recognition in Polish.
+- Fast mode has been tried on one real call.
+
+#### Stream mode
+
+- A stream call runs on Twilio's media stream. The callee hears the agent's lines as Fish Audio speaks them, a line starts as soon as its first words are written, and the callee can interrupt: when the callee speaks while the agent is speaking, the agent stops at once and the callee's words are answered in the next turn. A greeting and an owner line cannot be interrupted; words said meanwhile are answered after them.
+- Settings: `fishVoiceId` (required) and `fishModel` (default `s3-pro`) in calls.json; `fastModel` and `fastInstructionsFile` also apply. Environment: `OMC_FISH_API_KEY` and `OMC_DEEPGRAM_API_KEY`. The keys are read from the environment only; they are never written to calls.json, to an error or to a report.
+- Where the data goes: the callee's voice goes to Deepgram (Flux speech recognition). The agent's words go to Fish Audio (speech output). The text of the conversation goes to a `claude` session with `fastModel`, as in fast mode. Twilio carries the call audio.
+- The call lasts at most 10 minutes. Twilio stops it at 660 seconds, and the session ends it 10 minutes after the stream starts.
+- If the stream cannot start from the settings (the key or the voice is missing), the call runs as `classic` and the result gives the reason. If the stream fails during the call, Twilio returns to the call's action address and the call continues as `classic` from the callee's last words; the report has a `Fallback` line that names `stream`.
+- `continue_call` is refused on a stream call. `speak_to_user` and `steer_call` work as on a fast call.
+- Stream needs the `twilio` provider and `OMC_TWILIO_AUTH_TOKEN`; it is not available on `telnyx` or `plivo`.
 
 #### `voice_call`
 

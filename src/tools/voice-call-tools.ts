@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
-import { CALL_MODES, CALL_POLICIES, readCallsConfig, type CallMode, type CallsConfig } from '../voice/calls/config.js';
+import { CALL_MODES, CALL_POLICIES, isLiveMode, readCallsConfig, type CallMode, type CallsConfig } from '../voice/calls/config.js';
 import { formatCallReport, type CallRecord } from '../voice/calls/core.js';
 import { createVoiceRuntime, realtimeKeyConfigured, type VoiceRuntime } from '../voice/calls/runtime.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -36,7 +36,7 @@ const voiceCallSchema = {
     .enum(CALL_MODES)
     .optional()
     .describe(
-      'classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session, which refuses continue_call and speak_to_user. fast: one claude session over ConversationRelay, which refuses continue_call; use speak_to_user and steer_call.',
+      'classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session, which refuses continue_call and speak_to_user. fast: one claude session over ConversationRelay, which refuses continue_call; use speak_to_user and steer_call. stream: a Twilio media stream with Deepgram hearing the callee and Fish Audio speaking for the agent, limited to 10 minutes; refuses continue_call.',
     ),
   pane: z.string().regex(/^w\d+:p\d+$/).optional().describe('Herdr pane that receives the report on end_call. Defaults to the pane of this session.'),
 };
@@ -68,14 +68,19 @@ export function voiceCallHandler(getRuntime: () => VoiceRuntime) {
 }
 
 /**
- * The mode a call runs in: the named one, else the settings' default. A fast call needs the twilio provider. Named on another
- * provider it is refused; from the settings it runs as classic, and the note says why.
+ * The mode a call runs in: the named one, else the settings' default. A fast or stream call needs the twilio provider. Named on
+ * another provider it is refused; from the settings it runs as classic, and the note says why.
  */
 function callMode(named: CallMode | undefined, config: CallsConfig): { mode: CallMode; note?: string } {
   const mode = named ?? config.defaultMode;
-  if (mode !== 'fast' || config.provider === 'twilio') return { mode };
-  if (named === 'fast') throw new Error('fast mode needs the twilio provider.');
-  return { mode: 'classic', note: 'fast mode needs the twilio provider: calls.json defaultMode is fast, so this call runs as classic.' };
+  if (!isLiveMode(mode) || config.provider === 'twilio') return { mode };
+  if (named !== undefined) throw new Error(`${mode} mode needs the twilio provider.`);
+  return { mode: 'classic', note: `${mode} mode needs the twilio provider: calls.json defaultMode is ${mode}, so this call runs as classic.` };
+}
+
+/** A key or a voice counts as set when it is not empty. */
+function isSet(value: string | undefined): boolean {
+  return (value ?? '') !== '';
 }
 
 /** A realtime call is spoken by the live session. A REST say would replace its media stream and end the call. */
@@ -110,11 +115,21 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
           throw new Error('realtime mode needs a policy other than none: the live session would speak for the agent.');
         }
       }
+      if (mode === 'stream') {
+        if (isExternalLLMDisabled()) throw new Error('stream mode is refused: external models are disabled for this project.');
+        // A named stream is refused here, before a number is chosen. From the settings, a missing key or voice is a fallback to classic.
+        if (args.mode === 'stream') {
+          const env = secretsEnvironment(HELPER_BUDGET_MS);
+          if (!isSet(runtime.config.fishVoiceId)) throw new Error('stream mode needs fishVoiceId in calls.json.');
+          if (!isSet(env.OMC_FISH_API_KEY)) throw new Error('stream mode needs OMC_FISH_API_KEY in the environment.');
+          if (!isSet(env.OMC_DEEPGRAM_API_KEY)) throw new Error('stream mode needs OMC_DEEPGRAM_API_KEY in the environment.');
+        }
+      }
       await runtime.ensureReceiver();
       const record = await manager.initiate({ to: args.to, task: args.task, policy: args.policy, mode });
       const lines = [`Call ${record.callId} initiated (${mode}, policy ${record.policy}).`];
       if (note !== undefined) lines.push(note);
-      if (mode === 'fast' && record.fallback !== undefined) lines.push(`Fallback to classic: ${record.fallback.reason}.`);
+      if (isLiveMode(mode) && record.fallback !== undefined) lines.push(`Fallback to classic: ${record.fallback.reason}.`);
       if (runtime.config.provider === 'mock') lines.push('mock provider: no real call was placed.');
       return lines.join('\n');
     }
@@ -126,8 +141,8 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'continue_call': {
       if (args.callId === undefined) throw new Error('continue_call needs callId.');
       const record = manager.get(args.callId);
-      if (record.mode === 'fast') {
-        throw new Error('continue_call is not available on a fast call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.');
+      if (isLiveMode(record.mode)) {
+        throw new Error(`continue_call is not available on a ${record.mode} call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.`);
       }
       refuseOnRealtime(record, 'continue_call');
       const line = await manager.continueCall(args.callId);
