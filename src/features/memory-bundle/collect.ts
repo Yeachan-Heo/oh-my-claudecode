@@ -41,6 +41,8 @@ export interface CollectOptions {
   events?: boolean;
   /** Receives what the bundle does not carry, as `path: reason`. */
   skipped?: string[];
+  /** Receives the locations of the skill files and the notepad that cannot be read, instead of failing the collection. */
+  unreadable?: string[];
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -225,20 +227,31 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
   return found;
 }
 
-function skillElements(projectRoot: string, skipped: string[]): BundleElement[] {
-  return projectSkillFiles(projectRoot, skipped).map(({ id, path, location }) => ({
-    kind: 'skill',
-    id,
-    updated: fileTime(path),
-    body: readFileSync(path, 'utf8'),
-    meta: { location },
-  }));
+/** The text of a file. A file that cannot be read fails the collection, unless `unreadable` is given: then it is named there and left out. */
+function readTextOf(path: string, name: string, unreadable: string[] | undefined): string | undefined {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if (unreadable === undefined) throw error;
+    unreadable.push(name);
+    return undefined;
+  }
 }
 
-function notepadElement(projectRoot: string): BundleElement | null {
+function skillElements(projectRoot: string, skipped: string[], unreadable: string[] | undefined): BundleElement[] {
+  const elements: BundleElement[] = [];
+  for (const { id, path, location } of projectSkillFiles(projectRoot, skipped)) {
+    const body = readTextOf(path, location, unreadable);
+    if (body !== undefined) elements.push({ kind: 'skill', id, updated: fileTime(path), body, meta: { location } });
+  }
+  return elements;
+}
+
+function notepadElement(projectRoot: string, unreadable: string[] | undefined): BundleElement | null {
   const path = getWorktreeNotepadPath(projectRoot);
   if (!existsSync(path)) return null;
-  return { kind: 'notepad', id: 'notepad', updated: fileTime(path), body: readFileSync(path, 'utf8'), meta: {} };
+  const body = readTextOf(path, 'notepad', unreadable);
+  return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
 }
 
 function observationElements(omcRoot: string): BundleElement[] {
@@ -294,12 +307,12 @@ export function maskElement(element: BundleElement): BundleElement {
 export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
   const memory = await loadProjectMemory(projectRoot);
   const pages = await readAllPages(projectRoot);
-  const notepad = notepadElement(projectRoot);
+  const notepad = notepadElement(projectRoot, options.unreadable);
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
-    ...skillElements(projectRoot, options.skipped ?? []),
+    ...skillElements(projectRoot, options.skipped ?? [], options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
   ];

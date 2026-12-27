@@ -156,10 +156,10 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const relations = parseRelations(fm.relations);
-    const aliases = parseYamlArray(fm.aliases);
-    const mergedFrom = parseYamlArray(fm.merged_from);
-    const supersedes = parseYamlArray(fm.supersedes);
-    const conflictWith = parseYamlArray(fm.conflict_with);
+    const aliases = listFieldOf(yamlBlock, fm, 'aliases');
+    const mergedFrom = listFieldOf(yamlBlock, fm, 'merged_from');
+    const supersedes = listFieldOf(yamlBlock, fm, 'supersedes');
+    const conflictWith = listFieldOf(yamlBlock, fm, 'conflict_with');
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -170,18 +170,18 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
-    // A list written as one "- item" line per entry is not read here; its lines stay raw so the next write keeps them.
+    // An empty list is not claimed: its lines, if any, stay raw so the next write keeps them.
     if (supersedes.length === 0) claimed.delete('supersedes');
     if (mergedFrom.length === 0) claimed.delete('merged_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
-      tags: parseYamlArray(fm.tags),
+      tags: listFieldOf(yamlBlock, fm, 'tags'),
       created: String(fm.created || new Date().toISOString()),
       // A page without an updated line was last changed when it was created; no later time is made up for it.
       updated: String(fm.updated || fm.created || new Date().toISOString()),
-      sources: parseYamlArray(fm.sources),
-      links: parseYamlArray(fm.links),
+      sources: listFieldOf(yamlBlock, fm, 'sources'),
+      links: listFieldOf(yamlBlock, fm, 'links'),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
@@ -196,9 +196,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
-      ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
+      ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
-      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
@@ -307,16 +307,48 @@ function parseYamlArray(value: string | undefined): string[] {
   const trimmed = value.trim();
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
     return splitFlowSequenceItems(trimmed.slice(1, -1))
-      .map((item) => {
-        const scalar = item.trim();
-        const unquoted = unquoteYamlScalar(scalar);
-        return scalar.startsWith('"') && scalar.endsWith('"')
-          ? unescapeYamlString(unquoted)
-          : unquoted;
-      })
+      .map((item) => yamlItemOf(item.trim()))
       .filter(Boolean);
   }
   return trimmed ? [trimmed] : [];
+}
+
+/** The text of one YAML list item: quotes removed, and the escapes read when it is double-quoted. */
+function yamlItemOf(scalar: string): string {
+  const unquoted = unquoteYamlScalar(scalar);
+  return scalar.startsWith('"') && scalar.endsWith('"') ? unescapeYamlString(unquoted) : unquoted;
+}
+
+/**
+ * The `- item` lines under a list key whose inline value is empty or `[]`, so items added by hand under `sources: []` are read too.
+ * The first line that is not an item ends the list.
+ */
+function blockSequenceOf(yamlBlock: string, key: string): string[] {
+  const lines = yamlBlock.split('\n');
+  const start = lines.findIndex((line) => {
+    const field = /^([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$/.exec(line);
+    return field !== null && field[1] === key && (field[2] === '' || field[2] === '[]');
+  });
+  if (start === -1) return [];
+  const items: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() === '') continue;
+    const item = /^\s*-\s*(.*?)\s*$/.exec(line);
+    if (item === null) break;
+    if (item[1] !== '') items.push(yamlItemOf(item[1]));
+  }
+  return items;
+}
+
+/** A list field: its inline list, or the items written under its key when the inline list is empty. */
+function listFieldOf(yamlBlock: string, fm: Record<string, string>, key: string): string[] {
+  const inline = parseYamlArray(fm[key]);
+  return inline.length > 0 ? inline : blockSequenceOf(yamlBlock, key);
+}
+
+/** A YAML boolean as people write it by hand: true, True, yes or on. */
+function isYamlTrue(value: string | undefined): boolean {
+  return value !== undefined && /^(true|yes|on)$/i.test(value);
 }
 
 /**

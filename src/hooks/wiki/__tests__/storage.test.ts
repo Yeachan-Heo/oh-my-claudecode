@@ -158,6 +158,61 @@ schemaVersion: 1
       expect(parseFrontmatter('no frontmatter here')).toBeNull();
     });
 
+    it('reads list items written under a list key, also under an empty inline list', () => {
+      const parsed = parseFrontmatter(`---
+title: "Test Page"
+tags:
+  - alpha
+  - "beta, gamma"
+sources: []
+  - https://example.com/a
+links: []
+aliases:
+  - Auth
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`);
+
+      expect(parsed!.frontmatter.tags).toEqual(['alpha', 'beta, gamma']);
+      expect(parsed!.frontmatter.sources).toEqual(['https://example.com/a']);
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.aliases).toEqual(['Auth']);
+    });
+
+    it('keeps the items of a block list through a write', () => {
+      const parsed = parseFrontmatter(`---
+tags:
+  - alpha
+sources: []
+  - https://example.com/a
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`)!;
+      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed.frontmatter, content: parsed.content }));
+
+      expect(again!.frontmatter.tags).toEqual(['alpha']);
+      expect(again!.frontmatter.sources).toEqual(['https://example.com/a']);
+    });
+
+    it('reads recall and conflicted written as True or yes, and does not read no as true', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+recall: True
+conflicted: yes
+---
+body`);
+
+      expect(parsed!.frontmatter.recall).toBe(true);
+      expect(parsed!.frontmatter.conflicted).toBe(true);
+      expect(parseFrontmatter(`---
+title: T
+recall: no
+---
+body`)!.frontmatter.recall).toBeUndefined();
+    });
+
     it('should return null for missing --- delimiters', () => {
       expect(parseFrontmatter('---\ntitle: test')).toBeNull();
     });
