@@ -2,7 +2,7 @@
 // Everything runs on fake usage caches and on copies of settings.json in a temporary directory. HOME, USERPROFILE and
 // CLAUDE_CONFIG_DIR point into that directory too, so no test can reach a real settings file, pause file or usage cache.
 // FIVE_HOUR_GUARD_TOOLS_DIR=<dir> runs the tests against another copy of the scripts (mutation checks).
-import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -88,14 +88,24 @@ export interface Proc {
 function track(child: ChildProcess, input: string): Proc {
   children.add(child);
   const proc = { child, out: '', err: '', exited: false, code: null } as Proc;
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
   child.stdout?.on('data', (d) => { proc.out += d; });
   child.stderr?.on('data', (d) => { proc.err += d; });
-  proc.done = new Promise<Proc>((resolve) => child.on('close', (code) => {
-    proc.exited = true;
-    proc.code = code;
-    children.delete(child);
-    resolve(proc);
-  }));
+  proc.done = new Promise<Proc>((resolve) => {
+    const settle = (code: number | null) => {
+      if (proc.exited) return;
+      proc.exited = true;
+      proc.code = code;
+      children.delete(child);
+      resolve(proc);
+    };
+    child.on('error', (error) => {
+      proc.err += String(error);
+      if (child.pid === undefined) settle(null);   // it never started: no exit status will come
+    });
+    child.on('close', settle);
+  });
   child.stdin?.on('error', () => {});
   child.stdin?.end(input);
   proc.stop = async () => {
@@ -115,18 +125,32 @@ export function runCommand(command: string, sid: string): Proc {
   return track(spawn('sh', ['-c', command], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] }), hookInput(sid));
 }
 
-export function runSync(script: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', script, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
-}
-
 /** A Python snippet in the background (`python3 -I -c`), for tests that have to reach inside a script: a wrapped function, a clock that steps. */
 export function spawnPyCode(code: string, args: string[], { env = ENV, input = '' }: { env?: NodeJS.ProcessEnv; input?: string } = {}): Proc {
   return track(spawn(PYBIN, ['-I', '-c', code, ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] }), input);
 }
 
-export function runPyCode(code: string, args: string[], opts: Omit<SpawnSyncOptions, 'encoding'> = {}): SpawnSyncReturns<string> {
-  return spawnSync(PYBIN, ['-I', '-c', code, ...args], { encoding: 'utf8', env: ENV, timeout: 60000, ...opts });
+export interface RunOptions { env?: NodeJS.ProcessEnv; cwd?: string; limitMs?: number }
+export interface RunResult { status: number | null; stdout: string; stderr: string }
+/** Wait for the end of a process and of its output. Past the limit it is killed with SIGKILL and its pipes are closed, because a process it started can hold
+ * them open; the status is then null, also when the process itself had ended with 0. */
+async function finished(p: Proc, limitMs: number): Promise<RunResult> {
+  let late = false;
+  const timer = setTimeout(() => {
+    late = true;
+    p.child.kill('SIGKILL');
+    p.child.stdout?.destroy();
+    p.child.stderr?.destroy();
+  }, limitMs);
+  await p.done;
+  clearTimeout(timer);
+  return { status: late ? null : p.code, stdout: p.out, stderr: late ? `${p.err}\nstopped after ${limitMs} ms` : p.err };
 }
+/** Run a program to its end without blocking the tests that run at the same time (spawnSync would stop them all). */
+export const runProgram = (bin: string, args: string[], { env = ENV, cwd, limitMs = 60000 }: RunOptions = {}) =>
+  finished(track(spawn(bin, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'] }), ''), limitMs);
+export const runScript = (script: string, args: string[], opts?: RunOptions) => runProgram(PYBIN, ['-I', script, ...args], opts);
+export const runCode = (code: string, args: string[], opts?: RunOptions) => runProgram(PYBIN, ['-I', '-c', code, ...args], opts);
 
 export interface Fixture {
   dir: string;
