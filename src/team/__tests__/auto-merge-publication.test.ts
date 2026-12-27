@@ -130,11 +130,18 @@ describe('auto-merge publication', () => {
       await handle.registerWorker(worker.name);
     }
     git(repoRoot, 'checkout', leaderBranch);
+    if (!restart) {
+      writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+      const next = await fixture.commitFile(worker.name, 'next.txt', 'next');
+      await handle.pollOnce();
+      expect(ancestryStatus(next)).toBe(0);
+      git(receiver.worktreePath, 'restore', 'README.md');
+    }
     await handle.pollOnce();
     await handle.pollOnce();
     expect(ancestryStatus(sha, receiver.branch)).toBe(0);
     if (restart) expect(git(repoRoot, 'show', 'HEAD:receiver.txt')).toBe('receiver');
-    expect(events().filter(event => event.type === 'rebase_triggered' && event.worker === receiver.name)).toHaveLength(1);
+    expect(events().filter(event => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(1);
   });
 
   it('rejects a post-merge reset that keeps only the worker history', async () => {

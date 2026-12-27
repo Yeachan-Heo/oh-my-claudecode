@@ -708,11 +708,13 @@ export async function startMergeOrchestrator(
       if (pendingFanOut.delete(entry.workerName)) persistState();
       return 'worker-base-unknown';
     }
-    entry.baseSha = tips.workerSha;
+    const pending = pendingFanOut.get(entry.workerName);
+    const retrying = tips === pending;
+    // A retry for an earlier publication must not roll back a newer verified base.
+    if (!retrying || !entry.baseSha) entry.baseSha = tips.workerSha;
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
-    const pending = pendingFanOut.get(entry.workerName);
-    if (pending && deadline === undefined) {
+    if (retrying && deadline === undefined) {
       const before = Object.keys(pending.receiverBases ?? {}).length;
       await fanOutRebase(entry.workerName, pending.receiverBases);
       if (!canProcess(entry)) return 'drain-timeout';
@@ -733,7 +735,7 @@ export async function startMergeOrchestrator(
       observeTip(entry, current.workerSha);
       if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
       entry.baseSha = current.workerSha;
-    } else if (!pending) {
+    } else if (!retrying) {
       await fanOutRebase(entry.workerName);
     }
     return undefined;
@@ -764,7 +766,10 @@ export async function startMergeOrchestrator(
         const pending = pendingFanOut.get(entry.workerName);
         if (pending && !draining) {
           if (gitOutput(config.repoRoot, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
-          return await finishPublication(entry, pending, pending.candidate);
+          const result = await finishPublication(entry, pending, pending.candidate);
+          if (workerSha === pending.workerSha || !canProcess(entry)) return result;
+          // A blocked receiver must not prevent publication of newer sender work.
+          if (gitRevParseHead(config.repoRoot, entry.workerBranch) !== workerSha) return 'worker-base-unknown';
         }
         if (idle && workerSha === entry.baseSha) return;
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
