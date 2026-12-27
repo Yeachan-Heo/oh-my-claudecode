@@ -1,5 +1,5 @@
 /**
- * Stopping an adapter. On Windows the adapter runs under cmd.exe (shell: true), so a kill of that shell alone leaves the adapter running:
+ * Stopping an adapter. On Windows a batch shim runs under cmd.exe, so a kill of that shell alone leaves the adapter running:
  * the whole tree is ended with taskkill /T /F, and the plain kill is only the fallback. The platform and the taskkill spawn are injected,
  * so the Windows branch is tested on any host; no process is signalled.
  */
