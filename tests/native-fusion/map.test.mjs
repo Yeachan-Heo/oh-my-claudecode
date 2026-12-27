@@ -89,6 +89,8 @@ test('map rejects malformed and incompatible requests before handoff', () => {
   invoke('--playbook', work, /Missing/);
   invoke('--playbook=', work, /Missing/);
   invoke('--playbook= --playbook feature', work, /Missing/);
+  invoke('--playbook --review', work, /Missing playbook ID/);
+  invoke('--playbook=--review', work, /Missing playbook ID/);
   invoke('--playbook constructor', work, /Unknown/);
   invoke('--playbook=constructor', work, /Unknown/);
   invoke('--playbook feature', { ...work, owner: 'debug' }, /Incompatible/);
