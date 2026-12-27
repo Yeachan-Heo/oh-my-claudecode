@@ -844,14 +844,14 @@ const group: GroupFile = {
       name: 'OMC_CONTENT_RULES_WHEN',
       feature: 'content-rules',
       title: 'Rule conditions and judges',
-      summary: 'Reads rule conditions; OMC_JEV=content-rule-judge sends call text to the judge. Needs OMC_CONTENT_RULES=1.',
+      summary: 'Reads rule conditions; OMC_JEV=content-rule-judge sends call or reply text. Needs OMC_CONTENT_RULES=1.',
       switch: { kind: 'env', env: 'OMC_CONTENT_RULES_WHEN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With OMC_JEV=content-rule-judge and a TYPESAFE_API_KEY or loopback endpoint, the masked tool input and output (2000 characters each), the start of your last user message (200 characters) and the classifier questions are sent to the JEV provider. An off-record session sends nothing.',
+          text: 'With OMC_JEV=content-rule-judge and a TYPESAFE_API_KEY or loopback endpoint, the masked tool input and output (2000 characters each), the start of your last user message (200 characters) and the classifier questions are sent to the JEV provider. For a Stop or SubagentStop rule with a judge question, the final reply (2000 characters) is sent too. An off-record session sends nothing.',
         },
         {
           kind: 'costs-money',
