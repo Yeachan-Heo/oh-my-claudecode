@@ -17,6 +17,7 @@ import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
 import { autoCommitWorkerWorktree, CLAUDE_HOOK_SETTINGS_PATH, isInstalledRootAgentsOverlay, untrustedWorktreeGit } from './git-worktree.js';
+import type { ServiceOwnershipStatus } from './merge-orchestrator.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -382,6 +383,7 @@ function gitDirEntryPath(worktreePath: string, name: string): string {
 
 export interface FallbackPollerHandle {
   stop: () => void;
+  isStopped?: () => boolean;
 }
 
 /**
@@ -393,7 +395,7 @@ export interface FallbackPollerHandle {
  */
 export interface FallbackPollerOptions {
   intervalMs?: number;
-  ownsService?: () => boolean;
+  checkServiceOwnership?: () => ServiceOwnershipStatus;
   initialSweep?: { repoRoot: string; teamName: string };
 }
 
@@ -424,14 +426,34 @@ export function startFallbackPoller(
   const retryMs = debounceMs > 0 ? debounceMs : DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  const watcherRef: { current?: ReturnType<typeof fsWatch> } = {};
   let initialSweep = opts?.initialSweep && { ...opts.initialSweep };
+
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    watcherRef.current?.close();
+  };
 
   const runAutoCommit = (): void => {
     if (stopped) return;
-    if (opts?.ownsService && !opts.ownsService()) {
-      // A transient config read can fail the ownership check before the first sweep.
-      if (initialSweep) scheduleDebounce(retryMs);
-      return;
+    if (opts?.checkServiceOwnership) {
+      let ownership: ServiceOwnershipStatus;
+      try {
+        ownership = opts.checkServiceOwnership();
+      } catch {
+        ownership = 'unknown';
+      }
+      if (ownership !== 'owned') {
+        // An inconclusive read keeps the pending commit timer alive; a confirmed loss stops for good.
+        if (ownership === 'unknown') scheduleDebounce(retryMs);
+        else stop();
+        return;
+      }
     }
     if (isHookPaused(worktreePath)) {
       // A paused worktree produces no event when it resumes, so a pending sweep needs its own retry.
@@ -488,7 +510,7 @@ export function startFallbackPoller(
 
   // Watch the worktree root recursively (node:fs.watch with recursive flag).
   // On macOS/Linux this uses FSEvents/inotify.
-  const watcher = fsWatch(worktreePath, { recursive: true }, (eventType, filename) => {
+  watcherRef.current = fsWatch(worktreePath, { recursive: true }, (eventType, filename) => {
     if (stopped) return;
     // Ignore .git internal changes to avoid feedback loops. Compare the first path segment,
     // so `.github/` and `.gitignore` still trigger a commit.
@@ -499,16 +521,7 @@ export function startFallbackPoller(
   // Attach first so edits during the handoff share the same debounce as the initial sweep.
   if (initialSweep) scheduleDebounce();
 
-  return {
-    stop(): void {
-      stopped = true;
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer);
-        debounceTimer = null;
-      }
-      watcher.close();
-    },
-  };
+  return { stop, isStopped: () => stopped };
 }
 
 // ---------------------------------------------------------------------------

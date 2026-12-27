@@ -114,7 +114,7 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(name, base);
     const watcher = startFallbackPoller(worktreePath, name, {
-      intervalMs: 10, ownsService: () => true, initialSweep: { repoRoot, teamName },
+      intervalMs: 10, checkServiceOwnership: () => 'owned' as const, initialSweep: { repoRoot, teamName },
     });
     try {
       await vi.waitFor(() => expect(fixture.getBranchSha(branch)).not.toBe(base), { timeout: 5000 });

@@ -1483,10 +1483,19 @@ export async function reconcileCommittedTeamServices(
     }
     const cadence = cadenceByTeam.get(config.name);
     for (const context of expectedContexts) {
-      const installed = cadence?.entries.some((candidate) =>
+      const existing = cadence?.entries.find((candidate) =>
         cadenceContextMatches(candidate, context),
       );
-      if (installed) continue;
+      if (existing) {
+        if (!existing.poller || !existing.poller.isStopped?.()) continue;
+        // A poller that stopped itself after losing ownership cannot resume; replace it once ownership is back.
+        existing.poller = startFallbackPoller(context.worktreePath, context.workerName, workspace, {
+          checkServiceOwnership,
+          ...(startupBases || owner
+            ? { initialSweep: { repoRoot: workspace, teamName: config.name } } : {}),
+        });
+        continue;
+      }
       if (!(await assertLifecycleStillActive())) return "repair_required";
       const installedCadence = await installCommitCadence(context);
       // Ownership refused: nothing is installed, so the team cannot be synced.
@@ -1496,7 +1505,7 @@ export async function reconcileCommittedTeamServices(
         context,
         installedCadence.method === "fallback-poll"
           ? startFallbackPoller(context.worktreePath, context.workerName, workspace, {
-              ownsService,
+              checkServiceOwnership,
               ...(startupBases || owner
                 ? { initialSweep: { repoRoot: workspace, teamName: config.name } } : {}),
             })

@@ -13,6 +13,7 @@ import {
   isHookPaused,
   startFallbackPoller,
 } from '../worker-commit-cadence.js';
+import type { ServiceOwnershipStatus } from '../merge-orchestrator.js';
 
 vi.mock('../git-worktree.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../git-worktree.js')>()),
@@ -263,7 +264,7 @@ describe('startFallbackPoller – debounce', () => {
       .mockReturnValue(undefined);
     const handle = startFallbackPoller(worktreePath, 'writer', {
       intervalMs: 100,
-      ownsService: vi.fn(() => true).mockReturnValueOnce(false),
+      checkServiceOwnership: vi.fn<() => ServiceOwnershipStatus>(() => 'owned').mockReturnValueOnce('unknown'),
       initialSweep: { repoRoot: worktreePath, teamName: 'team' },
     });
     try {
@@ -273,6 +274,26 @@ describe('startFallbackPoller – debounce', () => {
       expect(commit).toHaveBeenCalledTimes(2);
       expect(commit.mock.calls[1][1]).toEqual(['.claude/settings.local.json']);
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+    }
+  });
+
+  it('stops for good when ownership is confirmed lost during a pending initial sweep', () => {
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree').mockReturnValue(undefined);
+    const ownership = vi.fn<() => ServiceOwnershipStatus>(() => 'lost');
+    const handle = startFallbackPoller(worktreePath, 'writer', {
+      intervalMs: 100,
+      checkServiceOwnership: ownership,
+      initialSweep: { repoRoot: worktreePath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(500);
+      expect(commit).not.toHaveBeenCalled();
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(handle.isStopped?.()).toBe(true);
     } finally {
       handle.stop();
       commit.mockRestore();
@@ -358,6 +379,63 @@ describe('startFallbackPoller – debounce', () => {
     // Just verify it does not throw with default opts
     const handle = startFallbackPoller(worktreePath, 'writer', worktreePath);
     handle.stop();
+  });
+});
+
+describe('startFallbackPoller – service ownership', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkPollerWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('retries an edit auto-commit after an inconclusive ownership read without committing while unknown', async () => {
+    const { exec } = await import('child_process');
+    const execMock = vi.mocked(exec);
+    execMock.mockClear();
+    let status: ServiceOwnershipStatus = 'unknown';
+    const ownership = vi.fn(() => status);
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, {
+      intervalMs: 20,
+      checkServiceOwnership: ownership,
+    });
+    try {
+      writeFileSync(join(worktreePath, 'edit.txt'), 'edited');
+      await vi.waitFor(() => expect(ownership).toHaveBeenCalled(), { timeout: 2000 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(execMock).not.toHaveBeenCalled();
+      status = 'owned';
+      await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('closes the watcher and stops checking after a confirmed ownership loss', async () => {
+    const { exec } = await import('child_process');
+    const execMock = vi.mocked(exec);
+    execMock.mockClear();
+    const ownership = vi.fn<() => ServiceOwnershipStatus>(() => 'lost');
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, {
+      intervalMs: 20,
+      checkServiceOwnership: ownership,
+    });
+    try {
+      writeFileSync(join(worktreePath, 'edit.txt'), 'edited');
+      await vi.waitFor(() => expect(handle.isStopped?.()).toBe(true), { timeout: 2000 });
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(execMock).not.toHaveBeenCalled();
+      writeFileSync(join(worktreePath, 'edit-2.txt'), 'edited again');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(execMock).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
   });
 });
 

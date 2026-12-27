@@ -486,8 +486,8 @@ describe('runtime-v2 committed service reconciliation', () => {
       expect(mergeMocks.registerWorker.mock.calls).toEqual([['worker-1', bases['worker-1']], ['worker-2']]);
       const initialSweep = { repoRoot: '/repo', teamName: team.name };
       expect(cadenceMocks.startFallbackPoller.mock.calls).toEqual([
-        [team.workers[0].worktree_path, 'worker-1', '/repo', { ownsService: undefined, initialSweep }],
-        [team.workers[1].worktree_path, 'worker-2', '/repo', { ownsService: undefined, initialSweep }],
+        [team.workers[0].worktree_path, 'worker-1', '/repo', { checkServiceOwnership: undefined, initialSweep }],
+        [team.workers[1].worktree_path, 'worker-2', '/repo', { checkServiceOwnership: undefined, initialSweep }],
       ]);
     } finally {
       branch.mockRestore();
@@ -515,11 +515,13 @@ describe('runtime-v2 committed service reconciliation', () => {
       writeFileSync(configPath, JSON.stringify(team));
       cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
       await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
-      const guard = mergeMocks.startMergeOrchestrator.mock.calls[0]![0].ownsService;
+      const options = mergeMocks.startMergeOrchestrator.mock.calls[0]![0];
+      const guard = options.ownsService;
       expect(mergeMocks.registerWorker).toHaveBeenCalledWith(workerName);
       expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledWith(path, workerName, workspace, {
-        ownsService: guard, initialSweep: { repoRoot: workspace, teamName: name },
+        checkServiceOwnership: options.checkServiceOwnership, initialSweep: { repoRoot: workspace, teamName: name },
       });
+      expect(options.checkServiceOwnership()).toBe('owned');
       expect(guard()).toBe(true);
       writeFileSync(configPath, JSON.stringify({ ...team, service_descriptor: { ...team.service_descriptor, service_attempt_id: 'new' } }));
       expect(guard()).toBe(false);
@@ -540,6 +542,26 @@ describe('runtime-v2 committed service reconciliation', () => {
     expect(mergeMocks.registerWorker).toHaveBeenCalledTimes(2);
     expect(cadenceMocks.installCommitCadence).toHaveBeenCalledTimes(2);
     expect(cadenceMocks.startFallbackPoller).not.toHaveBeenCalled();
+  });
+
+  it('replaces a fallback poller that stopped itself after ownership returns', async () => {
+    const team = config({ name: 'demo-poller-restart', worker_count: 1,
+      workers: [config().workers[0]!] });
+    const stoppedPoller = { stop: vi.fn(), isStopped: () => true };
+    const livePoller = { stop: vi.fn(), isStopped: () => false };
+    cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
+    cadenceMocks.startFallbackPoller.mockReturnValueOnce(stoppedPoller).mockReturnValueOnce(livePoller);
+
+    await expect(reconcileCommittedTeamServices(team, '/repo')).resolves.toBe('synced');
+    expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledTimes(1);
+    await expect(reconcileCommittedTeamServices(team, '/repo')).resolves.toBe('synced');
+    expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledTimes(2);
+    expect(cadenceMocks.startFallbackPoller.mock.calls[1]).toEqual([
+      team.workers[0]!.worktree_path, 'worker-1', '/repo', { checkServiceOwnership: undefined },
+    ]);
+    await expect(reconcileCommittedTeamServices(team, '/repo')).resolves.toBe('synced');
+    expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledTimes(2);
+    expect(cadenceMocks.installCommitCadence).toHaveBeenCalledTimes(1);
   });
 
   it('installs newly authoritative same-generation workers after reconciling the prior exact set', async () => {
