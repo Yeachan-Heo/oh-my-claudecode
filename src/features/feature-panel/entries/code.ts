@@ -300,12 +300,12 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'After a 401 from an http or sse server, OAuth listens on 127.0.0.1 for the browser callback.',
+          text: 'A call to an http server (not sse) opens an OAuth callback listener on 127.0.0.1 at its first connection; it stays open while the MCP server runs.',
         },
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'OAuth tokens of such a server are kept in a 0600 file under mcp-oauth/ in the OMC config folder.',
+          text: 'OAuth tokens of an http server are kept in a 0600 file under mcp-oauth/ in the OMC config folder; sse has no OAuth.',
         },
       ],
       surface: 'session',
@@ -586,14 +586,14 @@ const file: GroupFile = {
       name: 'OMC_TDD_GUARD_MODEL',
       feature: 'tdd-guard',
       title: 'Model check of guarded writes',
-      summary: 'Plugin only: after the tdd skill runs, asks Claude to judge guarded writes; a failed call lets them pass.',
+      summary: 'Plugin only: after Claude calls the tdd skill (not /tdd), Claude judges guarded writes; failures pass.',
       switch: { kind: 'env', env: 'OMC_TDD_GUARD_MODEL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'After the tdd skill runs, each guarded write or Bash command starts one claude call.',
+          text: 'After Claude calls the tdd skill (a slash command does not count), each write or Bash command that names a guarded source file starts one claude call.',
         },
         {
           kind: 'sends-data',
