@@ -269,6 +269,7 @@ import {
   type WorkerCadenceContext,
 } from "./worker-commit-cadence.js";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   isMatchingRecoveryFinal,
   isSafeRecoveryRequestId,
@@ -770,6 +771,25 @@ async function removeStaleTeamCadence(
   return converged;
 }
 
+// A worktree in a rebase is detached; Git records the branch being rebased in its Git dir.
+function isRebasingCheckoutOf(wtPath: string, branch: string): boolean {
+  try {
+    const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: wtPath, encoding: "utf-8", stdio: "pipe", windowsHide: true,
+    }).trim();
+    const expected = `refs/heads/${branch}`;
+    return ["rebase-merge", "rebase-apply"].some((dir) => {
+      try {
+        return readConfigFileSync(join(gitDir, dir, "head-name"), "utf8").trim() === expected;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
@@ -882,11 +902,13 @@ export async function reconcileCommittedTeamServices(
     if ((owner || startupBases) && workspace !== cwd &&
         (workspace !== config.leader_cwd || teamIdentityCwd(workspace) !== teamIdentityCwd(cwd)))
       return "repair_required";
-    const matchesCheckout = (worker: WorkerInfo): boolean => {
+    const matchesCheckout = (worker: WorkerInfo, allowRebase = false): boolean => {
       const branch = getBranchName(config.name, worker.name);
-      return worker.worktree_path === getWorktreePath(workspace, config.name, worker.name) &&
-        worker.worktree_branch === branch &&
-        getRegisteredWorktreeBranch(workspace, worker.worktree_path) === branch;
+      if (worker.worktree_path !== getWorktreePath(workspace, config.name, worker.name) ||
+          worker.worktree_branch !== branch) return false;
+      const registered = getRegisteredWorktreeBranch(workspace, worker.worktree_path);
+      return registered === branch ||
+        (allowRebase && registered === "HEAD" && isRebasingCheckoutOf(worker.worktree_path, branch));
     };
     for (const worker of config.workers) {
       const launch = validateWorkerLaunchDescriptor(worker.launch_descriptor);
@@ -959,7 +981,7 @@ export async function reconcileCommittedTeamServices(
     );
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        if (!startupBases && owner && worker.worktree_created && !matchesCheckout(worker)) return "repair_required";
+        if (!startupBases && owner && worker.worktree_created && !matchesCheckout(worker, true)) return "repair_required";
         const base = worker.worktree_created && startupBases?.[worker.name];
         if (base) await orchestrator.registerWorker(worker.name, base);
         else await orchestrator.registerWorker(worker.name);

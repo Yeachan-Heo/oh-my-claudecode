@@ -73,6 +73,21 @@ function config(overrides: Partial<TeamConfig> = {}): TeamConfig {
   } as TeamConfig;
 }
 
+function initRepo(repo: string): void {
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo });
+}
+
+// Real detached worktree; `rebaseHead` writes the rebase-merge state Git keeps while a rebase is in progress.
+function detachedWorktree(repo: string, path: string, rebaseHead?: string): void {
+  execFileSync('git', ['worktree', 'add', '--detach', path, 'HEAD'], { cwd: repo, stdio: 'pipe' });
+  if (!rebaseHead) return;
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: path, encoding: 'utf-8' }).trim();
+  mkdirSync(join(gitDir, 'rebase-merge'), { recursive: true });
+  writeFileSync(join(gitDir, 'rebase-merge', 'head-name'), `refs/heads/${rebaseHead}\n`);
+}
+
 describe('runtime-v2 committed service reconciliation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -403,6 +418,64 @@ describe('runtime-v2 committed service reconciliation', () => {
 
     await expect(reconcileCommittedTeamServices(config({ name: 'demo-generation' }), '/repo')).resolves.toBe('repair_required');
     expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it('takes over when the first worker is mid-rebase and registers and installs every worker', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'service-rebase-takeover-'));
+    const name = 'rebase-takeover';
+    const base = config().workers;
+    const branches = base.map((worker) => worktrees.getBranchName(name, worker.name));
+    const paths = base.map((worker) => worktrees.getWorktreePath(cwd, name, worker.name));
+    const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch')
+      .mockImplementation((_root, wtPath) => (wtPath === paths[0] ? 'HEAD' : branches[1]));
+    try {
+      initRepo(cwd);
+      detachedWorktree(cwd, paths[0]!, branches[0]);
+      const team = config({
+        name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
+        workers: base.map((worker, i) => ({
+          ...worker, worktree_created: true, worktree_branch: branches[i], worktree_path: paths[i],
+        })),
+      });
+      team.service_descriptor!.workspace_root = cwd;
+      writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
+
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
+      expect(mergeMocks.registerWorker.mock.calls.map(([worker]) => worker)).toEqual(['worker-1', 'worker-2']);
+      expect(cadenceMocks.installCommitCadence.mock.calls.map(([context]) => context!.workerName))
+        .toEqual(['worker-1', 'worker-2']);
+    } finally {
+      registered.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('still refuses a detached worker worktree that is not rebasing its own branch', async () => {
+    const name = 'detached-refusal';
+    const branch = worktrees.getBranchName(name, 'worker-1');
+    // Plain detached HEAD, then a rebase of another worker's branch.
+    for (const rebaseHead of [undefined, worktrees.getBranchName(name, 'worker-2')]) {
+      const cwd = mkdtempSync(join(tmpdir(), 'service-detached-refusal-'));
+      const path = worktrees.getWorktreePath(cwd, name, 'worker-1');
+      const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue('HEAD');
+      try {
+        initRepo(cwd);
+        detachedWorktree(cwd, path, rebaseHead);
+        const team = config({
+          name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1), worker_count: 1,
+          workers: [{ ...config().workers[0]!, worktree_created: true, worktree_branch: branch, worktree_path: path }],
+        });
+        team.service_descriptor!.workspace_root = cwd;
+        writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
+
+        await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('repair_required');
+        expect(mergeMocks.registerWorker).not.toHaveBeenCalled();
+        expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
+      } finally {
+        registered.mockRestore();
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    }
   });
 
   it('reports repair_required when cadence ownership refuses the install instead of reporting synced', async () => {
