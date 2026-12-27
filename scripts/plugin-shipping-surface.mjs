@@ -24,21 +24,34 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
-// Runtime modules that hook scripts load only when the build produced them. A clean source checkout has no new dist/
-// file until `npm run build`; when present, the closure inventories them.
+// Runtime modules that hook scripts load through join(...) with literal segments after `dist`. The package takes every
+// built file of dist, so a listed module is included when it exists. A listed module that is missing is skipped; a
+// missing module that is not listed fails verify. A literal '../dist/...' import is a local dependency and is not affected
+// by this list.
 const OPTIONAL_GENERATED_PAYLOADS = new Set([
+  'dist/config/retired-keys.js',
   'dist/features/enclosing-symbol/index.js',
   'dist/features/pr-watch/daemon.js',
   'dist/features/pr-watch/store.js',
+  'dist/features/semantic-index/background.js',
+  'dist/features/semantic-index/build-lock.js',
   'dist/features/session-archive/hook.js',
   'dist/features/tuner/schedule.js',
   'dist/features/tuner/state.js',
   'dist/hooks/beads-context/core.js',
   'dist/hooks/memory-capture/capture.js',
   'dist/hooks/memory-recall-bridge.cjs',
+  'dist/hooks/memory-recall/selector.js',
   'dist/hooks/memory-utility-bridge.cjs',
+  'dist/hooks/prompt-prerequisites/index.js',
+  'dist/hooks/registry/cutover.js',
+  'dist/hooks/task-size-detector/index.js',
   'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
+  'dist/lib/memory-guard/blacklist.js',
+  'dist/lib/memory-guard/config.js',
+  'dist/lib/memory-guard/verdict.js',
+  'dist/lib/mode-state-io.js',
   'dist/lib/presence.js',
   'dist/notifications/outbox.js',
   'dist/openclaw/hook-wake.js',
@@ -46,6 +59,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/tools/oc-path/oc-path.js',
   'dist/tools/wiki-root.js',
   'dist/voice/reply.js',
+  'dist/voice/stt.js',
 ]);
 
 function fail(message) {

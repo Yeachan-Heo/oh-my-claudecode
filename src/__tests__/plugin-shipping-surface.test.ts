@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -921,5 +922,87 @@ describe('plugin shipping surface transaction', () => {
     expect(run(fixture.root, 'check-pr', '--base', a2).stderr).toContain(
       'check-pr has ambiguous merge bases: 2',
     );
+  });
+});
+
+describe('dist loads in scripts keep their path literal', () => {
+  // The shipping check resolves a dist module named by a join(...) whose segments after `dist` are literal, and a missing
+  // one fails verify unless it is listed as optional. A computed path is not resolved at all. Each exception names a
+  // script that no hook, manifest or bridge loads.
+  const EXCEPTIONS: Record<string, string> = {
+    'scripts/smoke-multirepo.mjs': 'CI smoke test: only scripts/ci/check-multirepo-paths.mjs names it',
+  };
+  const DIST_ROOT_NAME = /^dist(Root|Dir)?$/i;
+  const DIST_SEGMENT = /(^|\/)dist(\/|$)/;
+
+  function scriptFiles(dir: string): string[] {
+    return readdirSync(join(REPO_ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) return entry.name === '__tests__' ? [] : scriptFiles(path);
+      if (/\.test\.|\.d\.ts$/.test(entry.name)) return [];
+      return /\.(mjs|cjs|js)$/.test(entry.name) ? [path] : [];
+    });
+  }
+
+  function dynamicDistCall(call: ts.CallExpression, variables: Map<string, ts.Expression>, source: ts.SourceFile): boolean {
+    const callee = call.expression;
+    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : '';
+    if (name !== 'join' && name !== 'resolve') return false;
+    let distSeen = false;
+    let dynamic = false;
+    let variableRoot = false;
+    for (const arg of call.arguments) {
+      if (ts.isStringLiteralLike(arg)) {
+        if (DIST_SEGMENT.test(arg.text)) distSeen = true;
+        continue;
+      }
+      if (!distSeen && ts.isIdentifier(arg)) {
+        // A dist root held in a variable: its name, or its initializer naming the dist folder.
+        const initializer = variables.get(arg.text);
+        if (DIST_ROOT_NAME.test(arg.text) || (initializer && /['"`]dist['"`\/]/.test(initializer.getText(source)))) variableRoot = true;
+      }
+      if (distSeen) dynamic = true;
+    }
+    // A literal dist segment makes the call static, unless a value follows it; a dist root held in a variable is never static.
+    return dynamic || (variableRoot && !distSeen);
+  }
+
+  function dynamicDistText(node: ts.Node): boolean {
+    // A template or a string concatenation that ends a literal at `dist/` and then takes a value.
+    if (ts.isTemplateExpression(node)) {
+      const texts = [node.head.text, ...node.templateSpans.map((span) => span.literal.text)];
+      return texts.slice(0, -1).some((text) => /(^|\/)dist\/$/.test(text));
+    }
+    return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken
+      && ts.isStringLiteralLike(node.left) && /(^|\/)dist\/$/.test(node.left.text);
+  }
+
+  function dynamicDistLoads(): string[] {
+    const found: string[] = [];
+    for (const path of [...scriptFiles('scripts'), ...scriptFiles('templates/hooks')]) {
+      if (path in EXCEPTIONS) continue;
+      const text = readFileSync(join(REPO_ROOT, path), 'utf8');
+      if (!text.includes('dist')) continue;
+      const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      const variables = new Map<string, ts.Expression>();
+      const collect = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          variables.set(node.name.text, node.initializer);
+        }
+        ts.forEachChild(node, collect);
+      };
+      collect(source);
+      const visit = (node: ts.Node): void => {
+        const dynamic = (ts.isCallExpression(node) && dynamicDistCall(node, variables, source)) || dynamicDistText(node);
+        if (dynamic) found.push(`${path}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    return found;
+  }
+
+  it('spells the dist path with literal segments in every script that loads it', () => {
+    expect(dynamicDistLoads()).toEqual([]);
   });
 });
