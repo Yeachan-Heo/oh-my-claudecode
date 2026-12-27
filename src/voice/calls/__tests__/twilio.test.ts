@@ -127,6 +127,8 @@ describe('Twilio classic voice', () => {
     const record: CallRecord = manager.get('call-1');
     expect(record.state).toBe('failed');
     expect(record.failure).toMatch(/^turn: the reply has no JSON object/);
+    // The TwiML above already hangs up.
+    expect(record.hungUp).toBe(true);
   });
 
   it('builds the TwiML with escaped text and a wss address for the media stream', () => {

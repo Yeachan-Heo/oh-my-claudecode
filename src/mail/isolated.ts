@@ -4,6 +4,7 @@
  * to a file named after the dedupe key, mode 0600.
  */
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { redactTokens } from '../notifications/redact.js';
@@ -50,9 +51,10 @@ export function mailPrompt(envelope: string): string {
   ].join('\n');
 }
 
-/** The file that holds the reply of the run for one dedupe key. */
+/** The file that holds the reply of the run for one dedupe key. The hash keeps keys apart that differ only in replaced characters. */
 export function replyPath(outDir: string, key: string): string {
-  return join(outDir, `${key.replace(/[^A-Za-z0-9._-]/g, '_')}.md`);
+  const label = key.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+  return join(outDir, `${label}-${createHash('sha256').update(key).digest('hex')}.md`);
 }
 
 /**

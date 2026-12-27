@@ -144,7 +144,7 @@ export async function handlePlivoWebhook(
       spoken = await deps.manager.hear(callId, null);
     }
   } catch (error) {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}`, hungUp: true });
     return xml('<Response><Hangup/></Response>');
   }
   const speak = spoken === '' ? '' : `<Speak language="${xmlEscape(deps.language)}">${xmlEscape(spoken)}</Speak>`;
