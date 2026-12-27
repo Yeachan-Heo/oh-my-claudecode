@@ -14,6 +14,8 @@ import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-chann
 export const SYNOLOGY_CHAT_PATH = "/synology-chat-webhook";
 const DEFAULT_PORT = 8648;
 const DEFAULT_HOST = "127.0.0.1";
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface SynologyChatSettings {
   token?: string;
@@ -77,6 +79,7 @@ export async function sendSynologyChat(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: body.toString(),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!response.ok) {
       return { platform: "synology-chat", success: false, error: `Synology Chat send failed: HTTP ${response.status}` };

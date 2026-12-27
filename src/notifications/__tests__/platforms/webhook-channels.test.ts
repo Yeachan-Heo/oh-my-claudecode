@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
 import { nextcloudTalkRoute, nextcloudTalkSettings, sendNextcloudTalk } from "../../platforms/nextcloud-talk.js";
@@ -216,6 +216,31 @@ describe("zalo bot webhook", () => {
     expect(result.success).toBe(true);
     expect(calls[0].url).toBe("https://bot-api.zaloplatforms.com/bot123:abc/sendMessage");
     expect(JSON.parse(calls[0].body)).toEqual({ chat_id: "c-5", text: "pong" });
+  });
+});
+
+describe("send timeout", () => {
+  const payload = { platform: "x", event: "e", message: "reply", sessionId: "s" } as never;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["nextcloud-talk", sendNextcloudTalk, { OMC_NEXTCLOUD_TALK_SECRET: "k", OMC_NEXTCLOUD_TALK_BASE_URL: "https://cloud.example", OMC_NEXTCLOUD_TALK_ROOM: "r" }],
+    ["synology-chat", sendSynologyChat, { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/hook" }],
+    ["zalo-bot", sendZaloBot, { OMC_ZALO_BOT_TOKEN: "123:abc", OMC_ZALO_BOT_HOME_CHANNEL: "c-5" }],
+  ])("%s reports a failed send when the server never answers", async (_id, send, env) => {
+    const expired = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(expired.signal);
+    const stalled = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("timed out")));
+      })) as typeof fetch;
+    const result = send(payload, env, stalled);
+    expect(timeout).toHaveBeenCalledWith(10_000);
+    expired.abort();
+    expect(await result).toMatchObject({ success: false, error: expect.stringContaining("timed out") });
   });
 });
 

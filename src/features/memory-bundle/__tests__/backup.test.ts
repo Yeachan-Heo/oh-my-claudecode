@@ -9,9 +9,51 @@ import { parseBackup } from '../../backup/format.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
-import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
+import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+const copy = vi.hoisted(() => ({ file: '', mutationsLeft: 0, mutations: 0, vanishing: '' }));
+vi.mock('node:fs', async (original) => {
+  const actual = await original<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      const file = args[0];
+      if (file === copy.vanishing) {
+        copy.vanishing = '';
+        actual.unlinkSync(file as string);
+      }
+      const data = (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+      if (typeof file === 'string' && file === copy.file && copy.mutationsLeft > 0) {
+        copy.mutationsLeft--;
+        copy.mutations++;
+        actual.appendFileSync(file, '.');
+      }
+      return data;
+    }) as typeof actual.readFileSync,
+  };
+});
+
+const engine = vi.hoisted(() => ({ missing: false }));
+vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
+  const actual = await original<typeof import('../../../../scripts/lib/observation-store.mjs')>();
+  return {
+    ...actual,
+    vacuumEventsInto: (file: string, target: string) => {
+      if (engine.missing) throw new Error('better-sqlite3 cannot be loaded');
+      return actual.vacuumEventsInto(file, target);
+    },
+  };
+});
+
+/** The parts of the better-sqlite3 handle this test uses beyond the store's own type. */
+interface SqliteHandle {
+  pragma(text: string): unknown;
+  exec(sql: string): unknown;
+  prepare(sql: string): { all(): unknown[] };
+  close(): void;
+}
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -50,6 +92,11 @@ describe('omc memory backup', () => {
   });
 
   afterEach(() => {
+    engine.missing = false;
+    copy.file = '';
+    copy.mutationsLeft = 0;
+    copy.mutations = 0;
+    copy.vanishing = '';
     vi.restoreAllMocks();
   });
 
@@ -170,6 +217,81 @@ describe('omc memory backup', () => {
     writeFileSync(db, 'changed after the snapshot');
     expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
     expect(readFileSync(db, 'utf8')).toBe('not a database');
+  });
+
+  it('keeps rows that are only in the write-ahead log when no SQLite engine can copy the database', async () => {
+    const file = eventsDbPath(omcRoot);
+    const writer = openEventsFile(file) as unknown as SqliteHandle | null;
+    if (!writer) throw new Error('the events database cannot be opened');
+    writer.pragma('wal_autocheckpoint = 0');
+    writer.exec("CREATE TABLE proof (word TEXT); INSERT INTO proof VALUES ('only in the log')");
+    engine.missing = true;
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    engine.missing = false;
+    writer.exec("UPDATE proof SET word = 'changed after the snapshot'");
+    writer.close();
+
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    const restored = openEventsFile(file, { create: false }) as unknown as SqliteHandle | null;
+    try {
+      expect(restored?.prepare('SELECT word FROM proof').all()).toEqual([{ word: 'only in the log' }]);
+    } finally {
+      restored?.close();
+    }
+  });
+
+  it('retries a raw database copy whose write-ahead log changed while it was read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.file = wal;
+    copy.mutationsLeft = 1;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(copy.mutations).toBe(1);
+    copy.mutationsLeft = 0;
+
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'changed after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(readFileSync(wal, 'utf8')).toBe('wal bytes.');
+  });
+
+  it('retries a raw database copy whose write-ahead log is removed just before it is read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.vanishing = wal;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(existsSync(wal)).toBe(false);
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'written after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(existsSync(wal)).toBe(false);
+  });
+
+  it('publishes no snapshot when the raw database copy keeps changing through every attempt', async () => {
+    const db = eventsDbPath(omcRoot);
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    engine.missing = true;
+    copy.file = db;
+    copy.mutationsLeft = Number.POSITIVE_INFINITY;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(1);
+    expect(copy.mutations).toBe(5);
+    expect(errored.join('\n')).toContain('kept changing while it was copied; no snapshot was taken');
+    expect(snapshotFiles()).toEqual([]);
+    expect(existsSync(snapshotDir()) ? readdirSync(snapshotDir()) : []).toEqual([]);
   });
 
   it('reports status 1 when the newest snapshot fails its verification', async () => {
