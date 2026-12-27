@@ -110,8 +110,12 @@ interface Session {
   type(...keys: string[]): Promise<void>;
 }
 
-function start(options: { deps?: Partial<ScreenDeps>; env?: NodeJS.ProcessEnv; output?: FakeOutput; input?: FakeInput } = {}): Session {
-  const { deps = {}, env = {}, output = new FakeOutput(), input = new FakeInput() } = options;
+const NODE_WITH_PASTE = '22.12.0';
+
+function start(
+  options: { deps?: Partial<ScreenDeps>; env?: NodeJS.ProcessEnv; output?: FakeOutput; input?: FakeInput; nodeVersion?: string } = {},
+): Session {
+  const { deps = {}, env = {}, output = new FakeOutput(), input = new FakeInput(), nodeVersion = NODE_WITH_PASTE } = options;
   const fakeProcess = new EventEmitter();
   const applied: Change[][] = [];
   const all: ScreenDeps = {
@@ -132,6 +136,7 @@ function start(options: { deps?: Partial<ScreenDeps>; env?: NodeJS.ProcessEnv; o
     input: input as unknown as NodeJS.ReadStream,
     output: output as unknown as NodeJS.WriteStream,
     env,
+    nodeVersion,
     process: fakeProcess,
   };
   const ended = runFeaturesScreen(all, io);
@@ -393,7 +398,23 @@ describe('runFeaturesScreen and the terminal', () => {
     }
     const input = new FakeInput() as unknown as NodeJS.ReadStream;
     const output = new FakeOutput() as unknown as NodeJS.WriteStream;
-    expect(canShowScreen({ input, output, env: { TERM: 'xterm' } })).toBe(true);
-    expect(canShowScreen({ input, output, env: { TERM: 'dumb' } })).toBe(false);
+    expect(canShowScreen({ input, output, env: { TERM: 'xterm' }, nodeVersion: NODE_WITH_PASTE })).toBe(true);
+    expect(canShowScreen({ input, output, env: { TERM: 'dumb' }, nodeVersion: NODE_WITH_PASTE })).toBe(false);
+  });
+
+  it('shows the screen only on Node 20.6 or later, where pasted text is read as one piece', () => {
+    const input = new FakeInput() as unknown as NodeJS.ReadStream;
+    const output = new FakeOutput() as unknown as NodeJS.WriteStream;
+    const env = { TERM: 'xterm' };
+    for (const nodeVersion of ['20.5.0', '20.5.1']) expect(canShowScreen({ input, output, env, nodeVersion })).toBe(false);
+    for (const nodeVersion of ['20.6.0', '22.12.0']) expect(canShowScreen({ input, output, env, nodeVersion })).toBe(true);
+  });
+
+  it('prints the list, and changes no mode, on Node 20.5, where pasted text would be read as keys', async () => {
+    const session = start({ nodeVersion: '20.5.1' });
+    await expect(session.ended).resolves.toBe(0);
+    expect(session.output.written).toContain('First feature (first)');
+    expect(session.output.written).not.toContain('\u001b');
+    expect(session.input.isRaw).toBe(false);
   });
 });

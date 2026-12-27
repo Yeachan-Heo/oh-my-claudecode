@@ -456,8 +456,9 @@ function confirmPage(page: Page, state: ScreenState): void {
     const effects = effectsOf(change);
     if (effects.length === 0) page.line('    no side effects');
     effectLines(page, effects, 4);
-    for (const { text, metBy } of openConditions(state, change)) {
-      if (metBy === undefined) page.text(`Still missing: ${text}`, 6, ['    ', ['!', 'warn']]);
+    for (const { text, metBy, breaks } of openConditions(state, change)) {
+      if (breaks) page.text(text, 6, ['    ', ['!', 'warn']]);
+      else if (metBy === undefined) page.text(`Still missing: ${text}`, 6, ['    ', ['!', 'warn']]);
       else page.text(`Needs ${metBy}: turned on in this save.`, 6, ['    ', ['✓', 'good']]);
     }
     const { whenUnset } = control.view;

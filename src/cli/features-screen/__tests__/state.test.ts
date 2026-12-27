@@ -510,6 +510,30 @@ describe('features screen: what a change breaks', () => {
     expect(conditionsOf(driver, 'reply')).toEqual(['Channel list stops working']);
   });
 
+  it('marks a feature that stops working as a warning, not as a condition that is missing', () => {
+    const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply']] });
+    const driver = new Driver(sample({ features: [reply, channels] })).find('reply').press(' ');
+    const change = driver.state.pending.get('feature:reply');
+    if (change === undefined) throw new Error('no change for reply');
+    expect(openConditions(driver.state, change)).toEqual([{ text: 'Channel list stops working', breaks: true }]);
+  });
+
+  it('shows the warning in the confirmation when turning the feature off, without Still missing', () => {
+    const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply']] });
+    const text = flat(new Driver(sample({ features: [reply, channels] })).find('reply').press(' ', 's').wholeText());
+    expect(text).toContain('Channel list stops working');
+    expect(text).not.toContain('Still missing');
+  });
+
+  it('shows the warning in the confirmation when going back to a default that is off, without Still missing', () => {
+    const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply']] });
+    const driver = new Driver(sample({ features: [reply, channels] })).find('reply').press('enter', 'enter', 'down', 'down', 'enter', 's');
+    expect(driver.state.pending.get('feature:reply')?.to).toBe('reset');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('Channel list stops working');
+    expect(text).not.toContain('Still missing');
+  });
+
   it('says nothing when another feature of the same need stays on', () => {
     const other = feature('other', 'Other source', { state: 'on', source: 'settings' });
     const channels = feature('channels', 'Channel list', { state: 'on', source: 'settings', requires: [['reply', 'other']] });

@@ -14,6 +14,8 @@ export interface ScreenIo {
   input: NodeJS.ReadStream;
   output: NodeJS.WriteStream;
   env: NodeJS.ProcessEnv;
+  /** The Node version, as `process.versions.node`: a test passes its own. */
+  nodeVersion: string;
   /** Emits the signals, `exit` and `uncaughtExceptionMonitor`: the process itself outside tests. */
   process: EventEmitter;
 }
@@ -32,12 +34,24 @@ class SaveStopped extends Error {}
 type Ending = { code: number } | { error: unknown };
 
 function processIo(): ScreenIo {
-  return { input: process.stdin, output: process.stdout, env: process.env, process };
+  return { input: process.stdin, output: process.stdout, env: process.env, nodeVersion: process.versions.node, process };
 }
 
-/** True when the screen can be shown: both ends are a terminal that can move the cursor. */
-export function canShowScreen(io: Pick<ScreenIo, 'input' | 'output' | 'env'> = processIo()): boolean {
-  return io.input.isTTY === true && io.output.isTTY === true && typeof io.input.setRawMode === 'function' && io.env.TERM !== 'dumb';
+/** Node reads the paste markers from 20.6.0 on. Before that, pasted text arrives as keys, and a pasted `y` could save. */
+function readsPasteMarkers(version: string): boolean {
+  const [major = 0, minor = 0] = version.split('.').map(Number);
+  return major > 20 || (major === 20 && minor >= 6);
+}
+
+/** True when the screen can be shown: both ends are a terminal that can move the cursor, and Node can tell pasted text apart. */
+export function canShowScreen(io: Pick<ScreenIo, 'input' | 'output' | 'env' | 'nodeVersion'> = processIo()): boolean {
+  return (
+    io.input.isTTY === true &&
+    io.output.isTTY === true &&
+    typeof io.input.setRawMode === 'function' &&
+    io.env.TERM !== 'dumb' &&
+    readsPasteMarkers(io.nodeVersion)
+  );
 }
 
 /** NO_COLOR with any text turns colour off. Without it the terminal decides. */
