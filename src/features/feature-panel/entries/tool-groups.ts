@@ -1010,7 +1010,7 @@ const file: GroupFile = {
       switch: {
         kind: 'manual',
         howTo:
-          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc), e.g. {"magicKeywords": {"search": ["find"]}}. Each of search, analyze and ultrathink takes a list of words, matched as whole words. A list in the project file replaces the user list for that mode. A word equal to a built-in word of its mode adds nothing.',
+          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc), e.g. {"magicKeywords": {"search": ["sift"]}}. Each of search, analyze and ultrathink takes a list of words, matched as whole words. A list in the project file replaces the user list for that mode. A word equal to a built-in word of its mode adds nothing.',
       },
       whenUnset: { state: 'on' },
       effects: [],
