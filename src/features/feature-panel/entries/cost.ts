@@ -359,7 +359,7 @@ const file: GroupFile = {
       id: 'panel-quota-wait',
       group: 'cost',
       title: 'Wait out quota in team panels',
-      summary: 'Send continue to a team pane after its quota reset, only for codes in OMC_PANEL_QUOTA_WAIT_CODES.',
+      summary: 'Send continue to a team pane after quota reset. Export OMC_PANEL_QUOTA_* in the shell that starts omc wait.',
       switch: { kind: 'env', env: 'OMC_PANEL_QUOTA_WAIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
