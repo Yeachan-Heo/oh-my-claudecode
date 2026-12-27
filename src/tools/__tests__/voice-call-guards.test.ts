@@ -51,7 +51,7 @@ function fakeRuntime(options: FakeOptions = {}) {
   };
   const report = vi.fn(async () => ({ delivered: true, notes: [] as string[] }));
   const runtime = {
-    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none' },
+    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none', defaultMode: 'classic' },
     manager,
     ensureReceiver: vi.fn(async () => undefined),
     report,

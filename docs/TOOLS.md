@@ -2594,7 +2594,44 @@ Sends `text` to a room through the notification chat of its platform. The room m
 
 ## Voice calls
 
-Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `defaultMode`; `fastModel`; `fastTranscriptionProvider`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+#### Call modes
+
+| Mode | How it talks | Provider | What it needs | What it costs beside the call | Refused actions |
+|------|--------------|----------|---------------|-------------------------------|-----------------|
+| `classic` (default) | Twilio recognises the callee's speech; each reply is one agent turn, spoken in one piece when it is ready | `twilio`, `telnyx` or `plivo` | the provider's settings and secret, as above | the provider's charge for the call, and one `claude` run for each reply unless the policy is `none` | none |
+| `realtime` | Twilio streams the call audio to a live voice session (`realtimeModel`), which asks the agent through `agent_consult`; `consultModel` writes the answer | `twilio` only | `OMC_VOICE_REALTIME_API_KEY` in the environment or from the secrets helper, external models enabled for the project, and a policy other than `none` | the provider's charge for the call, and the model | `continue_call`, `speak_to_user` |
+| `fast` | One `claude` session per call writes each line; Twilio ConversationRelay does the speech recognition and the speech output | `twilio` only | `OMC_TWILIO_AUTH_TOKEN`, the `claude` program on the PATH unless the policy is `none`, and the Predictive and Generative AI/ML Features Addendum accepted in the Twilio console | the provider's charge for the call, Twilio Conversation Relay at 0.07 USD per minute on top of the call price (price seen on the Twilio page on 2026-12-27), and the model (`fastModel`) | `continue_call` |
+
+Choosing a mode:
+
+- `defaultMode` in calls.json sets the mode of a call that names none. Values: `classic`, `realtime`, `fast`. Default `classic`.
+- The `mode` of `initiate_call` sets the mode of that call and overrides `defaultMode`.
+- The option *Fast phone calls* (`voice-calls:defaultMode`) of the `voice-call` feature in `omc features` writes `fast` when it is on and `classic` when it is off. It cannot set `realtime`.
+- A named `fast` on a provider other than `twilio` is refused. A `defaultMode` of `fast` on another provider runs the call as `classic`, and the result says why.
+- A realtime call is refused before the number is dialled when the provider is not `twilio`, external models are disabled for the project, the realtime key is missing, or the policy is `none`.
+
+Keys added for the modes:
+
+- `defaultMode`: `classic`, `realtime` or `fast`. Default `classic`.
+- `fastModel`: the model of the `claude` session of a fast call. Default `haiku`.
+- `fastTranscriptionProvider`: the transcription provider that Twilio uses on a fast call, such as `Google`. Unset: Twilio's default.
+
+#### Fast mode
+
+- One `claude` process serves the whole call. It starts before the number is dialled, and the greeting is written at once, so a model turn is used even when nobody answers (unless the policy is `none`).
+- Each turn of the callee is one turn of that process. Its reply is a JSON object whose `spoken` value is one line of at most 400 characters. The text goes to Twilio as the model writes it, in pieces that end at word ends, so the line is spoken while it is being written.
+- The callee can interrupt the agent. The record keeps what the callee heard of the cut line.
+- A silent period is 10 s with no reply in progress and the agent not speaking. Three silent periods in a row end the call: it is hung up through the provider's REST API.
+- If the fast session cannot go on, the call continues as `classic`, starting from the callee's last words that got no reply. The causes are: the `claude` process fails or exits; a reply that is not the JSON object; no first text 10 s after a turn is written; no result 10 s after the last text, unless the whole reply has already been spoken; or an error from Twilio. If Twilio does not call back about the end within 15 s, the call fails with the reason `fast: <reason>` and is hung up.
+- With the policy `none` no `claude` process starts. The agent stays silent, the callee's words are recorded, and `speak_to_user` still speaks the owner's line.
+- `continue_call` is refused on a fast call. Use `speak_to_user` for an owner line, or `steer_call` for a note.
+- If `claude` is not on the PATH and the policy is not `none`, the call is refused before it is placed. Another start error makes the call `classic` from the start, and the result gives the reason.
+- Where the data goes: the callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude. Twilio speaks the owner's lines.
+- The report of a call that began in `fast` has a `Turns` line: the number of turns, then, when a turn sent text, the median and the 95th percentile of the time to the first text sent to Twilio. Each time runs from the start of the turn, when the callee's line reaches the call. It does not include the speech recognition or the voice of the provider, and the report says so. A call that moved to `classic` also has a `Fallback` line with the time and the reason. Reports of `classic` and `realtime` calls have neither line.
+- A change to calls.json takes effect after the MCP server is restarted: the server reads the file on its first `voice_call` action and keeps it.
+- Fast mode has not yet been tried on a live call. The tests do not cover the signature of the WebSocket address with a live Twilio, the start flags and input format of the real `claude`, whether the last line is spoken before a hang-up, or speech recognition in Polish.
 
 #### `voice_call`
 

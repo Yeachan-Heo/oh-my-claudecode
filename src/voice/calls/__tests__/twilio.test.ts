@@ -3,9 +3,19 @@ import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CallManager, CallStore, MockProvider, type CallRecord } from '../core.js';
+import { CallManager, CallStore, MockProvider, type CallRecord, type LiveRest } from '../core.js';
 import { consultTurn } from '../turn.js';
-import { TwilioProvider, gatherTwiml, handleTwilioWebhook, mediaUrl, verifyTwilioSignature, xmlEscape } from '../twilio.js';
+import {
+  TwilioProvider,
+  gatherTwiml,
+  handleTwilioWebhook,
+  mediaUrl,
+  relayTwiml,
+  relayUrl,
+  twilioRelayActionPath,
+  verifyTwilioSignature,
+  xmlEscape,
+} from '../twilio.js';
 
 const PUBLIC = 'https://voice.example.com';
 const TOKEN = 'twilio-test-token';
@@ -240,5 +250,189 @@ describe('TwilioProvider REST calls', () => {
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toBe('twilio request failed with HTTP 401');
     expect((failure as Error).message).not.toContain(TOKEN);
+  });
+});
+
+describe('Twilio fast voice', () => {
+  const target = '/voice/twilio?callId=call-fast';
+  const relayTarget = `${target}&event=relay`;
+  const answer = { CallSid: 'CA7', CallStatus: 'in-progress' };
+  // The live session of the call: the test sets whether it has failed, and what it leaves behind when it closes.
+  let failed: string | undefined;
+  let rest: LiveRest;
+  let root: string;
+  let manager: CallManager;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-twilio-fast-'));
+    failed = undefined;
+    rest = { lines: [], unanswered: null, opening: false };
+    manager = new CallManager({
+      provider: new MockProvider('twilio'),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Witam',
+      openLive: async () => ({
+        get failed() {
+          return failed;
+        },
+        say: () => undefined,
+        close: () => rest,
+      }),
+      newId: () => 'call-fast',
+    });
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const startFast = () => manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'fast' });
+
+  const post = (params: Record<string, string>, path = target, signature?: string) =>
+    handleTwilioWebhook(
+      { manager, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' },
+      { target: path, headers: { 'x-twilio-signature': signature ?? twilioHeader(PUBLIC + path, params) } },
+      params,
+    );
+
+  /** Answers the call, so that the relay is up, and returns the call. */
+  const answered = async () => {
+    await startFast();
+    await post(answer);
+    return manager.get('call-fast');
+  };
+
+  it('builds the relay address, the action address and the TwiML with its fixed settings', () => {
+    expect(relayUrl(PUBLIC, 'abc')).toBe('wss://voice.example.com/voice/relay/abc');
+    expect(twilioRelayActionPath('call-1')).toBe('/voice/twilio?callId=call-1&event=relay');
+    expect(
+      relayTwiml('wss://voice.example.com/voice/relay/abc', 'https://voice.example.com/voice/twilio?callId=call-1&event=relay', {
+        language: 'pl-PL',
+      }),
+    ).toBe(
+      '<?xml version="1.0" encoding="UTF-8"?><Response><Connect action="https://voice.example.com/voice/twilio?callId=call-1&amp;event=relay"><ConversationRelay url="wss://voice.example.com/voice/relay/abc" language="pl-PL" turnDetection="true" turnMinSilence="500" interruptible="any" reportInputDuringAgentSpeech="none" events="speaker-events"/></Connect></Response>',
+    );
+    expect(relayTwiml('wss://x/voice/relay/abc', 'https://x/a', { language: 'pl-PL', transcriptionProvider: 'Google' })).toContain(
+      'events="speaker-events" transcriptionProvider="Google"/>',
+    );
+  });
+
+  it('answers a fast call with the relay TwiML and binds the CallSid', async () => {
+    const record = await startFast();
+    expect(await post(answer)).toEqual({
+      status: 200,
+      body: relayTwiml(relayUrl(PUBLIC, record.streamSecret), `${PUBLIC}${twilioRelayActionPath('call-fast')}`, { language: 'pl-PL' }),
+      contentType: 'text/xml',
+    });
+    expect(manager.get('call-fast')).toMatchObject({ mode: 'fast', state: 'answered', providerCallId: 'CA7' });
+  });
+
+  it('gives a classic opening when the session failed while the call was ringing', async () => {
+    failed = 'agent: claude exited';
+    rest = { lines: [], unanswered: null, opening: true };
+    await startFast();
+    manager.setState('call-fast', 'ringing');
+    const result = await post(answer);
+    expect(result.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(result.body).not.toContain('ConversationRelay');
+    expect(manager.get('call-fast')).toMatchObject({
+      mode: 'classic',
+      state: 'answered',
+      fallback: { from: 'fast', reason: 'agent: claude exited' },
+    });
+  });
+
+  it('hands a fast call to classic when this process holds no session for it', async () => {
+    await startFast();
+    const restarted = new CallManager({
+      provider: new MockProvider('twilio'),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Witam',
+      newId: () => 'unused',
+    });
+    const result = await handleTwilioWebhook(
+      { manager: restarted, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' },
+      { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, answer) } },
+      answer,
+    );
+    expect(result.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(restarted.get('call-fast')).toMatchObject({ mode: 'classic', fallback: { reason: 'no live session in this process' } });
+  });
+
+  it('continues a fast call as classic when its agent failed while the call went on', async () => {
+    await answered();
+    failed = 'agent: claude exited';
+    const result = await post({ ...answer, SessionStatus: 'failed' }, relayTarget);
+    expect(result.body).toContain('<Gather');
+    expect(result.body).not.toContain('<Say');
+    expect(manager.get('call-fast')).toMatchObject({
+      mode: 'classic',
+      state: 'answered',
+      fallback: { from: 'fast', reason: 'agent: claude exited' },
+    });
+  });
+
+  it.each([
+    [{ HandoffData: '{"reason":"socket closed by the relay"}' }, 'socket closed by the relay'],
+    [{ HandoffData: 'not json', ErrorMessage: 'relay timeout' }, 'relay timeout'],
+    [{ ErrorCode: '82001', ErrorMessage: 'relay timeout' }, '82001'],
+    [{}, 'failed'],
+  ])('takes the reason of a failed session from what Twilio sends with the end: %j', async (extra, reason) => {
+    await answered();
+    const result = await post({ ...answer, SessionStatus: 'failed', ...extra }, relayTarget);
+    expect(result.status).toBe(200);
+    expect(manager.get('call-fast').fallback?.reason).toBe(reason);
+  });
+
+  it('keeps the reason of a relay report short and on one line', async () => {
+    await answered();
+    await post({ ...answer, SessionStatus: 'failed', HandoffData: JSON.stringify({ reason: `line one\nline two ${'x'.repeat(300)}` }) }, relayTarget);
+    const reason = manager.get('call-fast').fallback?.reason ?? '';
+    expect(reason.startsWith('line one line two')).toBe(true);
+    expect(reason).not.toMatch(/\n/);
+    expect(reason.length).toBeLessThanOrEqual(120);
+  });
+
+  it('finds a call that is classic already on a repeated relay report and switches nothing', async () => {
+    await answered();
+    failed = 'agent: claude exited';
+    await post({ ...answer, SessionStatus: 'failed' }, relayTarget);
+    const first = manager.get('call-fast').fallback;
+    const again = await post({ ...answer, SessionStatus: 'failed', HandoffData: '{"reason":"later"}' }, relayTarget);
+    expect(again.body).toContain('<Gather');
+    expect(manager.get('call-fast')).toMatchObject({ mode: 'classic', state: 'answered' });
+    expect(manager.get('call-fast').fallback).toEqual(first);
+  });
+
+  it('ends a fast call when Twilio reports the call completed and the session completed', async () => {
+    await answered();
+    expect((await post({ CallSid: 'CA7', CallStatus: 'completed', SessionStatus: 'completed' }, relayTarget)).status).toBe(200);
+    expect(manager.get('call-fast')).toMatchObject({ mode: 'fast', state: 'completed', hungUp: true });
+    expect(manager.get('call-fast').fallback).toBeUndefined();
+  });
+
+  it('fails a fast call with the session reason when the session failed and the call ended', async () => {
+    await answered();
+    await post({ CallSid: 'CA7', CallStatus: 'completed', SessionStatus: 'failed', HandoffData: '{"reason":"socket closed"}' }, relayTarget);
+    expect(manager.get('call-fast')).toMatchObject({ state: 'failed', failure: 'fast: socket closed', hungUp: true });
+  });
+
+  it('leaves a call that is final as it is when a failed session is reported', async () => {
+    await answered();
+    await post({ CallSid: 'CA7', CallStatus: 'completed', SessionStatus: 'completed' }, relayTarget);
+    await post({ CallSid: 'CA7', CallStatus: 'failed', SessionStatus: 'failed', HandoffData: '{"reason":"late"}' }, relayTarget);
+    expect(manager.get('call-fast')).toMatchObject({ state: 'completed' });
+    expect(manager.get('call-fast').failure).toBeUndefined();
+  });
+
+  it('refuses a relay report with a bad signature with 403, and changes nothing', async () => {
+    const before = await answered();
+    const result = await post({ ...answer, SessionStatus: 'failed' }, relayTarget, 'bad');
+    expect(result.status).toBe(403);
+    expect(manager.get('call-fast')).toEqual(before);
   });
 });

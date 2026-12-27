@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
-import { CALL_POLICIES, readCallsConfig } from '../voice/calls/config.js';
+import { CALL_MODES, CALL_POLICIES, readCallsConfig, type CallMode, type CallsConfig } from '../voice/calls/config.js';
 import { formatCallReport, type CallRecord } from '../voice/calls/core.js';
 import { createVoiceRuntime, realtimeKeyConfigured, type VoiceRuntime } from '../voice/calls/runtime.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -32,7 +32,12 @@ const voiceCallSchema = {
   task: z.string().min(1).max(2000).optional().describe('What the agent must get done on the call, for initiate_call.'),
   text: z.string().min(1).max(400).optional().describe('The owner line for speak_to_user, or the note for steer_call.'),
   policy: z.enum(CALL_POLICIES).optional().describe('none: the agent speaks no line of its own; safe-read-only or owner: it answers alone with no tools.'),
-  mode: z.enum(['classic', 'realtime']).optional().describe('classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session.'),
+  mode: z
+    .enum(CALL_MODES)
+    .optional()
+    .describe(
+      'classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session, which refuses continue_call and speak_to_user. fast: one claude session over ConversationRelay, which refuses continue_call; use speak_to_user and steer_call.',
+    ),
   pane: z.string().regex(/^w\d+:p\d+$/).optional().describe('Herdr pane that receives the report on end_call. Defaults to the pane of this session.'),
 };
 const argsSchema = z.object(voiceCallSchema);
@@ -62,6 +67,17 @@ export function voiceCallHandler(getRuntime: () => VoiceRuntime) {
   };
 }
 
+/**
+ * The mode a call runs in: the named one, else the settings' default. A fast call needs the twilio provider. Named on another
+ * provider it is refused; from the settings it runs as classic, and the note says why.
+ */
+function callMode(named: CallMode | undefined, config: CallsConfig): { mode: CallMode; note?: string } {
+  const mode = named ?? config.defaultMode;
+  if (mode !== 'fast' || config.provider === 'twilio') return { mode };
+  if (named === 'fast') throw new Error('fast mode needs the twilio provider.');
+  return { mode: 'classic', note: 'fast mode needs the twilio provider: calls.json defaultMode is fast, so this call runs as classic.' };
+}
+
 /** A realtime call is spoken by the live session. A REST say would replace its media stream and end the call. */
 function refuseOnRealtime(record: CallRecord, action: string): void {
   if (record.mode === 'realtime') {
@@ -83,7 +99,8 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
   switch (args.action) {
     case 'initiate_call': {
       if (args.to === undefined || args.task === undefined) throw new Error('initiate_call needs to and task.');
-      if (args.mode === 'realtime') {
+      const { mode, note } = callMode(args.mode, runtime.config);
+      if (mode === 'realtime') {
         if (isExternalLLMDisabled()) throw new Error('realtime mode is refused: external models are disabled for this project.');
         if (runtime.config.provider !== 'twilio') throw new Error('realtime mode needs the twilio provider.');
         if (!realtimeKeyConfigured(secretsEnvironment(HELPER_BUDGET_MS))) {
@@ -94,9 +111,12 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
         }
       }
       await runtime.ensureReceiver();
-      const record = await manager.initiate({ to: args.to, task: args.task, policy: args.policy, mode: args.mode });
-      const mock = runtime.config.provider === 'mock' ? '\nmock provider: no real call was placed.' : '';
-      return `Call ${record.callId} initiated (${record.mode}, policy ${record.policy}).${mock}`;
+      const record = await manager.initiate({ to: args.to, task: args.task, policy: args.policy, mode });
+      const lines = [`Call ${record.callId} initiated (${mode}, policy ${record.policy}).`];
+      if (note !== undefined) lines.push(note);
+      if (mode === 'fast' && record.fallback !== undefined) lines.push(`Fallback to classic: ${record.fallback.reason}.`);
+      if (runtime.config.provider === 'mock') lines.push('mock provider: no real call was placed.');
+      return lines.join('\n');
     }
     case 'steer_call': {
       if (args.callId === undefined || args.text === undefined) throw new Error('steer_call needs callId and text.');
@@ -105,7 +125,11 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     }
     case 'continue_call': {
       if (args.callId === undefined) throw new Error('continue_call needs callId.');
-      refuseOnRealtime(manager.get(args.callId), 'continue_call');
+      const record = manager.get(args.callId);
+      if (record.mode === 'fast') {
+        throw new Error('continue_call is not available on a fast call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.');
+      }
+      refuseOnRealtime(record, 'continue_call');
       const line = await manager.continueCall(args.callId);
       if (line === '') return `Call ${args.callId}: the agent stayed silent.`;
       await manager.speakAgentLine(args.callId, line);

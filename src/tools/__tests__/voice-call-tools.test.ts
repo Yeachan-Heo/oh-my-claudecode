@@ -1,17 +1,60 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IngressRequest } from '../../ingress/http.js';
-import { readCallsConfig } from '../../voice/calls/config.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { readCallsConfig, type CallsConfig } from '../../voice/calls/config.js';
 import { MockProvider } from '../../voice/calls/core.js';
+import type { FastAgent, StartFastAgent } from '../../voice/calls/fast-agent.js';
 import { createVoiceRuntime, type VoiceRuntime } from '../../voice/calls/runtime.js';
 import { handleTwilioWebhook, twilioSignature } from '../../voice/calls/twilio.js';
 import { buildOptInTools, optInInstructions } from '../opt-in-tools.js';
 import { voiceCallHandler } from '../voice-call-tools.js';
 
+vi.mock('../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
+
 const TWILIO_TOKEN = 'twilio-test-token';
 const PUBLIC = 'https://voice.example.com';
+
+/** A free loopback port, for a receiver that a test starts itself. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/** The status an upgrade request gets back, or 'dropped' when the receiver closes the socket without an answer. */
+function upgradeStatus(port: number, path: string): Promise<number | 'dropped'> {
+  return new Promise((resolve) => {
+    const request = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path,
+      headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+    });
+    request.on('response', (response) => {
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    request.on('upgrade', (_response, socket) => {
+      socket.destroy();
+      resolve('dropped');
+    });
+    request.on('error', () => resolve('dropped'));
+    request.end();
+  });
+}
 
 // The acceptance flow on the mock provider: a call, two lines from the agent, end, report to the owner's pane.
 describe('voice_call with the mock provider', () => {
@@ -243,5 +286,181 @@ describe('voice group wiring', () => {
     expect(names({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1', OMC_DISABLE_TOOLS: 'voice' })).toEqual([]);
     expect(optInInstructions(buildOptInTools({ OMC_ENABLE_TOOLS: 'voice', OMC_VOICE_CALL: '1' }))).toBe('Opt-in tool groups on: voice');
     expect(optInInstructions(buildOptInTools({ OMC_ENABLE_TOOLS: 'voice' }))).toBeUndefined();
+  });
+});
+
+describe('voice_call modes and the receiver', () => {
+  let root: string;
+  let runtimes: VoiceRuntime[];
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-voice-modes-'));
+    runtimes = [];
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    vi.stubEnv('OMC_VOICE_REALTIME_API_KEY', 'realtime-test-key');
+  });
+
+  afterEach(async () => {
+    for (const runtime of runtimes) await runtime.close();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const run = (runtime: VoiceRuntime, args: Record<string, unknown>) => voiceCallHandler(() => runtime)(args);
+  const replyOf = (result: { content: Array<{ text: string }> }) => result.content[0].text;
+  const idOf = (reply: string) => /Call ([0-9a-f-]{36})/.exec(reply)?.[1] as string;
+  const initiate = (runtime: VoiceRuntime, args: Record<string, unknown> = {}) =>
+    run(runtime, { action: 'initiate_call', to: '+48500000000', task: 'umów wizytę', ...args });
+
+  /** A runtime on the mock provider: a call is recorded and no number is dialled. */
+  function mockRuntime(overrides: Partial<CallsConfig>): VoiceRuntime {
+    const runtime = createVoiceRuntime({
+      config: { ...readCallsConfig(join(root, 'no-calls.json')), ...overrides },
+      env: {},
+      stateDir: join(root, `state-${runtimes.length}`),
+      deliver: async () => undefined,
+    });
+    runtimes.push(runtime);
+    return runtime;
+  }
+
+  /** A runtime on the twilio provider with a fake provider. Its receiver starts on a free port when a call is placed. */
+  async function twilioRuntime(overrides: Partial<CallsConfig>, startFast?: StartFastAgent): Promise<VoiceRuntime> {
+    const config: CallsConfig = {
+      ...readCallsConfig(join(root, 'no-calls.json')),
+      provider: 'twilio',
+      publicBaseUrl: PUBLIC,
+      accountId: 'AC1',
+      from: '+48500000001',
+      port: await freePort(),
+      ...overrides,
+    };
+    const runtime = createVoiceRuntime({
+      config,
+      env: { OMC_TWILIO_AUTH_TOKEN: TWILIO_TOKEN },
+      stateDir: join(root, `state-${runtimes.length}`),
+      provider: new MockProvider('twilio'),
+      deliver: async () => undefined,
+      startFast,
+    });
+    runtimes.push(runtime);
+    return runtime;
+  }
+
+  it('refuses a fast call named on the mock provider, before any call is placed', async () => {
+    const runtime = mockRuntime({});
+    const result = await initiate(runtime, { mode: 'fast' });
+    expect(result).toHaveProperty('isError', true);
+    expect(replyOf(result)).toContain('fast mode needs the twilio provider.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('runs a fast call from the settings on the mock provider as classic, and says why', async () => {
+    const runtime = mockRuntime({ defaultMode: 'fast' });
+    const reply = replyOf(await initiate(runtime));
+    expect(reply).toContain('initiated (classic, policy none).');
+    expect(reply).toContain('calls.json defaultMode is fast, so this call runs as classic.');
+    expect(runtime.manager.list().map((record) => record.mode)).toEqual(['classic']);
+  });
+
+  it('places a fast call on the twilio provider and names the mode', async () => {
+    const runtime = await twilioRuntime({});
+    const reply = replyOf(await initiate(runtime, { mode: 'fast' }));
+    expect(reply).toMatch(/Call [0-9a-f-]{36} initiated \(fast, policy none\)\./);
+    expect(reply).not.toContain('Fallback to classic');
+    expect(runtime.manager.list()).toEqual([expect.objectContaining({ mode: 'fast', state: 'initiated' })]);
+    expect(runtime.manager.list()[0].fallback).toBeUndefined();
+  });
+
+  it('places a fast call from the settings on the twilio provider', async () => {
+    const runtime = await twilioRuntime({ defaultMode: 'fast' });
+    expect(replyOf(await initiate(runtime))).toMatch(/initiated \(fast, policy none\)\./);
+    expect(runtime.manager.list()).toEqual([expect.objectContaining({ mode: 'fast' })]);
+  });
+
+  it('names the reason when a fast call falls back to classic at the start', async () => {
+    const runtime = await twilioRuntime({ defaultPolicy: 'safe-read-only' }, async () => {
+      throw new Error('claude could not start in this test');
+    });
+    const reply = replyOf(await initiate(runtime, { mode: 'fast' }));
+    expect(reply).toContain('initiated (fast, policy safe-read-only).');
+    expect(reply).toContain('Fallback to classic: claude could not start in this test.');
+    expect(runtime.manager.list()).toEqual([
+      expect.objectContaining({ mode: 'classic', fallback: expect.objectContaining({ from: 'fast', reason: 'claude could not start in this test' }) }),
+    ]);
+  });
+
+  it('places a fast call with external models disabled, as classic does', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+    const runtime = await twilioRuntime({});
+    expect(replyOf(await initiate(runtime, { mode: 'fast' }))).toMatch(/initiated \(fast, policy none\)\./);
+  });
+
+  it('refuses continue_call on a fast call and points to speak_to_user and steer_call', async () => {
+    const runtime = await twilioRuntime({});
+    const callId = idOf(replyOf(await initiate(runtime, { mode: 'fast' })));
+    const result = await run(runtime, { action: 'continue_call', callId });
+    expect(result).toHaveProperty('isError', true);
+    expect(replyOf(result)).toContain('speak_to_user');
+    expect(replyOf(result)).toContain('steer_call');
+  });
+
+  it('speaks an owner line on a fast call through manager.speak, and adds a steering note', async () => {
+    const runtime = await twilioRuntime({});
+    const callId = idOf(replyOf(await initiate(runtime, { mode: 'fast' })));
+    const speak = vi.spyOn(runtime.manager, 'speak').mockResolvedValueOnce(runtime.manager.get(callId));
+    expect(replyOf(await run(runtime, { action: 'speak_to_user', callId, text: 'Dzień dobry.' }))).toContain(`Said on call ${callId}.`);
+    expect(speak).toHaveBeenCalledWith(callId, 'Dzień dobry.');
+    expect(replyOf(await run(runtime, { action: 'steer_call', callId, text: 'termin po 16:00' }))).toContain('Note added');
+    expect(runtime.manager.get(callId).notes).toEqual(['termin po 16:00']);
+  });
+
+  it('refuses a realtime mode from the mock provider settings before any call is placed', async () => {
+    const runtime = mockRuntime({ defaultMode: 'realtime' });
+    expect(replyOf(await initiate(runtime))).toContain('realtime mode needs the twilio provider.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a realtime mode from the settings without a key, and does not dial', async () => {
+    const runtime = await twilioRuntime({ defaultMode: 'realtime' });
+    vi.stubEnv('OMC_VOICE_REALTIME_API_KEY', '');
+    expect(replyOf(await initiate(runtime))).toContain('realtime mode needs OMC_VOICE_REALTIME_API_KEY in the environment.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a realtime mode from the settings with external models disabled, and does not dial', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+    const runtime = await twilioRuntime({ defaultMode: 'realtime' });
+    expect(replyOf(await initiate(runtime))).toContain('realtime mode is refused: external models are disabled for this project.');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('refuses a realtime mode from the settings with policy none, and does not dial', async () => {
+    const runtime = await twilioRuntime({ defaultMode: 'realtime', defaultPolicy: 'none' });
+    expect(replyOf(await initiate(runtime))).toContain('realtime mode needs a policy other than none');
+    expect(runtime.manager.list()).toEqual([]);
+  });
+
+  it('sends the relay path to the relay and every other upgrade to the media stream', async () => {
+    const runtime = await twilioRuntime({});
+    await runtime.ensureReceiver();
+    const port = runtime.config.port;
+    // The relay refuses a path with no open fast call; the media stream drops a socket with no realtime call.
+    expect(await upgradeStatus(port, '/voice/relay/unknown')).toBe(404);
+    expect(await upgradeStatus(port, '/voice/media/unknown')).toBe('dropped');
+  });
+
+  it('closes the claude session of every open fast call when the runtime closes', async () => {
+    const agent: FastAgent = {
+      turn: () => ({ cancel: () => undefined, done: new Promise<never>(() => undefined) }),
+      onExit: () => undefined,
+      close: vi.fn(),
+    };
+    const runtime = await twilioRuntime({ defaultPolicy: 'safe-read-only' }, async () => agent);
+    const callId = idOf(replyOf(await initiate(runtime, { mode: 'fast' })));
+    expect(agent.close).not.toHaveBeenCalled();
+    await runtime.close();
+    expect(agent.close).toHaveBeenCalledTimes(1);
+    expect(runtime.manager.get(callId)).toMatchObject({ state: 'failed', failure: 'fast: the voice runtime closed' });
   });
 });

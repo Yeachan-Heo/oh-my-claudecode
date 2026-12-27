@@ -1,8 +1,9 @@
 /**
  * Twilio classic voice: the REST calls that place and steer a call, the X-Twilio-Signature check of the webhooks, the TwiML
  * that answers them, and the webhook handler. Speech recognition and speech synthesis run on the Twilio side: a Gather
- * with input speech returns what the callee said, and a Say speaks the agent's line. Signature rule: HMAC-SHA1 over the
- * public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
+ * with input speech returns what the callee said, and a Say speaks the agent's line. A fast call is answered with a
+ * ConversationRelay instead, and the relay's end comes back to the same address with event=relay. Signature rule: HMAC-SHA1
+ * over the public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
  * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -16,6 +17,11 @@ const MAX_SILENT_ROUNDS = 3;
 const POLL_PAUSE_SECONDS = 1;
 /** The CallStatus values of a call that has ended. */
 const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
+/** The path prefix of the relay WebSocket of a fast call. The call's stream secret follows it. */
+export const RELAY_PATH_PREFIX = '/voice/relay/';
+/** The longest reason a fast call keeps, in characters. */
+const REASON_MAX = 120;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -84,6 +90,28 @@ export function mediaPath(streamSecret: string): string {
 /** The WebSocket address of the media stream: the public base with the wss scheme and the media path. */
 export function mediaUrl(publicBaseUrl: string, streamSecret: string): string {
   return publicBaseUrl.replace(/^http/, 'ws') + mediaPath(streamSecret);
+}
+
+/** The WebSocket address of the relay of a fast call: the public base with the wss scheme and the relay path. */
+export function relayUrl(publicBaseUrl: string, streamSecret: string): string {
+  return publicBaseUrl.replace(/^http/, 'ws') + RELAY_PATH_PREFIX + streamSecret;
+}
+
+/** The address Twilio sends the end of a relay session to: the answer address, marked as a relay report. */
+export function twilioRelayActionPath(callId: string): string {
+  return `${twilioAnswerPath(callId)}&event=relay`;
+}
+
+/**
+ * The TwiML that hands a fast call to the ConversationRelay at `url`. When the relay session ends, Twilio calls `actionUrl`.
+ * The transcription provider is named only when the calls file sets one.
+ */
+export function relayTwiml(url: string, actionUrl: string, settings: { language: string; transcriptionProvider?: string }): string {
+  const transcription =
+    settings.transcriptionProvider === undefined ? '' : ` transcriptionProvider="${xmlEscape(settings.transcriptionProvider)}"`;
+  return twiml(
+    `<Connect action="${xmlEscape(actionUrl)}"><ConversationRelay url="${xmlEscape(url)}" language="${xmlEscape(settings.language)}" turnDetection="true" turnMinSilence="500" interruptible="any" reportInputDuringAgentSpeech="none" events="speaker-events"${transcription}/></Connect>`,
+  );
 }
 
 export interface TwilioSettings {
@@ -158,6 +186,8 @@ export interface TwilioWebhookDeps {
   voice?: string;
   /** How long the webhook waits for its turn before it answers with a pause. Defaults to WEBHOOK_WAIT_MS. */
   waitMs?: number;
+  /** The Twilio transcription provider of a fast call. Unset: the provider's default. */
+  transcriptionProvider?: string;
 }
 
 /**
@@ -166,6 +196,8 @@ export interface TwilioWebhookDeps {
  * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
  * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. The status of an ended
  * call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
+ * A fast call is answered with the relay TwiML, unless its session cannot go on: then it continues as classic. The relay's
+ * end (event=relay) continues a fast call as classic, and a call that is classic already is only listened to.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -199,10 +231,30 @@ export async function handleTwilioWebhook(
     deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
+  const firstHit = record.state === 'initiated' || record.state === 'ringing';
+  if (record.mode === 'fast') {
+    if (url.searchParams.get('event') === 'relay') {
+      // The relay session ended while the call goes on: the call continues as classic. A repeated report finds it classic.
+      if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
+      deps.manager.fallBackToClassic(callId, fastReason(deps.manager.liveFailure(callId), params));
+    } else {
+      // The answer binds the call. A session that cannot go on hands the call to classic; otherwise the call connects to the relay.
+      deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
+      const failure = deps.manager.liveFailure(callId);
+      if (failure === undefined) {
+        return xml(
+          relayTwiml(relayUrl(deps.publicBaseUrl, record.streamSecret), deps.publicBaseUrl + twilioRelayActionPath(callId), {
+            language: deps.language,
+            transcriptionProvider: deps.transcriptionProvider,
+          }),
+        );
+      }
+      deps.manager.fallBackToClassic(callId, fastReason(failure, params));
+    }
+  }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
   const waitMs = deps.waitMs ?? WEBHOOK_WAIT_MS;
   const speech = (params.SpeechResult ?? '').trim();
-  const firstHit = record.state === 'initiated' || record.state === 'ringing';
   let turn = await deps.manager.takeTurn(callId, waitMs);
   if (turn.state === 'none') {
     // No turn in flight. A gather with no speech after the call began is a silent round and starts no turn.
@@ -242,9 +294,39 @@ function statusReport(manager: CallManager, callId: string, params: Readonly<Rec
   if (record.provider !== 'twilio') return { status: 404 };
   const status = params.CallStatus ?? '';
   const ended = { providerCallId: params.CallSid, hungUp: true };
-  if (status === 'completed') manager.setState(callId, 'completed', ended);
+  if (ENDED_STATUSES.includes(status) && params.SessionStatus === 'failed') {
+    // The relay session of a fast call failed and the call ended with it. A final call stays as it is.
+    const failure = record.mode === 'fast' ? manager.liveFailure(callId) : undefined;
+    manager.setState(callId, 'failed', { ...ended, failure: `fast: ${fastReason(failure, params)}` });
+  } else if (status === 'completed') manager.setState(callId, 'completed', ended);
   else if (ENDED_STATUSES.includes(status)) manager.setState(callId, 'failed', { ...ended, failure: `provider: ${status}` });
   return { status: 200 };
+}
+
+/**
+ * Why a fast call's relay session ended: the live session first, then the handoff data, the error and the session status that
+ * Twilio sends with the end. Those are text from outside, so the reason is kept short and in one line.
+ */
+function fastReason(failure: string | undefined, params: Readonly<Record<string, string>>): string {
+  const chosen = failure || handoffReason(params.HandoffData) || params.ErrorCode || params.ErrorMessage || params.SessionStatus || '';
+  return shortReason(chosen) || 'no reason given';
+}
+
+/** The reason in the handoff data the relay sends with its end. Data that is not a JSON object with a string reason gives none. */
+function handoffReason(data: string | undefined): string | undefined {
+  if (data === undefined || data === '') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (typeof parsed === 'object' && parsed !== null && 'reason' in parsed && typeof parsed.reason === 'string') return parsed.reason;
+  } catch {
+    // Not JSON: the handoff data carries no reason.
+  }
+  return undefined;
+}
+
+/** A reason as the record keeps it: plain text on one line, at most REASON_MAX characters. */
+function shortReason(text: string): string {
+  return text.replace(CONTROL_CHARS, ' ').replace(/\s+/g, ' ').trim().slice(0, REASON_MAX);
 }
 
 function xml(body: string): IngressResult {

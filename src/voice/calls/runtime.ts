@@ -6,17 +6,19 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
-import { startIngress, type IngressRoute, type IngressServer } from '../../ingress/http.js';
+import { startIngress, type IngressOptions, type IngressRoute, type IngressServer } from '../../ingress/http.js';
 import { getCurrentHerdrPaneId } from '../../notifications/tmux.js';
 import { herdrSendPrompt } from '../../team/herdr-session.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { CallsConfig } from './config.js';
+import { startFastAgent, type StartFastAgent } from './fast-agent.js';
 import { CallManager, CallStore, MockProvider, formatCallReport, type CallProvider, type CallRecord, type ConsultInput } from './core.js';
 import { PlivoProvider, handlePlivoWebhook } from './plivo.js';
+import { createRelay, type Relay } from './relay.js';
 import { mediaUpgradeHandler, type RealtimeSettings } from './realtime.js';
 import { TelnyxProvider, handleTelnyxWebhook } from './telnyx.js';
 import { consultTurn } from './turn.js';
-import { TwilioProvider, handleTwilioWebhook } from './twilio.js';
+import { RELAY_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
 
 export interface VoiceRuntime {
   readonly config: CallsConfig;
@@ -45,8 +47,13 @@ export interface VoiceRuntimeOptions {
   consult?: (input: ConsultInput) => Promise<string>;
   deliver?: (pane: string, text: string) => Promise<void>;
   connect?: RealtimeSettings['connect'];
+  /** Starts the claude session of a fast call. Defaults to startFastAgent; the tests pass a stand-in. */
+  startFast?: StartFastAgent;
   now?: () => number;
 }
+
+/** The WebSocket upgrade handler of the receiver. */
+type Upgrade = NonNullable<IngressOptions['upgrade']>;
 
 export function defaultVoiceStateDir(): string {
   return join(getClaudeConfigDir(), '.omc', 'voice');
@@ -63,6 +70,9 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
   const { config, env } = options;
   const stateDir = options.stateDir ?? defaultVoiceStateDir();
   const provider = options.provider ?? buildProvider(config, env);
+  // The relay writes the records of fast calls through the manager, which opens their sessions through the relay: the relay is
+  // set right after the manager, before any call can be made.
+  let relay: Relay | undefined;
   const manager = new CallManager({
     provider,
     store: new CallStore(join(stateDir, 'calls.jsonl')),
@@ -70,8 +80,22 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
     defaultPolicy: config.defaultPolicy,
     staleCallReaperSeconds: config.staleCallReaperSeconds,
     consult: options.consult ?? ((input) => consultTurn(input)),
+    openLive: (record) => {
+      if (relay === undefined) throw new Error(`fast calls need the twilio provider, not ${config.provider}`);
+      return relay.open(record);
+    },
     now: options.now,
   });
+  relay =
+    config.provider === 'twilio'
+      ? createRelay({
+          manager,
+          authToken: requiredSecret(env, 'OMC_TWILIO_AUTH_TOKEN', 'twilio'),
+          publicBaseUrl: config.publicBaseUrl ?? '',
+          model: config.fastModel,
+          startAgent: options.startFast ?? startFastAgent,
+        })
+      : undefined;
   const deliver = options.deliver ?? herdrDeliver;
   let receiver: Promise<IngressServer> | undefined;
 
@@ -85,9 +109,9 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
           port: config.port,
           routes: webhookRoutes(config, env, manager, provider),
           upgrade:
-            config.provider === 'twilio'
-              ? mediaUpgradeHandler({ manager, settings: realtimeSettings(config, env, options.connect) })
-              : undefined,
+            relay === undefined
+              ? undefined
+              : twilioUpgrade(relay, mediaUpgradeHandler({ manager, settings: realtimeSettings(config, env, options.connect) })),
         }).catch((error: unknown) => {
           receiver = undefined;
           throw error;
@@ -115,11 +139,25 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       }
     },
     async close(): Promise<void> {
+      // Each fast call that is still open holds a claude session. Ending it closes that session, so no process is left behind.
+      for (const record of manager.list()) {
+        if (record.mode === 'fast' && record.state !== 'completed' && record.state !== 'failed') {
+          manager.setState(record.callId, 'failed', { failure: 'fast: the voice runtime closed' });
+        }
+      }
       if (receiver === undefined) return;
       const server = await receiver.catch(() => undefined);
       receiver = undefined;
       await server?.close();
     },
+  };
+}
+
+/** The WebSocket upgrades of the twilio provider: the relay path goes to the relay of the fast calls, every other path to the media stream. */
+function twilioUpgrade(relay: Relay, media: Upgrade): Upgrade {
+  return (pathname, request, socket, head) => {
+    if (pathname.startsWith(RELAY_PATH_PREFIX)) relay.upgrade(pathname, request, socket, head);
+    else media(pathname, request, socket, head);
   };
 }
 
@@ -201,7 +239,14 @@ function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: Cal
           body: 'form',
           handle: (body, request) =>
             handleTwilioWebhook(
-              { manager, authToken, publicBaseUrl, language: config.language, voice: config.voice },
+              {
+                manager,
+                authToken,
+                publicBaseUrl,
+                language: config.language,
+                voice: config.voice,
+                transcriptionProvider: config.fastTranscriptionProvider,
+              },
               request,
               body as Record<string, string>,
             ),
