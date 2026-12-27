@@ -4,7 +4,7 @@ import {
   realpathSync, statSync, unlinkSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { checkoutFile, commonDir, openLockIdentities, parseBatchRefs, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
+import { checkoutFile, commonDir, openLockIdentities, parseBatchTransactions, preparedTransaction, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
 
@@ -429,8 +429,10 @@ export function captureActiveGitLocks(
   } catch {
     return;
   }
-  const pids = rootPid ? procDescendants(rootPid)
-    : trackedWriters(scratch).flatMap(writer => procDescendants(writer.pid));
+  // A hook can leave a writer in the background. It is then no descendant of
+  // the root, but it still carries the reservation marker.
+  const pids = [...new Set([...(rootPid ? [rootPid] : []), ...trackedWriters(scratch, rootPid).map(writer => writer.pid)]
+    .flatMap(procDescendants))];
   const stats = new Map<number, { state: string; ppid: number; start: string }>();
   const hasChild = new Set<number>();
   for (const pid of pids) {
@@ -444,12 +446,12 @@ export function captureActiveGitLocks(
     openLocks ??= openLockIdentities(pids);
     return openLocks.has(`${identity.dev}:${identity.ino}`);
   };
-  const ownsLock = (pid: number, lock: string, expected: string): LockIdentity | undefined => {
+  const ownsLock = (pid: number, lock: string, expected: string, openOnly: boolean): LockIdentity | undefined => {
     const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
     if (!stat?.isFile() || !stat.ino) return undefined;
     const identity = { dev: stat.dev, ino: stat.ino };
     if (ownsOpen(identity)) return identity;
-    if (!lockMatches(lock, expected)) return undefined;
+    if (openOnly || !lockMatches(lock, expected)) return undefined;
     // A writer that reached a hook or was stopped after opening its lock is
     // no longer waiting for a foreign mutex. Do not infer ownership from
     // matching contents alone: a foreign writer can hold the same OID.
@@ -457,12 +459,12 @@ export function captureActiveGitLocks(
     if (!proc) return undefined;
     return proc.state === 'T' || proc.state === 't' || hasChild.has(pid) ? identity : undefined;
   };
-  const pin = (pid: number, name: string, expected: string) => {
+  const pin = (pid: number, name: string, expected: string, openOnly = false) => {
     if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
     if (Date.now() >= deadline) return;
     const lock = checkoutFile(common, name + '.lock');
     if (!lock) return;
-    const identity = ownsLock(pid, lock, expected);
+    const identity = ownsLock(pid, lock, expected, openOnly);
     if (!identity) return;
     const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
     if (sameFile(lock, target)) return;
@@ -526,8 +528,12 @@ export function captureActiveGitLocks(
       try {
         const input = readlinkSync(`/proc/${pid}/fd/0`);
         if (input.startsWith('pipe:') || input.startsWith('socket:') || input.includes(' (deleted)')) continue;
-        for (const [name, expected] of parseBatchRefs(readFileSync(input, 'utf8'), nul ? 'nul' : 'text')) {
-          pin(pid, name, expected);
+        const transactions = parseBatchTransactions(readFileSync(input, 'utf8'), nul ? 'nul' : 'text');
+        const prepared = transactions.length > 1
+          ? preparedTransaction(transactions, [pid], pids, name => checkoutFile(common, name + '.lock'))
+          : transactions[0];
+        for (const transaction of transactions) {
+          for (const [name, expected] of transaction.refs) pin(pid, name, expected, transaction !== prepared);
         }
       } catch { /* stdin may be unreadable. */ }
       continue;

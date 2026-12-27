@@ -9,6 +9,7 @@ import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
 import { captureBatchIntents, captureBatches, releaseRefPins } from '../drain-batch.js';
+import { captureActiveGitLocks } from '../drain-platform.js';
 
 describe('Team drain Git batch recovery', () => {
   const { setup, cleanup, git, installGitHook } = createMergeFixture();
@@ -787,24 +788,30 @@ describe('Team drain Git batch recovery', () => {
     let foreignFd: number | undefined;
     try {
       await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000, interval: 10 });
-      // The aborted transaction released its lock before the later transaction
-      // was prepared; a different writer may now own that lock name.
+      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const capture = (target: string) => {
+        const intent = join(target, 'transaction-1.input');
+        writeFileSync(intent, script);
+        writeFileSync(intent + '.prefix', '');
+        writeFileSync(intent + '.format', 'text');
+        writeFileSync(intent + '.start', '0');
+        writeFileSync(intent + '.owner', `${child.pid} ${start}`);
+        captureBatchIntents(target, `refs/heads/${leaderBranch}`, Date.now() + 5000, { pins: 0, exhausted: false }, false);
+      };
+      // The aborted transaction holds no lock, so the later one is prepared.
+      const settled = join(dir, 'omc-drain-ABORT2');
+      mkdirSync(settled);
+      capture(settled);
+      expect(existsSync(join(settled, activeRef + '.lock'))).toBe(true);
+      expect(existsSync(join(settled, abortedRef + '.lock'))).toBe(false);
+
+      // Once another writer takes that lock name, either transaction could be
+      // the prepared one. Its lock must survive.
       writeFileSync(abortedLock, `${sha}\n`);
       foreignFd = openSync(abortedLock, 'r+');
       const foreignIno = statSync(abortedLock, { bigint: true }).ino;
-      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
-      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-      const intent = join(scratch, 'transaction-1.input');
-      writeFileSync(intent, script);
-      writeFileSync(intent + '.prefix', '');
-      writeFileSync(intent + '.format', 'text');
-      writeFileSync(intent + '.start', '0');
-      writeFileSync(intent + '.owner', `${child.pid} ${start}`);
-      const budget = { pins: 0, exhausted: false };
-
-      captureBatchIntents(scratch, `refs/heads/${leaderBranch}`, Date.now() + 5000, budget, false);
-
-      expect(existsSync(join(scratch, activeRef + '.lock'))).toBe(true);
+      capture(scratch);
       expect(existsSync(join(scratch, abortedRef + '.lock'))).toBe(false);
       expect(statSync(abortedLock, { bigint: true }).ino).toBe(foreignIno);
       releaseRefPins(scratch, Date.now() + 5000);
@@ -818,6 +825,58 @@ describe('Team drain Git batch recovery', () => {
       await closed;
       closeSync(inputFd);
       if (foreignFd !== undefined) closeSync(foreignFd);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux').each([true, false])('claims no lock of a transaction Git has not read yet (foreign lock: %s)', async foreignLock => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'unread-intent-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(repoRoot, 'rev-parse', 'HEAD');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const hooks = join(repoRoot, 'unread-intent-hooks');
+    const ready = join(repoRoot, 'unread-intent.ready');
+    const scriptPath = join(repoRoot, 'unread-intent.batch');
+    const preparedRef = 'refs/heads/prepared-transaction';
+    const unreadRef = 'refs/heads/unread-transaction';
+    const script = ['start', `create ${preparedRef} ${sha}`, 'prepare', 'commit',
+      'start', `create ${unreadRef} ${sha}`, 'prepare'].join('\n') + '\n';
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\n[ "$1" = prepared ] || exit 0\ncat >/dev/null\ntouch "$ACTIVE_READY"\nsleep 60\n', { mode: 0o755 });
+    writeFileSync(scriptPath, script);
+    const scratch = join(dir, 'omc-drain-UNREAD');
+    mkdirSync(scratch);
+    const inputFd = openSync(scriptPath, 'r');
+    const child = spawn(realGit, ['-c', `core.hooksPath=${hooks}`, 'update-ref', '--stdin'], {
+      cwd: repoRoot, detached: true, stdio: [inputFd, 'ignore', 'ignore'], env: { ...process.env, ACTIVE_READY: ready },
+    });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000, interval: 10 });
+      const unreadLock = join(common, unreadRef + '.lock');
+      if (foreignLock) writeFileSync(unreadLock, `${sha}\n`);
+      const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+      const intent = join(scratch, 'transaction-1.input');
+      writeFileSync(intent, script);
+      writeFileSync(intent + '.prefix', '');
+      writeFileSync(intent + '.format', 'text');
+      writeFileSync(intent + '.owner', `${child.pid} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`);
+      const leaderRef = `refs/heads/${leaderBranch}`;
+      const budget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, leaderRef, Date.now() + 5000, budget, false);
+      captureActiveGitLocks(scratch, leaderRef, Date.now() + 5000, budget, child.pid);
+
+      expect(existsSync(join(scratch, unreadRef + '.lock'))).toBe(false);
+      expect(existsSync(join(scratch, preparedRef + '.lock'))).toBe(!foreignLock);
+      releaseRefPins(scratch, Date.now() + 5000);
+      expect(existsSync(unreadLock)).toBe(foreignLock);
+    } finally {
+      try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* Already exited. */ }
+      await closed;
+      closeSync(inputFd);
     }
   });
 

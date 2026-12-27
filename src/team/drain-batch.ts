@@ -220,12 +220,31 @@ export function captureBatches(scratch: string, leader: string, deadline: number
   }
 }
 
-// Parse the value Git will write into each lock file. Only refs whose exact
-// lock contents are known can provide ownership evidence.
-export function parseBatchRefs(input: string, format = 'text'): Map<string, string> {
-  const refs = new Map<string, string>();
+export interface BatchTransaction {
+  /** The value Git will write into each lock file, for refs where it is known. */
+  refs: Map<string, string>;
+  /** Every ref the transaction locks, including verified ones. */
+  locked: Set<string>;
+}
+
+// Split the input at transaction boundaries. Git may have read only part of it,
+// so a later transaction in the same stream proves nothing about its locks.
+export function parseBatchTransactions(input: string, format = 'text'): BatchTransaction[] {
+  const transactions: BatchTransaction[] = [];
+  let current: BatchTransaction | undefined;
+  const open = () => {
+    if (!current) transactions.push(current = { refs: new Map(), locked: new Set() });
+    return current;
+  };
+  const boundary = (command: string) => {
+    if (command === 'prepare') return;
+    current = undefined;
+    if (command === 'start') open();
+  };
   const record = (command: string, name: string, value?: string) => {
+    const { refs, locked } = open();
     if (!name) return;
+    locked.add(name);
     if (command === 'delete') {
       refs.set(name, '');
       return;
@@ -242,9 +261,7 @@ export function parseBatchRefs(input: string, format = 'text'): Map<string, stri
     for (let index = 0; index < tokens.length;) {
       const head = tokens[index++];
       if (head === 'start' || head === 'prepare' || head === 'commit' || head === 'abort') {
-        // Locks recorded by an aborted or committed transaction must not be
-        // attributed to a later prepared transaction in the same stdin stream.
-        if (head !== 'prepare') refs.clear();
+        boundary(head);
         continue;
       }
       if (head.startsWith('option ')) continue;
@@ -264,21 +281,54 @@ export function parseBatchRefs(input: string, format = 'text'): Map<string, stri
         break; // Unknown command; do not guess where the next record starts.
       }
     }
-    return refs;
+    return transactions;
   }
   for (const raw of input.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const [command, name, value] = line.split(/\s+/);
     if (command === 'start' || command === 'prepare' || command === 'commit' || command === 'abort') {
-      // Locks recorded by an aborted or committed transaction must not be
-      // attributed to a later prepared transaction in the same stdin stream.
-      if (command !== 'prepare') refs.clear();
+      boundary(command);
       continue;
     }
-    record(command, name, value);
+    if (command !== 'option') record(command, name, value);
   }
-  return refs;
+  return transactions;
+}
+
+// Git holds every lock of a transaction while its prepared hook runs. Other
+// phases, and other children of Git, prove nothing about its locks.
+function preparedHook(gitPids: number[], pids: number[]): number | undefined {
+  return pids.find(pid => {
+    try {
+      const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (argv.at(-1) !== 'prepared' || !argv.some(arg => basename(arg) === 'reference-transaction')) return false;
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      return fields[0] !== 'Z' && gitPids.includes(Number(fields[1]));
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The transaction Git is holding in its prepared hook. A transaction with a
+ * missing lock cannot be it. When more than one remains, a foreign writer may
+ * hold the locks of a transaction Git has not read or has finished, so none is
+ * returned.
+ */
+export function preparedTransaction(
+  transactions: BatchTransaction[], gitPids: number[], pids: number[], lockFor: (name: string) => string | undefined,
+): BatchTransaction | undefined {
+  const hook = preparedHook(gitPids, pids);
+  if (hook === undefined) return undefined;
+  const candidates = transactions.filter(({ locked }) => [...locked].every(name => {
+    const lock = lockFor(name);
+    return !lock || lstatSync(lock, { throwIfNoEntry: false });
+  }));
+  // The same hook must span the lock checks, or they may describe two transactions.
+  return candidates.length === 1 && preparedHook(gitPids, [hook]) === hook ? candidates[0] : undefined;
 }
 
 function intentWriterPids(intent: string): number[] | undefined {
@@ -420,12 +470,8 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     return openLocks.has(`${identity.dev}:${identity.ino}`);
   };
   const gitPids: number[] = [];
-  const hasChild = new Set<number>();
   for (const pid of pids) {
     try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
-      if (ppid > 0) hasChild.add(ppid);
       if (basename(readlinkSync(`/proc/${pid}/exe`)) === 'git') gitPids.push(pid);
     } catch { /* A process may exit while inspected. */ }
   }
@@ -448,50 +494,57 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
   };
   // Git reaches a hook only after every transaction ref is locked. A writer
   // that is merely reading input or waiting on a lock has no such evidence.
-  const reachedHook = gitPids.some(pid => hasChild.has(pid));
-  let hasDelete = false;
-  type Entry = { name: string; newOid: string; lock: string | undefined; target: string; proven: FileIdentity | undefined };
-  const entries: Entry[] = [];
-  for (const [name, newOid] of parseBatchRefs(readFileSync(intent, 'utf8'), format)) {
-    checkBudget();
-    const deletion = newOid === '' || /^0+$/.test(newOid);
-    if (operationRefs.includes(name)) {
-      const lock = checkoutFile(writer, name + '.lock');
-      entries.push({ name, newOid, lock, target: join(scratch, pseudoPrefix + name + '-pin'), proven: lock ? provenLock(lock) : undefined });
-      continue;
+  const lockFor = (name: string) => {
+    const own = operationRefs.includes(name) || /^refs\/(bisect|worktree|rewritten)\//.test(name);
+    return checkoutFile(own ? writer : common, name + '.lock');
+  };
+  const transactions = parseBatchTransactions(readFileSync(intent, 'utf8'), format);
+  const prepared = preparedTransaction(transactions, gitPids, pids, lockFor);
+  for (const transaction of transactions) {
+    const reachedHook = transaction === prepared;
+    let hasDelete = false;
+    type Entry = { name: string; newOid: string; lock: string | undefined; target: string; proven: FileIdentity | undefined };
+    const entries: Entry[] = [];
+    for (const [name, newOid] of transaction.refs) {
+      checkBudget();
+      const deletion = newOid === '' || /^0+$/.test(newOid);
+      if (operationRefs.includes(name)) {
+        const lock = lockFor(name);
+        entries.push({ name, newOid, lock, target: join(scratch, pseudoPrefix + name + '-pin'), proven: lock ? provenLock(lock) : undefined });
+        continue;
+      }
+      if (!name.startsWith('refs/')) continue;
+      if (deletion) hasDelete = true;
+      const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
+      const lock = lockFor(name);
+      entries.push({ name, newOid, lock, target: join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'), proven: lock ? provenLock(lock) : undefined });
     }
-    if (!name.startsWith('refs/')) continue;
-    if (deletion) hasDelete = true;
-    const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
-    const root = privateRef ? writer : common;
-    const lock = checkoutFile(root, name + '.lock');
-    entries.push({ name, newOid, lock, target: join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'), proven: lock ? provenLock(lock) : undefined });
-  }
-  let frontier = -1;
-  for (let index = 0; index < entries.length; index++) {
-    if (entries[index].proven) frontier = index;
-  }
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index];
-    checkBudget();
-    if (!entry.lock) continue;
-    // Lock order follows the transaction; direct evidence at a later ref also
-    // proves the earlier matching locks in that prefix. Never infer ownership
-    // from matching OID, contents or timestamps for locks after the frontier.
-    if (!entry.proven && !reachedHook && !(index < frontier && lockMatches(entry.lock, entry.newOid))) continue;
-    if (!entry.proven && reachedHook && !lockMatches(entry.lock, entry.newOid)) continue;
-    capture(entry.lock, entry.target, entry.proven);
-    if (entry.name === leader && existsSync(join(writer, 'HEAD.lock')) &&
-        (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
-      const headLock = join(writer, 'HEAD.lock');
-      const headIdentity = fileIdentity(headLock);
-      if (headIdentity && ownsOpenIdentity(headIdentity)) capture(headLock, join(scratch, pseudoPrefix + 'HEAD-pin'), headIdentity);
+    let frontier = -1;
+    for (let index = 0; index < entries.length; index++) {
+      if (entries[index].proven) frontier = index;
     }
-  }
-  if (hasDelete) {
-    const packedLock = join(common, 'packed-refs.lock');
-    const packedIdentity = fileIdentity(packedLock);
-    if (packedIdentity && ownsOpenIdentity(packedIdentity)) capture(packedLock, join(scratch, 'packed-refs.lock'), packedIdentity);
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
+      checkBudget();
+      if (!entry.lock) continue;
+      // Lock order follows the transaction; direct evidence at a later ref also
+      // proves the earlier matching locks in that prefix. Never infer ownership
+      // from matching OID, contents or timestamps for locks after the frontier.
+      if (!entry.proven && !reachedHook && !(index < frontier && lockMatches(entry.lock, entry.newOid))) continue;
+      if (!entry.proven && reachedHook && !lockMatches(entry.lock, entry.newOid)) continue;
+      capture(entry.lock, entry.target, entry.proven);
+      if (entry.name === leader && existsSync(join(writer, 'HEAD.lock')) &&
+          (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
+        const headLock = join(writer, 'HEAD.lock');
+        const headIdentity = fileIdentity(headLock);
+        if (headIdentity && ownsOpenIdentity(headIdentity)) capture(headLock, join(scratch, pseudoPrefix + 'HEAD-pin'), headIdentity);
+      }
+    }
+    if (hasDelete) {
+      const packedLock = join(common, 'packed-refs.lock');
+      const packedIdentity = fileIdentity(packedLock);
+      if (packedIdentity && ownsOpenIdentity(packedIdentity)) capture(packedLock, join(scratch, 'packed-refs.lock'), packedIdentity);
+    }
   }
   checkBudget();
   if (removeCompleted) removeIntentMetadata(intent);

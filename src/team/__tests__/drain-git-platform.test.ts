@@ -227,6 +227,32 @@ describe('Team drain Darwin platform probes', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('pins the lock of a marked writer that is no descendant of the root', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'orphan-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const main = spawn('sleep', ['60'], { stdio: 'ignore', detached: true });
+    const mainClosed = new Promise<void>(resolve => main.once('close', () => resolve()));
+    vi.stubEnv('OMC_DRAIN_RESERVATION', scratch);
+    const orphan = start(['-C', repo, 'update-ref', 'refs/heads/target', sha], hooks);
+    vi.unstubAllEnvs();
+    try {
+      await vi.waitFor(() => expect(existsSync(join(hooks, 'reference-transaction.ready'))).toBe(true),
+        { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, main.pid);
+      expect(budget.pins).toBe(1);
+      expect(lstatSync(join(scratch, 'refs/heads/target.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(join(common, 'refs/heads/target.lock'), { bigint: true }).ino);
+    } finally {
+      stopChild(main);
+      stopChild(orphan.child);
+      await Promise.all([mainClosed, orphan.closed]);
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('keeps a foreign lock with the same OID while an active writer waits', async () => {
     const { repo, common, scratch, sha, start } = activeFixture();
     const hooks = join(root!, 'active-hooks');
