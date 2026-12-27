@@ -1,5 +1,5 @@
 /**
- * Retired settings: each one changes nothing, so the config loader and scripts/session-start.mjs name it
+ * Retired settings: each one changes nothing, so the config loader, the CLI and scripts/session-start.mjs name it
  * together with its replacement and with what that replacement does not do.
  *
  * One table. scripts/session-start.mjs imports retiredKeyNotice from dist/config/retired-keys.js.
@@ -10,11 +10,11 @@
 export interface RetiredKey {
   /** Dotted config paths (`routing.defaultTier`) or environment variables (`OMC_ROUTING_DEFAULT_TIER`). */
   readonly names: readonly string[];
-  /** Which values count. Absent: any set value counts. Gets the raw value: a JSON value in a file, a string in the environment. */
+  /** Which set values count. Absent: any non-empty value counts. Gets the raw value: a JSON value in a file, a string in the environment. */
   readonly when?: (value: unknown) => boolean;
   /** What to use instead. */
   readonly replacement: string;
-  /** What the replacement does not do. */
+  /** What the replacement does not do. A plugin-only replacement says so here. */
   readonly notReplaced: string;
 }
 
@@ -24,8 +24,9 @@ export interface RetiredKeySources {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-const isFalse = (value: unknown): boolean =>
-  value === false || (typeof value === "string" && value.trim().toLowerCase() === "false");
+// A switch counts as on only when it is true (a JSON boolean or the string "true", as the loader reads the variable).
+// Every other set value is named.
+const notTrue = (value: unknown): boolean => value !== true && value !== "true";
 
 export const RETIRED_KEYS: readonly RetiredKey[] = [
   {
@@ -36,23 +37,27 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
       "startupCodebaseMap.skipSymlinks",
     ],
     replacement: "OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1",
-    notReplaced: "It has no maxFiles, maxDepth or package.json data.",
+    notReplaced: "It has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not.",
+  },
+  {
+    names: ["routing.enabled", "OMC_ROUTING_ENABLED"],
+    replacement: "routing.forceInherit: true, so agents inherit the session model",
+    notReplaced:
+      "routing.enabled is not read, so tier routing does not switch off with it. Standalone installs only add a start-up routing notice for forceInherit.",
   },
   {
     names: [
-      "routing.enabled",
       "routing.defaultTier",
       "routing.escalationEnabled",
       "routing.maxEscalations",
       "routing.agentOverrides",
       "routing.escalationKeywords",
       "routing.simplificationKeywords",
-      "OMC_ROUTING_ENABLED",
       "OMC_ROUTING_DEFAULT_TIER",
       "OMC_ESCALATION_ENABLED",
     ],
     replacement: "agents.<name>.model",
-    notReplaced: "No keywords raise or lower the tier.",
+    notReplaced: "No keywords raise or lower the tier. Only the plugin applies agents.<name>.model; standalone installs do not.",
   },
   {
     names: [
@@ -62,9 +67,9 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
       "OMC_DELEGATION_ROUTING_ENABLED",
       "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
     ],
-    replacement: "/team with team.roleRouting, for Codex or Gemini CLI workers",
+    replacement: "/team with team.roleRouting for Codex or Gemini CLI workers, and agents.<name>.model for a route to Claude",
     notReplaced:
-      "Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task.",
+      "Ordinary Agent calls are not routed; Codex and Gemini routes already fell back to Claude Task. Only the plugin applies agents.<name>.model.",
   },
   {
     names: ["externalModels.rolePreferences", "externalModels.taskPreferences"],
@@ -73,9 +78,9 @@ export const RETIRED_KEYS: readonly RetiredKey[] = [
   },
   {
     names: ["features.parallelExecution", "OMC_PARALLEL_EXECUTION"],
-    when: isFalse,
+    when: notTrue,
     replacement: "permissions.maxBackgroundTasks",
-    notReplaced: "It does not limit parallel agents in the foreground.",
+    notReplaced: "It does not limit parallel agents in the foreground. Only the plugin applies it; standalone installs do not.",
   },
 ];
 
