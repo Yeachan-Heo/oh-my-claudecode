@@ -561,8 +561,10 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
 
   // A failed thread can be listed again by the next poll, so its stored answer is kept for that poll. The first poll without
   // a failed thread drops every answer that is still stored.
-  if (!decisions.some((decision) => decision.outcome === "thread_failed")) answers.clear();
-  save(started);
+  const threadFailed = decisions.some((decision) => decision.outcome === "thread_failed");
+  if (!threadFailed) answers.clear();
+  // A stored answer needs its thread listed again, so the cursor stays where it was and the next poll starts from it.
+  save(threadFailed && answers.size > 0 ? cursor : started);
   return decisions;
 }
 

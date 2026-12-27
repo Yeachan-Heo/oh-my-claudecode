@@ -169,6 +169,9 @@ export function toLangEnum(
 /** Wall-clock budget for listing and searching the files of one ast tool call, in milliseconds. */
 export const AST_GREP_TIME_BUDGET_MS = 20_000;
 
+/** Most changes that ast_grep_replace lists in its output; the count still covers every change. */
+const MAX_SHOWN_CHANGES = 50;
+
 export interface AstToolRunOptions {
   /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
   timeBudgetMs?: number;
@@ -660,6 +663,8 @@ Examples:
 - "$X === null" - find null equality checks
 - "import $$$IMPORTS from '$MODULE'" - find imports
 
+Stops after about 20 seconds and says so in the result.
+
 Note: Patterns must be valid AST nodes for the language.`,
   schema: {
     pattern: z
@@ -709,8 +714,11 @@ Note: Patterns must be valid AST nodes for the language.`,
         };
       }
       const now = options.now ?? Date.now;
-      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
-      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const budget = options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS;
+      const start = now();
+      const deadline = start + budget;
+      // The listing gets half the budget, so a slow walk still leaves time to search the files it found.
+      const limit: WalkLimit = { deadline: start + budget / 2, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
       const scope = getFilesForLanguage(validatedPath, language, limit);
       const { files } = scope;
 
@@ -838,6 +846,8 @@ Examples:
 - Pattern: "var $NAME = $VALUE" → Replacement: "const $NAME = $VALUE"
 - Pattern: "$OBJ.forEach(($ITEM) => { $$$BODY })" → Replacement: "for (const $ITEM of $OBJ) { $$$BODY }"
 
+Stops after about 20 seconds. A stopped apply (dryRun=false) reports PARTIALLY APPLIED and how many files it left unchanged.
+
 IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to apply.`,
   schema: {
     pattern: z.string().describe("Pattern to match"),
@@ -872,8 +882,11 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         };
       }
       const now = options.now ?? Date.now;
-      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
-      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const budget = options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS;
+      const start = now();
+      const deadline = start + budget;
+      // The listing gets half the budget, so a slow walk still leaves time to search the files it found.
+      const limit: WalkLimit = { deadline: start + budget / 2, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
       const scope = getFilesForLanguage(validatedPath, language, limit);
       const { files } = scope;
 
@@ -911,6 +924,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       let totalReplacements = 0;
       let searchedFiles = 0;
       let timeLimited = false;
+      let writtenFiles = 0;
       const failed: { file: string; message: string }[] = [];
       const unchanged: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
@@ -1053,6 +1067,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
                 fallbackFiles.push(filePath);
               }
+              writtenFiles += 1;
             } catch (error) {
               // A write failure is reported, not counted as a replacement.
               failed.push({
@@ -1063,7 +1078,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
             }
           }
 
-          changes.push(...fileChanges);
+          changes.push(...fileChanges.slice(0, MAX_SHOWN_CHANGES - changes.length));
           totalReplacements += fileChanges.length;
         } catch {
           // Skip files that fail to parse
@@ -1087,10 +1102,11 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         };
       }
 
-      const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
+      const appliedMode = timeLimitReached ? "PARTIALLY APPLIED" : "CHANGES APPLIED";
+      const mode = dryRun ? "DRY RUN (no changes applied)" : appliedMode;
       const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${searchedFiles} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
-      const shownChanges = changes.slice(0, 50);
+      const shownChanges = changes;
       const changeList = isGroupedOutputEnabled()
         ? formatGroupedFiles(
             shownChanges.map((c) => ({
@@ -1104,12 +1120,15 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
             .join("\n\n");
 
       const footer =
-        changes.length > 50
-          ? `\n\n... and ${changes.length - 50} more changes`
+        totalReplacements > changes.length
+          ? `\n\n... and ${totalReplacements - changes.length} more changes`
           : "";
 
       const notices = [
         ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
+        ...(timeLimitReached && !dryRun && writtenFiles < files.length
+          ? [`Left unchanged ${files.length - writtenFiles} of ${files.length} file(s) in ${path}: the time limit stopped the run.`]
+          : []),
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
         ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),

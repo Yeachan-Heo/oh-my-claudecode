@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -50,6 +50,7 @@ async function replace(
   pattern: string,
   replacement: string,
   runOptions: AstToolRunOptions = {},
+  dryRun = true,
 ): Promise<string> {
   const result = await astGrepReplaceTool.handler(
     {
@@ -57,7 +58,7 @@ async function replace(
       replacement,
       language: 'typescript',
       path: project,
-      dryRun: true,
+      dryRun,
     },
     runOptions,
   );
@@ -154,6 +155,20 @@ describe('ast_grep_search time budget reporting', () => {
     expect(text).toContain(`Searched 0 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
     expect(text).toContain('Narrow "path" to search the rest.');
   });
+
+  it('gives the listing half the budget, so a walk cut short still searches the files it listed', async () => {
+    writeMany(3, 'export const value = 1;\n');
+    // Clock reads: the start, the directory, the first entry (listed), then the second entry, which is past the listing half.
+    let ticks = 0;
+
+    const text = await search('foo($X)', {}, {
+      timeBudgetMs: 1000,
+      now: () => ((ticks += 1) <= 3 ? 0 : 600),
+    });
+
+    expect(text).toContain(`Searched 1 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+    expect(text).not.toContain('No typescript files found');
+  });
 });
 
 describe('ast_grep_replace time budget reporting', () => {
@@ -195,5 +210,50 @@ describe('ast_grep_replace time budget reporting', () => {
     expect(text).toContain(`Searched 2 of 3 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
     expect(text).toContain('Narrow "path" to search the rest.');
     expect(text).toContain('To apply changes, run with dryRun: false');
+  });
+
+  it('gives the listing half the budget in a replace too', async () => {
+    writeMany(3, 'export const value = 1;\n');
+    let ticks = 0;
+
+    const text = await replace('foo($A)', 'bar($A)', {
+      timeBudgetMs: 1000,
+      now: () => ((ticks += 1) <= 3 ? 0 : 600),
+    });
+
+    expect(text).toContain(`Searched 1 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+  });
+
+  it('lists 50 changes and counts every change in the footer', async () => {
+    writeMany(60, 'export const one = foo(1);\n');
+
+    const text = await replace('foo($A)', 'bar($A)');
+
+    expect(text).toContain('Found 60 replacement(s) in 60 file(s)');
+    expect(text.split('\n  - foo(').length - 1).toBe(50);
+    expect(text).toContain('... and 10 more changes');
+  });
+
+  it('marks an apply that the time limit cut short PARTIALLY APPLIED and counts the files left unchanged', async () => {
+    writeMany(3, 'export const one = foo(1);\n');
+    // A complete apply makes the clock reads that the interrupted one makes up to its last file check.
+    let calls = 0;
+    await replace('foo($A)', 'bar($A)', { now: () => { calls += 1; return 0; } }, false);
+    writeMany(3, 'export const one = foo(1);\n');
+
+    let ticks = 0;
+    const text = await replace('foo($A)', 'bar($A)', {
+      timeBudgetMs: 1000,
+      now: () => (ticks += 1) < calls ? 0 : 1001,
+    }, false);
+
+    expect(text).toContain('PARTIALLY APPLIED');
+    expect(text).not.toContain('CHANGES APPLIED');
+    expect(text).toContain('Found 2 replacement(s) in 2 file(s)');
+    expect(text).toContain(`Searched 2 of 3 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+    expect(text).toContain('Left unchanged 1 of 3 file(s)');
+    const contents = readdirSync(project).map((name) => readFileSync(join(project, name), 'utf-8'));
+    expect(contents.filter((content) => content.includes('bar(1)'))).toHaveLength(2);
+    expect(contents.filter((content) => content.includes('foo(1)'))).toHaveLength(1);
   });
 });

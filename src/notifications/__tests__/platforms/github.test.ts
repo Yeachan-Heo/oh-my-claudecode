@@ -26,7 +26,7 @@ function pollDir(): string {
 }
 
 /** Writes the poll state the channel reads at the start of a poll. */
-function seedPoll(state: { connectedAt: string; cursor: string | null; seen: string[] }): void {
+function seedPoll(state: { connectedAt: string; cursor: string | null; seen: string[]; answers?: Record<string, string> }): void {
   mkdirSync(pollDir(), { recursive: true });
   writeFileSync(join(pollDir(), "poll.json"), JSON.stringify(state));
 }
@@ -476,7 +476,7 @@ describe("GitHub channel: replies and failures", () => {
     expect(await pollGithubOnce(options)).toMatchObject([{ outcome: "answered", segments: 3 }]);
     expect(fx.claudeCalls()).toHaveLength(1);
     expect(fx.posts().slice(3)).toEqual(["b".repeat(REPLY_SEGMENT_BYTES), "end"]);
-    expect(JSON.parse(readFileSync(join(channel, "poll.json"), "utf8"))).toMatchObject({ answers: {} });
+    expect(JSON.parse(readFileSync(join(channel, "poll.json"), "utf8")).answers).toEqual({});
   });
 
   it("does not send a comment again after its POST was refused, and records the refusal", async () => {
@@ -504,6 +504,38 @@ describe("GitHub channel: replies and failures", () => {
       { outcome: "answered", routeKey: ROUTE },
     ]);
     expect(fx.ghCalls().filter((call) => call.includes("issues/13")).length).toBe(3);
+  });
+
+  it("keeps a stored answer and the cursor when its thread fails, so the next poll sends the answer", async () => {
+    const route13 = "acme/app#issue:13";
+    seedPoll({
+      connectedAt: CONNECTED,
+      cursor: "2026-12-25T00:00:00.000Z",
+      seen: [],
+      answers: { [`${route13}:comment:201`]: "kept answer" },
+    });
+    fx.setFixture("notifications", [{ ...githubThread("5", "mention", 13), updated_at: "2026-12-26T00:00:00Z" }]);
+    fx.setFixture("repos/acme/app/issues/13", {
+      id: 1013,
+      title: "Issue",
+      body: "",
+      user: { login: "alice", type: "User" },
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    const pollState = () => JSON.parse(readFileSync(join(pollDir(), "poll.json"), "utf-8"));
+
+    // The comments of issue 13 are not there yet, so the thread fails.
+    const first = await pollGithubOnce(options);
+
+    expect(first).toMatchObject([{ outcome: "thread_failed", key: "thread:5" }]);
+    expect(pollState()).toMatchObject({ cursor: "2026-12-25T00:00:00.000Z", answers: { [`${route13}:comment:201`]: "kept answer" } });
+
+    fx.setFixture("repos/acme/app/issues/13/comments", [githubComment(201, "alice", "User", "@omcbot hej", "2026-12-26T00:00:00Z")]);
+    const second = await pollGithubOnce(options);
+
+    expect(second).toMatchObject([{ outcome: "answered", key: `${route13}:comment:201` }]);
+    expect(fx.claudeCalls()).toEqual([]);
+    expect(fx.posts()).toEqual(["kept answer"]);
   });
 
   it("stops a run that is waiting on claude: the run is killed, nothing is posted, and the request stays undecided", async () => {
