@@ -115,6 +115,11 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'omc a2a serve runs one claude -p for each message of an accepted peer (OMC_A2A_PEERS=1), billed to your Claude usage.',
       },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'omc a2a serve runs claude with Read, Grep and Glob in the folder it was started in, and sends the reply to the peer; with OMC_A2A_GUARD off, nothing checks the reply.',
+      },
     ],
     surface: 'both',
     needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'a2a' }],
@@ -175,14 +180,14 @@ const features: FeatureEntry[] = [
     id: 'agent-yield',
     group: 'teams',
     title: 'Structured agent results',
-    summary: 'Plugin only: add each agent_yield result to the main context, cut to 4 KB when longer.',
+    summary: 'Plugin only: add each foreground agent\'s agent_yield result to the caller context, cut to 4 KB if longer.',
     switch: { kind: 'env', env: 'OMC_AGENT_YIELD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'less-context',
         when: 'on',
-        text: 'The structured result is added to the main context, and a result longer than 4 KB is cut to 4 KB first.',
+        text: 'When a foreground Agent call returns, its structured result is added to the caller context, cut to 4 KB if longer. A background agent\'s result is not added.',
       },
       {
         kind: 'blocks',
@@ -470,7 +475,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Claude workers have their edits committed with git add -A, and each commit is merged into the leader branch while the team runs. Other workers are rebased. main and master are refused.',
+        text: 'Every worker\'s edits are committed with git add -A (Claude by a hook, other CLIs by a file watcher) and merged into your current branch while the team runs; the other workers are rebased. main and master are refused.',
       },
     ],
     surface: 'cli',
