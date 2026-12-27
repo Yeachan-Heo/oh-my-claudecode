@@ -85,6 +85,17 @@ describe("headless runner", () => {
     expect(calls()[1]).toContain(id);
   });
 
+  it("rejects with both errors when the session record cannot be removed", async () => {
+    const state = join(dir, "state");
+    const breaking = join(dir, "claude-breaking");
+    // The run replaces the directory of the sessions file with a plain file, so the rewrite after it fails.
+    writeFileSync(breaking, `#!/bin/sh\nrm -r '${state}'\n: > '${state}'\necho boom >&2\nexit 1\n`);
+    chmodSync(breaking, 0o755);
+
+    await expect(runHeadlessTurn({ ...options, claudeCommand: breaking, sessionsFile: join(state, "sessions.json") }))
+      .rejects.toThrow(/^headless run failed: boom; the session record of owner\/repo#issue:12 could not be removed: /);
+  });
+
   it("keeps a session per route and derives the id from the route key", () => {
     const first = routeSessionId("owner/repo#issue:12");
     expect(first).toBe(routeSessionId("owner/repo#issue:12"));

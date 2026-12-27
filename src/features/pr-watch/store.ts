@@ -113,7 +113,10 @@ function removeQuietly(file: string): void {
   }
 }
 
-/** Creates the watch for a PR, or rebinds an existing one to this directory and session. */
+/**
+ * Creates the watch for a PR, or rebinds an existing one to this directory and session. The daemon no longer reads a PR it
+ * last saw closed or merged, so adding it again forgets that state: the next cycle reads the PR, which may be open again.
+ */
 export function addWatch(input: AddWatchInput, root: string = prWatchRoot()): PrWatchRecord {
   const file = recordPath(root, input.owner, input.repo, input.number);
   return withRecordLock(file, () => {
@@ -133,6 +136,7 @@ export function addWatch(input: AddWatchInput, root: string = prWatchRoot()): Pr
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.role ? { role: input.role } : {}),
     };
+    if (record.lastState !== 'OPEN') delete record.lastState;
     writeRecordFile(file, record);
     return record;
   });

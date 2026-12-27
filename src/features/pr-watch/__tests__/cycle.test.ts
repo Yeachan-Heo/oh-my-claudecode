@@ -14,6 +14,7 @@ interface Script {
   comments: unknown[];
   rate: string;
   head: string;
+  state?: string;
 }
 
 /** A gh stand-in: answers from the mutable script and records every call. */
@@ -24,7 +25,7 @@ function scriptedGh(script: Script) {
     calls.push(joined);
     if (joined === 'api rate_limit') return { code: 0, stdout: script.rate, stderr: '' };
     if (joined.startsWith('pr view ')) {
-      return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }), stderr: '' };
+      return { code: 0, stdout: JSON.stringify({ state: script.state ?? 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }), stderr: '' };
     }
     if (joined.startsWith('pr checks ')) return { code: 0, stdout: script.checks, stderr: '' };
     if (joined.includes('/issues/') || joined.includes('/pulls/')) return { code: 0, stdout: JSON.stringify(script.comments), stderr: '' };
@@ -89,6 +90,22 @@ describe('runPrWatchCycle', () => {
     expect(events.map((e) => e.kind)).toEqual(['comments']);
     expect(events[0].summary).toContain('first');
     expect(events[0].summary).not.toContain('mine');
+  });
+
+  it('reads a closed PR again once it is reopened and added again', async () => {
+    const script: Script = { checks: '[]', comments: [], rate: RATE_OK, head: 'abc123', state: 'CLOSED' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    await runPrWatchCycle(context(gh.run), state);
+    expect(readRecord('acme', 'app', 12, root)?.lastState).toBe('CLOSED');
+
+    script.state = 'OPEN';
+    script.checks = JSON.stringify([{ name: 'build', bucket: 'fail' }]);
+    expect((await runPrWatchCycle(context(gh.run), state)).polled).toBe(0);
+    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'https://github.com/acme/app/pull/12', cwd: '/w/app', nowMs: 2 }, root);
+    expect((await runPrWatchCycle(context(gh.run), state)).polled).toBe(1);
+    expect(readRecord('acme', 'app', 12, root)?.lastState).toBe('OPEN');
+    expect(claimPending('/w/app', 's1', root).map((event) => event.kind)).toEqual(['state_change', 'ci_failure']);
   });
 
   it('polls a rotating window when more PRs are watched than the limit', async () => {

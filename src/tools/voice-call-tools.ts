@@ -25,7 +25,7 @@ const voiceCallSchema = {
   task: z.string().min(1).max(2000).optional().describe('What the agent must get done on the call, for initiate_call.'),
   text: z.string().min(1).max(400).optional().describe('The owner line for speak_to_user, or the note for steer_call.'),
   policy: z.enum(CALL_POLICIES).optional().describe('none: the agent speaks no line of its own; safe-read-only or owner: it answers alone with no tools.'),
-  mode: z.enum(['classic', 'realtime']).optional().describe('classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session.'),
+  mode: z.enum(['classic', 'realtime']).optional().describe('classic: Twilio speech turns. realtime: a Twilio media stream to a live voice session, which refuses continue_call and speak_to_user.'),
   pane: z.string().regex(/^w\d+:p\d+$/).optional().describe('Herdr pane that receives the report on end_call. Defaults to the pane of this session.'),
 };
 const argsSchema = z.object(voiceCallSchema);
