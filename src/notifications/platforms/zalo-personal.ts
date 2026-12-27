@@ -1,18 +1,19 @@
 /**
  * Zalo personal-account adapter over zca-js, an unofficial client for the personal Zalo API. It is optional: the package
  * is an optionalDependency and is loaded only when OMC_ZALO_PERSONAL=1. The session credentials are kept under
- * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code, written to qr.png
+ * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code, written to pairing-qr.png
  * in that directory (owner-only) and logged by path. Inbound: user and group messages with text, from any sender; the
  * listener's sender gate and pairing decide who gets an answer. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
  * (a thread id), with the thread type set by OMC_ZALO_PERSONAL_HOME_TYPE ("user" or "group", default "user").
  * zca-js is not an official Zalo API; the account can be restricted for automation, and this is stated in the setup notes.
  */
 
-import { mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { removePairingQr, writePairingQr } from "./pairing-qr.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 
 export interface ZaloPersonalSettings {
@@ -110,7 +111,7 @@ function credentialsFile(settings: ZaloPersonalSettings): string {
 
 /** The pairing QR code: written while a pairing waits for the scan, removed when the pairing ends. */
 function qrCodeFile(settings: ZaloPersonalSettings): string {
-  return join(settings.authDir, "qr.png");
+  return join(settings.authDir, "pairing-qr.png");
 }
 
 /** Resolves undefined when the signal aborts, or at once when it has already aborted. */
@@ -139,7 +140,7 @@ async function pair(
   let credentials: StoredCredentials | undefined;
   let actions: LoginEvent["actions"];
   const onAbort = () => {
-    rmSync(qrFile, { force: true });
+    removePairingQr(qrFile);
     actions?.abort();
   };
   signal.addEventListener("abort", onAbort, { once: true });
@@ -151,8 +152,7 @@ async function pair(
         return;
       }
       if (event.type === QR_GENERATED && event.data && "image" in event.data) {
-        mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
-        writeFileSync(qrFile, Buffer.from(event.data.image, "base64"), { mode: 0o600 });
+        writePairingQr(qrFile, Buffer.from(event.data.image, "base64"));
         log(`Zalo personal: scan the QR code in ${qrFile} with the Zalo app to pair this session`);
       }
       if (event.type === QR_EXPIRED) {
@@ -176,7 +176,7 @@ async function pair(
     return api;
   } finally {
     signal.removeEventListener("abort", onAbort);
-    rmSync(qrFile, { force: true });
+    removePairingQr(qrFile);
   }
 }
 

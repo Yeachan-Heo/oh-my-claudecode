@@ -370,7 +370,7 @@ function parseNotifications(body: string, clientState: string): GraphNotificatio
       continue;
     }
     if (typeof item.resource !== 'string' || typeof item.changeType !== 'string') return null;
-    const id = nonEmpty(item.id) ?? notificationKey(['change', subscriptionId, item.resource, item.changeType]);
+    const id = nonEmpty(item.id) ?? changeKey(item, ['change', subscriptionId, item.resource, item.changeType]);
     out.push({ kind: 'change', id, subscriptionId, resource: item.resource, changeType: item.changeType });
   }
   return out;
@@ -389,8 +389,31 @@ function notificationKey(fields: string[]): string {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
+/**
+ * The key of a change notification without an id. A redelivery gets the same key. An update without an etag looks the same
+ * as the next update of its resource, so it gets a new key: a repeat is better than a loss.
+ */
+function changeKey(item: Record<string, unknown>, fields: string[]): string {
+  const etag = isRecord(item.resourceData) ? item.resourceData['@odata.etag'] : undefined;
+  if (etag !== undefined) return notificationKey([...fields, String(etag)]);
+  return item.changeType === 'updated' ? randomUUID() : notificationKey(fields);
+}
+
+/**
+ * Whether the list covers the resource. A transcript notification names the transcript under its organizer, not the resource
+ * that was subscribed to, so an entry for a subscription that sends it covers it too.
+ */
 function acceptedResource(resource: string, accepted: readonly string[]): boolean {
-  return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
+  const names = [resource];
+  const transcript = parseTranscriptResource(resource);
+  if (transcript) {
+    names.push(
+      'communications/onlineMeetings/getAllTranscripts',
+      `communications/onlineMeetings/${transcript.meetingId}/transcripts`,
+      `users/${transcript.userId}/onlineMeetings/getAllTranscripts`,
+    );
+  }
+  return accepted.some((entry) => names.some((name) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry)));
 }
 
 /** Compares two secrets through their digests, so the comparison takes the same time for any length. */
