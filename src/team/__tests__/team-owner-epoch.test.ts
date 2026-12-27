@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -225,6 +226,23 @@ describe('runtime owner epochs', () => {
     publishOwnerEpoch(cwd, teamName, 2, { pid: process.pid, processStartedAt: start!, nonce: 'two' });
     expect(checkOwnerFence(cwd, teamName, { epoch: 1, nonce: 'one' })).toEqual({ ok: false, reason: 'superseded' });
     expect(() => requireOwnerFence(cwd, teamName, { epoch: 1, nonce: 'one' })).toThrow('runtime_owner_fence_lost');
+  });
+
+  it.skipIf(process.platform !== 'linux')('recognizes a killed owner before its zombie is reaped', () => {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const pid = child.pid!;
+    const owner = { pid, process_started_at: currentProcessStartIdentity(pid)! };
+    child.kill('SIGKILL');
+
+    // Keep libuv from reaping the child until we have checked the retained PID.
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 2000;
+    while (!readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ')) {
+      if (Date.now() >= deadline) throw new Error('child did not become a zombie');
+      Atomics.wait(wait, 0, 0, 5);
+    }
+    expect(currentProcessStartIdentity(pid)).toBe(owner.process_started_at);
+    expect(isProcessIdentityDead(owner)).toBe(true);
   });
 
   it('treats blank or malformed live-PID identities as unverifiable, never dead', () => {

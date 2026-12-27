@@ -87,6 +87,7 @@ export function processStartIdentityForPlatform(
 interface ProcessStartIdentityProbe {
   identity: string | null;
   precise: boolean;
+  terminal?: boolean;
 }
 
 function darwinProcessStartIdentityFromNative(pid: number): string | null {
@@ -129,7 +130,10 @@ function probeProcessStartIdentityForPlatform(
       const fields = stat.slice(close + 2).trim().split(/\s+/);
       const ticks = fields[19];
       if (!ticks) return { identity: null, precise: false };
-      if (!strict) return { identity: `linux:${ticks}`, precise: false };
+      if (!strict) {
+        // Zombies retain their PID and start ticks until the parent reaps them.
+        return { identity: `linux:${ticks}`, precise: false, terminal: fields[0] === 'Z' || fields[0] === 'X' };
+      }
       if (!/^[1-9]\d*$/.test(ticks)) return { identity: null, precise: false };
       const bootId = String(read('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(bootId)) {
@@ -279,9 +283,9 @@ export function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'pr
   } catch (error: unknown) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
-  const observed = currentProcessStartIdentity(record.pid);
+  const { identity, terminal } = probeProcessStartIdentityForPlatform(record.pid, process.platform, execFileSync, readFileSync, false);
   // Unknown or malformed identity is never positive proof of death.
-  return isValidProcessStartIdentity(observed) && !processStartIdentitiesMayMatch(record.process_started_at, observed);
+  return isValidProcessStartIdentity(identity) && (terminal === true || !processStartIdentitiesMayMatch(record.process_started_at, identity));
 }
 
 export function readLatestOwnerEpoch(cwd: string, teamName: string): OwnerEpochRecord | null {
