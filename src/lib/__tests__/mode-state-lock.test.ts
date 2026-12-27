@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -125,6 +125,98 @@ describe('state mutation lock fallback', () => {
     expect(result).toEqual({ acquired: false, value: undefined });
     expect(JSON.parse(readFileSync(lockPath, 'utf8'))).toEqual(fsControl.replacement);
     expect(getStateMutationLockFailureMessage()).toContain('contention');
+  });
+
+  it('keeps refusing a hard-linked SQLite sidecar after a native-binding failure was recorded', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-sidecar-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+    expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: true, value: 'held' });
+
+    delete process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE;
+    const walPath = join(directory, '.state-mutation-locks.db-wal');
+    writeFileSync(walPath, '');
+    linkSync(walPath, join(directory, 'wal-alias'));
+
+    expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    expect(getStateMutationLockFailureMessage()).toContain('could not be verified');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
+  });
+
+  it('reports contention, not the file fallback, when the SQLite open is busy', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_SQLITE_OPEN_BUSY = '1';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-busy-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+
+    try {
+      expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    } finally {
+      delete process.env.OMC_TEST_SQLITE_OPEN_BUSY;
+    }
+    expect(getStateMutationLockFailureMessage()).toContain('contention');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
+  });
+
+  it('reports contention for an extended SQLite busy code as for SQLITE_BUSY', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_SQLITE_OPEN_BUSY = 'SQLITE_BUSY_RECOVERY';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-busy-extended-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+
+    try {
+      expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    } finally {
+      delete process.env.OMC_TEST_SQLITE_OPEN_BUSY;
+    }
+    expect(getStateMutationLockFailureMessage()).toContain('contention');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
+  });
+
+  it('keeps a mutation and releases cleanly when the file-backed lock artifact disappears before release', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-release-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+    const lockPath = `${statePath}.mutation.lock`;
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const result = withStateFileMutationLock(statePath, () => {
+        rmSync(lockPath, { force: true });
+        return 'mutated';
+      });
+
+      expect(result).toEqual({ acquired: true, value: 'mutated' });
+      expect(existsSync(lockPath)).toBe(false);
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('state_mutation_lock_absent_on_release'));
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('retries a dead SQLite-backed owner whose artifact vanishes during the liveness probe', () => {
+    process.env.NODE_ENV = 'test';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-vanish-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+    const lockPath = `${statePath}.mutation.lock`;
+    const deadPid = 999999999;
+    writeFileSync(lockPath, JSON.stringify(owner(deadPid, '1')));
+    probeControl.pid = deadPid;
+    probeControl.onProbe = () => rmSync(lockPath, { force: true });
+
+    const result = withStateFileMutationLock(statePath, () => 'held');
+
+    expect(probeControl.onProbe).toBeUndefined();
+    expect(result).toEqual({ acquired: true, value: 'held' });
+    // The SQLite backend must have run; the file backend never creates this database.
+    expect(existsSync(join(directory, '.state-mutation-locks.db'))).toBe(true);
   });
 });
 

@@ -253,7 +253,7 @@ process.stdin.on('end', () => {
     '**Completion Claim:**', state.completion_claim, '',
     state.architect_feedback ? '**Previous Architect Feedback (rejected):**\n' + state.architect_feedback + '\n' : '',
     '3. **Based on the response:**',
-    '   - If APPROVED: Output the exact correlated approval tag ' + tick + tag + tick + ', then run ' + tick + '/oh-my-claudecode:cancel' + tick + ' to cleanly exit',
+    '   - If APPROVED: the approval tag ' + tick + tag + tick + ' is in the reviewer report; do not output it yourself. Run ' + tick + '/oh-my-claudecode:cancel' + tick + ' to cleanly exit',
     '', '</ralph-verification>', '', '---', '',
   ].join('\n');
   process.stdout.write(JSON.stringify(process.env.BRIDGE_SHAPE === 'message' ? { continue: false, message: text } : { decision: 'block', reason: text }));
@@ -514,7 +514,7 @@ describe('every output of a hook goes through its cleaning point', () => {
   it('persistent-mode.mjs writes its output only in emit()', () => {
     const source = readFileSync(join(REPO_ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
     expect(countOf(source, /console\.log\(/g)).toBe(1);
-    const emit = source.slice(source.indexOf('function emit(output) {'));
+    const emit = source.slice(source.indexOf('function emit(output, { turnEnds = true } = {}) {'));
     expect(emit.slice(0, emit.indexOf('\n}\n'))).toContain('console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));');
     expect(countOf(source, /\bemit\(/g)).toBeGreaterThan(40);
     // The one other write is the plain continue answer of the safety timeout.
@@ -534,7 +534,7 @@ describe('every output of a hook goes through its cleaning point', () => {
 describe('post-tool-verifier, runs-reconciler and stale-run-reporter emit through the cleaning point', () => {
   it('post-tool-verifier.mjs cleans and bounds its response where it writes it', () => {
     const source = readFileSync(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), 'utf8');
-    expect(source).toContain('console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));');
+    expect(source).toContain('writeHookOutput(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));');
   });
 
   // The reconciler reads the last 200 entries of the ledger; with names of 150 characters they are over the limit.

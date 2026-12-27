@@ -12,7 +12,7 @@ export const EFFECT_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const RULE_FIELDS = new Set(['tool', 'match', 'effect_kind', 'require', 'owner_authorization_ref']);
 const REQUIRE_VALUES = new Set(['strict', 'explicit_no_blind_retry']);
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 
 function ruleProblem(rule) {
   if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) return 'not an object';
@@ -83,7 +83,8 @@ function inputText(value) {
 
 /**
  * The first rule that covers a call: the same tool, and the rule's match occurs in the call's string values. A match of
- * `*` covers every input of the tool.
+ * `*` covers every input of the tool. A Monitor call whose input has a string `command` runs it as a Bash call does, so a
+ * Bash rule covers it too; a Monitor call without a command string is not covered by a Bash rule.
  * @param {object[]} rules
  * @param {string} toolName
  * @param {unknown} toolInput
@@ -91,18 +92,23 @@ function inputText(value) {
  */
 export function findProtectedRule(rules, toolName, toolInput) {
   const text = inputText(toolInput);
-  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.includes(rule.match)));
+  const monitorRunsCommand = toolName === 'Monitor' && typeof toolInput?.command === 'string';
+  const sameTool = (rule) => rule.tool === toolName || (monitorRunsCommand && rule.tool === 'Bash');
+  return rules.find((rule) => sameTool(rule) && (rule.match === '*' || text.includes(rule.match)));
 }
 
 /**
- * Whether a call writes the rules file or moves/removes its `.omc` directory: a file tool that names either, or a
- * destructive shell command that mentions the rules file or `.omc` as a whole path token. The name is compared without
- * case, so a write that uses different casing is still caught on case-insensitive volumes.
+ * Whether a call writes the rules file, or moves/removes its `.omc` directory while `removal` is true: a file tool that names
+ * either, a shell command that mentions the rules file by name, or a destructive shell command that mentions `.omc` as a whole
+ * path token. A name is refused whatever `removal` is; the guard passes whether effect state exists as `removal`, so a removal
+ * of `.omc` is refused only then. The name is compared without case, so a write with different casing is still caught on
+ * case-insensitive volumes.
  * @param {string} toolName
  * @param {unknown} toolInput
+ * @param {boolean} [removal=true]
  * @returns {boolean}
  */
-export function isEffectRulesWrite(toolName, toolInput) {
+export function isEffectRulesWrite(toolName, toolInput, removal = true) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   if (WRITE_TOOLS.has(toolName)) {
     return [input.file_path, input.notebook_path, input.path].some(
@@ -114,10 +120,21 @@ export function isEffectRulesWrite(toolName, toolInput) {
   if (SHELL_TOOLS.has(toolName)) {
     if (typeof input.command !== 'string') return false;
     if (input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE)) return true;
-    // Moving or removing the whole policy directory would leave the file absent, which the guard reads as no policy.
-    return DESTRUCTIVE_COMMAND.test(input.command) && POLICY_DIRECTORY.test(input.command);
+    return removal && removesPolicyDirectory(toolName, toolInput);
   }
   return false;
+}
+
+/**
+ * Whether a destructive shell command moves or removes the whole policy directory `.omc`: the rules file would then be absent,
+ * which the guard reads as no policy.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {boolean}
+ */
+export function removesPolicyDirectory(toolName, toolInput) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  return SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && DESTRUCTIVE_COMMAND.test(input.command) && POLICY_DIRECTORY.test(input.command);
 }
 
 const DESTRUCTIVE_COMMAND = /\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.rename)\b/i;

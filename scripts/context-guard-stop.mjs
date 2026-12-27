@@ -33,6 +33,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
@@ -209,6 +210,7 @@ async function contextStopDecision(data) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
       console.log(JSON.stringify(CONTINUE));
@@ -217,6 +219,14 @@ async function main() {
 
     const input = await readStdin();
     const data = JSON.parse(input);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { graceLease, touchLease, stopListsBackgroundWork, deliverSystemMessage, STOP_GRACE_SEC } = await import('./lib/keep-awake.mjs');
+        // Background work runs without tool calls, so a Stop that lists it keeps the normal lease; any other Stop shortens the lease to STOP_GRACE_SEC.
+        const notice = stopListsBackgroundWork(data) ? touchLease(data.session_id, 900) : graceLease(data.session_id, STOP_GRACE_SEC);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the stop hook */ }
+    }
     let output = await contextStopDecision(data);
 
     // Content rules (OMC_CONTENT_RULES=1) run only when the context check continues; the module is loaded only then.

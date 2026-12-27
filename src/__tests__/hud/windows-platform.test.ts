@@ -76,6 +76,7 @@ describe('Windows HUD Platform Fixes (#739)', () => {
     const buildScripts = [
       'scripts/build-mcp-server.mjs',
       'scripts/build-lsp-daemon.mjs',
+      'scripts/build-repo-map-refresh.mjs',
     ];
 
     for (const script of buildScripts) {
@@ -213,7 +214,7 @@ describe('Windows HUD Platform Fixes (#739)', () => {
       expect(getGitBranch(cwd)).toBe('feature/space;name\\branch');
       expect(execFileSync).toHaveBeenCalledWith(
         'git',
-        ['branch', '--show-current'],
+        ['-c', 'core.fsmonitor=false', 'branch', '--show-current'],
         {
           cwd,
           encoding: 'utf-8',

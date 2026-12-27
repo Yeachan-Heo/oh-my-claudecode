@@ -1,5 +1,6 @@
 'use strict';
-// Subagent roles for the account pool. The SubagentStart hook writes one file per subagent of a provider session, and the
+// Subagent roles for the account pool. The SubagentStart hook writes one file per subagent of a provider session that has roles on
+// (OMC_PROVIDER_AGENT_ROLES, see subagent-tracker.mjs), and the
 // gateway reads it for each request that carries that agent id (header x-claude-code-agent-id). The pool then picks an
 // account that declares the role (accounts[].roles). The file is <accounts>/agents/<session>/<agent>.json, mode 0600, written
 // atomically (temporary file, then rename) with no lock: one file per agent, so parallel hooks never share a file. The

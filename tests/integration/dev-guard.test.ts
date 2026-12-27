@@ -71,6 +71,17 @@ const BLOCKED: string[] = [
   'sudo rm /dev/null', 'sudo -u root rm /dev/null', 'sudo bash -c "rm /dev/null"', 'env rm /dev/null', 'env FOO=1 rm /dev/null',
   'FOO=1 rm /dev/null', 'command rm /dev/null', 'nice -n 10 rm /dev/null', 'nohup rm /dev/null', 'timeout 5 rm /dev/null',
   'timeout -s KILL 5 rm /dev/null', 'sudo nice -n 5 timeout 9 rm /dev/null', 'echo /dev/null | xargs rm', 'xargs rm /dev/null',
+  // xargs reads a here-string or a here-document as its input, as it reads a pipe from echo: a path under /dev there is refused too
+  'xargs rm <<< /dev/null', "xargs rm <<<'/dev/null'", 'xargs -n1 rm <<< /dev/null', 'xargs -I{} rm {} <<< /dev/null', "xargs rm <<'EOF'\n/dev/null\nEOF",
+  "xargs -I{} chmod 666 {} <<'EOF'\n/dev/null\nEOF", 'xargs rm <<< "/dev/null"', `xargs rm <<< '"/dev/null"'`, 'xargs rm <<< "a /dev/null"', 'cd /dev && xargs rm <<< null',
+  // xargs removes the quotes and backslashes of its input inside a word, so a path split by them is one path under /dev
+  `xargs rm <<< '/de"v"/null'`, `xargs rm <<< '/de\\v/null'`, `xargs rm <<< "'/de'v/null"`,
+  // inside double quotes a backslash is an ordinary character for xargs, so the quote closes before the blank and /dev/null is a word of its own
+  `xargs rm <<< '"x\\" /dev/null'`,
+  // an unquoted here-document delimiter, <<- with a tab, and -d or -0 (the delimiter changes, the input is read with the same quote rules)
+  "xargs rm <<EOF\n/dev/null\nEOF", "xargs rm <<-EOF\n\t/dev/null\nEOF", `xargs -d '\\n' rm <<< /dev/null`, 'xargs -0 rm <<< /dev/null',
+  // xargs -d and --delimiter split the input on their character (blanks and quotes are ordinary there), so a path after the delimiter is a word of its own
+  "xargs -d , rm <<< 'x,/dev/sda,y'", "xargs --delimiter=, rm <<< 'x,/dev/sda,y'", "xargs --delimiter , rm <<< 'x,/dev/sda,y'", "xargs -d, rm <<< 'x,/dev/sda,y'", "xargs -rd: rm <<< 'a:/dev/sda'", "xargs -d '\\x2c' rm <<< 'x,/dev/sda'",
   'ls /dev | xargs rm -rf', 'find /dev -name x | xargs sed -i s/a/b/',
   // long options of the wrappers with their value in the next argument, env -S, more than ten wrappers, coproc
   'sudo --user root rm /dev/null', 'sudo --chdir /tmp rm /dev/null', 'env --unset X rm /dev/null', 'env --chdir /tmp rm /dev/null', "env -S 'rm -f /dev/null'", 'env --split-string="rm /dev/null"', "env -S'rm /dev/null'",
@@ -132,7 +143,7 @@ const BLOCKED: string[] = [
   'find /dev -execdir rm {} \\;', 'find /dev -ok rm {} \\;', 'find /dev -okdir rm {} \\;', 'find . -fprint /dev/sda', "find /dev -exec sh -c 'rm {}' \\;",
   'find /dev -exec sed -i s/a/b/ {} +', "rm $'/dev/null'", 'rm /dev/null/', 'sed -l 5 -i s/a/b/ /dev/null', 'sed -sni p /dev/null', "perl -pie 's/a/b/' /dev/null",
   'rm -rf /dev*', 'rm /dev*', 'rm /dev$X', 'rm /dev/$X', "su -c 'rm /dev/null' root", "runuser -c 'rm /dev/null' x", "flock /tmp/lock -c 'rm /dev/null'",
-  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'link x /dev/null',
+  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'rsync -a a b --write-batch /dev/sda', 'link x /dev/null',
   'chattr +i /dev/null', 'setfacl -m u:x:rw /dev/null', 'setfattr -n user.x -v y /dev/null', 'sponge /dev/sda', 'echo x | sponge /dev/sda',
   'rm /dev/shm', 'mv /dev/shm /tmp/x', 'chmod 000 /dev/shm', 'cp x /dev/shmx', 'ln -s a /dev/shm/../null',
   // nesting: five levels are followed, beyond the limit a visible /dev path is refused
@@ -252,6 +263,10 @@ const ALLOWED: string[] = [
   'echo x | xargs rm', "ls -d x 2>/dev/null | xargs rm -rf", 'sort x | tee /dev/stderr | xargs -r rm -rf', 'cat /dev/null | xargs rm', 'ssh host ls /dev', "ssh host 'cat /dev/null'",
   'echo "rm /dev/null"', "echo 'rm -f /dev/null'", 'git commit -m "rm /dev/null"', "grep -r 'rm /dev/null' .", "cat <<'EOF'\nrm /dev/null\nEOF",
   'bash script.sh', "bash -c 'echo hi > /dev/null'", 'sudo ls /dev', 'sudo -u root ls /dev', "bash <<'EOF'\necho hi > /dev/null\nEOF",
+  // a here-string or a here-document to xargs that names no path under /dev, a scratch path, or a command that only reads it
+  'xargs rm <<< /tmp/x', 'xargs rm <<< /dev/shm/x', 'xargs cat <<< /dev/null', 'xargs echo <<< /dev/null', "xargs rm <<'EOF'\nx\nEOF", 'xargs -I{} cp {} ./e <<< /dev/null',
+  // a word that only looks like /dev after the split: a relative path, or a quoted word whose blank stays inside it
+  'xargs rm <<< "x/dev/null"', `xargs rm <<< '"x /dev/null"'`,
   // xargs -I puts the path in the place of the replace string, and the file after a find test such as -newer is only compared with
   'echo /dev/null | xargs -I{} cp {} ./empty', 'ls /dev/disk/by-id/* | xargs -I{} ln -s {} ./links/', "find . -newer /dev/null -name '*.tmp' | xargs rm -f", 'find . -samefile /dev/null | xargs rm', 'find . -newerBt /dev/null | xargs rm',
   'echo /dev/null | xargs -i cp {} ./e', 'echo /dev/null | xargs --replace=@ cp @ ./e', 'echo /dev/null | xargs -I @ cp @ ./e',
@@ -380,6 +395,71 @@ const ALLOWED: string[] = [
   "tar -tf a.tar --to-command='rm /dev/null'", "tar -cf a.tar --to-command='rm /dev/null' f", "tar -xOf a.tar --to-command='rm /dev/null'", "tar -xf a.tar --to-stdout --to-command='rm /dev/null'", "tar -xf a.tar --to-command='rm /dev/null' -O",
   "tar xOf a.tar --to-command='rm /dev/null'", "tar -df a.tar --to-command='rm /dev/null'", "tar -rf a.tar --to-command='rm /dev/null' f", "tar --delete -f a.tar --to-command='rm /dev/null' f", "tar -tf a.tar --to-command 'rm /dev/null'",
 ];
+
+// The commands and wrappers of the device guard that take a path under /dev: each is refused when it writes that device, and its read-only form passes.
+describe('/dev guard: device commands and wrappers', () => {
+  it.each([
+    'mkswap /dev/sdb1', 'mkswap -L swap /dev/sdb1', 'mkswap -p 4096 -f /dev/sdb1 /dev/sdc1', 'mkswap --label=swap /dev/sdb1', 'sudo mkswap /dev/sdb1', 'timeout 9 mkswap /dev/sdb1',
+    'blkdiscard /dev/sdb', 'blkdiscard -v /dev/sdb', 'blkdiscard -o 0 -l 4096 /dev/sdb', 'blkdiscard -s /dev/nvme0n1', 'sudo blkdiscard --length 1G /dev/sdb', 'blkdiscard -p 65536 /dev/sdb',
+    'losetup -d /dev/loop0', 'losetup --detach /dev/loop0', 'losetup -c /dev/loop0', 'losetup /dev/loop0 /tmp/disk.img', 'losetup -o 512 /dev/loop0 disk.img', 'losetup -f /dev/sdb1', 'losetup --find --show /dev/sdb1', 'losetup -j /tmp/x -d /dev/loop0',
+    'cryptsetup luksFormat /dev/sdb1', 'cryptsetup -q luksFormat /dev/sdb1', 'cryptsetup --type luks2 luksFormat /dev/sdb1', 'cryptsetup open /dev/sdb1 secret', 'cryptsetup luksRemoveKey /dev/sdb1',
+    'cryptsetup erase /dev/sdb1', 'cryptsetup reencrypt /dev/sdb1', 'cryptsetup luksFormat /dev/sdb1 --key-file /dev/urandom', 'cryptsetup luksHeaderRestore /dev/sdb1 --header-backup-file /tmp/h.img',
+    'cryptsetup luksHeaderBackup /tmp/a.img --header-backup-file /dev/sdb1', 'sudo cryptsetup luksFormat /dev/sdb1',
+    'flock /tmp/lock rm /dev/null', 'flock -n /tmp/lock mkswap /dev/sdb1', 'flock -w 5 /tmp/lock blkdiscard /dev/sdb', 'flock /tmp/lock -c "blkdiscard /dev/sdb"', 'flock /tmp/lock -c "mkswap /dev/sdb1"',
+    'runuser -u root -- rm /dev/null', 'runuser -u root rm /dev/null', 'runuser root rm /dev/null', 'runuser -- root rm /dev/null', 'runuser - root rm /dev/null', 'runuser -l root -c "mkswap /dev/sdb1"', 'runuser -u root -c "rm /dev/null"',
+    'echo /dev/null | xargs -rI {} rm {}', 'echo /dev/null | xargs -0rn1 rm', 'echo /dev/null | xargs -ri{} rm {}', 'echo /dev/null | xargs -rd, rm',
+    'runuser -c "cp /tmp/a.img /dev/sdb" root', 'runuser -c "cp /tmp/a /dev/sda" root', 'runuser -c "rm /dev/null" root', 'runuser -c "losetup -d /dev/loop0" root', 'runuser -u root -c "cp /tmp/a /dev/sdb" extra',
+    'flock --wait 5 /tmp/lock mkswap /dev/sdb1', 'flock --wait=5 /tmp/lock blkdiscard /dev/sdb',
+    'losetup -d -O NAME /dev/loop0', 'cryptsetup -h sha512 luksFormat /dev/sdb1', 'cryptsetup -v -h sha512 -s 512 luksFormat /dev/sda3', 'cryptsetup -M luks2 luksFormat /dev/sdb1',
+    'cryptsetup -o 0 luksFormat /dev/sdb1', 'cryptsetup --header /dev/sdb2 luksFormat disk.img', 'cryptsetup --header=/dev/sdb2 luksHeaderRestore disk.img',
+    'cryptsetup luksUUID --uuid 1234 /dev/sdb1', 'cryptsetup luksUUID --uuid=1234 /dev/sdb1',
+    'cryptsetup luksFormat --pbkdf argon2id /dev/sdb1', 'cryptsetup luksFormat --label backup /dev/sdb1', 'cryptsetup luksFormat --sector-size 4096 /dev/sdb1',
+    'cryptsetup luksAddKey --pbkdf pbkdf2 /dev/sda3', 'cryptsetup luksFormat disk.img /dev/sdb1', 'cryptsetup --pbkdf-memory 1024 luksFormat disk.img /dev/sdb1',
+    'cryptsetup -h luksDump /dev/sdb1', 'runuser -c true -c "rm /dev/null" root', 'runuser root - -c "rm /dev/null"', 'runuser root extra -c "rm /dev/null"',
+    'runuser -u root -c true -c "rm /dev/null"',
+    'runuser -c "rm /dev/null" -c', 'flock /tmp/l script -c "rm /dev/null"', 'flock /tmp/l bash --command "rm /dev/null"',
+    'flock /tmp/l bash -c"rm /dev/null"', 'flock /tmp/l -c true -c "rm /dev/null"',
+    'runuser -u root --session-command "rm /dev/null"', 'runuser root --session-command "rm /dev/null"', 'runuser -u root --session-command="rm /dev/null"',
+    "su --session-command 'rm /dev/null' root", "su --session-command='rm /dev/null' root", "su -lc 'rm /dev/null' root", "su -c 'ls /dev' --command 'rm /dev/null' root",
+    'losetup -d/dev/loop0', 'losetup --detach=/dev/loop0', 'losetup -c/dev/loop0', 'losetup --set-capacity=/dev/loop0',
+    'cryptsetup luksFormat /dev/urandom', 'cryptsetup -q luksFormat /dev/stdin --key-file /tmp/k < /dev/sdb', 'cryptsetup luksAddKey /dev/stdin disk.img',
+    'cryptsetup luksHeaderRestore /dev/stdin --header-backup-file /tmp/h.img',
+    'cryptsetup -I sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity=sha256 luksFormat /dev/sdb1',
+    'cryptsetup luksFormat --sector-size 4096 /dev/stdin < /dev/sdb', 'cryptsetup create x /dev/stdin', 'cryptsetup token import /dev/stdin',
+  ])('refuses %j', (command) => {
+    const v = verdict(command);
+    expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
+    expect(v.checks).toContain('dev-path');
+  });
+
+  it.each([
+    'mkswap --help', 'mkswap -V', 'blkdiscard --help', 'losetup -a', 'losetup -l', 'losetup -j /tmp/disk.img', 'losetup -f', 'losetup /dev/loop0',
+    'cryptsetup isLuks /dev/sdb1', 'cryptsetup luksDump /dev/sdb1', 'cryptsetup status secret', 'cryptsetup --help', 'cryptsetup benchmark',
+    'cryptsetup luksHeaderBackup /dev/sdb1 --header-backup-file /tmp/h.img', 'cryptsetup -q luksDump /dev/sdb1',
+    'flock /tmp/lock true', 'flock -n /tmp/lock -c "ls /dev"', 'flock /tmp/lock ls /dev', 'flock /dev/null true',
+    'runuser -u root -- ls /dev', 'runuser -u root -c "ls /dev/shm"', 'runuser -l root -c "echo ok"', 'runuser root -c "cat /dev/sda"',
+    'echo /dev/null | xargs -rn1 ls', 'echo x | xargs -rI {} ls /dev/null', 'echo /dev/null | xargs -ri{} ls {}', 'echo /dev/null | xargs -0rn1 cat',
+    'runuser -c "losetup /dev/loop0" root', 'runuser -u root -c "losetup /dev/loop0"', 'runuser -c "ls /dev/shm" root',
+    'losetup -n -O BACK-FILE /dev/loop0', 'losetup -l --output NAME,BACK-FILE /dev/loop0', 'losetup -O NAME /dev/loop0',
+    'cryptsetup luksUUID /dev/sdb1', 'cryptsetup bitlkDump /dev/sdb1', 'cryptsetup fvault2Dump /dev/sdb1',
+    'cryptsetup --header /tmp/h.img luksDump /dev/sdb1', 'cryptsetup -M luks2 luksDump /dev/sdb1', 'cryptsetup --type luks2 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/urandom', 'cryptsetup luksAddKey disk.img /dev/stdin', 'cryptsetup luksFormat disk.img',
+    'mkswap swap.img', 'blkdiscard disk.img', 'losetup -f disk.img', 'flock --wait 5 /tmp/lock true',
+    'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
+    'cryptsetup luksFormat --key-file /dev/stdin disk.img', 'cd "$DIR" && cryptsetup luksFormat /tmp/disk.img',
+    'runuser -c "rm /dev/null" -c "losetup /dev/loop0" root',
+    'cryptsetup --keyfile-offset 4096 luksDump /dev/sdb1', 'cryptsetup --token-id 0 luksDump /dev/sdb1',
+    'cryptsetup --volume-key-file /tmp/k luksDump --dump-volume-key /dev/sdb1',
+    'cd "$DIR" && cryptsetup close name', 'cd "$DIR" && cryptsetup open /tmp/disk.img name',
+    'cryptsetup -I sha256 luksDump /dev/sdb1', 'cryptsetup --integrity sha256 luksDump /dev/sdb1', 'cryptsetup --integrity=sha256 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/stdin', "su --session-command 'ls /dev' root", 'runuser -u root --session-command "ls /dev/shm"',
+    'cryptsetup luksFormat --sector-size 4096 disk.img /dev/urandom',
+  ])('allows %j', (command) => {
+    const v = verdict(command);
+    expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');
+    expect(v.decision, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).toBe('allow');
+  });
+});
 
 describe('/dev guard: Bash commands', () => {
   it.each(BLOCKED)('refuses %j', (command) => {
@@ -735,6 +815,17 @@ describe('/dev guard in the pre-tool-enforcer hook', () => {
     }
   });
 
+  it('sends an edit_file call through the /dev guard only with OMC_SHELL_CHECKS=1', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const input = { input: '[/dev/null#ABCD]\nPUT 1.=1:\n+x' };
+    const on = hook(EDIT_FILE, input);
+    expect(on.denied, on.stdout).toBe(true);
+    expect(on.reason).toMatch(/\/dev\/null/);
+    expect(hook(EDIT_FILE, input, { OMC_SHELL_CHECKS: '0' }).denied).toBe(false);
+    expect(hook(EDIT_FILE, input, {}).denied).toBe(false);
+    expect(hook(EDIT_FILE, { input: '[notes.txt#ABCD]\nMV "/dev/null"' }).denied).toBe(true);
+  });
+
   it('denies Write, Edit, MultiEdit and NotebookEdit to /dev/null, and not a write to an ordinary path', () => {
     const calls: Array<[string, Record<string, unknown>]> = [
       ['Write', { file_path: '/dev/null', content: 'x' }],
@@ -1011,9 +1102,36 @@ describe('/dev guard: working directory and symbolic links', () => {
       expect(call(tool, field, `${join(dir, 'plainlink')}/f`, '/dev').decision, tool).toBe('allow');
     }
   });
+
+  it('refuses the edit_file tool on a /dev path that one of its sections names', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string, cwd?: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, cwd, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[/dev/null#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('deny');
+    expect(edit('[null#ABCD]\nPUT 1.=1:\n+x\n', '/dev').decision).toBe('deny');
+    expect(edit('[/tmp/x.txt#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('allow');
+  });
+
+  it('refuses an edit_file MV whose quoted destination is under /dev', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[notes.txt#ABCD]\nMV "/dev/null"').decision).toBe('deny');
+  });
 });
 
 // Round 6: wrapper directories, cd in pipelines and conditionals, abbreviated options, bsdtar members and options that do not follow a link. Text only, nothing is run.
+describe('/dev guard: a drive-letter working directory', () => {
+  const check = (command: string, cwd?: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy'), cwd });
+
+  it('gives the guard no directory, so the verdict is the one without a directory', () => {
+    for (const command of ['mkdir -p build && cd build; rm -rf out', 'cd build; rm -rf out', 'rm -rf out', 'unzip a.zip -d out', 'echo x > out']) {
+      expect(check(command, 'C:\\proj').decision, command).toBe(check(command).decision);
+    }
+    expect(check('rm /dev/null', 'C:\\proj').decision).toBe('deny');
+  });
+});
+
 describe('/dev guard: spellings of round 6', () => {
   const check = (command: string, cwd?: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy'), cwd });
   // env -C and --chdir (any prefix of the long option, the last one counts alone) put the wrapped command in another directory

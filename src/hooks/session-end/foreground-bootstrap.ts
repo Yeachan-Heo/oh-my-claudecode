@@ -1,9 +1,12 @@
-import { prepareCoreManifest } from './cleanup-manifest.js';
+import { prepareSessionEndManifest } from './cleanup-manifest.js';
 import { planChainEnqueue, recordChainDecision } from './chain-enqueuer.js';
 import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 
-export interface SessionEndBootstrapInput { session_id: string; transcript_path: string; cwd: string; permission_mode: string; hook_event_name: 'SessionEnd'; reason: 'clear' | 'logout' | 'prompt_input_exit' | 'other'; }
+// The SessionEnd hook (scripts/session-end.mjs) imports the marker writer through this tracked module.
+export { recordTeamLeaderTransition } from './team-leader-transition.js';
+
+export interface SessionEndBootstrapInput { session_id: string; transcript_path: string; cwd: string; permission_mode: string; hook_event_name: 'SessionEnd'; reason: 'clear' | 'resume' | 'logout' | 'prompt_input_exit' | 'other'; }
 export interface SessionEndBootstrapResult { continue: true; }
 
 /**
@@ -25,7 +28,7 @@ export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput
   const payload = chain
     ? { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [], chain }
     : { transcriptPath: input.transcript_path, cwd: input.cwd, reason: input.reason, input, initialTeamNames: [] };
-  const prepared = prepareCoreManifest(directory, input.session_id, payload);
+  const prepared = prepareSessionEndManifest(directory, input.session_id, payload);
   if (!prepared) {
     // The enqueuer already recorded 'enqueued'; without a manifest (another
     // writer holds the lease) nothing will ever execute that chain. Record the

@@ -13,8 +13,10 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
+import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
+import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -37,6 +39,12 @@ import {
   tmuxShell,
   tmuxCmdAsync,
 } from "../cli/tmux-utils.js";
+import {
+  cmuxCaptureSurface,
+  cmuxExecAsync,
+  cmuxSendSurface,
+  cmuxSendSurfaceKey,
+} from "./cmux.js";
 import type {
   MailboxNotificationTarget,
   MailboxTargetOwnership,
@@ -148,14 +156,17 @@ export function buildDetachedTmuxServerKeepaliveArgs(
   if (!isAbsolute(socketPath) && !win32.isAbsolute(socketPath)) {
     throw new Error("tmux_private_socket_path_not_absolute");
   }
-  // Passing `;` as its own execFile argument is equivalent to the escaped
-  // separator in `tmux start-server \; set-option ...`; both commands are
-  // dispatched by the same client/server command queue.
   return [
     "-S",
     socketPath,
     "start-server",
     ";",
+    // Probe the empty target and arm expiry in the same queue, before
+    // disabling exit-empty. A failed identity read needs no unguarded kill.
+    ...(process.platform === "win32" ? [] : [
+      "display-message", "-p", "#{pid}", ";",
+      "run-shell", "-b", "-C", "-d", "15", "set-option -g exit-empty on", ";",
+    ]),
     "set-option",
     "-g",
     "exit-empty",
@@ -192,10 +203,10 @@ export function buildPrivateTmuxSocketPath(): string {
 
 /**
  * Escape `#` in a value that tmux format-expands itself (for example the
- * `-c` start directory of new-window, split-window and new-session). Literal
- * arguments are not format-expanded and must not be escaped.
+ * `-c` start directory of new-window, split-window and new-session, or the
+ * `-T` title of select-pane). Literal arguments are not format-expanded and must not be escaped.
  */
-function tmuxFormatEscape(value: string): string {
+export function tmuxFormatEscape(value: string): string {
   return value.replace(/#/g, "##");
 }
 
@@ -989,107 +1000,6 @@ export function providerForTeamTarget(
   return "tmux";
 }
 
-async function cmuxExecAsync(
-  args: string[],
-  timeoutMs?: number,
-): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("cmux", args, {
-    encoding: "utf-8",
-    ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
-  });
-  return {
-    stdout:
-      typeof result.stdout === "string"
-        ? result.stdout
-        : String(result.stdout ?? ""),
-    stderr:
-      typeof result.stderr === "string"
-        ? result.stderr
-        : String(result.stderr ?? ""),
-  };
-}
-
-function getCmuxErrorText(error: unknown): string {
-  if (error instanceof Error) {
-    const stderr =
-      typeof (error as { stderr?: unknown }).stderr === "string"
-        ? (error as { stderr?: string }).stderr
-        : "";
-    return `${error.message}\n${stderr}`.trim();
-  }
-  return String(error);
-}
-
-function isCmuxDialectFailure(error: unknown): boolean {
-  const text = getCmuxErrorText(error);
-  return /(?:unknown|unrecognized|invalid|unsupported) (?:command|subcommand|option)|no such (?:command|subcommand)|Found argument .*--surface.*wasn't expected|unexpected argument|unexpected option/i.test(
-    text,
-  );
-}
-
-function redactCmuxFailureMessage(
-  error: unknown,
-  argLists: string[][],
-): string {
-  let message = getCmuxErrorText(error);
-  const commandNames = new Set(argLists.map((args) => args[0]).filter(Boolean));
-  const sensitiveArgs = [
-    ...new Set(
-      argLists
-        .flatMap((args) => args)
-        .flatMap((arg) => {
-          if (!arg || commandNames.has(arg)) return [];
-          const fragments = arg.match(/[A-Za-z0-9_./:@=-]{4,}/g) ?? [];
-          return [arg, ...fragments];
-        }),
-    ),
-  ].sort((a, b) => b.length - a.length);
-
-  for (const arg of sensitiveArgs) {
-    message = message.split(arg).join("[redacted]");
-  }
-
-  return message;
-}
-
-async function cmuxExecPrimaryWithLegacyFallback(
-  primaryArgs: string[],
-  legacyArgs: string[],
-  timeoutMs?: number,
-): Promise<{ stdout: string; stderr: string }> {
-  try {
-    return await cmuxExecAsync(primaryArgs, timeoutMs);
-  } catch (primaryError) {
-    if (!isCmuxDialectFailure(primaryError)) {
-      const primaryMessage = redactCmuxFailureMessage(primaryError, [
-        primaryArgs,
-      ]);
-      const error = new Error(
-        `cmux command failed for current form: current=${primaryArgs[0] ?? "<unknown>"} (${primaryMessage})`,
-      );
-      (error as { cause?: unknown }).cause = primaryError;
-      throw error;
-    }
-
-    try {
-      return await cmuxExecAsync(legacyArgs, timeoutMs);
-    } catch (legacyError) {
-      const primaryMessage = redactCmuxFailureMessage(primaryError, [
-        primaryArgs,
-        legacyArgs,
-      ]);
-      const legacyMessage = redactCmuxFailureMessage(legacyError, [
-        primaryArgs,
-        legacyArgs,
-      ]);
-      throw new Error(
-        `cmux command failed for both current and legacy forms: current=${primaryArgs[0] ?? "<unknown>"} (${primaryMessage}); ` +
-          `legacy=${legacyArgs[0] ?? "<unknown>"} (${legacyMessage})`,
-      );
-    }
-  }
-}
-
 function parseCmuxSurfaceId(output: string): string {
   const trimmed = output.trim();
   const uuidMatch = trimmed.match(
@@ -1119,65 +1029,6 @@ async function cmuxSplitSurface(
     /* successful split with unparseable identity */
   }
   return { ...result, paneId };
-}
-
-async function cmuxSendSurface(surfaceId: string, text: string): Promise<void> {
-  // cmux releases expose either the dedicated command or the --surface form.
-  // Probe the CLI's actual behavior and fall back only on a dialect error;
-  // do not pin command syntax to a version string.
-  await cmuxExecPrimaryWithLegacyFallback(
-    ["send-surface", "--surface", surfaceId, text],
-    ["send", "--surface", surfaceId, text],
-  );
-}
-
-function normalizeCmuxKey(key: string): string {
-  const normalized = key.trim();
-  const lower = normalized.toLowerCase();
-  const controlKey = normalized.match(/^[Cc]-([A-Za-z])$/);
-  if (controlKey?.[1]) {
-    const character = controlKey[1].toLowerCase();
-    return character === "m" ? "enter" : `ctrl+${character}`;
-  }
-  switch (lower) {
-    case "enter":
-    case "return":
-    case "tab":
-    case "escape":
-    case "esc":
-    case "backspace":
-    case "delete":
-    case "up":
-    case "down":
-    case "left":
-    case "right":
-      return lower === "return" ? "enter" : lower === "esc" ? "escape" : lower;
-    default:
-      return normalized;
-  }
-}
-
-async function cmuxSendSurfaceKey(
-  surfaceId: string,
-  key: string,
-): Promise<void> {
-  // See cmuxSendSurface(): older and newer cmux releases use different
-  // surface-targeting commands. Normalize tmux-style control keys for both.
-  const normalizedKey = normalizeCmuxKey(key);
-  await cmuxExecPrimaryWithLegacyFallback(
-    ["send-key-surface", "--surface", surfaceId, normalizedKey],
-    ["send-key", "--surface", surfaceId, normalizedKey],
-  );
-}
-
-async function cmuxCaptureSurface(surfaceId: string): Promise<string> {
-  // A capture is a read: a hung `cmux read-screen` is killed rather than left running behind a caller that stopped waiting.
-  const result = await cmuxExecPrimaryWithLegacyFallback(
-    ["read-screen", "--surface", surfaceId],
-    ["capture-pane", "--surface", surfaceId, "--scrollback"],
-    5_000,
-  );
-  return result.stdout;
 }
 
 async function cmuxCloseSurface(surfaceId: string): Promise<void> {
@@ -2427,12 +2278,26 @@ function getLaunchWords(config: WorkerPaneConfig): string[] {
   );
 }
 
-export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
+// Variables that point a CLI at the home of a role's account (CODEX_HOME). They are exported again after the login shell and the rc file.
+const CLI_HOME_VARIABLES = new Set<string>(
+  Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
+);
+
+export function buildWorkerStartCommand(
+  config: WorkerPaneConfig,
+  authorityDigest?: string,
+): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
   const providerLaunchWords = getLaunchWords(config);
   const launchWords = config.launchAttempt
-    ? [process.execPath, config.launchAttempt.runtimeCliPath, "--worker-launch"]
+    ? [
+        process.execPath,
+        config.launchAttempt.runtimeCliPath,
+        "--worker-launch",
+        // A container worker can rewrite the descriptor file; this command line it cannot.
+        ...(authorityDigest ? [authorityDigest] : []),
+      ]
     : providerLaunchWords;
   const envVars = config.launchAttempt
     ? {
@@ -2501,13 +2366,19 @@ export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
       ? `${process.env.HOME}/.config/fish/config.fish`
       : `${process.env.HOME}/.${shellName}rc`;
   }
-  const script = isFish
-    ? shouldSourceRc && rcFile
-      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand
-    : shouldSourceRc && rcFile
-      ? `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand;
+  const sourceRc = shouldSourceRc && rcFile
+    ? isFish
+      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}`
+      : `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}`
+    : "";
+  // The env prefix runs before the login shell and the rc file, which can export the same variable again. The account home of the
+  // role is therefore exported after them, so the worker runs on the account the team configuration names.
+  const cliHomeExports = Object.entries(envVars)
+    .filter(([key]) => CLI_HOME_VARIABLES.has(key))
+    .map(([key, value]) =>
+      isFish ? `set -gx ${key} ${shellEscape(value)}` : `export ${key}=${shellEscape(value)}`,
+    );
+  const script = [sourceRc, ...cliHomeExports, execArgsCommand].filter((part) => part !== "").join("; ");
   const shellFlags = isFish ? ["-l", "-c"] : ["-lc"];
   return [
     shellEscape("env"),
@@ -3163,6 +3034,7 @@ export async function createTeamSession(
     // TMUX is unset. Capture that server before mutating it.
     const existingDetachedIdentity =
       (await captureTmuxServerIdentity()) ?? undefined;
+    let bootstrapSession: string | undefined;
     const detachedSessionName = `${TMUX_SESSION_PREFIX}-${sanitizeName(teamName)}-${Date.now().toString(36)}`;
     const partialDetachedSession = (): TeamSession => ({
       sessionName: sessionAndWindow || `${detachedSessionName}:0`,
@@ -3251,21 +3123,38 @@ export async function createTeamSession(
       // Darwin limits Unix socket paths to a small fixed budget. Do not append
       // the team name to the caller's often-long TMPDIR; use a short private
       // path and retain enough entropy to avoid endpoint reuse.
-      const freshSocketPath = buildPrivateTmuxSocketPath();
-      freshSocketPathForEvidence = freshSocketPath;
+      freshSocketPathForEvidence = buildPrivateTmuxSocketPath();
       try {
         freshDetachedServerStarted = true;
+        const options = { stripTmux: true, timeout: 5_000 };
         const keepalive = await tmuxExecAsync(
-          buildDetachedTmuxServerKeepaliveArgs(freshSocketPath),
-          { stripTmux: true, timeout: 5_000 },
-        );
+          buildDetachedTmuxServerKeepaliveArgs(freshSocketPathForEvidence),
+          options,
+        ).catch(async (error: unknown) => {
+          // Older tmux cannot schedule a native command or run guards
+          // without a target. The failed queue never disabled exit-empty.
+          const stderr = String((error as { stderr?: string })?.stderr ?? "");
+          if (process.platform === "win32" ||
+              !/no current target|unknown option -- [Cd]|usage: run-shell/.test(stderr)) {
+            throw error;
+          }
+          freshSocketPathForEvidence = buildPrivateTmuxSocketPath();
+          bootstrapSession = `omc-bootstrap-${randomGuardMarker()}`;
+          // Multiple argv entries bypass the shell and its startup files.
+          return tmuxExecAsync([
+            "-S", freshSocketPathForEvidence,
+            "new-session", "-d", "-s", bootstrapSession, "-c", "/", "sleep", "15",
+            ";", "set-option", "-g", "exit-empty", "on",
+            ";", "set-window-option", "-t", `=${bootstrapSession}:`, "remain-on-exit", "off",
+          ], options);
+        });
         if (keepalive.stderr.trim()) {
           throw new Error(
             `Failed to hold detached tmux server: "${redactBoundedDiagnostic(keepalive.stderr)}"`,
           );
         }
         tmuxServerIdentity =
-          (await captureTmuxServerIdentity(freshSocketPath)) ?? undefined;
+          (await captureTmuxServerIdentity(freshSocketPathForEvidence)) ?? undefined;
         if (!tmuxServerIdentity) {
           throw new Error("tmux_server_identity_unavailable");
         }
@@ -3389,7 +3278,9 @@ export async function createTeamSession(
     if (freshDetachedServerIdentity) {
       const restored = await runGuardedNativeTmuxCommand(
         tmuxServerIdentity,
-        tmuxCommandString(["set-option", "-g", "exit-empty", "on"]),
+        tmuxCommandString(bootstrapSession
+          ? ["kill-session", "-t", `=${bootstrapSession}`]
+          : ["set-option", "-g", "exit-empty", "on"]),
       );
       if (restored.outcome !== "executed") {
         const cleaned = await cleanupDetachedSession();
@@ -3992,7 +3883,7 @@ export async function spawnWorkerInPane(
       });
       startCmd = nativeAttemptTransport
         ? materializedTransport.wrapperRelativePath
-        : buildWorkerStartCommand(config);
+        : buildWorkerStartCommand(config, materializedTransport.authorityDigest);
     } else {
       startCmd = buildWorkerStartCommand(config);
     }
@@ -4669,26 +4560,9 @@ export async function terminatePaneProcessTree(
   }
 }
 
-/**
- * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`): before a tmux pane is killed, terminate
- * every descendant process of the pane's root process (see
- * `capturePaneProcessTree` and `terminatePaneProcessTree`). Callers that end
- * the pane's provider first take the capture before that step and terminate
- * after it, because a descendant that left the provider's process group is no
- * longer below the pane's root once the provider is gone.
- */
-export async function killWorkerPaneProcessTree(
-  identity: TmuxServerIdentity,
-  paneId: string,
-  dependencies: PaneProcessTreeDependencies = {},
-): Promise<void> {
-  await terminatePaneProcessTree(
-    await capturePaneProcessTree(identity, paneId, dependencies),
-    dependencies,
-  );
-}
-
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
+  // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
+  if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {
       const records = new Map<number, { ppid: number }>();
@@ -4890,6 +4764,7 @@ export type StartupPaneReadyResult =
         | "codex_workspace_untrusted"
         | "codex_resume_picker_active"
         | "claude_bypass_permissions_consent_required"
+        | "claude_directory_consent_required"
         | "claude_onboarding_required"
         | "pane_busy"
         | "provider_exited"
@@ -5022,6 +4897,10 @@ export async function waitForStartupPaneReady(
       // focuses "No, exit", so any key could also end the session. Send none.
       if (selector === "claude_bypass_permissions")
         return { ok: false, reason: "claude_bypass_permissions_consent_required" };
+      // "Yes, I trust this folder" enables the folder's settings and hooks.
+      // Accepting it is the user's decision, so send no key.
+      if (selector === "claude_directory")
+        return { ok: false, reason: "claude_directory_consent_required" };
       // Onboarding (theme, security notes) is the user's to finish. Send none.
       if (selector === "claude_onboarding")
         return { ok: false, reason: "claude_onboarding_required" };
@@ -5031,9 +4910,7 @@ export async function waitForStartupPaneReady(
         await sleep(pollIntervalMs);
         continue;
       }
-      const claudeDialog =
-        selector === "claude_directory" ||
-        selector === "claude_fullscreen_renderer";
+      const claudeDialog = selector === "claude_fullscreen_renderer";
       const providerSupportsSelector =
         selector === "codex_hooks"
           ? context.provider === "codex"
@@ -5045,9 +4922,8 @@ export async function waitForStartupPaneReady(
       if (handledSelectors.has(selector))
         return { ok: false, reason: "selector_persistent" };
       if (claudeDialog) {
-        // Both dialogs are answered with their second choice: "Yes, I trust
-        // this folder" and the renderer offer's "Not now". Each focuses its
-        // first choice. Claude Code 2.1.328 was measured to drop a Down sent
+        // The renderer offer is answered with its second choice, "Not now".
+        // It focuses its first choice. Claude Code 2.1.328 was measured to drop a Down sent
         // right after the trust dialog drew, so Down is resent while the first
         // choice stays focused, and Enter is sent only when the last capture
         // showed the second choice focused. An answered dialog above a live
@@ -5139,6 +5015,7 @@ async function startupPaneSubmitBlockReason(
   if (selector === "codex_resume_picker") return "codex_resume_picker_active";
   if (selector === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
+  if (selector === "claude_directory") return "claude_directory_consent_required";
   if (selector) return "selector_persistent";
   return undefined;
 }
@@ -5610,23 +5487,20 @@ export async function injectToLeaderPane(
     );
   }
 
-  // If the leader is running a blocking tool (e.g. omc_run_team_wait shows
-  // "esc to interrupt"), send C-c first so the message is not queued in the
-  // stdin buffer behind the blocked process.
+  // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
+  // is not interrupted to receive a message: no Ctrl+C is sent. sendToWorker
+  // types the message into a busy cmux or herdr pane. A busy tmux pane is skipped.
   try {
     if (await paneInCopyMode(leaderPaneId)) {
       return false;
     }
     const captured = await capturePaneAsync(leaderPaneId);
-    if (paneHasActiveTask(captured)) {
-      if (isCmuxSurfaceTarget(leaderPaneId)) {
-        await cmuxSendSurfaceKey(leaderPaneId, "C-c");
-      } else if (isHerdrPaneId(leaderPaneId)) {
-        await herdrSendKey(leaderPaneId, "ctrl+c");
-      } else {
-        return false;
-      }
-      await new Promise<void>((r) => setTimeout(r, 250));
+    if (
+      paneHasActiveTask(captured) &&
+      !isCmuxSurfaceTarget(leaderPaneId) &&
+      !isHerdrPaneId(leaderPaneId)
+    ) {
+      return false;
     }
   } catch {
     /* best-effort */

@@ -20,7 +20,7 @@
  * 12. analyze: Analysis mode (restricted patterns)
  */
 
-import { writeFileSync, readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
+import { readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -30,15 +30,32 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
+import { referenceMentionNotes } from './lib/references.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { clearToolActivity } from './lib/unattended-mode.mjs';
+import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
-import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
-import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { choiceOf } from './lib/jev-answers.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
+import { quotaHorizonNote } from './lib/quota-horizon.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
+import { replanHintsContext, replanThresholdsFrom } from './lib/replan-hints.mjs';
+
+// Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
+function keywordSkillOff(name, directory) {
+  if (!skillStatesEnabled()) return false;
+  const key = bundledSkillKey(`oh-my-claudecode:${name}`, { cwd: directory });
+  return key !== null && skillStateOf(key, resolveSkillStatesFailOpen({ cwd: directory })).state === 'off';
+}
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -173,6 +190,17 @@ const MODE_MESSAGE_KEYWORDS = new Map([
   ['security-review', SECURITY_REVIEW_MESSAGE],
 ]);
 
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs (MODE_MESSAGE_KEYWORDS),
+// so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+]);
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -194,6 +222,21 @@ function extractPrompt(input) {
 
 function isExplicitRalplanSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralplan(?:\s|$)/i.test(prompt);
+}
+
+// The [REPLAN HINTS] block for a ralplan start, followed by a blank line; empty unless OMC_REPLAN_HINTS=1 and a hint is active.
+function replanHintsBlockFor(omcRoot) {
+  if (process.env.OMC_REPLAN_HINTS !== '1') return '';
+  try {
+    const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
+    // The hook has no plan id: replanDecisionsPath reads the only plan under plans/, else the legacy decisions file.
+    const block = replanHintsContext(omcRoot, thresholds);
+    return block ? `${block}\n\n` : '';
+  } catch (error) {
+    // The block is advisory: an unreadable hint store adds nothing and never stops the start.
+    process.stderr.write(`[OMC] replan hints skipped: ${error.message}\n`);
+    return '';
+  }
 }
 
 function isExplicitRalphSlashInvocation(prompt) {
@@ -250,12 +293,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -264,7 +308,7 @@ function applyRalphRalplanGate(matches, text, disabledKeywords) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -317,6 +361,13 @@ function isReviewSeedContext(text) {
 const keepUnlessMatched = (run, matched) => (matched === undefined ? run : '');
 
 function sanitizeForKeywordDetection(text) {
+  // A removed executable after a Russian verb must not promote its argument
+  // to a mode invocation (e.g. запусти ./echo.sh ralph).
+  const targetBoundary = (_match, offset, source) => {
+    let i = offset;
+    while (i && /[ \t]/.test(source[i - 1])) i--;
+    return i && /[а-яё]/iu.test(source[i - 1]) ? '\uFFFC' : '';
+  };
   return stripPastedCommandPayloads(text)
     // 0. Strip HTML/markdown comments before tag stripping
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -325,7 +376,7 @@ function sanitizeForKeywordDetection(text) {
     // 2. Strip self-closing XML tags: <tag-name />, <tag-name attr="val" />
     .replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '')
     // 3. Strip URLs: http://... or https://... up to whitespace
-    .replace(/https?:\/\/[^\s)>\]]+/g, '')
+    .replace(/https?:\/\/[^\s)>\]]+/g, targetBoundary)
     // 3.5 Strip block quotes and markdown table rows - these are usually reference content
     .replace(/^\s*(>\s.*$)?/gm, keepUnlessMatched)
     .replace(/^\s*(\|(?:[^|\n]*\|){2,}\s*$)?/gm, keepUnlessMatched)
@@ -342,11 +393,11 @@ function sanitizeForKeywordDetection(text) {
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, '')
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
-    .replace(/```[\s\S]*?```/g, '')
+    .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
-    .replace(/`[^`]+`/g, '');
+    .replace(/`[^`]+`/g, targetBoundary);
 }
 
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
@@ -502,6 +553,94 @@ function stripPastedCommandPayloads(text) {
   return sanitized.join('\n');
 }
 
+// Russian informational intent. A question about a mode («что такое ralph?»,
+// «как работает autopilot», «расскажи про ultragoal») must not start it.
+// isInformationalKeywordContext applies these patterns to the mode names only
+// (omcRuIsModeKeyword), not to modifiers such as ultrathink, which people also
+// type inside ordinary Russian questions.
+// Cyrillic word boundaries use \p{L} lookarounds: \b is ASCII-only in JS.
+const OMC_RU_MODE_KEYWORD = /^(?:ralph|랄프|ラルフ|auto[\s-]?pilot|오토파일럿|オートパイロット|full auto|fullsend|ultragoal|ralplan|deep[\s-]interview|ouroboros|cancelomc|stopomc)$/i;
+function omcRuIsModeKeyword(keywordText) {
+  return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
+}
+const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+// Only extend a declined explanation past a comma for a subordinate clause.
+const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,(?=\s*(?:что|как|почему|зачем|чем|когда|где|кто|в\s+ч[её]м|для\s+чего)(?!\p{L})))?[^,\n—–]*[,—–]?/gu;
+function omcRuHasHelpIntent(text, modeOffset = text.length) {
+  // Drop only a declined explanation completed before the next clause.
+  // Consume an unterminated tail once instead of retrying at each «не».
+  text = text.replace(OMC_RU_DECLINED_HELP,
+    match => /[,—–]$/u.test(match) ? ' '.repeat(match.length) : match);
+  // Indirect questions can embed a modal command without a final question mark.
+  if (/(?<![\p{L}\p{N}_])(?:почему|как|когда|где)\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
+  // Polite questions use infinitives: «можешь объяснить, почему …».
+  const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать|ответить)(?![\p{L}\p{N}_])/u);
+  if (explanation >= 0) {
+    // A coordinated report after a work request is not its governing action.
+    const before = text.slice(0, explanation);
+    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:а\s+)?)(?:(?:затем|потом)\s+)?$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
+    if (followsWork) text = before;
+  }
+  // Comparing modes asks for help; comparing branches or files is work.
+  const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_])/u);
+  return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
+}
+
+// Imperatives and polite requests that make a «…?» sentence a command.
+const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|добавь|обнови|удали|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
+const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
+const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
+const OMC_RU_SENTENCE_BREAK = /[.!?？;\n…]/u;
+
+// A clause or sentence around [start, end): it stops at a break character, or
+// OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
+// reads bounded text and a long pasted prompt costs linear time.
+const OMC_RU_SPAN_LIMIT = 400;
+const OMC_RU_WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+function omcRuSpan(text, start, end, breakPattern) {
+  // Keep dotted identifiers like Node.js inside the clause.
+  const isBreak = (i) => breakPattern.test(text[i]) &&
+    !(text[i] === '.' && OMC_RU_WORD_CHAR.test(text[i - 1] ?? '') && OMC_RU_WORD_CHAR.test(text[i + 1] ?? ''));
+  const floor = Math.max(0, start - OMC_RU_SPAN_LIMIT);
+  let from = start;
+  while (from > floor && !isBreak(from - 1)) from -= 1;
+  if (from === floor) {
+    while (from > 0 && from < start && OMC_RU_WORD_CHAR.test(text[from - 1])) from += 1;
+  }
+  const ceiling = Math.min(text.length, end + OMC_RU_SPAN_LIMIT);
+  let to = end;
+  while (to < ceiling && !isBreak(to)) to += 1;
+  if (to === ceiling) {
+    while (to > end && to < text.length && OMC_RU_WORD_CHAR.test(text[to]) && OMC_RU_WORD_CHAR.test(text[to - 1])) to -= 1;
+  }
+  return { from, to };
+}
+
+function omcRuTerminal(text, end) {
+  while (/[.!…]/u.test(text[end] ?? '')) end++;
+  return end;
+}
+
+// A Russian sentence that ends in "?" and holds no imperative or polite request
+// («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
+function omcRuIsBareQuestion(text, position, length, continuation = '') {
+  const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
+  const terminal = omcRuTerminal(text, sentence.to);
+  // A standalone punctuation operand («замени ? на !») continues the command.
+  if (/(?<!\p{L})замени(?:те)?[ \t]+$/iu.test(text.slice(sentence.from, sentence.to)) &&
+      /^[?？][ \t]+на\s/iu.test(text.slice(terminal, terminal + OMC_RU_SPAN_LIMIT))) return false;
+  // A wrapped or semicolon-separated alternative continues the same question.
+  const tail = sentence.to === text.length ? continuation : text.slice(sentence.to, sentence.to + OMC_RU_SPAN_LIMIT);
+  if (!/[?？]/u.test(text[terminal] ?? '') &&
+      !/^(?:;|\r?\n)[ \t]*(?:или|либо)(?!\p{L})[^.!?？;\n]*[?？]/iu.test(tail)) return false;
+  // A negated imperative isn't a request; keep any independent affirmative verb.
+  const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
+    .replace(/(?<![\p{L}\p{N}_])не\s+\p{L}+/gu, phrase => OMC_RU_IMPERATIVE_PATTERN.test(phrase) ? ' ' : phrase);
+  return /[а-я]/u.test(body) && !OMC_RU_IMPERATIVE_PATTERN.test(body) && !OMC_RU_POLITE_PATTERN.test(body);
+}
+
 const INFORMATIONAL_INTENT_PATTERNS = [
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|explanation|tell\s+me\s+about|describe)\b/i,
   /(?:뭐야|뭔데|무엇(?:이야|인가요)?|어떻게|설명(?!서\s*(?:작성|만들|생성|추가|업데이트|수정|편집|쓰))|사용법|알려\s?줘|알려줄래|소개해?\s?줘|소개\s*부탁|설명해\s?줘|뭐가\s*달라|어떤\s*기능|기능\s*(?:알려|설명|뭐)|방법\s*(?:알려|설명|뭐))/u,
@@ -517,19 +656,67 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
   /(?:알려\s?줘|알려줄래|설명해\s?줘|뭐야|뭔데|어떻게\s*(?:써|쓰|사용)|教えて|説明して|って何|如何使用|怎(?:么|樣)用|是什么|什么是|(?:(?:请|請)\s*(?:解释|解釋|說明|说明)|(?:解释|解釋|說明|说明)(?:一下|下|如何|怎么|怎麼|怎样|怎樣))|คืออะไร|ใช้(?:งาน)?ยังไง|ใช้(?:งาน)?อย่างไร)/u;
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
+// Drive prefixes and timestamps contain colons that don't introduce payloads.
+const OMC_RU_PAYLOAD_COLON = /：|(?!(?<=\d):\d)(?!(?<=\b[a-z]):[\\/]):/iu;
+// A help header governs the example below only when its own last sentence asks for an explanation or rewrite of it
+// ("Please explain:", "Fix the parser and describe this instruction:"). Task headers ("Do this:") do not.
+function isGoverningHeader(line) {
+  const sentence = line.trim().split(/(?<=[.!?？])\s+/u).at(-1);
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(sentence) ||
+      /^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(sentence)) return true;
+  // The verb opens the sentence and stands right before the colon: "Please explain:".
+  if (/^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s*[:：]\s*$/i.test(sentence)) return true;
+  // Otherwise the verb must govern an instruction, example, prompt or text that closes the header ("Rewrite this example instruction:").
+  return /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s+(?:(?:the|this|these|following|an?|each|that|those|my|your)\s+)*(?:example\s+)?(?:instructions?|examples?|prompts?|text)(?:\s+below)?\s*[:：]\s*$/iu.test(sentence);
+}
+function hasGoverningReferenceRequest(text) {
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
+  // A translation header can introduce quoted instructions or a localization task.
+  if (/^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(text)) return true;
+  // Conjunctions inside an explanation's colon-delimited payload remain governed.
+  const colon = text.search(OMC_RU_PAYLOAD_COLON);
+  if (colon >= 0 && hasEnglishHelpOrRewrite(text.slice(0, colon))) return true;
+  const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
+  const last = clauses.at(-1);
+  return hasEnglishHelpOrRewrite(clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text);
+}
+function hasEnglishHelpOrRewrite(request) {
+  const task = request.replace(/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?/i, '');
+  if (/^(?:summari[sz]e|paraphrase|proofread)\b|^translate\s+(?:to|into|from)\b/i.test(task)) return true;
+  if (/^(?:translate|rewrite)(?:\s*(?:$|[:：])|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b)/i.test(task)) return true;
+  const helpPattern = new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu');
+  for (const clause of request.split(/[,;:]|\b(?:and|then|but)\b/i)) {
+    let cursor = 0;
+    for (const help of clause.matchAll(helpPattern)) {
+      // After a task verb, help words in this clause are task objects.
+      const before = clause.slice(cursor, help.index);
+      if (TASK_ACTION_VERB_PATTERN.test(before) || AUTOPILOT_COMMAND_AFTER.test(` ${before.trimStart()}`)) break;
+      if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) return true;
+      cursor = help.index + help[0].length;
+    }
+  }
+  return false;
+}
 const TASK_ACTION_VERB_PATTERN =
   /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|create|make|run|start|enable|activate|invoke|trigger|launch)\b|(?:ทำ|ทํา|สร้าง|แก้|เปิด|รัน|เรียก|เริ่ม|만들어줘|만들어|생성해|추가해|수정해|편집해|작성해|구현해|고쳐(?:줘)?|실행해|作成して|作って|修正して|直して|追加して|実装して|更新して|実行して|创建|生成|修复|修改|构建|实现|执行)/iu;
 const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
+  // A retelling request quotes an instruction; it does not ask to run the mode.
+  /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
+  /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
   /\b(?:this\s+(?:article|comparison|guide|documentation|doc)|quoted|quote(?:d)?)\b/i,
   /(?:เปรียบเทียบ|ต่างกัน|ความต่าง|เอกสาร|บทความ|ไกด์|คู่มือ|เกี่ยวกับ|เหมือน)/u,
 ];
+// Reported speech quotes an instruction only when its verb ends the clause right before the command:
+// «Он говорит: запусти ralph», «Коллега сказал, что нужно запустить ralph». Other clauses are ordinary text.
+const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:[ \t]*:|[ \t]*,[ \t]*что[ \t]+(?:нужно|надо))/iu;
+const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*(?:[«"“][ \\t]*)?(?:(?:пожалуйста|срочно|просто)[, \\t]+)?$', 'iu');
 const REFERENCE_EXPLANATION_PATTERNS = [
   // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
   // whitespace of the label's own line is skipped: every earlier line break is its own start position.
@@ -635,10 +822,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();
@@ -672,16 +862,110 @@ function getLineBounds(text, position) {
   return { start, end };
 }
 
-function isWithinQuotedSpan(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return true;
-    }
+function hasActivationBeforeQuote(text, start) {
+  const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
+  return AUTOPILOT_ACTIVATION_BEFORE.test(prefix.replace(/\ban\s+$/i, 'a '));
+}
+
+// Test only the governing verb and the opening mode, never verbs inside the quote.
+function hasRussianQuotedCommand(text, start, end, keyword) {
+  const body = text.slice(start + 1, end - 1).trimStart();
+  if (!body.startsWith(keyword) || !/^(?:$|[ \t]*[:：])/u.test(body.slice(keyword.length))) return false;
+  const prefix = text.slice(Math.max(0, start - OMC_RU_SPAN_LIMIT), start);
+  return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
+}
+
+// A quote that spans lines (straight or curly) is a whole-line quotation: it opens a line, follows a colon or ends a line,
+// and closes at a line end (optionally after punctuation). Any other straight quote is an ordinary mark.
+function isLineWrappedQuote(text, start, end) {
+  const linePrefix = text.slice(text.lastIndexOf('\n', start - 1) + 1, start);
+  const openEnd = text.indexOf('\n', start + 1);
+  const afterOpen = text.slice(start + 1, openEnd === -1 ? text.length : openEnd);
+  const closeEnd = text.indexOf('\n', end);
+  const afterClose = text.slice(end, closeEnd === -1 ? text.length : closeEnd);
+  const closeLinePrefix = text.slice(text.lastIndexOf('\n', end - 1) + 1, end - 1);
+  const opens = /^[ \t]*$/.test(linePrefix) || /:[ \t]*$/.test(linePrefix) || /^[ \t]*$/.test(afterOpen);
+  // A quote that opens at a line end closes at a line start; a mid-line closing mark leaves the opener stray.
+  if (/^[ \t]*$/.test(afterOpen) && !/^[ \t]*$/.test(closeLinePrefix)) return false;
+  return opens && /^[.!?…,;:)\]]*[ \t]*$/.test(afterClose);
+}
+// Line-local masking cannot see balanced quotes spanning several lines.
+// Keep the full prompt resident while Autopilot checks successive windows.
+let wrappedQuotes, previousWrappedQuotes;
+function insideWrappedQuote(text, position) {
+  if (previousWrappedQuotes?.text === text) {
+    [wrappedQuotes, previousWrappedQuotes] = [previousWrappedQuotes, wrappedQuotes];
   }
-  return false;
+  if (wrappedQuotes?.text !== text) {
+    const mask = new Uint8Array(text.length);
+    // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
+    // SQL and Python literal prefixes are not contractions.
+    // A trailing inch mark (12" wide) cannot open a multiline quotation.
+    // Escaped quote literals (\" and \') are not delimiters.
+    const quotes = /«[^«»]*»|“[^“”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    // Prefixed openers share the next non-word apostrophe. Cache even
+    // failed searches so each suffix is scanned at most once.
+    const delimiter = /(?<!\\)(?:(?<![\p{L}\p{N}])'|'(?!\p{L}))/gu;
+    let next = -1;
+    let match;
+    while ((match = quotes.exec(text))) {
+      if (match[0] === "'") {
+        // An apostrophe before a digit ('90s) opens no quotation.
+        if (/^\p{N}/u.test(text.slice(match.index + 1, match.index + 2))) continue;
+        if (next < quotes.lastIndex) {
+          delimiter.lastIndex = quotes.lastIndex;
+          next = delimiter.exec(text)?.index ?? text.length;
+        }
+        if (next === text.length || /^[\p{L}\p{N}]/u.test(text.slice(next + 1, next + 3))) continue;
+        quotes.lastIndex = next + 1;
+        match[0] = text.slice(match.index, quotes.lastIndex);
+      }
+      // A straight quote spanning lines must be a whole-line quotation; otherwise the scan resumes inside it.
+      if ('"\'“‘'.includes(match[0][0]) && match[0].includes('\n') &&
+          !isLineWrappedQuote(text, match.index, match.index + match[0].length)) {
+        quotes.lastIndex = match.index + 1;
+        next = -1;
+        continue;
+      }
+      // The line matcher covers only 400 body characters plus delimiters.
+      if (match[0].length <= 402 && !match[0].includes('\n')) continue;
+      mask.fill(1, match.index, match.index + match[0].length);
+      // An external verb can direct the opening command, not later examples.
+      const opening = match[0].slice(1).trimStart().replace(/^[$/!][ \t]*/, '');
+      const mode = opening.match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
+      if (hasActivationBeforeQuote(text, match.index) ||
+          (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) {
+        mask[match.index + match[0].length - opening.length] = 0;
+      }
+    }
+    previousWrappedQuotes = wrappedQuotes;
+    wrappedQuotes = { text, mask };
+  }
+  return wrappedQuotes.mask[position] === 1;
+}
+
+// Matches advance left to right. Mask once per line, retaining original
+// offsets for quote lookups and the Russian clause scanner.
+// Autopilot alternates between the full prompt and a bounded context window.
+let cachedKeywordLine, previousKeywordLine;
+function getKeywordLine(text, position) {
+  if (previousKeywordLine?.text === text && position >= previousKeywordLine.start && position < previousKeywordLine.end) {
+    [cachedKeywordLine, previousKeywordLine] = [previousKeywordLine, cachedKeywordLine];
+  }
+  if (cachedKeywordLine?.text === text && position >= cachedKeywordLine.start && position < cachedKeywordLine.end) {
+    return cachedKeywordLine;
+  }
+  const { start, end } = getLineBounds(text, position);
+  const line = text.slice(start, end);
+  const quotes = new Map();
+  const masked = line.replace(QUOTED_SPAN_PATTERN, (match, offset) => {
+    const span = { start: start + offset, end: start + offset + match.length };
+    for (let i = span.start; i < span.end; i++) quotes.set(i, span);
+    return ' '.repeat(match.length);
+  });
+  previousKeywordLine = cachedKeywordLine;
+  cachedKeywordLine = { text, start, end, line, masked, quotes };
+  return cachedKeywordLine;
 }
 
 // Bounds of the specific quoted span containing `position`, or null if none.
@@ -691,15 +975,7 @@ function isWithinQuotedSpan(text, position) {
 // message and wrongly neutralize the exemption for a keyword that is purely
 // quoted as an example.
 function findQuotedSpanBounds(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return { start, end };
-    }
-  }
-  return null;
+  return getKeywordLine(text, position).quotes.get(position) ?? null;
 }
 
 function stripQuotedSpans(text) {
@@ -714,14 +990,30 @@ function countDistinctModeReferences(text) {
   return normalized.size;
 }
 
+// Quoted mentions and reference detection share the same prompt-wide scan.
+let cachedQuestion;
+function hasUnquotedQuestion(text) {
+  if (cachedQuestion?.text !== text) {
+    const unquoted = stripQuotedSpans(text);
+    cachedQuestion = { text, result: QUESTION_FOLLOWUP_PATTERNS.some(pattern => pattern.test(unquoted)) };
+  }
+  return cachedQuestion.result;
+}
+
+// Every mention in the same prompt shares this whole-text classification.
+let cachedReference;
 function looksLikeReferenceContent(text) {
+  if (cachedReference?.text === text) return cachedReference.result;
+  cachedReference = { text, result: classifyReferenceContent(text) };
+  return cachedReference.result;
+}
+
+function classifyReferenceContent(text) {
   const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text));
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;
-  const hasQuestionOutsideQuotes = QUESTION_FOLLOWUP_PATTERNS.some((pattern) =>
-    pattern.test(stripQuotedSpans(text)),
-  );
+  const hasQuestionOutsideQuotes = hasUnquotedQuestion(text);
 
   return (
     (hasReferenceMeta && (hasExplanationShape || hasAnyModeMention || hasQuestionOutsideQuotes)) ||
@@ -730,17 +1022,57 @@ function looksLikeReferenceContent(text) {
   );
 }
 
-function hasActivationIntentNearKeyword(context, keyword) {
+function hasEnglishActivation(context, keyword) {
   const escaped = escapeRegExp((keyword || '').trim());
   if (!escaped) return false;
 
   const patterns = [
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
-
   ];
-
   return patterns.some((pattern) => pattern.test(context));
+}
+
+function hasRussianActivationNearKeyword(text, position, keyword) {
+  // The governing «если» may precede the short English activation window.
+  const start = Math.max(0, position - OMC_RU_SPAN_LIMIT);
+  const end = position + keyword.length + INFORMATIONAL_CONTEXT_WINDOW;
+  return hasRussianActivation(text.slice(start, end), keyword, position - start);
+}
+
+function hasRussianActivation(context, keyword, offset) {
+  if (!omcRuIsModeKeyword(keyword)) return false;
+  const escaped = escapeRegExp((keyword || '').trim());
+
+  // A Russian activation verb before an English mode name («запусти ralph»,
+  // «включи autopilot», «запусти $ralph»); a negated verb («не запускай ralph») does not count.
+  const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
+      // A wrapped condition or negated modal is not an affirmative request.
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?\\$?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
+      `(?![ \\t]+(?:нельзя|запрещено|(?:пока[ \\t]+)?не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем|запустить|запускать|включить|включать|врубить|активировать|подключить|использовать))(?![\\p{L}\\p{N}_]))`, 'giu');
+  // Preserve offsets before the target. Unwrap only the target itself so
+  // its suffix remains adjacent (e.g. "autopilot".mjs is still a file).
+  const masked = context.replace(QUOTED_SPAN_PATTERN, (quote, index) =>
+    index + 1 === offset && quote.slice(1, -1).toLowerCase() === keyword.toLowerCase()
+      ? ` ${keyword}` : '"'.repeat(quote.length));
+  for (const match of masked.matchAll(activation)) {
+    if (match.index + match[0].length !== offset + keyword.length) continue;
+    // «Давай» proposes the action after the target, which may be a shutdown.
+    if (/^давай(?:те)?\s/iu.test(match[0]) &&
+        /^[ \t]+(?:пока[ \t]+)?(?:выключим|отключим|остановим|отменим|выключать|отключать|останавливать|отменять)(?![\p{L}\p{N}_])/iu.test(masked.slice(offset + keyword.length))) continue;
+    // A polite can-form inside a question clause is part of the question.
+    if (/^(?:можешь|можете|сможешь|сможете)$/iu.test(match[1] ?? '') && OMC_RU_QUESTION_CLAUSE_BEFORE.test(masked.slice(0, match.index))) continue;
+    // Scan the bounded prefix only for a matching modal, not at every word boundary.
+    if (match[1] && /(?<![\p{L}\p{N}_])(?:если\s(?:[^,;.!?]|\.(?=[\p{L}\p{N}_]))*|не\s+(?:очень|особо|совсем|слишком)\s+)$/iu.test(masked.slice(0, match.index))) continue;
+    // A reference can report an imperative as well as a modal instruction.
+    const { from } = omcRuSpan(masked, match.index, match.index, /[;.!?]/u);
+    const source = masked.slice(from, match.index);
+    // A modal word starts the match, so its clause ends with that word.
+    const clause = match[1] ? `${source}${match[1]} ` : source;
+    return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source)) && !REPORTED_SPEECH_BEFORE_COMMAND.test(clause);
+  }
+  return false;
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -770,7 +1102,7 @@ function hasLeadingCommandVerb(text, position, keywordLength) {
 }
 
 function hasConversationalInvocationNearKeyword(text, position, _keywordLength, _keywordText) {
-  if (isWithinQuotedSpan(text, position)) {
+  if (findQuotedSpanBounds(text, position)) {
     return false;
   }
 
@@ -794,7 +1126,7 @@ function hasExplicitInvocationContext(text, position, keywordLength, keywordText
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -813,7 +1145,7 @@ function hasExplicitRalphInvocationContext(text, position, keywordLength, keywor
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -924,16 +1256,74 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
   return rest.find((candidate) => candidate.trim()) ?? line;
 }
 
-function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
+function isInformationalKeywordContext(text, position, keywordLength, keywordText, englishAutopilot = false) {
+  // Politeness around a standalone cancellation is not a question about it.
+  if (/^(?:stopomc|cancelomc)$/i.test(keywordText)) {
+    const prefix = text.slice(0, position).trim();
+    const suffix = text.slice(position + keywordLength);
+    // Require the whole prefix to be short before regex scans, not a tail of a long transcript.
+    const shortPrefix = prefix.length <= INFORMATIONAL_CONTEXT_WINDOW;
+    const polite = shortPrefix && /^пожалуйста\s*,?$/iu.test(prefix);
+    const continuation = suffix.match(/^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+/iu);
+    const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
+    if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
+    const directStop = shortPrefix &&
+      (/^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix) ||
+        `${prefix} `.search(AUTOPILOT_ACTIVATION_BEFORE) === 0);
+    if ((!prefix || polite || directStop) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+        /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
+        /^\s*(?:[—–]|-(?=\s))\s*\p{L}/u.test(suffix) ||
+        (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;
+  }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
-  const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
-  const lineBounds = getLineBounds(text, position);
-  const line = text.slice(lineBounds.start, lineBounds.end);
-  const questionOutsideQuotes = stripQuotedSpans(text);
-  const keywordInsideQuotes = isWithinQuotedSpan(text, position);
+  // Russian informational intent counts for the mode names only; ultrathink and
+  // other modifiers also appear in ordinary Russian questions.
+  const lineBounds = getKeywordLine(text, position);
+  const { line, masked } = lineBounds;
+  const lineOffset = position - lineBounds.start;
+  const checkRussianIntent = omcRuIsModeKeyword(keywordText) && line[lineOffset - 1] !== '$' &&
+    !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
+  if (checkRussianIntent && insideWrappedQuote(text, position)) return true;
+  // Russian clauses stop at newlines. Keep offsets local so each
+  // mention in a pasted transcript doesn't rescan the entire prompt.
+  const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
+  // A sequenced imperative starts a new request, unlike an embedded infinitive.
+  if (clause) {
+    const before = masked.slice(clause.from, lineOffset).toLowerCase();
+    const start = clause.from;
+    for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+|(?<!\p{L})(?:а|и)\s+(?:(?:затем|потом)\s+)?)/gu)) {
+      const header = before.slice(0, join.index).split(OMC_RU_PAYLOAD_COLON, 1)[0];
+      if (header.length < join.index && (hasGoverningReferenceRequest(header) ||
+          /(?<!\p{L})(?:объясни|расскажи)(?:те)?(?!\p{L})/u.test(header))) break;
+      const next = join.index + join[0].length;
+      if (before.slice(next).search(OMC_RU_IMPERATIVE_PATTERN) === 0) clause.from = start + next;
+    }
+  }
+  let clauseText = clause && masked.slice(clause.from, clause.to);
+  if (clauseText) {
+    // A mode inside a declined explanation is not the subsequent command.
+    for (const match of clauseText.matchAll(OMC_RU_DECLINED_HELP)) {
+      if (match.index > lineOffset - clause.from) break;
+      const offset = lineOffset - clause.from - match.index;
+      if (offset >= match[0].length) continue;
+      // A coordinated imperative ends the refusal; a list of modes does not.
+      let commandStart = -1;
+      for (const join of match[0].slice(0, offset).matchAll(/(?<!\p{L})(?:и|а|но)\s+(?:(?:затем|потом|теперь)\s+)?(?=(\p{L}+))/giu)) {
+        if (!OMC_RU_IMPERATIVE_PATTERN.test(join[1])) continue;
+        commandStart = join.index + join[0].length;
+        break;
+      }
+      if (commandStart < 0) return true;
+      clause.from += match.index + commandStart;
+      clauseText = masked.slice(clause.from, clause.to);
+      break;
+    }
+  }
+  const russianHelp = clause && omcRuHasHelpIntent(clauseText, lineOffset - clause.from);
+  const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
+  const keywordInsideQuotes = lineBounds.quotes.has(position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
   const hasCommandSeparatorInvocation =
     hasDirectInvocationPrefix(text, position) && /^\s*[:：]/.test(text.slice(position + keywordLength));
@@ -968,6 +1358,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   //   though they activated before this exemption existed.
   if (keywordInsideQuotes) {
     const span = findQuotedSpanBounds(text, position);
+    const quotedModeCommand = span && span.start === position - 1 &&
+      hasRussianQuotedCommand(text, span.start, span.end, keywordText);
+    // A clipped example loses its delimiters. Require activation outside it.
+    if (span && (span.start < start || span.end > end) &&
+        !quotedModeCommand && !hasActivationBeforeQuote(text, span.start)) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
@@ -975,7 +1370,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
             text.slice(span.end, Math.min(text.length, span.end + 28)),
         )
       : hasExecutionDirective;
-    if (!hasGenuineCommandNearQuote) {
+    if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }
   }
@@ -996,13 +1391,34 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasActionableRequestLine(requestLine)) {
       return false;
     }
+    // The same line rule in Russian, for the mode names only: a Russian help
+    // request («ralph: что такое ralph?», «autopilot: расскажи, как устроен») or a
+    // Russian question with no imperative stays informational.
+    if (checkRussianIntent) {
+      // «почини тесты и объясни, что изменилось» asks for work before a report.
+      const task = requestLine === line ? masked : getKeywordLine(requestLine, 0).masked;
+      // A leading work command can embed a question as its subject.
+      const work = (requestLine === line
+        ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
+        : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
+      if (/^(?:ralph|auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
+          AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(task)) return false;
+      if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
+          (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
+      const report = task.search(OMC_RU_REPORT_PATTERN);
+      if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
+      if (omcRuHasHelpIntent(task, requestLine === line ? lineOffset : -1) ||
+          (omcRuIsBareQuestion(task, 0, 0) && work.search(TASK_ACTION_VERB_PATTERN) !== 0)) return true;
+    }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
       (INFORMATIONAL_INTENT_PATTERNS[0].test(requestLine) && STRONG_HELP_QUERY_PATTERN.test(requestLine));
   }
 
   if (keywordText) {
-    const hasActivationIntent = hasActivationIntentNearKeyword(context, keywordText);
+    const russianActivation = hasRussianActivationNearKeyword(text, position, keywordText);
+    const hasActivationIntent = hasEnglishActivation(context, keywordText) || russianActivation;
     if (hasActionableCommandSeparatorInvocation) {
       return false;
     }
@@ -1010,10 +1426,69 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (isAutopilotCreationAlias(keywordText)) {
       return false;
     }
+    // An explanation can mention "npm run build". Only help preceding this
+    // keyword in the same clause or its immediate header overrides the shortcut.
+    const prefix = clause && masked.slice(clause.from, lineOffset);
+    const startsPayload = clause && (clause.from === 0 || /^\s*\d+\.\s*$/u.test(masked.slice(0, clause.from)));
+    let header = '';
+    if (startsPayload && russianActivation && lineBounds.start > 0) {
+      const lines = text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).trimEnd().split('\n');
+      header = lines.pop();
+      // A list item inherits the header of its contiguous list.
+      const listItem = /^\s*(?:\d+[.)]|[-*+•])\s+/u;
+      if (listItem.test(masked)) {
+        while (lines.length && listItem.test(header)) header = lines.pop().trimEnd();
+      }
+    }
+    if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
+        (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)))) {
+      return true;
+    }
+    // The diagnostic topic may precede or follow the instrumental mode.
+    if (russianHelp && /^\s*(?:пожалуйста[, ]+)?проверь(?:те)?(?:,?\s+как\s+работает\s+[^,:]+,?)?\s+с\s+помощью\s+$/iu.test(prefix)) return false;
+    if (russianHelp && omcRuHasHelpIntent(prefix)) {
+      return true;
+    }
+    // A diagnostic topic or result report describes work done with the mode.
+    if (russianHelp && /(?:^|\s)с\s+помощью\s+$/iu.test(prefix) &&
+        prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
+        masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
+    // A trailing Russian report request doesn't turn English work into help.
+    if (russianHelp && (hasActivationIntent || englishAutopilot)) {
+      // The Russian question can be the object of an English task.
+      const after = masked.slice(lineOffset + keywordLength, clause.to);
+      const separable = englishAutopilot && AUTOPILOT_TURN_BEFORE.test(prefix) && AUTOPILOT_ON_AFTER.test(after);
+      const task = (separable ? after.replace(AUTOPILOT_ON_AFTER, '') : after).match(/^\s*to(\s+.*)$/iu)?.[1];
+      if (task && AUTOPILOT_COMMAND_AFTER.test(task) &&
+          (AUTOPILOT_REQUEST_START.test(prefix) || prefix.trimStart().search(AUTOPILOT_ACTIVATION_BEFORE) === 0) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
+          (separable || hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText))) return false;
+      const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
+      if (report >= 0) {
+        const task = masked.slice(clause.from, lineOffset + keywordLength + report);
+        if (hasEnglishActivation(task, keywordText) && hasActionableRequestLine(task)) return false;
+      }
+    }
+    // Russian modal infinitives also occur in questions. Bare-question
+    // detection already exempts Russian imperatives and polite requests.
+    const questionContext = masked.slice(Math.max(0, start - lineBounds.start), end - lineBounds.start);
+    const politeWork = checkRussianIntent && !russianHelp && /\b(?:with|using)\s+$/iu.test(prefix) &&
+      AUTOPILOT_REQUEST_START.test(prefix) &&
+      AUTOPILOT_COMMAND_AFTER.test(prefix.replace(AUTOPILOT_REQUEST_START, ''));
+    if (checkRussianIntent && !politeWork && (russianHelp || !(englishAutopilot || hasEnglishActivation(context, keywordText)) ||
+        INFORMATIONAL_INTENT_PATTERNS.some(pattern => pattern.test(questionContext))) &&
+        omcRuIsBareQuestion(masked, lineOffset, keywordLength, text.slice(lineBounds.end, lineBounds.end + OMC_RU_SPAN_LIMIT)) &&
+        !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
+      return true;
+    }
     if (hasActivationIntent && hasExecutionDirective) {
       return false;
     }
-    if (hasInformationalIntent && hasStrongHelpQueryIntent) {
+    // Include this clause's terminal question mark, not a neighboring question.
+    const helpContext = russianHelp
+      ? masked.slice(clause.from, omcRuTerminal(masked, clause.to) + 1)
+      : context;
+    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(helpContext)) {
       return true;
     }
     if (hasActivationIntent) {
@@ -1034,9 +1509,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     return true;
   }
 
-  if (keywordInsideQuotes && QUESTION_FOLLOWUP_PATTERNS.some((pattern) => pattern.test(questionOutsideQuotes))) {
-    return true;
-  }
+  if (keywordInsideQuotes && hasUnquotedQuestion(text)) return true;
 
   if (looksLikeReferenceContent(text)) {
     return true;
@@ -1128,7 +1601,7 @@ function hasExplicitWorkflowInvocationContext(text, position, keywordLength, key
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  return hasActivationIntentNearKeyword(context, keywordText);
+  return hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText);
 }
 
 function hasExplicitActionableKeyword(text, pattern) {
@@ -1174,6 +1647,11 @@ function hasActionableRalphKeyword(text, pattern) {
     if (match.index === undefined) {
       continue;
     }
+
+    // JS \b sees a boundary between Cyrillic and ASCII. Don't rescan the
+    // entire prompt for each embedded fragment of one Russian word.
+    if (match[0] === 'ralph' && /[а-яё]/iu.test(searchText[match.index - 1]) &&
+      /[а-яё]/iu.test(searchText[match.index + match[0].length])) continue;
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
@@ -1254,6 +1732,10 @@ const AUTOPILOT_FOREIGN_VERB_BEFORE = /(?<![\p{L}\d])(?:usa|usar|utiliza|utiliza
 // The activation phrase directly before the alias: an activation verb, or please / let's / I want, optionally
 // followed by a verb, then an optional the/a/my/our/your. Allow commas after please ("please, use").
 const AUTOPILOT_ACTIVATION_BEFORE = /(?<![\p{L}\d])(?:(?:please|let['']?s|i\s+(?:want|need|would\s+like)(?:\s+to)?)[\s,]+(?:(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)?|(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)(?:(?:the|a|my|our|your)\s+)?$/iu;
+// A polite Russian request ("можешь запустить autopilot ...?") is an affirmative request, not a question.
+const OMC_RU_POLITE_ACTIVATION_BEFORE = /(?<![\p{L}\p{N}_])(?:(?<!(?<![\p{L}\p{N}_])не[ \t]+)(?:можешь|можете|сможешь|сможете)|мог(?:ла|ли)?[ \t]+бы|прошу)[ \t]+(?:запустить|запускать|включить|включать|врубить|активировать|подключить|использовать)[ \t]+(?:пожалуйста[ \t]+)?(?:режим[ \t]+)?$/iu;
+// A question clause («Почему ты … можешь …?», «Зачем …») is a question, not a polite request.
+const OMC_RU_QUESTION_CLAUSE_BEFORE = /(?<![\p{L}\p{N}_])(?:почему|зачем)(?![\p{L}\p{N}_])[^.!?;\n]*$/iu;
 // "do not stop using autopilot" asks to keep it running, so the negation does not cancel it.
 const AUTOPILOT_KEEP_USING_BEFORE = /(?<![\p{L}\d])(?:don['’]?t|do\s+not|never)\s+(?:ever\s+)?(?:stop|quit)\s+using\s+$/iu;
 // The separable form "turn autopilot on" / "switch autopilot on": "turn" or "switch" before the alias and "on" right after it.
@@ -1266,6 +1748,11 @@ const AUTOPILOT_MAX_MATCHES = 1000;
 // The costly informational check sees this many characters on each side of a mention, so its cost does not grow
 // with the prompt length.
 const AUTOPILOT_CONTEXT_WINDOW = 2000;
+
+function hasEnglishAutopilotActivation(before, after) {
+  return AUTOPILOT_ACTIVATION_BEFORE.test(before) || AUTOPILOT_KEEP_USING_BEFORE.test(before) ||
+    (AUTOPILOT_TURN_BEFORE.test(before) && AUTOPILOT_ON_AFTER.test(after));
+}
 
 function hasExplicitAutopilotInvocationContext(text, position, keywordLength, keywordText) {
   if (AUTOPILOT_NAMESPACE_PREFIX.test(text.slice(getLineBounds(text, position).start, position))) return true;
@@ -1306,7 +1793,17 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
-  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) return false;
+  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail) &&
+      (!OMC_RU_POLITE_ACTIVATION_BEFORE.test(tail) || OMC_RU_QUESTION_CLAUSE_BEFORE.test(tail))) {
+    // A separate question can follow a command, but «Вопрос: …; или …?» is one question.
+    const { masked, start } = getKeywordLine(text, position);
+    const offset = position - start;
+    const clause = omcRuSpan(masked, offset, offset + keywordLength, OMC_RU_SENTENCE_BREAK);
+    if (masked[clause.to] !== ';' || clause.to + start >= sentenceEnd.index ||
+        /(?<!\p{L})вопрос\s*:/iu.test(masked.slice(clause.from, offset)) ||
+        /^\s*(?:или|либо)(?!\p{L})/iu.test(masked.slice(clause.to + 1, sentenceEnd.index - start)) ||
+        !hasRussianActivation(masked.slice(clause.from, clause.to), keywordText, offset - clause.from)) return false;
+  }
   // Check for negation first, before the polite-request exemption:
   // "Do not use autopilot (could you check the logs)" should not activate despite the polite request in parentheses.
   if (AUTOPILOT_NEGATION_BEFORE.test(tail) || AUTOPILOT_NEGATION_BEFORE.test(tail.replace(AUTOPILOT_OPENING_DELIMITERS_AT_END, ''))) return false;
@@ -1359,11 +1856,10 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     }
     return creation || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
-  if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
-  if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
+  if (hasEnglishAutopilotActivation(tail, afterKeyword)) return true;
   const atLineStart = /^[ \t]*(?:[$/!][ \t]*)?$/.test(lineHead);
   if (atLineStart && (/[$/!]/.test(lineHead) || AUTOPILOT_ALONE_ON_LINE.test(afterKeyword))) return true;
-  if (AUTOPILOT_ACTIVATION_BEFORE.test(tail) || AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
+  if (AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
   if (AUTOPILOT_COLON_VERB.test(afterKeyword)) return true;
   if (isHardwareAlias) {
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
@@ -1375,7 +1871,9 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
-  return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);
+  const activationStart = Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW);
+  return hasEnglishActivation(text.slice(activationStart, Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText) ||
+    hasRussianActivationNearKeyword(text, position, keywordText);
 }
 
 function hasActionableAutopilotKeyword(text, pattern) {
@@ -1392,6 +1890,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
     if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
+    if (insideWrappedQuote(searchText, match.index)) continue;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);
@@ -1402,12 +1901,17 @@ function hasActionableAutopilotKeyword(text, pattern) {
       end = start - 1;
     }
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
+    // A help header governs the example even when it opens with a command.
+    if (/^[ \t]*$/.test(linePrefix) && /[:：]\s*$/u.test(previousLine) &&
+        isGoverningHeader(previousLine)) continue;
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
-      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias));
+      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)
+        || afterAlias.match(/^[ \t]*[:：][ \t]*(.*)/u)?.[1].search(OMC_RU_IMPERATIVE_PATTERN) === 0);
     const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
     const to = ownLine ? lineEnd : match.index + match[0].length + AUTOPILOT_CONTEXT_WINDOW;
-    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0])) continue;
+    const englishActivation = hasEnglishAutopilotActivation(linePrefix.slice(-AUTOPILOT_CONTEXT_WINDOW), afterAlias);
+    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0], englishActivation)) continue;
     return true;
   }
   return false;
@@ -1722,70 +2226,6 @@ function activateRalplanStartupState(directory, prompt, sessionId, omcRoot) {
   return persist(join(localDir, 'ralplan-state.json'));
 }
 
-
-/**
- * Link ralph and team state files for composition.
- * Updates both state files to reference each other.
- */
-function linkRalphTeam(directory, sessionId, omcRoot) {
-  const _omcRoot = omcRoot;
-  const getStatePath = (modeName) => {
-    if (sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      return join(_omcRoot, 'state', 'sessions', sessionId, `${modeName}-state.json`);
-    }
-    return join(_omcRoot, 'state', `${modeName}-state.json`);
-  };
-
-  // Update ralph state with linked_team
-  try {
-    const ralphPath = getStatePath('ralph');
-    if (existsSync(ralphPath)) {
-      const state = JSON.parse(readFileSync(ralphPath, 'utf-8'));
-      state.linked_team = true;
-      writeFileSync(ralphPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-
-  // Update team state with linked_ralph
-  try {
-    const teamPath = getStatePath('team');
-    if (existsSync(teamPath)) {
-      const state = JSON.parse(readFileSync(teamPath, 'utf-8'));
-      state.linked_ralph = true;
-      writeFileSync(teamPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-}
-
-/**
- * Check if the team feature is enabled in Claude Code settings.
- * Reads settings.json from [$CLAUDE_CONFIG_DIR|~/.claude] and checks for
- * CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS env var.
- * @returns {boolean} true if team feature is enabled
- */
-function isTeamEnabled() {
-  try {
-    // Check settings.json first (authoritative, user-controlled)
-    const cfgDir = getClaudeConfigDir();
-    const settingsPath = join(cfgDir, 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      if (settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-          settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-        return true;
-      }
-    }
-    // Fallback: check env var (for dev/CI environments)
-    if (process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-        process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Detect an installed AND enabled official Anthropic `ralph-loop` plugin
  * that exposes a `/ralph-loop` command, without scanning any plugin payloads.
@@ -2050,86 +2490,6 @@ function loadDisabledKeywords(directory) {
   return new Set();
 }
 
-/**
- * Read task-size suppression opt-outs from the same project and user JSONC
- * config files used by the TypeScript bridge. User config is merged first so
- * explicitly set project values take precedence, matching loadConfig().
- */
-function loadTaskSizeDetectionConfig(directory) {
-  const configPaths = [
-    join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc'),
-    join(directory || process.cwd(), '.claude', 'omc.jsonc'),
-  ];
-  const result = {
-    enabled: true,
-    suppressHeavyModesForSmallTasks: true,
-  };
-
-  for (const configPath of configPaths) {
-    const taskSizeDetection = loadJsoncConfig(configPath)?.taskSizeDetection;
-    if (!taskSizeDetection || typeof taskSizeDetection !== 'object' || Array.isArray(taskSizeDetection)) {
-      continue;
-    }
-    if (taskSizeDetection.enabled !== undefined) {
-      result.enabled = taskSizeDetection.enabled !== false;
-    }
-    if (taskSizeDetection.suppressHeavyModesForSmallTasks !== undefined) {
-      result.suppressHeavyModesForSmallTasks =
-        taskSizeDetection.suppressHeavyModesForSmallTasks !== false;
-    }
-    // Word limits of the classifier, read like the bridge reads them. Only
-    // OMC_JEV_TASK_SIZE_NOTICE=1 passes them on (isTaskSizeNoticeEnabled).
-    for (const limit of ['smallWordLimit', 'largeWordLimit']) {
-      if (typeof taskSizeDetection[limit] === 'number' && Number.isFinite(taskSizeDetection[limit])) {
-        result[limit] = taskSizeDetection[limit];
-      }
-    }
-  }
-
-  return result;
-}
-
-// OMC_JEV_TASK_SIZE_NOTICE=1 makes the task-size step of this script report
-// what it did. Suppressed heavy modes are announced with the reason, as the
-// TypeScript bridge (src/hooks/bridge.ts) does; heavy modes kept although Jev
-// rated the task small are named with the reason (script only: the bridge
-// drops them on any small answer). The classifier agreement check also uses
-// the taskSizeDetection word limits, which the bridge reads too. Off by
-// default: suppression is then silent and the check uses the default limits.
-function isTaskSizeNoticeEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_NOTICE ?? '').trim().toLowerCase());
-}
-
-// OMC_JEV_TASK_SIZE_PREFIX_WINS=1: a size prefix of the classifier (quick:,
-// simple:, tiny:, minor:, small:, just:, only:, which classifyTaskSize always
-// rates small) makes the active task-size point drop heavy modes whatever size
-// Jev answers. Off by default: Jev must answer small with confidence >= 0.9.
-function isTaskSizePrefixWinsEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_PREFIX_WINS ?? '').trim().toLowerCase());
-}
-
-// OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1: a heavy mode typed as a slash command
-// anywhere in the prompt, also as /omc:<mode>, is never dropped by the active
-// task-size point. Off by default: only a slash command at the start of the
-// prompt keeps its mode.
-function isTaskSizeSlashAnywhereEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_SLASH_ANYWHERE ?? '').trim().toLowerCase());
-}
-
-// A slash command starts the prompt or follows whitespace, an opening parenthesis or
-// a quote, and ends at whitespace, the end, a closing parenthesis or square bracket, a quote, or
-// punctuation; a dot only when no word character or letter follows (/ralph.md and /ralph.é are files).
-const HEAVY_MODE_SLASH_ANYWHERE_PATTERN = /(?:^|[\s("'])\/(?:oh-my-claudecode:|omc:)?(ralph|autopilot|team|ralplan)(?=\s|$|[?!,;:)\]"']|\.(?![\w\p{L}]))/gui;
-
-/**
- * Heavy modes typed as a slash command anywhere in the sanitized prompt
- * (/ralph, /oh-my-claudecode:ralph, /omc:ralph). Pass cleanPrompt: code
- * blocks, quotes and pasted payloads are already removed there, while bare
- * slash commands are kept by sanitizeForKeywordDetection.
- */
-function heavyModeSlashInvocations(prompt) {
-  return new Set([...String(prompt ?? '').matchAll(HEAVY_MODE_SLASH_ANYWHERE_PATTERN)].map((match) => match[1].toLowerCase()));
-}
 
 /**
  * Create a compact skill invocation guide without inlining SKILL.md bodies.
@@ -2237,19 +2597,101 @@ async function taskListPromptNotes(data, prompt, options) {
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
+
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
 
-const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 
-const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry.',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
+/**
+ * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
+ * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
+ * prompt (a live other host under observe, or an owner that could not be probed); null when nothing is said.
+ */
+function sessionOwnershipNotice(sessionId) {
+  const mode = ownershipMode(process.env);
+  if (mode === 'off' || !sessionId) return null;
+  let verdict;
+  try {
+    verdict = checkOwner(sessionId, resolveHostPid(process.env));
+  } catch {
+    verdict = 'unknown';
+  }
+  if (verdict === 'own' || verdict === 'invalid') return null;
+  if (verdict === 'unknown') {
+    return { block: false, text: `Session ${sessionId} could not be checked for another running host; this prompt goes on.` };
+  }
+  return {
+    block: mode === 'enforce',
+    text: `Session ${sessionId} is in use by another running Claude Code host. Continue it in a new session with: claude --resume ${sessionId} --fork-session`,
+  };
+}
+
+/** Adds `text` as systemMessage to the single JSON this hook prints (once), as attachJevDeliveryGuardMessage does. */
+function attachSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2337,6 +2779,40 @@ function addTimeLine(output, line) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+// A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
+const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice(text = OFF_RECORD_NOT_STARTED) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2376,7 +2852,40 @@ async function attachPlanAttestationNotice(data, omcRoot) {
   }
 }
 
+// The skipped paths below never record the off-record switch, so an off-record command must say that it did not start.
+const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is skipped in this process, so this session still sends as usual.';
+
+async function answerSkipped(fallback) {
+  let prompt;
+  try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' || offRecordNearMiss(prompt) ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+}
+
 // Main
+// The answers to the questions the agents asked (ask_later, OMC_WISHLIST=1) that are due for the main conversation. Each is
+// confirmed once this hook wrote its output (printHookOutput). Loaded only with the switch on.
+let askConfirm = null;
+
+function printHookOutput(text) {
+  if (askConfirm === null) console.log(text);
+  else process.stdout.write(`${text}\n`, () => askConfirm());
+}
+
+async function askAnswerNotice(directory, sessionId) {
+  if (process.env.OMC_WISHLIST !== '1' || !sessionId) return '';
+  try {
+    const wishlist = await import('./lib/wishlist.mjs');
+    const omcRoot = await resolveOmcStateRoot(wishlist.sharedProjectDir(directory));
+    wishlist.reviveSession(omcRoot, sessionId);
+    const due = wishlist.takeAskAnswers(omcRoot, { sessionId, agentId: null });
+    if (due.length === 0) return '';
+    askConfirm = () => wishlist.confirmAskClaims();
+    return `[OMC ANSWERS]\n${due.map(wishlist.askAnswerText).join('\n')}\n\n`;
+  } catch (error) {
+    return `[OMC ANSWERS]\nOMC: the questions cannot be read or handed over (${error?.message ?? error}).\n\n`;
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -2385,7 +2894,7 @@ async function main() {
     process.env.DISABLE_OMC === 'true' ||
     _skipHooks.includes('keyword-detector')
   ) {
-    console.log(JSON.stringify({ continue: true }));
+    await answerSkipped({ continue: true });
     return;
   }
 
@@ -2397,7 +2906,7 @@ async function main() {
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    await answerSkipped({ continue: true, suppressOutput: true });
     return;
   }
 
@@ -2410,21 +2919,145 @@ async function main() {
 
     let data = {};
     try { data = JSON.parse(input); } catch {}
-    await setJevHookContext(data);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('UserPromptSubmit', data), () => {});
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
-    setJevSessionId(sessionId, data.agent_id || data.agentId);
+    // Turn start for the interrupted-session scan. Gated like recoverEnabled() in lib/session-recover.mjs, so no git probe runs without it.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { recordTurnStart } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        recordTurnStart(await resolveOmcStateRoot(directory), sessionId);
+      } catch {
+        // Advisory: a turn record never blocks a prompt.
+      }
+    }
+    // OpenClaw wake for every prompt (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('keyword-detector', { sessionId, projectPath: directory, prompt: process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(data.prompt) : data.prompt }), () => {});
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(sessionId, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
     const omcRoot = await resolveOmcStateRoot(directory);
+    // A new prompt starts a new turn: a run that was kept live by tool calls of the last turn is live only by its state now.
+    clearToolActivity(omcRoot, sessionId || undefined);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
+    if (process.env.OMC_WISHLIST === '1') {
+      try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
+    }
+    const ownership = sessionOwnershipNotice(sessionId);
+    if (ownership?.block) {
+      console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
+      return;
+    }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
+    if (ownership) attachSystemMessage(ownership.text);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state never keeps it.
+    let prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);
+    if (recordCommand) {
+      let recorded = false;
+      try {
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = offRecordMarkedSync(sessionId);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') {
+      attachNoRecallNote();
+      // The rest of the prompt is what the detectors read, so its own prefixes (quick:, force:, !, /ralplan) count from its start.
+      prompt = recordSwitch.rest;
+    }
+
+    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and turn commits (OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
+
+    // Session journal (OMC_COMPACT_STATE=1): the prompt the user typed, unless it is not the user's words (see session-journal.mjs).
+    if (process.env.OMC_COMPACT_STATE === '1') {
+      try {
+        (await import('./lib/session-journal.mjs')).recordPrompt(omcRoot, sessionId, data.agent_id || data.agentId, prompt);
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
+    // This covers both the hasActionableKeyword() call sites AND alternative
+    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
+    // inside hasActionableKeyword also strips defensively, which stays as
+    // belt-and-suspenders.
+    const cleanPrompt = stripSystemEchoes(
+      sanitizeForKeywordDetection(prompt).toLowerCase(),
+    );
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the early-return paths (named workflows, explicit ralplan, team and ralph follow-ups), which
+    // include it in their output; its seen record is committed only when that output is emitted. A retired or /ask prompt
+    // gets no output from this hook and is not counted, so it writes no record.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
+    }
+
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
     }
 
     // Named profiles are an explicit command surface. Handle them before generic
@@ -2436,13 +3069,18 @@ async function main() {
       )));
       return;
     }
+    if (workflowInvocation.kind === 'valid' && keywordSkillOff('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -2450,7 +3088,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -2473,31 +3112,30 @@ async function main() {
       return;
     }
 
+    if (isExplicitRalplanSlashInvocation(prompt) && keywordSkillOff('ralplan', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
+        commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
+          workContextNoteText + `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
         )));
         return;
       }
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(
+        workContextNoteText +
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
+        replanHintsBlockFor(omcRoot) +
         createSkillInvocation('ralplan', prompt, '', directory)
       )));
       return;
     }
-
-    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
-    // This covers both the hasActionableKeyword() call sites AND alternative
-    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
-    // inside hasActionableKeyword also strips defensively, which stays as
-    // belt-and-suspenders.
-    const cleanPrompt = stripSystemEchoes(
-      sanitizeForKeywordDetection(prompt).toLowerCase(),
-    );
 
     // Collect all matching keywords
     const matches = [];
@@ -2602,256 +3240,29 @@ async function main() {
     }
 
     // Resolve conflicts
-    let pendingSkillTriggerApplied;
     let resolved = resolveConflicts(uniqueMatches);
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
     }
+    resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
-    const permissionMode = data.permission_mode;
-    if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
-      const keywords = resolved.map((match) => match.name);
-      const jevResult = recordJevShadow({
-        point: 'skill-trigger',
-        state: { prompt: cleanPrompt, source: 'user-prompt-submit' },
-        questions: SKILL_TRIGGER_QUESTIONS,
-        heuristic: keywords.length > 0 ? keywords[0] : 'none',
-        permissionMode,
-      });
-      
-      // In active mode, use Jev's skill choice
-      if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-        const jevChoice = choiceOf(jevResult.answer);
-        const keywordsBefore = resolved.map((match) => match.name);
-        if (jevChoice && jevChoice !== 'none') {
-          // Override with Jev's chosen skill
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice);
-          resolved = matchedKeyword ? [matchedKeyword] : resolved;
-        } else if (jevChoice === 'none') {
-          // Jev says no trigger
-          resolved = [];
-        }
-        const keywordsAfter = resolved.map((match) => match.name);
-        if (keywordsAfter.join(',') !== keywordsBefore.join(',')) {
-          // Staged: the follow-up routing below can end the hook without using the keywords.
-          pendingSkillTriggerApplied = { keywords: { from: keywordsBefore, to: keywordsAfter }, choice: jevChoice };
-        }
-      }
-    }
-    // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
-
-    // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
-    // Heavy keywords are: ralph, autopilot, team, ralplan
-    const HEAVY_KEYWORDS = new Set(['ralph', 'autopilot', 'team', 'ralplan']);
-    const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
-    const taskSizeNotice = isTaskSizeNoticeEnabled();
-    const taskSizeNotes = [];
-    const taskSizeNoteCommits = [];
-    const commitTaskSizeNotes = () => {
-      for (const commit of taskSizeNoteCommits) commit();
+    const hookNotes = [];
+    const hookNoteCommits = [];
+    const commitHookNotes = () => {
+      for (const commit of hookNoteCommits) commit();
     };
 
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
-      let seenPaths = null;
-      if (safeSessionId) {
-        try {
-          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
-        } catch {
-          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
-        }
-      }
-      const workContextNotes = workContextNoteFor(seenPaths, workContext);
-      if (workContextNotes.text) {
-        taskSizeNotes.push(workContextNotes.text);
-        taskSizeNoteCommits.push(workContextNotes.commit);
-      }
+    if (workContextNoteText) {
+      hookNotes.push(workContextNoteText);
+      hookNoteCommits.push(commitWorkContextNote);
     }
 
-    // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
-    // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
-    // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
+    // RALPLAN gate (issue #997), applied as in the TypeScript bridge: an underspecified
+    // ralph prompt is redirected to ralplan.
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillOff('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
-      taskSizeNotes.push(`${ralphGated.note}\n\n`);
-    }
-
-    // Slash invocations the task-size filter never suppresses. Start-of-prompt slash
-    // commands always count; a slash command anywhere is added below only when an
-    // active task-size decision applies.
-    const slashInvokedByAnyRule = new Set();
-    if (isExplicitRalplanSlashInvocation(cleanPrompt)) slashInvokedByAnyRule.add('ralplan');
-    if (isExplicitRalphSlashInvocation(cleanPrompt)) slashInvokedByAnyRule.add('ralph');
-    if (/^\s*\/(?:oh-my-claudecode:)?autopilot(?:\s|$|:)/i.test(cleanPrompt)) slashInvokedByAnyRule.add('autopilot');
-    if (/^\s*\/(?:oh-my-claudecode:)?team(?:\s|$|:)/i.test(cleanPrompt)) slashInvokedByAnyRule.add('team');
-
-    let jevTaskSizeResult = null;
-    // An active answer counts for the size prefix and the slash command rules even without a readable choice.
-    let jevAnswerActive = false;
-    let heuristicTaskSize = null;
-    let gateTaskSize = null;
-    if (isJevShadowOptedIn('task-size', process.env, permissionMode)) {
-      try {
-        const { classifyTaskSize } = await import('../dist/hooks/task-size-detector/index.js');
-        heuristicTaskSize = classifyTaskSize(cleanPrompt);
-        // With OMC_JEV_TASK_SIZE_NOTICE=1 the classifier agreement check below uses the
-        // taskSizeDetection word limits, which the bridge reads too. The logged heuristic
-        // keeps the default limits, as the bridge's twin (recordTaskSizeShadow) does.
-        if (taskSizeNotice) {
-          gateTaskSize = classifyTaskSize(cleanPrompt, {
-            smallWordLimit: taskSizeDetectionConfig.smallWordLimit ?? 50,
-            largeWordLimit: taskSizeDetectionConfig.largeWordLimit ?? 200,
-          });
-        }
-        const jevResult = recordJevShadow({
-          point: 'task-size',
-          state: { prompt: cleanPrompt, source: 'user-prompt-submit' },
-          questions: TASK_SIZE_QUESTIONS,
-          heuristic: heuristicTaskSize.size,
-          permissionMode,
-        });
-        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks.
-        // An answer without a readable choice leaves the size to the classifier; the size prefix
-        // and the slash command rules still apply to the active answer.
-        if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-          jevAnswerActive = true;
-          const jevChoice = choiceOf(jevResult.answer);
-          if (jevChoice !== undefined) {
-            jevTaskSizeResult = {
-              size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
-              reason: `Jev active-mode classification: ${jevChoice}`,
-              wordCount: 0,
-              hasEscapeHatch: false,
-              confidence: jevResult.answer.confidence,
-            };
-          }
-        }
-      } catch {
-        // The compiled twin is optional for script-only installs; never affect prompt handling.
-      }
-    }
-
-    // OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1 is a task-size rule: a slash command
-    // anywhere counts as the user's confirmation only when an active task-size
-    // decision applies. In shadow mode or with Jev off, a mid-prompt slash
-    // command keeps the awaiting-confirmation window, as without the variable.
-    const slashAnywhereKeywords = jevAnswerActive && isTaskSizeSlashAnywhereEnabled()
-      ? heavyModeSlashInvocations(cleanPrompt)
-      : new Set();
-    for (const name of slashAnywhereKeywords) slashInvokedByAnyRule.add(name);
-
-    // Filter heavy keywords if task-size is 'small' (issue #4805)
-    // Only suppress when enabled, and either a readable Jev choice of small with
-    // confidence >= 0.9 and the heuristic saying small or the prompt having an explicit
-    // size prefix (with OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is
-    // enough), or an active answer without a readable choice and the classifier saying
-    // small: the classifier decides then, as the TypeScript bridge does.
-    // - NEVER suppress slash-invoked modes (with OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1
-    //   a slash command anywhere in the prompt counts)
-    // With OMC_JEV_TASK_SIZE_NOTICE=1 the outcome is reported in additionalContext:
-    // the suppressed modes with the reason, and the heavy modes kept although Jev
-    // rated the task small, each with the reason it was kept.
-    const suppressedHeavy = [];
-    const keptHeavy = [];
-    let suppressionReason = '';
-    const jevSizeConfidence = jevTaskSizeResult?.confidence === undefined || jevTaskSizeResult?.confidence === null
-      ? null
-      : String(jevTaskSizeResult.confidence);
-    const sizeTwin = gateTaskSize ?? heuristicTaskSize;
-    const heavyInResolved = () => resolved.filter((keyword) => HEAVY_KEYWORDS.has(keyword.name)).map((keyword) => keyword.name);
-    // OMC_JEV_TASK_SIZE_PREFIX_WINS=1: a classifier size prefix drops heavy modes
-    // whatever size Jev answers.
-    const classifierSizePrefix = isTaskSizePrefixWinsEnabled() && heuristicTaskSize?.hasEscapeHatch === true;
-    const taskSizeSlashAnywhere = isTaskSizeSlashAnywhereEnabled();
-    // The classifier (the heuristic twin) decides when the active answer has no readable choice.
-    const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
-    if (
-      !ralphGated &&
-      taskSizeDetectionConfig.enabled &&
-      taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
-      ((jevTaskSizeResult &&
-        ((jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9) || classifierSizePrefix)) ||
-        (!jevTaskSizeResult && jevAnswerActive && heuristicSaysSmall))
-    ) {
-      // Check if prompt has a size prefix like "quick:"
-      const hasSizePrefix = /^\s*(?:quick|small|tiny|minimal|fast|speed|urgent):/i.test(cleanPrompt);
-      
-      // Only suppress if BOTH conditions are true: confidence >= 0.9 AND (heuristic small OR size prefix)
-      // (a classifier prefix under OMC_JEV_TASK_SIZE_PREFIX_WINS makes the heuristic say small)
-      const shouldSuppressForSize = (heuristicSaysSmall || hasSizePrefix);
-      
-      if (shouldSuppressForSize) {
-        // Filter out non-slash-invoked heavy keywords
-        const keywordsBeforeSize = resolved.map((match) => match.name);
-        // (slash invocations already collected in slashInvokedByAnyRule)
-        resolved = resolved.filter(keyword => {
-          if (!HEAVY_KEYWORDS.has(keyword.name)) {
-            return true; // Keep non-heavy keywords
-          }
-          // For heavy keywords, suppress only if NOT slash-invoked
-          if (slashInvokedByAnyRule.has(keyword.name)) {
-            keptHeavy.push(`${keyword.name} (slash command)`);
-            return true;
-          }
-          suppressedHeavy.push(keyword.name);
-          return false;
-        });
-        const prefixWon = classifierSizePrefix &&
-          !(jevTaskSizeResult?.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
-        // A size prefix that won over another answer (OMC_JEV_TASK_SIZE_PREFIX_WINS) dropped the
-        // modes, not Jev's small answer: no applied line. Without a readable choice Jev decided nothing: no applied line either.
-        const suppressedForSize = keywordsBeforeSize.filter((name) => !resolved.some((match) => match.name === name));
-        if (suppressedForSize.length > 0 && !prefixWon && jevTaskSizeResult) {
-          recordJevApplied('task-size', { size: jevTaskSizeResult.size, confidence: jevTaskSizeResult.confidence, suppressed: suppressedForSize });
-        }
-        const prefixDetail = jevTaskSizeResult
-          ? `Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'}`
-          : 'the Jev answer had no readable choice';
-        suppressionReason = prefixWon
-          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (${prefixDetail})`
-          : !jevTaskSizeResult
-            ? `the Jev answer had no readable choice; heuristic: ${sizeTwin.reason}`
-            : heuristicSaysSmall
-              ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
-              : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
-      } else if (taskSizeNotice) {
-        const heuristicSize = sizeTwin?.size ?? 'unknown';
-        keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));
-      }
-    } else if (
-      !ralphGated &&
-      taskSizeNotice &&
-      taskSizeDetectionConfig.enabled &&
-      taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
-      jevTaskSizeResult &&
-      jevTaskSizeResult.size === 'small'
-    ) {
-      const keptReason = jevSizeConfidence === null ? 'Jev gave no confidence' : `Jev confidence ${jevSizeConfidence} is below 0.9`;
-      keptHeavy.push(...heavyInResolved().map((name) => `${name} (${keptReason})`));
-    }
-    if (taskSizeNotice && suppressedHeavy.length > 0) {
-      taskSizeNotes.push(
-        `[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ${suppressedHeavy.join(', ')}.\n` +
-          `Reason: ${suppressionReason}\n` +
-          'Running directly without heavy agent stacking. ' +
-          (taskSizeSlashAnywhere
-            ? `To run a suppressed mode anyway, type its slash command anywhere in the prompt (for example \`/oh-my-claudecode:${suppressedHeavy[0]}\`); ` +
-              'slash commands are never suppressed.\n\n'
-            : `To run a suppressed mode anyway, start the prompt with its slash command (for example \`/oh-my-claudecode:${suppressedHeavy[0]}\`); ` +
-              'slash commands at the start of the prompt are never suppressed.\n\n'),
-      );
-    }
-    if (taskSizeNotice && keptHeavy.length > 0) {
-      // A mode can also be kept by a slash command after a size prefix won over a larger Jev answer.
-      const keptHeader = jevTaskSizeResult?.size === 'small' ? 'kept although Jev rated this task small' : 'kept';
-      taskSizeNotes.push(`[TASK-SIZE] Heavy mode(s) ${keptHeader}: ${keptHeavy.join(', ')}.\n\n`);
+      hookNotes.push(`${ralphGated.note}\n\n`);
     }
 
     // Import flow tracer once (best-effort)
@@ -2901,12 +3312,14 @@ async function main() {
           approvedExecutionLaunchHint: Boolean(ralphHint),
         });
 
-        if (isTeamFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('team', prompt, '', directory))));
+        if (isTeamFollowup && !keywordSkillOff('team', directory)) {
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
-        if (isRalphFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('ralph', prompt, '', directory))));
+        if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 
@@ -2922,22 +3335,47 @@ async function main() {
       }
     }
 
-    // The keywords reach the rest of the hook: now the skill-trigger application counts.
-    if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
-
     const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length, omcRoot });
 
     // Nothing left to act on (no keywords, or all opted out) - pass through.
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
+    // @alias mentions of project references (OMC_REFERENCES=1). They are added on the keyword and pass-through paths below;
+    // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
+    const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
-      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
+      // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
+      const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
+      // A prompt that no stage rule of either work context matches gets no hint, so the state path and the work context
+      // (which may scan the project tree) are not needed for it.
+      const stageRuleCouldMatch = ['dev', 'knowledge'].some((context) => suggestStageSkill({ prompt: cleanPrompt, context }) !== null);
+      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId && stageRuleCouldMatch) {
+        try {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
+          const stageContext = detectWorkContext({
+            prompt: cleanPrompt,
+            files: () => scanProjectFiles(projectScanDirectory(directory)),
+            state: readWorkContextMode(omcRoot),
+          }).context;
+          const stageNote = stageHintNoteFor(writePath, { prompt: cleanPrompt, context: stageContext });
+          if (stageNote) hookNotes.push(stageNote);
+        } catch {
+          // Fail open: the prompt gets no stage hint.
+        }
+      }
+      const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
+      // This branch ends the prompt before the claim below, so the PR watch events are claimed here too.
+      const watchText = await prWatchInboxText(data);
+      const idleAskNotes = await askAnswerNotice(directory, sessionId);
+      const notes = [watchText, idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes, idleAskNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0
+      printHookOutput(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
-      commitTaskSizeNotes();
+      idleQuota?.commit();
+      commitHookNotes();
       return;
     }
 
@@ -2966,11 +3404,10 @@ async function main() {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
         // Only a slash command at the start of the raw prompt counts as the user's
         // confirmation; the sanitized prompt is not used, which would make a command
-        // that follows inline code look leading. A slash command anywhere counts too when
-        // OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1 and an active task-size decision applies.
+        // that follows inline code look leading.
         // A mention inside prose keeps the awaiting-confirmation window.
         confirmedBySlash: mode.name === 'ralph' &&
-          (isExplicitRalphSlashInvocation(prompt) || slashAnywhereKeywords.has('ralph')),
+          isExplicitRalphSlashInvocation(prompt),
       });
       if (activationError === 'workflow_descriptor_integrity_failed') {
         console.log(JSON.stringify(createHookOutput('workflow_descriptor_integrity_failed')));
@@ -2978,9 +3415,9 @@ async function main() {
       }
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
-          taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
+          hookNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
-        commitTaskSizeNotes();
+        commitHookNotes();
         return;
       }
     }
@@ -2992,7 +3429,16 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+    // PR watch events pending for this session go first. A prompt with no keyword returned above, with its own claim.
+    const prWatchText = await prWatchInboxText(data);
+    // The quota horizon follows; it is recorded as sent only after the answer that carries it is printed.
+    const quota = quotaHorizonNote({ omcRoot, sessionId });
+    const askNotes = await askAnswerNotice(directory, sessionId);
+    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...hookNotes, referenceNotes, askNotes].filter(Boolean);
+    if (resolved.some(m => m.name === 'ralplan')) {
+      const replanBlock = replanHintsBlockFor(omcRoot);
+      if (replanBlock) additionalContextParts.push(replanBlock);
+    }
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -3001,11 +3447,34 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
-      commitTaskSizeNotes();
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      printHookOutput(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
+      quota?.commit();
+      commitHookNotes();
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: () => scanProjectFiles(projectScanDirectory(directory)),
+          state: readWorkContextMode(omcRoot),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {
@@ -3014,8 +3483,12 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
-      commitTaskSizeNotes();
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      printHookOutput(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
+      quota?.commit();
+      commitHookNotes();
       return;
     }
   } catch (error) {
@@ -3024,4 +3497,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

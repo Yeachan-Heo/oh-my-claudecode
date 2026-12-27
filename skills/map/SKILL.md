@@ -11,6 +11,8 @@ You know something needs doing; you do not know which skill owns it. Find the jo
 
 ## Explicit bundled recipes
 
+For a turn mentioning `--playbook`, resolve and run the bundled helper from this skill's installed directory: use `node "${CLAUDE_SKILL_DIR}/select.mjs"` when that helper exists, otherwise fall back to the first existing helper among `node "${CLAUDE_PLUGIN_ROOT}/skills/map/select.mjs"`, `node "${OMC_PLUGIN_ROOT}/skills/map/select.mjs"`, and `node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/map/select.mjs"` (the standalone install copies `select.mjs` beside this `SKILL.md`). Pass JSON on stdin (never interpolate user text into shell code). Supply "invocation" (the literal `/oh-my-claudecode:map` plus raw arguments, preserving quotes and escapes), "intent" ("help" by default, "work" only for an explicit work request), and "owner" only if the user specified a required owner. On error stop and explain; if unavailable, do not dispatch. A null selection means ordinary map routing without a recipe. For a selection, read "resource" relative to the plugin root, or `playbooks/<id>.md` relative to this skill directory in a standalone install. A null "dispatch" means explain only. Otherwise use the Skill tool once with the returned "dispatch.skill" and "dispatch.args", subject to the permission checks below.
+
 For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
 
 Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
@@ -19,12 +21,12 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 | You are here | Skill |
 |---|---|
-| External work arrived (issues, PRs, reports) | `harbor` |
-| A non-engineer handed you a chat log as requirements | `intent` |
-| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator` |
+| External work arrived (issues, PRs, reports) | `harbor`; run `/oh-my-claudecode:harbor` manually |
+| A non-engineer handed you a chat log as requirements | `intent`; run `/oh-my-claudecode:intent` manually |
+| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator`; run `/oh-my-claudecode:ask-navigator` manually |
 | Vague idea; questions must come before anything else | `deep-interview` |
 | Requirements are clear; you need a plan | `plan` (multi-perspective consensus: `ralplan`) |
-| Approved plan; decompose and ship end to end with human checkpoints | `launch` |
+| Approved plan; decompose and ship end to end with human checkpoints | `launch`; run `/oh-my-claudecode:launch` manually |
 | One task; persistence until verified complete | `ralph` |
 | Hands-off idea-to-code | `autopilot` |
 | Work needs coordinated parallel workers | `team` |
@@ -36,8 +38,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Finished work needs judgment | `review` |
 | Something claims to be done | `verify` |
 | Work is landing as a PR | `pr` |
-| An open PR needs driving to merge-ready | `babysit` |
-| The run taught the environment something | `refit` |
+| An open PR needs driving to merge-ready | [readiness loop](#drive-a-pr-to-merge-ready) |
+| The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
 ## On-ramps (off the main loop)
 
@@ -47,6 +49,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The question is why the code is this way | `why` |
 | A subsystem needs explaining | `how`; as a lesson: `teach` |
 | A risky change needs its blast radius mapped | `blast-radius` |
+| A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
 | The same agent mistake keeps recurring | `correct` |
 | Long autonomous work needs an audit trail | `show-me-your-work` |
 | No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
@@ -55,20 +58,34 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
 | Roles should run on chosen models | `models` |
 | Tests should drive the implementation | `tdd` |
-| The codebase is getting harder to change | `architecture-survey` |
+| A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit`; run `/oh-my-claudecode:test-audit` manually |
+| The codebase is getting harder to change | `architecture-survey`; run `/oh-my-claudecode:architecture-survey` manually |
+| Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa`; run `/oh-my-claudecode:adversarial-qa` manually |
+| The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |
+| Code or exports nothing consumes is piling up | `find-simplifications` (maintainer-only: it targets this repository's dev branch); run `/oh-my-claudecode:find-simplifications` manually |
+| The repo needs a sweep for defects provable from its own code | `repo-hygiene`; the CI example workflow runs `/oh-my-claudecode:repo-hygiene` (no local mode) |
+| A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity); run `/oh-my-claudecode:agent-reproduce-feature` and `/oh-my-claudecode:agent-reproduce-align` manually |
 | An unfamiliar repo must be read in full before work starts | `learn-codebase` — run `/oh-my-claudecode:learn-codebase` manually |
-| Docs went stale after a change shipped | `doc-sync` |
-| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
-| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
+| Docs went stale after a change shipped | `doc-sync`; run `/oh-my-claudecode:doc-sync` manually |
+| Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
+| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
+| Docs may disagree with the code | `docs-audit`; run `/oh-my-claudecode:docs-audit` manually |
+| A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
+| A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
+| Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
+| A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
+| A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
-| A project's design needs an audit against a fixed rubric | `design-audit` |
+| A project's design needs an audit against a fixed rubric | `design-audit`; run `/oh-my-claudecode:design-audit` manually |
+| Work touches a Figma file or Figma design | `figma` — run `/oh-my-claudecode:figma` manually |
 
 ## Utilities
 
@@ -76,24 +93,58 @@ Read the selected recipe before following it. Report its named unavailable-host 
 |---|---|
 | Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
 | Manage skills themselves | `skill` (local); `skillify` (extract from session) |
-| A change needs its companion files in the same PR | `co-change` |
+| A change needs its companion files in the same PR | `co-change`; run `/oh-my-claudecode:co-change` manually |
 | Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
 | Cancel a mode | `cancel` |
 | CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
 | The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
+| An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect` |
+| User-facing strings need a clarity review | `string-review` — run `/oh-my-claudecode:string-review` manually |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
-| A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
+| The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
+| A queue must land as one stacked PR chain | `stacked-delivery`; each PR's repairs: [readiness loop](#drive-a-pr-to-merge-ready) |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
+| A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
-| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only: run `/oh-my-claudecode:connectors` manually, needs `OMC_CONNECTORS=1` |
+
+## Drive a PR to merge-ready
+
+For one open PR. Explicit steps only: no polling, no watcher, no merge, no rebase, no force-push, no review approval, no draft-to-ready switch.
+
+1. Read the gates. Set `$root` to the installed package root. Keep the observation in a file outside the repo and delete it when the run ends:
+   ```sh
+   obs=$(mktemp "${TMPDIR:-/tmp}/omc-watch-pr.XXXXXX")
+   node "$root/dist/features/watch-pr/capture-cli.js" --repo OWNER/REPO --pr N > "$obs"
+   node "$root/dist/features/watch-pr/cli.js" --status-only --input "$obs"
+   ```
+   A source checkout runs `node --import tsx` on `src/features/watch-pr/capture-cli.ts` and `cli.ts` with the same arguments. If capture exits nonzero, stop: report the reason and detail fields from `$obs`; do not run status. Status exit codes: 0 clear, 2 conflicts, 3 unresolved threads, 4 CI blockers, 5 waiting, 6 other gates, 7 query failure, 1 invalid input. A nonzero exit is not readiness.
+2. Check that the checkout sits on the observed head. Then take the first step that matches, in this order. Snapshots are the PR rows in `$obs`.
+   - Conflict (exit 2, or mergeable CONFLICTING): `fix-merge-conflicts`, merge commit only.
+   - BEHIND (a snapshot with `mergeStateStatus` BEHIND, even when status exits 3): merge the base branch into the own branch with a merge commit. A conflict in that merge is a conflict step. Status reports BEHIND only after threads, so read the snapshot.
+   - Threads not yet fixed in this run (exit 3): `get-pr-comments` triages, then `execute` makes the fix. Replies and resolutions need the owner's consent.
+   - CI (exit 4, or a snapshot check in fail or `cancel`): `fix-ci`.
+3. After each fix, commit what the fix left uncommitted and `git push` the PR's own branch; never `--force`. A refused push: stop and report. Under `OMC_FLEET=1`, record each conflict or thread lane that ran: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, K as `fix-ci` defines it. CI lanes are recorded by `fix-ci`. Then read the gates again; never act on an earlier observation.
+4. A thread this run fixed and pushed, still open only for its close, goes into the report and does not hold CI. Then read CI from the snapshot: pending or unavailable checks wait; a failed check is a CI step.
+5. Stop and report the head, verdict, and blockers when:
+   - clear: merge-ready; the human decides the merge;
+   - exit 5: waiting; no retry;
+   - exit 7 with `failure.kind` set to checks-unavailable right after your own push: report waiting for checks; no retry. Any other exit 7: report `failure.detail`;
+   - exit 6 with no BEHIND left: missing approval or changes requested; never approve;
+   - a conflict on a branch you do not own;
+   - a blocker that one fix did not clear;
+   - a draft: marking it ready needs the user's acceptance.
 
 ## Rules
 

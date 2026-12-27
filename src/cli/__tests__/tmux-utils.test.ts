@@ -491,6 +491,23 @@ describe('wrapWithLoginShell', () => {
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
   });
 
+  it.skipIf(process.platform === 'win32')('removes an unset variable with env -u before the other assignments', () => {
+    expect(buildTmuxShellCommandWithEnv('claude', ['--print'], { OMC_RECOVER: '1' }, ['CLAUDE_CONFIG_DIR']))
+      .toBe("'env' '-u' 'CLAUDE_CONFIG_DIR' 'OMC_RECOVER=1' 'claude' '--print'");
+  });
+
+  it('clears an unset variable with set on native Windows', () => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    vi.stubEnv('MSYSTEM', '');
+    vi.stubEnv('MINGW_PREFIX', '');
+
+    expect(buildTmuxShellCommandWithEnv('claude', ['--print'], { OMC_RECOVER: '1' }, ['CLAUDE_CONFIG_DIR']))
+      .toBe('set "CLAUDE_CONFIG_DIR=" && set "OMC_RECOVER=1" && claude --print');
+
+    Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+  });
+
   it('uses cmd-style env injection for Windows tmux shell commands', () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });

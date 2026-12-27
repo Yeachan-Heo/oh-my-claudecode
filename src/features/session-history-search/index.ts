@@ -1,17 +1,26 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
+import { homedir } from 'os';
+import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
+import { Readable } from 'stream';
+import { gunzipSync } from 'zlib';
 import {
+  OmcPaths,
+  WORKSPACE_MARKER,
+  findWorkspaceRoot,
+  getProjectIdentifier,
   probeGitTopLevel,
   resolveToWorktreeRoot,
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { isProjectStateRoot, isUnsharedStateDirectory, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { archiveRoot } from '../session-archive/store.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
 import type {
   SessionHistoryMatch,
   SessionHistorySearchOptions,
@@ -88,7 +97,16 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+/** The roots that belong to a project: its root, the directory it was given as, and the main repository and Claude worktree parent of the root. */
+export function currentProjectRootsOf(projectRoot: string, literalDirectory: string): string[] {
+  return [projectRoot, literalDirectory]
+    .concat(getMainRepoRoot(projectRoot) ?? [])
+    .concat(getClaudeWorktreeParent(projectRoot) ?? [])
+    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+}
+
+/** Project and legacy transcript targets of the current project; no session artifacts. */
+function buildCurrentProjectTranscriptTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
   for (const root of transcriptProjectRoots) {
@@ -112,15 +130,19 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
-  return targets.concat(listSessionArtifacts(projectRoot));
+  return targets;
+}
+
+function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+  return buildCurrentProjectTranscriptTargets(projectRoot, transcriptProjectRoots).concat(listSessionArtifacts(projectRoot));
 }
 
 function pathKey(value: string): string {
-  const normalized = normalize(value).replace(/\\/g, '/');
+  const normalized = normalize(value);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function isConfinedPath(filePath: string, boundary: string): boolean {
+export function isConfinedPath(filePath: string, boundary: string): boolean {
   try {
     const rel = relative(boundary, realpathSync(filePath));
     return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
@@ -149,7 +171,7 @@ function workspaceProjectMatcher(projectRoot: string): (projectPath: string | un
   };
 }
 
-function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
+function listConfinedJsonFiles(rootDir: string, recursive = true, pattern: RegExp = /\.jsonl?$/): string[] {
   const files: string[] = [];
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -160,7 +182,7 @@ function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
         const filePath = join(current, entry.name);
         if (entry.isDirectory() && recursive) {
           stack.push(filePath);
-        } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
+        } else if (entry.isFile() && pattern.test(entry.name) && isConfinedPath(filePath, rootDir)) {
           files.push(filePath);
         }
       }
@@ -200,6 +222,30 @@ function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
   };
 }
 
+// Native writers in submodules can store events in the superproject's state root.
+// Without a reliable index, only an explicit row cwd establishes ownership.
+function canInferArtifactOwner(projectRoot: string): boolean {
+  try {
+    // ls-files --format needs Git 2.38; --stage starts each record with the mode on every version.
+    const index = execFileSync('git', ['ls-files', '-z', '--stage'], {
+      cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true, timeout: 5000, maxBuffer: 256 * 1024 * 1024,
+    });
+    return !/(?:^|\0)160000 /.test(index);
+  } catch {
+    return false;
+  }
+}
+
+// Other repositories can write to these with or without multi-repo support, so check both identifiers.
+function centralStateDirectories(projectRoot: string): string[] {
+  const central = process.env.OMC_STATE_DIR;
+  if (!central) return [];
+  const identifiers = ['0', '1'].map(disabled =>
+    getProjectIdentifier(projectRoot, { ...process.env, OMC_DISABLE_MULTIREPO: disabled }));
+  return ['non-git', ...identifiers].map(identifier => join(central, identifier));
+}
+
 function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: string[]): WorkspaceTarget[] {
   const targets: WorkspaceTarget[] = [];
   try {
@@ -215,8 +261,41 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   }
 
   // Shared state, including HOME .omc, requires explicit ownership in each entry.
-  const stateRoot = join(projectRoot, '.omc');
-  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : undefined;
+  const stateRoot = join(projectRoot, OmcPaths.ROOT);
+  let sharedRoot = true;
+  try {
+    // Read the marker directly: OMC_DISABLE_MULTIREPO hides it from findWorkspaceRoot,
+    // but the root can still hold summaries that other repositories wrote.
+    const isWorkspaceAnchor = existsSync(join(projectRoot, WORKSPACE_MARKER));
+    // A member repository of a multi-repo workspace keeps its own .omc directory.
+    const isWorkspaceMember = !isWorkspaceAnchor && findWorkspaceRoot(projectRoot) !== null;
+    sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
+      || isWorkspaceAnchor
+      || !isUnsharedStateDirectory(stateRoot, centralStateDirectories(projectRoot))
+      || (!isWorkspaceMember && !isProjectStateRoot(projectRoot, stateRoot));
+  } catch {
+    // Unreadable roots cannot establish ownership.
+  }
+  if (sharedRoot) {
+    // Shared sessions cannot establish ownership, so do not open them.
+    // Replays are still inspected; only an explicit row cwd can own one.
+    const dir = join(stateRoot, 'state');
+    for (const filePath of listConfinedJsonFiles(dir, false)) {
+      const id = /^agent-replay-(.+)\.jsonl$/.exec(basename(filePath))?.[1];
+      if (!id) continue;
+      try {
+        validateSessionId(id);
+      } catch {
+        continue;
+      }
+      targets.push({
+        filePath, sourceType: 'omc-session-replay', fileSessionId: id,
+        workspaceBoundary: dir, artifactProject: undefined,
+      });
+    }
+    return targets;
+  }
+  let inferOwner: boolean | undefined;
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
     const dir = join(stateRoot, replay ? 'state' : 'sessions');
@@ -228,13 +307,26 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
       } catch {
         continue;
       }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
+      inferOwner ??= canInferArtifactOwner(projectRoot);
+      targets.push({
+        filePath, sourceType, fileSessionId: id, workspaceBoundary: dir,
+        artifactProject: inferOwner ? projectRoot : undefined,
+      });
     }
   }
   return targets;
 }
 
-function buildAllProjectTargets(): SessionTarget[] {
+/** Roots a current-project search covers. `session search --pr` reads session bindings from the same roots. */
+export function resolveCurrentSearchRoots(options: { workingDirectory?: string; workspaceOnly?: boolean }): string[] {
+  const workspace = options.workspaceOnly ? resolveWorkspaceScope(options.workingDirectory) : undefined;
+  if (workspace) return [workspace.root];
+  const workingDirectory = validateWorkingDirectory(options.workingDirectory);
+  const literalWorkingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : workingDirectory;
+  return currentProjectRootsOf(resolveToWorktreeRoot(workingDirectory), literalWorkingDirectory);
+}
+
+export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
@@ -249,7 +341,32 @@ function buildAllProjectTargets(): SessionTarget[] {
   return targets;
 }
 
-function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
+function listArchiveProjects(root: string): string[] {
+  try {
+    return readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+// Archived transcripts (`<archive>/<project>/<id>.jsonl.gz`). Without `projectRoots`, every archived project is included.
+function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
+  const root = archiveRoot();
+  const projects = projectRoots
+    ? projectRoots.map((projectRoot) => encodeProjectPath(projectRoot))
+    : listArchiveProjects(root);
+  const targets: SessionTarget[] = [];
+  for (const project of new Set(projects)) {
+    for (const filePath of listConfinedJsonFiles(join(root, project), false, /\.jsonl\.gz$/)) {
+      targets.push({ filePath, sourceType: 'session-archive' });
+    }
+  }
+  return targets;
+}
+
+export function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
   if (!projectPath) {
     return false;
   }
@@ -298,7 +415,11 @@ function stringLeaves(value: unknown, maxLeaves: number = 24): string[] {
   return leaves;
 }
 
-function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
+/**
+ * The text of one transcript entry. With `visibleTextOnly`, only `text` blocks are returned: thinking, tool calls and
+ * tool results are left out, as an imported conversation needs the visible turns alone.
+ */
+export function extractTranscriptTexts(entry: Record<string, unknown>, options: { visibleTextOnly?: boolean } = {}): string[] {
   const texts: string[] = [];
   const message = entry.message as Record<string, unknown> | undefined;
   const content = message?.content;
@@ -310,11 +431,14 @@ function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
       if (!block || typeof block !== 'object') continue;
       const record = block as Record<string, unknown>;
       const blockType = typeof record.type === 'string' ? record.type : undefined;
+      const isVisibleText = blockType === 'text' || (!options.visibleTextOnly && (blockType === 'thinking' || blockType === 'reasoning'));
 
-      if ((blockType === 'text' || blockType === 'thinking' || blockType === 'reasoning') && typeof record.text === 'string') {
+      if (isVisibleText && typeof record.text === 'string') {
         texts.push(record.text);
         continue;
       }
+
+      if (options.visibleTextOnly) continue;
 
       if (blockType === 'tool_result') {
         texts.push(...stringLeaves(record.content));
@@ -390,6 +514,27 @@ function findMatchIndex(text: string, query: string, caseSensitive: boolean): nu
   }
 
   return -1;
+}
+
+/**
+ * The text a match is taken from and the index of the query in it. The query is looked for in the raw text first, so `mask`
+ * runs only on texts that match; the excerpt is then cut from the masked text, so a secret is never cut before it is masked.
+ */
+function maskedMatch(
+  text: string,
+  query: string,
+  caseSensitive: boolean,
+  mask?: (text: string) => string,
+): { text: string; index: number } | undefined {
+  if (findMatchIndex(text, query, caseSensitive) < 0) return undefined;
+  const visible = mask ? mask(text) : text;
+  const index = findMatchIndex(visible, query, caseSensitive);
+  return index < 0 ? undefined : { text: visible, index };
+}
+
+/** Whether a transcript file belongs to the session: its own file, or a file under its directory (its subagents). */
+function belongsToSession(filePath: string, sessionId: string): boolean {
+  return filePath.split(/[\\/]/).some((part) => part === sessionId || part === `${sessionId}.jsonl`);
 }
 
 function createExcerpt(text: string, matchIndex: number, contextChars: number): string {
@@ -469,6 +614,19 @@ interface MatchRetainer {
   readonly totalMatches: number;
 }
 
+/** Whether a session was ever switched off-record, memoized for one search: a session is checked once, not per line. */
+function offRecordChecker(): (sessionId: string) => boolean {
+  const known = new Map<string, boolean>();
+  return (sessionId) => {
+    let left = known.get(sessionId);
+    if (left === undefined) {
+      left = offRecordEverSync(sessionId);
+      known.set(sessionId, left);
+    }
+    return left;
+  };
+}
+
 function createMatchRetainer(limit: number): MatchRetainer {
   const maxMatches = Number.isNaN(limit) ? 0 : Math.max(0, Math.trunc(limit));
   const heap: RankedMatch[] = [];
@@ -493,6 +651,25 @@ function createMatchRetainer(limit: number): MatchRetainer {
   };
 }
 
+async function openWorkspaceFile(filePath: string, boundary: string | undefined) {
+  if (!boundary) return;
+  let handle: import('fs/promises').FileHandle | undefined;
+  try {
+    const { open } = await import('fs/promises');
+    if (!isConfinedPath(filePath, boundary)) return;
+    const expected = lstatSync(filePath, { bigint: true });
+    if (!expected.isFile()) return;
+    handle = await open(filePath, 'r');
+    const opened = await handle.stat({ bigint: true });
+    if (opened.dev === expected.dev && opened.ino === expected.ino && isConfinedPath(filePath, boundary)) {
+      return handle;
+    }
+  } catch {
+    // A file can disappear between discovery and open.
+  }
+  await handle?.close();
+}
+
 async function collectMatchesFromFile(
   target: SessionFile & Partial<WorkspaceTarget>,
   options: {
@@ -501,28 +678,41 @@ async function collectMatchesFromFile(
     contextChars: number;
     sinceEpoch?: number;
     sessionId?: string;
+    allowedSessionIds?: ReadonlySet<string>;
     projectFilter?: string;
     projectRoots?: string[];
     workspace?: WorkspaceScope;
+    rejectText?: (text: string) => boolean;
+    /** True for a session that must be left out (switched off-record). */
+    isLeftOut?: (sessionId: string) => boolean;
+    excludeSessionId?: string;
+    maskText?: (text: string) => string;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
-  if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
+  if (options.excludeSessionId && belongsToSession(target.filePath, options.excludeSessionId)) return;
+  const handle = options.workspace ? await openWorkspaceFile(target.filePath, target.workspaceBoundary) : undefined;
+  if (options.workspace && !handle) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
-      const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
+      const text = handle ? await handle.readFile('utf8') : await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8'));
+      const payload = JSON.parse(text);
       const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) return;
+      if (options.isLeftOut?.(entry.sessionId)) return;
+      if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
       const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) return;
 
       for (const text of entry.texts) {
-        const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
-        if (matchIndex < 0) continue;
+        const match = maskedMatch(text, options.query, options.caseSensitive, options.maskText);
+        if (!match) continue;
+        if (options.rejectText?.(compactWhitespace(match.text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           timestamp: entry.timestamp,
@@ -532,18 +722,24 @@ async function collectMatchesFromFile(
           line: 1,
           role: entry.role,
           entryType: entry.entryType,
-          excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          excerpt: createExcerpt(match.text, match.index, options.contextChars),
         });
         break;
       }
     } catch {
       return;
+    } finally {
+      await handle?.close();
     }
     return;
   }
 
-  const stream = createReadStream(target.filePath, { encoding: 'utf-8' });
-  const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  // An archived transcript is gzip and is read whole, so a damaged archive throws here, before any line is read.
+  const stream = target.sourceType === 'session-archive'
+    ? undefined
+    : createReadStream(target.filePath, { encoding: 'utf-8', ...(handle ? { fd: handle } : {}) });
+  const source = stream ?? Readable.from([gunzipSync(readFileSync(target.filePath))]);
+  const reader = createInterface({ input: source, crlfDelay: Infinity });
   let line = 0;
 
   try {
@@ -562,6 +758,9 @@ async function collectMatchesFromFile(
       if (!entry) continue;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) continue;
+      if (options.isLeftOut?.(entry.sessionId)) continue;
+      if (options.excludeSessionId && entry.sessionId === options.excludeSessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
 
@@ -569,8 +768,9 @@ async function collectMatchesFromFile(
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) continue;
 
       for (const text of entry.texts) {
-        const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
-        if (matchIndex < 0) continue;
+        const match = maskedMatch(text, options.query, options.caseSensitive, options.maskText);
+        if (!match) continue;
+        if (options.rejectText?.(compactWhitespace(match.text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           agentId: entry.agentId,
@@ -581,19 +781,24 @@ async function collectMatchesFromFile(
           line,
           role: entry.role,
           entryType: entry.entryType,
-          excerpt: createExcerpt(text, matchIndex, options.contextChars),
+          excerpt: createExcerpt(match.text, match.index, options.contextChars),
         });
         break;
       }
     }
   } finally {
     reader.close();
-    stream.destroy();
+    stream?.destroy();
   }
 }
 
+/**
+ * `rejectText` gets each matched text with its whitespace compacted and drops it when it returns true, before the match counts
+ * toward the limit. Only the recall reader passes it, to skip its own recall_search calls and replies.
+ */
 export async function searchSessionHistory(
   rawOptions: SessionHistorySearchOptions,
+  rejectText?: (text: string) => boolean,
 ): Promise<SessionHistorySearchReport> {
   const query = compactWhitespace(rawOptions.query || '');
   if (!query) {
@@ -622,14 +827,15 @@ export async function searchSessionHistory(
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
   const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
 
-  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory]
-    .concat(getMainRepoRoot(currentProjectRoot) ?? [])
-    .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
-    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+  const currentProjectRoots = workspace ? [workspace.root] : currentProjectRootsOf(currentProjectRoot, literalWorkingDirectory);
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
-  const candidates = workspace
+  // Archives lie outside the workspace boundary, so workspace-only search never includes them.
+  const archiveTargets = rawOptions.includeArchived && !workspace
+    ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
+    : [];
+  const liveTargets = workspace
     ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
     : scopeMode === 'all'
       ? buildAllProjectTargets()
@@ -637,21 +843,38 @@ export async function searchSessionHistory(
         ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
         ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
       ];
+  // An archive copy of a transcript that is still on disk is the same session: only the live file is searched.
+  const liveSessionIds = new Set(liveTargets.map((target) => basename(target.filePath).replace(/\.jsonl$/, '')));
+  const candidates = [
+    ...liveTargets,
+    ...archiveTargets.filter((target) => !liveSessionIds.has(basename(target.filePath).replace(/\.jsonl\.gz$/, ''))),
+  ];
   const targets = uniqueSortedTargets(candidates);
 
   const matchRetainer = createMatchRetainer(limit);
+  const leftOut = rawOptions.skipOffRecord ? offRecordChecker() : undefined;
   for (const target of targets) {
-    await collectMatchesFromFile(target, {
-      query,
-      caseSensitive,
-      contextChars,
-      sinceEpoch,
-      sessionId: rawOptions.sessionId,
-      projectFilter,
-      projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
-      workspace,
-      onMatch: matchRetainer.add,
-    });
+    try {
+      await collectMatchesFromFile(target, {
+        query,
+        caseSensitive,
+        contextChars,
+        sinceEpoch,
+        sessionId: rawOptions.sessionId,
+        allowedSessionIds: rawOptions.allowedSessionIds,
+        projectFilter,
+        projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
+        workspace,
+        rejectText,
+        isLeftOut: leftOut,
+        excludeSessionId: rawOptions.excludeSessionId,
+        maskText: rawOptions.maskText,
+        onMatch: matchRetainer.add,
+      });
+    } catch (error) {
+      // A damaged archive is skipped; a live transcript that fails still fails the search.
+      if (target.sourceType !== 'session-archive') throw error;
+    }
   }
 
   return {
@@ -670,6 +893,8 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
+  buildCurrentProjectTranscriptTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,

@@ -181,13 +181,6 @@ describe('shadow mode — no behavior change through the bridge (#3707)', () => 
 });
 
 describe('shadow observation — dispatch input, hook-type mapping, plugin root (#106)', () => {
-  it('selects a matcher-scoped hook by a synthesized input instead of flagging it divergent', async () => {
-    process.env.OMC_HOOK_SHADOW = '1';
-    const result = await runShadowObservation('setup-init', { continue: true }, 3);
-    expect(result?.registryEntryIds).toEqual(['SessionStart:init:setup-init.mjs']);
-    expect(result?.verdict).toBe('deferred');
-  });
-
   it('maps bridge hook types whose entrypoint is not named after the hook type', async () => {
     process.env.OMC_HOOK_SHADOW = '1';
     const registry = getShadowRegistry();
@@ -199,9 +192,13 @@ describe('shadow observation — dispatch input, hook-type mapping, plugin root 
 
     const permissionRequest = compareShadowExecution('permission-request', registry, { continue: true }, 1, 1);
     expect(permissionRequest.event).toBe('PermissionRequest');
-    expect(permissionRequest.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionRequest.registryEntryIds).toEqual([
+      'PermissionRequest:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch:permission-handler.mjs',
+    ]);
     const permissionObserved = await runShadowObservation('permission-request', { continue: true }, 3);
-    expect(permissionObserved?.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionObserved?.registryEntryIds).toEqual([
+      'PermissionRequest:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch:permission-handler.mjs',
+    ]);
     expect(permissionObserved?.verdict).toBe('deferred');
 
     const postToolUse = compareShadowExecution('post-tool-use', registry, { continue: true }, 1, 1);

@@ -1,0 +1,3 @@
+Claude Code
+⏺ All checks pass. The parser change is done.
+❯ 

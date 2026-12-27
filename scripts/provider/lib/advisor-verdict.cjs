@@ -26,7 +26,8 @@ const { randomBytes } = require('node:crypto');
 const { ADVISOR_STATUSES, ADVISOR_VERDICTS } = require('./vocab.cjs');
 
 // Role profiles (OMC_PROVIDER_ADVISOR_PROTOCOL) and their closed verdict dictionaries.
-const PROTOCOLS = Object.keys(ADVISOR_VERDICTS);
+// 'audit' is the premise-audit parser's verdict dictionary, not an advisor profile: OMC_PROVIDER_ADVISOR_PROTOCOL must not select it.
+const PROTOCOLS = Object.keys(ADVISOR_VERDICTS).filter((protocol) => protocol !== 'audit');
 const VERDICTS = ADVISOR_VERDICTS;
 
 // Random control token of the input (hex, 16 characters); the advisor script generates it per consultation.

@@ -17,7 +17,8 @@
  */
 
 import { dirname, join, resolve } from "path";
-import { existsSync } from "fs";
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync } from "fs";
+import { execFileSync, spawn } from "child_process";
 import {
   link,
   lstat,
@@ -26,11 +27,12 @@ import {
   readdir,
   readFile,
   rm,
-  stat,
   unlink,
   writeFile,
 } from "fs/promises";
 import { performance } from "perf_hooks";
+import { atomicWriteJson } from "./fs-utils.js";
+import { removeHarnessMergeAttributes } from "./merge-coordinator.js";
 import {
   parseRecoveryGateRefusalTerminal,
   parseRecoveryPaneRollbackEvidence,
@@ -39,12 +41,29 @@ import {
 import {
   TeamPaths,
   absPath,
+  canonicalTeamOmcRoot,
   canonicalTeamStatePath,
   teamStateRoot,
+  canonicalTeamCwd,
+  teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { replanStateAnchor } from "../features/replan-hints/config.js";
+import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
+import {
+  isTeamRoutingEnabled,
+  loadTeamRoutingState,
+  workerProfile,
+  type TeamRoutingState,
+} from "./routing-state.js";
+import {
+  trackRecordKey,
+  trustLevelFor,
+  workerRoleOf,
+  type TrustLevel,
+} from "./track-record.js";
 import type {
   TaskAllocationInput,
   WorkerAllocationInput,
@@ -77,6 +96,7 @@ import type {
   TeamInstanceBinding,
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
+  TeamInstanceReservation,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -94,17 +114,36 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
+import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import type { CliAgentType } from "./model-contract.js";
+import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
+import { registerCustomProviders } from "./custom-providers.js";
 import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
+  readGuardDecision,
   withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
+  removeWorkerContainer,
+  hostLaunchBinary,
+  resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
+  assertSandboxAllowsWorktreeFlow,
 } from "./model-contract.js";
+import {
+  containerForwardedEnv,
+  containerNameFor,
+  containerRuntimeOfDescriptor,
+  isContainerLaunch,
+} from "./container-launch.js";
+import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import {
+  assertHostRecordedLaunch,
+  forgetContainerLaunches,
+} from "./container-launch-record.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   assertWorkerBinaryAttested,
@@ -176,26 +215,32 @@ import {
 import { queueInboxInstruction } from "./mcp-comm.js";
 import {
   cleanupTeamWorktrees,
+  getBranchName,
+  workerWorktreeBaseCommit,
   inspectTeamWorktreeCleanupSafety,
   ensureWorkerWorktree,
   installWorktreeRootAgents,
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
   resolveLeaderBranch,
+  isStackBaseEnabled,
 } from "./git-worktree.js";
+export { resolveLeaderBranch } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import type {
   CanonicalTeamRole,
+  CliHome,
   PluginConfig,
   RoleAssignment,
   TeamRoleAssignmentSpec,
 } from "../shared/types.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
-import { loadConfig } from "../config/loader.js";
+import { loadConfig, registerTeamCustomProviders } from "../config/loader.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
+  cliHomeEnv,
 } from "./stage-router.js";
 import { routeTaskToRole } from "./role-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
@@ -258,6 +303,7 @@ import {
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import {
+  completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
@@ -265,6 +311,7 @@ import {
   teamReadTask,
   teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
+  recordTeamTrackRecordOutcome,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
   normalizeTaskRecord,
@@ -724,10 +771,489 @@ async function removeStaleTeamCadence(
   return converged;
 }
 
+export interface AutoMergeServiceInput {
+  teamName: string;
+  cwd: string;
+  instanceId: string;
+  workspaceRoot: string;
+  serviceGeneration: number;
+  serviceAttemptId: string;
+}
+
+const AUTO_MERGE_SERVICE_POLL_MS = 1000;
+// Hand-off returns once the detached owner reports ready; past this limit it reports why it is not.
+const AUTO_MERGE_SERVICE_READY_WAIT_MS = 20_000;
+const AUTO_MERGE_SERVICE_READY_POLL_MS = 100;
+// A condition that holds for this long (state unreadable, or shutdown without a drain request) ends the service without merging.
+const AUTO_MERGE_SERVICE_STALL_LIMIT_MS = 60_000;
+
+const AUTO_MERGE_SERVICE_RETRY_MAX_MS = 30_000;
+// The orchestrator drain is bounded by 10 s; the shutdown waits that bound plus a margin for the receipt.
+const AUTO_MERGE_SERVICE_DRAIN_WAIT_MS = 15_000;
+const AUTO_MERGE_SERVICE_FLUSH_POLL_MS = 200;
+const AUTO_MERGE_SERVICE_STATUS_FILE = "auto-merge-service.json";
+const AUTO_MERGE_SERVICE_SUPERSEDED_LOG = "auto-merge-service-superseded.jsonl";
+
+type UnmergedWork = Array<{ workerName: string; reason: string }>;
+type ServiceDescriptor = NonNullable<TeamConfig["service_descriptor"]>;
+
+/**
+ * Durable status of the merge service, kept in the team root. `pid` is the service process.
+ * The shutdown writes `drain_requested`; the service writes `drained` once its flush is done.
+ */
+export interface AutoMergeServiceStatus {
+  pid: number;
+  /** Start identity of `pid`, so a reused pid is not taken for the service. */
+  processStartedAt?: string;
+  serviceGeneration: number;
+  serviceAttemptId: string;
+  state: "starting" | "ready" | "unsynced" | "drain_requested" | "drained" | "ended";
+  unmerged: UnmergedWork;
+  /** Why the service is not ready, or why it ended without merging. */
+  reason?: string;
+  updatedAt?: string;
+}
+
+export type AutoMergeServiceFlush =
+  | { state: "drained"; unmerged: UnmergedWork }
+  | { state: "not_running" }
+  | { state: "timeout" };
+
+function autoMergeServiceStatusPath(teamName: string, cwd: string): string {
+  return join(absPath(cwd, TeamPaths.root(teamName)), AUTO_MERGE_SERVICE_STATUS_FILE);
+}
+
+function readAutoMergeServiceStatus(teamName: string, cwd: string): AutoMergeServiceStatus | undefined {
+  try {
+    return JSON.parse(readFileSync(autoMergeServiceStatusPath(teamName, cwd), "utf-8")) as AutoMergeServiceStatus;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeAutoMergeServiceStatus(teamName: string, cwd: string, status: AutoMergeServiceStatus): void {
+  const path = autoMergeServiceStatusPath(teamName, cwd);
+  // The shutdown removes the team root; a late writer must not recreate it.
+  if (!existsSync(dirname(path))) return;
+  atomicWriteJson(path, { ...status, updatedAt: new Date().toISOString() });
+}
+
+function ownsStatus(
+  status: AutoMergeServiceStatus | undefined,
+  generation: number,
+  attemptId: string,
+): status is AutoMergeServiceStatus {
+  return status !== undefined && status.serviceGeneration === generation && status.serviceAttemptId === attemptId;
+}
+
+/** A status owner is alive while its pid runs with the start identity it was recorded with. */
+function autoMergeServiceAlive(status: Pick<AutoMergeServiceStatus, "pid" | "processStartedAt">): boolean {
+  if (!(status.pid > 0)) return false;
+  if (status.processStartedAt) return !isProcessIdentityDead({ pid: status.pid, process_started_at: status.processStartedAt });
+  try {
+    process.kill(status.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Retry gap after `failures` failed polls: doubles from the poll interval and stops at 30 s. */
+export function autoMergeServiceRetryDelayMs(pollIntervalMs: number, failures: number): number {
+  return Math.min(AUTO_MERGE_SERVICE_RETRY_MAX_MS, pollIntervalMs * 2 ** Math.min(failures, 16));
+}
+
+/**
+ * What the durable state asks of this service. A shutdown in progress does not end it, because the
+ * shutdown can still roll back; only its drain request does. A stopped team, or another generation, is decided here too.
+ */
+export function decideAutoMergeService(
+  config: TeamConfig,
+  input: AutoMergeServiceInput,
+  drainRequested: boolean,
+): "active" | "closing" | "superseded" {
+  const descriptor = config.service_descriptor;
+  if (
+    config.instance_id?.toLowerCase() !== input.instanceId.toLowerCase()
+    || !descriptor
+    || descriptor.service_generation !== input.serviceGeneration
+    || descriptor.service_attempt_id !== input.serviceAttemptId
+  ) return "superseded";
+  const lifecycle = config.lifecycle_state ?? "active";
+  if (lifecycle === "stopped") return "closing";
+  if (lifecycle === "shutting_down") return drainRequested ? "closing" : "active";
+  return "active";
+}
+
+/** Shutdown side: marks the live service of this generation to flush and end. */
+function requestAutoMergeServiceDrain(teamName: string, cwd: string, descriptor: ServiceDescriptor): void {
+  const current = readAutoMergeServiceStatus(teamName, cwd);
+  const owned = current && ownsStatus(current, descriptor.service_generation, descriptor.service_attempt_id) ? current : undefined;
+  // A receipt of this generation stands: a repeated shutdown must not turn it into a request nobody answers.
+  if (owned && (owned.state === "drained" || owned.state === "ended")) return;
+  writeAutoMergeServiceStatus(teamName, cwd, {
+    pid: owned?.pid ?? 0,
+    processStartedAt: owned?.processStartedAt,
+    serviceGeneration: descriptor.service_generation,
+    serviceAttemptId: descriptor.service_attempt_id,
+    state: "drain_requested",
+    unmerged: [],
+  });
+}
+
+/**
+ * Shutdown side: waits for the live service of this generation to flush. A receipt of another
+ * generation never counts, and a dead service ends the wait at once.
+ */
+export async function awaitAutoMergeServiceFlush(
+  teamName: string,
+  cwd: string,
+  descriptor: ServiceDescriptor,
+  options: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<AutoMergeServiceFlush> {
+  const deadline = Date.now() + (options.timeoutMs ?? AUTO_MERGE_SERVICE_DRAIN_WAIT_MS);
+  const pollMs = options.pollMs ?? AUTO_MERGE_SERVICE_FLUSH_POLL_MS;
+  for (;;) {
+    const status = readAutoMergeServiceStatus(teamName, cwd);
+    if (!ownsStatus(status, descriptor.service_generation, descriptor.service_attempt_id)) return { state: "not_running" };
+    if (status.state === "drained") return { state: "drained", unmerged: status.unmerged };
+    if (status.state === "ended" || !autoMergeServiceAlive(status)) return { state: "not_running" };
+    if (Date.now() >= deadline) return { state: "timeout" };
+    await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/** One status line for `omc team status`; undefined when the team never had a merge service. */
+export function describeAutoMergeService(teamName: string, cwd: string): string | undefined {
+  const status = readAutoMergeServiceStatus(teamName, cwd);
+  if (!status) return undefined;
+  const gen = status.serviceGeneration;
+  if (status.state === "drained") return `auto-merge: drained (generation ${gen})`;
+  if (status.state === "ended") return `auto-merge: ended without merging (generation ${gen}): ${status.reason}; stop the team with: omc team shutdown ${teamName}`;
+  if (!autoMergeServiceAlive(status)) {
+    return `auto-merge: service not running (generation ${gen}, pid ${status.pid} gone); stop the team with: omc team shutdown ${teamName}`;
+  }
+  if (status.state === "ready") return `auto-merge: ready (generation ${gen}, pid ${status.pid})`;
+  if (status.state === "unsynced") return `auto-merge: not synced (generation ${gen}, pid ${status.pid}): ${status.reason}; still retrying; stop the team with: omc team shutdown ${teamName}`;
+  if (status.state === "drain_requested") return `auto-merge: draining (generation ${gen}, pid ${status.pid})`;
+  return `auto-merge: starting (generation ${gen}, pid ${status.pid})`;
+}
+
+/** Worker branches holding commits the leader does not have. Only named; no branch is touched. */
+function unmergedWorkerBranches(config: TeamConfig, reason: string): Array<{ workerName: string; branch: string; reason: string }> {
+  const descriptor = config.service_descriptor;
+  if (!descriptor?.leader_branch) return [];
+  const found: Array<{ workerName: string; branch: string; reason: string }> = [];
+  for (const worker of config.workers) {
+    const branch = getBranchName(config.name, worker.name);
+    try {
+      const ahead = execFileSync("git", ["rev-list", "--count", `${descriptor.leader_branch}..${branch}`], {
+        cwd: descriptor.workspace_root,
+        encoding: "utf-8",
+        stdio: "pipe",
+        windowsHide: true,
+      });
+      if (Number(ahead.trim()) > 0) found.push({ workerName: worker.name, branch, reason });
+    } catch {
+      // The branch is already gone or the repository is unreadable: there is no unmerged work to name.
+    }
+  }
+  return found;
+}
+
+/**
+ * Shutdown side of the merge service, run before worktree cleanup. A service in another process flushes on
+ * request and the shutdown waits for its receipt. Without a live service, or past the wait, the unmerged worker
+ * branches are named; the worktree cleanup refuses to remove a branch that holds commits only on its ref.
+ */
+export async function flushAutoMergeServiceAtShutdown(
+  teamName: string,
+  cwd: string,
+  config: TeamConfig | null | undefined,
+): Promise<Array<{ workerName: string; branch: string; reason: string }>> {
+  const descriptor = config?.service_descriptor;
+  if (!config || !descriptor?.auto_merge_enabled || getTeamOrchestrator(teamName)) return [];
+  requestAutoMergeServiceDrain(teamName, cwd, descriptor);
+  const flush = await awaitAutoMergeServiceFlush(teamName, cwd, descriptor);
+  if (flush.state === "not_running") {
+    // No live owner: release the dead leases so the repo keeps only its own attributes. Best effort; the next run prunes them too.
+    try {
+      removeHarnessMergeAttributes(descriptor.workspace_root, "");
+    } catch {
+      // The workspace may be gone.
+    }
+  }
+  // Worker branches are named from git too: a service that never registered its workers reports nothing.
+  const named = new Map<string, { workerName: string; branch: string; reason: string }>();
+  if (flush.state === "drained") {
+    for (const u of flush.unmerged) {
+      named.set(u.workerName, { workerName: u.workerName, branch: getBranchName(teamName, u.workerName), reason: u.reason });
+    }
+  }
+  const fallbackReason = flush.state === "timeout" ? "drain-timeout" : flush.state === "not_running" ? "service-not-running" : "not-merged";
+  for (const u of unmergedWorkerBranches(config, fallbackReason)) {
+    if (!named.has(u.workerName)) named.set(u.workerName, u);
+  }
+  const unmerged = [...named.values()];
+  if (unmerged.length === 0) return unmerged;
+  process.stderr.write(`[team/runtime-v2] WARNING: auto-merge left worker branches unmerged at shutdown: ${unmerged.map((u) => `${u.branch} (${u.reason})`).join(", ")}; the branches are kept\n`);
+  await appendTeamEvent(teamName, {
+    type: "team_leader_nudge",
+    worker: "leader-fixed",
+    reason: `auto_merge_drain_unmerged:${unmerged.map((u) => `${u.workerName}:${u.reason}:${u.branch}`).join(",")}`,
+  }, cwd).catch(() => undefined);
+  return unmerged;
+}
+
+/**
+ * A superseded owner records its exit without merging. The write is synchronous, so no poll can start after it
+ * and before the process ends.
+ */
+function recordAutoMergeServiceSuperseded(input: AutoMergeServiceInput): void {
+  const dir = absPath(input.cwd, TeamPaths.root(input.teamName));
+  if (!existsSync(dir)) return;
+  const row = {
+    type: "auto_merge_service_superseded",
+    generation: input.serviceGeneration,
+    attemptId: input.serviceAttemptId,
+    pid: process.pid,
+    at: new Date().toISOString(),
+  };
+  appendFileSync(join(dir, AUTO_MERGE_SERVICE_SUPERSEDED_LOG), `${JSON.stringify(row)}\n`);
+}
+
+export type AutoMergeHandOff = { ready: true } | { ready: false; reason: string };
+
+/**
+ * Hands the merge service of a freshly started team to a detached owner, so
+ * `omc team --auto-merge` returns while merging goes on. The launcher drains and
+ * releases its own service first, so only one process merges at a time.
+ */
+export async function handOffAutoMergeService(
+  teamName: string,
+  cwd: string,
+  instanceId: string,
+): Promise<AutoMergeHandOff> {
+  const current = await readRevisionedTeamConfig(teamName, cwd);
+  const descriptor = current?.config.service_descriptor;
+  const local = orchestratorByTeam.get(teamName);
+  if (!local || !current || !descriptor?.auto_merge_enabled) {
+    throw new Error("auto_merge_service_missing");
+  }
+  // The work moves to the detached owner: a rebase paused here is adopted there, so nothing is reported as left at shutdown.
+  await local.handle.drainAndStop({ handOff: true });
+  await stopTeamCadence(teamName, true);
+  unregisterTeamOrchestrator(teamName);
+
+  const input: AutoMergeServiceInput = {
+    teamName,
+    cwd,
+    instanceId,
+    workspaceRoot: descriptor.workspace_root,
+    serviceGeneration: descriptor.service_generation,
+    serviceAttemptId: descriptor.service_attempt_id,
+  };
+  const logPath = join(absPath(cwd, TeamPaths.root(teamName)), "auto-merge-service.log");
+  const logFd = openSync(logPath, "a");
+  try {
+    const child = spawn(process.execPath, [resolveRuntimeCliPath()], {
+      cwd,
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true,
+      env: { ...process.env, OMC_AUTO_MERGE_SERVICE_INPUT: JSON.stringify(input) },
+    });
+    child.unref();
+    let exited = false;
+    child.once("error", () => { exited = true; });
+    child.once("exit", () => { exited = true; });
+    const childPid = child.pid;
+    if (childPid === undefined) throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
+    writeAutoMergeServiceStatus(teamName, cwd, {
+      pid: childPid,
+      processStartedAt: currentProcessStartIdentity(childPid) ?? undefined,
+      serviceGeneration: input.serviceGeneration,
+      serviceAttemptId: input.serviceAttemptId,
+      state: "starting",
+      unmerged: [],
+    });
+    // Control returns once the detached owner reports ready. A failure to start is an error; a ready report that does not come in time is a
+    // warning, since the owner keeps running and reports ready later.
+    const deadline = Date.now() + AUTO_MERGE_SERVICE_READY_WAIT_MS;
+    for (;;) {
+      const status = readAutoMergeServiceStatus(teamName, cwd);
+      if (ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) && status.pid === childPid && status.state === "ready") return { ready: true };
+      if (exited) throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
+      if (Date.now() >= deadline) {
+        const last = ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) ? status.reason : undefined;
+        return {
+          ready: false,
+          reason: `readiness not confirmed after ${AUTO_MERGE_SERVICE_READY_WAIT_MS / 1000} s (last report: ${last ?? "none"}); the service process ${childPid} is still running; check: omc team status ${teamName}`,
+        };
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, AUTO_MERGE_SERVICE_READY_POLL_MS));
+    }
+  } finally {
+    closeSync(logFd);
+  }
+}
+
+/** Holds or resumes the merges of this process while the team state cannot be read. */
+function setAutoMergePaused(teamName: string, paused: boolean): void {
+  orchestratorByTeam.get(teamName)?.handle.setPaused(paused);
+}
+
+/**
+ * Detached auto-merge owner. It keeps the merge service of one durable generation. It drains and ends when the
+ * team is closed (stopped, removed, or a drain requested by the shutdown); it ends without merging when another
+ * generation owns the team. A failed state read is transient: it retries and does not end the service.
+ */
+export async function runAutoMergeServiceLoop(
+  input: AutoMergeServiceInput,
+  options: { pollIntervalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<void> {
+  const pollIntervalMs = options.pollIntervalMs ?? AUTO_MERGE_SERVICE_POLL_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  // A failure is logged once per reason; repeated retries back off instead of logging on every poll.
+  let failures = 0;
+  let lastReason: string | undefined;
+  const report = (reason: string): void => {
+    if (reason === lastReason) return;
+    lastReason = reason;
+    process.stderr.write(`[auto-merge-service] ${reason}\n`);
+  };
+  const clock = options.now ?? Date.now;
+  // Publishes this service's state. The shutdown keeps its drain request and its receipt, and another generation is not ours to write.
+  const publish = (state: AutoMergeServiceStatus["state"], reason?: string): void => {
+    const claimed = readAutoMergeServiceStatus(input.teamName, input.cwd);
+    if (claimed && !ownsStatus(claimed, input.serviceGeneration, input.serviceAttemptId)) return;
+    if (claimed && (claimed.state === "drain_requested" || claimed.state === "drained" || claimed.state === "ended")) return;
+    writeAutoMergeServiceStatus(input.teamName, input.cwd, {
+      pid: process.pid,
+      processStartedAt: currentProcessStartIdentity() ?? undefined,
+      serviceGeneration: input.serviceGeneration,
+      serviceAttemptId: input.serviceAttemptId,
+      state,
+      unmerged: [],
+      ...(reason === undefined ? {} : { reason }),
+    });
+  };
+  // How long the same condition has held. A change of condition restarts the clock.
+  let stalledSince: number | undefined;
+  let stallReason: string | undefined;
+  const stalledFor = (reason: string | undefined): number => {
+    if (reason !== stallReason) {
+      stallReason = reason;
+      stalledSince = reason === undefined ? undefined : clock();
+    }
+    return stalledSince === undefined ? 0 : clock() - stalledSince;
+  };
+  let synced = false;
+  publish("starting");
+  for (;;) {
+    let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
+    try {
+      current = await readRevisionedTeamConfig(input.teamName, input.cwd);
+    } catch (error) {
+      failures += 1;
+      // Merges stop at the first unreadable read: the team may be closing, and a commit must not reach the leader meanwhile.
+      setAutoMergePaused(input.teamName, true);
+      if (stalledFor("state unreadable") >= AUTO_MERGE_SERVICE_STALL_LIMIT_MS) {
+        endAutoMergeServiceWithoutMerge(input, `state unreadable for ${AUTO_MERGE_SERVICE_STALL_LIMIT_MS / 1000} s`);
+        return;
+      }
+      report(`state read failed, retrying: ${error}`);
+      await sleep(autoMergeServiceRetryDelayMs(pollIntervalMs, failures));
+      continue;
+    }
+    setAutoMergePaused(input.teamName, false);
+    if (!current) {
+      await endAutoMergeService(input);
+      return;
+    }
+    const status = readAutoMergeServiceStatus(input.teamName, input.cwd);
+    const drainRequested = status?.state === "drain_requested"
+      && ownsStatus(status, input.serviceGeneration, input.serviceAttemptId);
+    const decision = decideAutoMergeService(current.config, input, drainRequested);
+    if (decision === "superseded") {
+      recordAutoMergeServiceSuperseded(input);
+      unregisterTeamOrchestrator(input.teamName);
+      return;
+    }
+    if (decision === "closing") {
+      await endAutoMergeService(input);
+      return;
+    }
+    if (current.config.lifecycle_state === "shutting_down") {
+      // Held until the shutdown asks for the drain. A shutdown that never asks must not keep the service merging forever.
+      if (stalledFor("shutdown without a drain request") >= AUTO_MERGE_SERVICE_STALL_LIMIT_MS) {
+        endAutoMergeServiceWithoutMerge(input, `shutdown without a drain request for ${AUTO_MERGE_SERVICE_STALL_LIMIT_MS / 1000} s`);
+        return;
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    stalledFor(undefined);
+    // Reconcile until the team is synced, not merely until an orchestrator exists: a partial reconcile is retried.
+    if (!synced) {
+      const outcome = await reconcileCommittedTeamServices(current.config, input.cwd);
+      if (outcome !== "synced") {
+        failures += 1;
+        report(`services ${outcome}, retrying`);
+        publish("unsynced", `services ${outcome}`);
+        await sleep(autoMergeServiceRetryDelayMs(pollIntervalMs, failures));
+        continue;
+      }
+      synced = true;
+      publish("ready");
+    }
+    failures = 0;
+    await sleep(pollIntervalMs);
+  }
+}
+
+/** Ends the service without merging: it releases its orchestrator and records why. The caller returns, and the process exits. */
+function endAutoMergeServiceWithoutMerge(input: AutoMergeServiceInput, reason: string): void {
+  unregisterTeamOrchestrator(input.teamName);
+  writeAutoMergeServiceStatus(input.teamName, input.cwd, {
+    pid: process.pid,
+    processStartedAt: currentProcessStartIdentity() ?? undefined,
+    serviceGeneration: input.serviceGeneration,
+    serviceAttemptId: input.serviceAttemptId,
+    state: "ended",
+    unmerged: [],
+    reason,
+  });
+}
+
+/** Drains the local service of a closed team, releases it, and writes the receipt the shutdown waits for. */
+async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> {
+  const local = orchestratorByTeam.get(input.teamName);
+  let unmerged: UnmergedWork = [];
+  if (local) {
+    if (existsSync(input.workspaceRoot)) {
+      // Same flush as the launcher's drainAndStop: unmerged work reaches the audit file and the leader inbox.
+      unmerged = (await local.handle.drainAndStop()).unmerged;
+    } else {
+      process.stderr.write(`[auto-merge-service] repo root missing, not drained; registered workers: ${local.handle.getState().workers.join(", ") || "none"}\n`);
+    }
+  }
+  await stopTeamCadence(input.teamName, true);
+  unregisterTeamOrchestrator(input.teamName);
+  writeAutoMergeServiceStatus(input.teamName, input.cwd, {
+    pid: process.pid,
+    serviceGeneration: input.serviceGeneration,
+    serviceAttemptId: input.serviceAttemptId,
+    state: "drained",
+    unmerged,
+  });
+}
+
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
 ): Promise<"synced" | "repair_required"> {
+  registerTeamCustomProviders(cwd);
   // Only truly active (non-committed) scale-up fences block service repair.
   // A lingering phase=committed fence is reconcilable and must not wedge recovery/services.
   if (scaleUpFenceBlocks(config)) return "repair_required";
@@ -859,7 +1385,8 @@ export async function reconcileCommittedTeamServices(
     );
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        await orchestrator.registerWorker(worker.name);
+        // The base is the commit the worktree started from. Without it a commit made before this registration is unknown and never merges.
+        await orchestrator.registerWorker(worker.name, workerWorktreeBaseCommit(descriptor.workspace_root, config.name, worker.name));
         local.registeredWorkers.add(worker.name);
       }
     }
@@ -877,7 +1404,7 @@ export async function reconcileCommittedTeamServices(
         config.name,
         context,
         installedCadence.method === "fallback-poll"
-          ? startFallbackPoller(context.worktreePath, context.workerName)
+          ? startFallbackPoller(context.worktreePath, context.workerName, cwd)
           : undefined,
       );
     }
@@ -1011,6 +1538,7 @@ export type ShutdownTeamV2Result =
       outcome: "failed";
       reason:
         | "tmux_cleanup_failed"
+        | "worker_container_cleanup_failed"
         | "worktree_cleanup_failed"
         | "state_cleanup_failed";
       detail: string;
@@ -1060,6 +1588,7 @@ export function resolveTaskAssignment(
   model: string;
   reasoningEffort?: string;
   role: CanonicalTeamRole | null;
+  cliHome?: CliHome;
 } {
   const canonicalRoles = new Set<string>(
     CANONICAL_TEAM_ROLES as readonly string[],
@@ -1136,6 +1665,7 @@ export function resolveTaskAssignment(
     model: chosen.model,
     reasoningEffort: chosen.reasoningEffort,
     role: canonical,
+    ...(chosen.cliHome ? { cliHome: chosen.cliHome } : {}),
   };
 }
 
@@ -1450,6 +1980,8 @@ export interface StartTeamV2Config {
     depends_on?: string[];
     role?: string;
     delegation?: TeamTaskDelegationPlan;
+    /** Startup routing reads `metadata.risk`; other keys are not persisted. */
+    metadata?: Record<string, unknown>;
   }>;
   cwd: string;
   newWindow?: boolean;
@@ -1595,7 +2127,13 @@ interface SpawnV2WorkerOptions {
    * is populated for the completion handler.
    */
   role?: CanonicalTeamRole;
+  /** The role the task names itself (task.role). It alone reaches the worker env as OMC_TEAM_ROLE, which the PreToolUse guard reads. */
+  permissionRole?: CanonicalTeamRole;
+  /** The read-guard decision stored as the worker record's read_guard (readGuardDecision). */
+  readGuard?: boolean;
   verdictAssignmentId?: string;
+  /** CLI home of the account the role names; set only for that role's worker. */
+  cliHome?: CliHome;
 }
 
 interface SpawnV2WorkerResult {
@@ -1722,7 +2260,7 @@ export interface WorkerStartupEvidencePolicy {
 
 const WORKER_STARTUP_EVIDENCE_POLL_INTERVAL_MS = 250;
 const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
-  Record<CliAgentType, WorkerStartupEvidencePolicy>
+  Record<BuiltinAgentType, WorkerStartupEvidencePolicy>
 > = {
   // Claude's interactive transport can lose a submit, so retain the existing
   // bounded resubmit behavior and its effective 6 + (4 * 12) poll windows.
@@ -1778,6 +2316,29 @@ const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
     resubmitBudgetMs: 0,
     engagedPaneRecheckBudgetMs: 0,
   },
+  // opencode and blackbox have no recorded pane frames, so their engaged recheck budget stays 0 until one is captured.
+  opencode: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 0,
+  },
+  blackbox: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 0,
+  },
+  // openhands is a one-shot `-t` run, like antigravity.
+  openhands: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 0,
+  },
 };
 
 const ENGAGED_PANE_RECHECK_TIMEOUT_ENV = "OMC_TEAM_ENGAGED_PANE_RECHECK_MS";
@@ -1796,10 +2357,22 @@ function resolveEngagedPaneRecheckBudgetMs(fallback: number): number {
   );
 }
 
+// A registered custom provider is an external interactive pane with no measured
+// startup behaviour, so it gets the external default that the antigravity entry uses.
+const CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY: WorkerStartupEvidencePolicy = {
+  initialBudgetMs: 30_000,
+  finalRecheckBudgetMs: 1_000,
+  resubmitAttempts: 0,
+  resubmitBudgetMs: 0,
+  engagedPaneRecheckBudgetMs: 0,
+};
+
 export function getWorkerStartupEvidencePolicy(
   agentType: CliAgentType,
 ): WorkerStartupEvidencePolicy {
-  const policy = WORKER_STARTUP_EVIDENCE_POLICIES[agentType];
+  const policy = isBuiltinAgentType(agentType)
+    ? WORKER_STARTUP_EVIDENCE_POLICIES[agentType]
+    : CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY;
   return {
     ...policy,
     engagedPaneRecheckBudgetMs: resolveEngagedPaneRecheckBudgetMs(
@@ -1956,6 +2529,7 @@ const CLAIM_ERROR_CODES = new Set([
   "claim_conflict",
   "invalid_input",
   "operation_failed",
+  "stack_base_unavailable",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -2314,19 +2888,34 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars = {
+  const envVars: Record<string, string> = {
     ...getModelWorkerEnv(
       opts.teamName,
       opts.workerName,
       opts.agentType,
       process.env,
-      opts.role,
+      opts.permissionRole,
+      opts.readGuard,
     ),
+    ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
     OMC_TEAM_LEADER_CWD: opts.cwd,
     ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
+    ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    envVars,
+    externalWorkerPushGuardEnv({
+      agentType: opts.agentType,
+      cwd: opts.cwd,
+      teamName: opts.teamName,
+      workerName: opts.workerName,
+      worktree: opts.workerCwd ?? opts.cwd,
+      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
+    }),
+  );
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {
@@ -2340,7 +2929,7 @@ async function spawnV2Worker(
     const cadence = await installCommitCadence(cadenceContext);
     const poller =
       cadence.method === "fallback-poll"
-        ? startFallbackPoller(opts.worktreePath, opts.workerName)
+        ? startFallbackPoller(opts.worktreePath, opts.workerName, opts.cwd)
         : undefined;
     registerTeamCadence(opts.teamName, cadenceContext, poller);
   }
@@ -2429,7 +3018,16 @@ async function spawnV2Worker(
       },
       fence.read,
     ).catch(() => false);
-    if (!cleaned)
+    // The pane kill stops only the runtime client, so the container goes too, even when the pane cleanup failed.
+    const containerRemoved = (() => {
+      try {
+        removeWorkerContainer(launchDescriptor, opts.teamName, opts.workerName, opts.cwd);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    if (!cleaned || !containerRemoved)
       throw new Error(
         `worker_startup_cleanup_unverified:${opts.workerName}:${paneId}`,
       );
@@ -3520,9 +4118,15 @@ export async function buildRecoveryPaneContext(
   paneAttemptId: string,
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
-  const currentProviderPath = resolvePreflightBinaryPath(
-    descriptor.provider,
-  ).path;
+  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
+  // The team's leader_cwd may be a subdirectory of the recovery cwd: the container name and the worker's state root follow it.
+  const leaderCwd = recoveryConfig?.leader_cwd ?? input.cwd;
+  const currentProviderPath = currentLaunchBinaryPath(
+    descriptor,
+    input.teamName,
+    sagaInput.workerName,
+    leaderCwd,
+  );
   const sameProviderPath =
     process.platform === "win32"
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
@@ -3531,20 +4135,35 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
-  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
-  const providerEnv = {
+  const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+      worker.permission_role,
+      worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
-    OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
-    OMC_TEAM_LEADER_CWD: input.cwd,
+    ...cliHomeEnv(worker.cli_home),
+    OMC_TEAM_STATE_ROOT: teamStateRoot(leaderCwd, input.teamName),
+    OMC_TEAM_LEADER_CWD: leaderCwd,
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
+    ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    providerEnv,
+    externalWorkerPushGuardEnv({
+      agentType,
+      cwd: input.cwd,
+      teamName: input.teamName,
+      workerName: sagaInput.workerName,
+      worktree: workerCwd,
+      prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
+      inherited: providerEnv,
+    }),
+  );
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -3579,6 +4198,7 @@ export async function buildRecoveryPaneContext(
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
       : {}),
+    ...(isWorkerBinaryAttestEnabled() ? { attestationRequired: true } : {}),
     cwd: workerCwd,
     env: providerEnv,
     timeoutMs: 300_000,
@@ -3607,6 +4227,25 @@ export async function buildRecoveryPaneContext(
     promptMode,
     ...(startupContext ? { startupContext } : {}),
   };
+}
+
+/**
+ * The binary a persisted launch must still resolve to: the runtime for a container launch,
+ * otherwise the host provider binary.
+ */
+function currentLaunchBinaryPath(
+  descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+): string {
+  const runtime = containerRuntimeOfDescriptor(
+    descriptor,
+    containerNameFor(teamName, workerName, leaderCwd),
+  );
+  return runtime
+    ? resolveContainerRuntimeBinary(runtime)
+    : resolvePreflightBinaryPath(descriptor.provider).path;
 }
 
 function recoveryError(
@@ -5152,6 +5791,7 @@ const recoveryOwnerAttempts = new Map<string, Promise<unknown>>();
 export async function executeRecoverDeadWorkerV2Owner(
   input: RecoverDeadWorkerOwnerInput,
 ): Promise<RecoverDeadWorkerV2Result> {
+  registerTeamCustomProviders(input.cwd);
   const key = JSON.stringify([
     input.cwd,
     input.teamName,
@@ -5363,6 +6003,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
       if (worker.worker_cli !== launchDescriptor.provider)
         throw new Error("provider mismatch");
+      assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, input.cwd);
     } catch {
       return finalizeBoundRecoveryOwnerTerminal(
         input,
@@ -6434,9 +7075,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           };
         }
         try {
-          const currentProviderPath = resolvePreflightBinaryPath(
-            launchDescriptor.provider,
-          ).path;
+          const currentProviderPath = currentLaunchBinaryPath(
+            launchDescriptor,
+            input.teamName,
+            sagaInput.workerName,
+            config.leader_cwd ?? input.cwd,
+          );
           const sameProviderPath =
             process.platform === "win32"
               ? currentProviderPath.toLowerCase() ===
@@ -6672,6 +7316,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.provider,
             launchDescriptor.binary_attestation,
           );
+          // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
+          // Only a new spawn needs the name free: an adopted live pane keeps its container.
+          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, config.leader_cwd ?? input.cwd);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -6692,6 +7339,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 replacement_generation: sagaInput.replacementGeneration,
                 pane_attempt_id: paneAttemptId,
               },
+              // The gate's attestation is what the pane's bootstrap spec must carry when the switch requires it.
+              ...(pending.gate.binaryAttestation
+                ? { binaryAttestation: pending.gate.binaryAttestation }
+                : {}),
               ...(ownershipResult.ownership.tmuxServerIdentity
                 ? {
                     tmuxServerIdentity:
@@ -7598,7 +8249,7 @@ async function rollbackUnpersistedNativeWorktreeStartup(
         return true;
       }
     }
-    await rm(teamRoot, { recursive: true, force: true });
+    await removeTeamStateTree(teamRoot);
     if (existsSync(teamRoot)) {
       await writeFailureMarker({
         rollback_error: "startup_state_removal_unverified",
@@ -7686,7 +8337,7 @@ function startupCleanupIncompleteError(cause: unknown): Error {
   return error;
 }
 
-async function rollbackStartedNativeWorktreeStartup(args: {
+export async function rollbackStartedNativeWorktreeStartup(args: {
   teamName: string;
   cwd: string;
   cause: unknown;
@@ -7701,6 +8352,10 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     launchAttemptId?: string;
     provider: string;
     provenUnspawned?: boolean;
+  }>;
+  startedContainers: Array<{
+    workerName: string;
+    descriptor: WorkerLaunchDescriptor;
   }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
@@ -7724,39 +8379,128 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     // Preserve the initiating startup error; evidence write failure is handled
     // as cleanup uncertainty only when cleanup is otherwise required.
   }
+  // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
+  // A failure is recorded and the remaining containers and panes are still cleaned up.
+  const cleanupErrors: unknown[] = [];
+  for (const container of args.startedContainers) {
+    try {
+      removeWorkerContainer(
+        container.descriptor,
+        args.teamName,
+        container.workerName,
+        args.cwd,
+      );
+    } catch {
+      cleanupErrors.push(
+        new Error(
+          `worker_cleanup_incomplete:${container.workerName}:container_remove_failed`,
+        ),
+      );
+    }
+  }
   try {
     for (const worker of args.launchedWorkers ?? []) {
-      if (!worker.launchAttemptId) {
-        let provenUnspawned = worker.provenUnspawned === true;
-        if (!provenUnspawned) {
-          try {
-            const config = await readTeamConfig(args.teamName, args.cwd);
-            provenUnspawned =
-              config?.workers.find(
-                (candidate) =>
-                  candidate.name === worker.name &&
-                  candidate.pane_id === worker.paneId,
-              )?.proven_unspawned_pane === true;
-          } catch {
-            provenUnspawned = false;
+      try {
+        if (!worker.launchAttemptId) {
+          let provenUnspawned = worker.provenUnspawned === true;
+          if (!provenUnspawned) {
+            try {
+              const config = await readTeamConfig(args.teamName, args.cwd);
+              provenUnspawned =
+                config?.workers.find(
+                  (candidate) =>
+                    candidate.name === worker.name &&
+                    candidate.pane_id === worker.paneId,
+                )?.proven_unspawned_pane === true;
+            } catch {
+              provenUnspawned = false;
+            }
           }
+          if (provenUnspawned) {
+            const ownership: WorkerPaneOwnership = {
+              provider: providerForTeamTarget(args.sessionName, worker.paneId),
+              providerTarget: args.sessionName,
+              paneId: worker.paneId,
+              splitTarget: "",
+              leaderPaneId: args.leaderPaneId ?? "",
+              reservedPaneIds: args.workerPaneIds.filter(
+                (paneId) => paneId !== worker.paneId,
+              ),
+              source: "adopted",
+              ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+                ? { tmuxServerIdentity: args.tmuxServerIdentity }
+                : {}),
+            };
+            if (await cleanupProvenUnspawnedPane(ownership)) continue;
+            await writeStartedStartupRollbackEvidence({
+              ...args,
+              reason: "provider_cleanup_unverified",
+              worker: worker.name,
+            });
+            throw new Error(
+              `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
+            );
+          }
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "missing_launch_attempt_id",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
+          );
         }
-        if (provenUnspawned) {
-          const ownership: WorkerPaneOwnership = {
-            provider: providerForTeamTarget(args.sessionName, worker.paneId),
-            providerTarget: args.sessionName,
-            paneId: worker.paneId,
-            splitTarget: "",
-            leaderPaneId: args.leaderPaneId ?? "",
-            reservedPaneIds: args.workerPaneIds.filter(
-              (paneId) => paneId !== worker.paneId,
-            ),
-            source: "adopted",
-            ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-              ? { tmuxServerIdentity: args.tmuxServerIdentity }
-              : {}),
-          };
-          if (await cleanupProvenUnspawnedPane(ownership)) continue;
+        const attempt = await loadWorkerLaunchAttempt({
+          cwd: args.cwd,
+          teamName: args.teamName,
+          instanceId: args.instance.instance_id,
+          workerName: worker.name,
+          paneId: worker.paneId,
+          provider: worker.provider as CliAgentType,
+          attemptId: worker.launchAttemptId,
+          runtimeCliPath: resolveRuntimeCliPath(),
+        });
+        if (
+          !attempt ||
+          attempt.attempt_id !== worker.launchAttemptId ||
+          attempt.pane_id !== worker.paneId
+        ) {
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "launch_attempt_identity_unverified",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
+          );
+        }
+        const ownership: WorkerPaneOwnership = {
+          provider: providerForTeamTarget(args.sessionName, worker.paneId),
+          providerTarget: args.sessionName,
+          paneId: worker.paneId,
+          splitTarget: "",
+          leaderPaneId: args.leaderPaneId ?? "",
+          reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
+          source: "adopted",
+          ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+            ? { tmuxServerIdentity: args.tmuxServerIdentity }
+            : {}),
+        };
+        const fence = paneTreeFence(ownership);
+        const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+          attempt,
+          "startup_rollback",
+          async () => {
+            await fence.terminate();
+            if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+            await killOwnedWorkerPane({
+              ...ownership,
+            });
+            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+          },
+          fence.read,
+        );
+        if (cleaned !== true) {
           await writeStartedStartupRollbackEvidence({
             ...args,
             reason: "provider_cleanup_unverified",
@@ -7766,77 +8510,12 @@ async function rollbackStartedNativeWorktreeStartup(args: {
             `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
           );
         }
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "missing_launch_attempt_id",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
-        );
-      }
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: args.cwd,
-        teamName: args.teamName,
-        instanceId: args.instance.instance_id,
-        workerName: worker.name,
-        paneId: worker.paneId,
-        provider: worker.provider as CliAgentType,
-        attemptId: worker.launchAttemptId,
-        runtimeCliPath: resolveRuntimeCliPath(),
-      });
-      if (
-        !attempt ||
-        attempt.attempt_id !== worker.launchAttemptId ||
-        attempt.pane_id !== worker.paneId
-      ) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "launch_attempt_identity_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
-        );
-      }
-      const ownership: WorkerPaneOwnership = {
-        provider: providerForTeamTarget(args.sessionName, worker.paneId),
-        providerTarget: args.sessionName,
-        paneId: worker.paneId,
-        splitTarget: "",
-        leaderPaneId: args.leaderPaneId ?? "",
-        reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
-        source: "adopted",
-        ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-          ? { tmuxServerIdentity: args.tmuxServerIdentity }
-          : {}),
-      };
-      const fence = paneTreeFence(ownership);
-      const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
-        attempt,
-        "startup_rollback",
-        async () => {
-          await fence.terminate();
-          if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-          await killOwnedWorkerPane({
-            ...ownership,
-          });
-          return (await getOwnedWorkerLiveness(ownership)) === "dead";
-        },
-        fence.read,
-      );
-      if (cleaned !== true) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "provider_cleanup_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
-        );
+      } catch (error) {
+        cleanupErrors.push(error);
       }
     }
     if (
+      cleanupErrors.length === 0 &&
       sessionCleanupRequired &&
       !(
         args.workerPaneIds.length === 0 &&
@@ -7883,7 +8562,7 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         }
       }
     }
-    if (worktreeCleanupRequired) {
+    if (cleanupErrors.length === 0 && worktreeCleanupRequired) {
       const cleanup = cleanupTeamWorktrees(args.teamName, args.cwd);
       if (cleanup.preserved.length > 0) {
         throw new Error(
@@ -7891,27 +8570,35 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         );
       }
     }
-    try {
-      await disposeTeamInstanceUnderLock(
-        args.instance,
-        TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
-      );
-    } catch (error) {
-      throw new Error(
-        `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
-      );
+    if (cleanupErrors.length === 0) {
+      try {
+        await disposeTeamInstanceUnderLock(
+          args.instance,
+          TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
+        );
+      } catch (error) {
+        throw new Error(
+          `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   } catch (error) {
-    try {
-      await writeStartedStartupRollbackEvidence({
-        ...args,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    } catch {
-      // Evidence write failures remain a cleanup failure.
-    }
-    throw startupCleanupIncompleteError(error);
+    cleanupErrors.push(error);
   }
+  if (cleanupErrors.length === 0) return;
+  try {
+    await writeStartedStartupRollbackEvidence({
+      ...args,
+      reason: cleanupErrors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join("; "),
+    });
+  } catch {
+    // Evidence write failures remain a cleanup failure.
+  }
+  // Every container and pane was attempted. The cleanup failure is thrown; the start
+  // error stays in `cause`, and startup-failure.json records both.
+  throw startupCleanupIncompleteError(args.cause);
 }
 
 // ---------------------------------------------------------------------------
@@ -7919,8 +8606,9 @@ async function rollbackStartedNativeWorktreeStartup(args: {
 // ---------------------------------------------------------------------------
 
 function resolveLeaderClaudeSessionId(): string | undefined {
+  // The host sets the session id in a Bash command as CLAUDE_CODE_SESSION_ID; the shared resolver reads it with the others.
   for (const raw of [
-    process.env.CLAUDE_SESSION_ID,
+    resolveHostBashSessionId(),
     process.env.OMC_SESSION_ID,
   ]) {
     const candidate = typeof raw === "string" ? raw.trim() : "";
@@ -7952,15 +8640,73 @@ function resolveWorkerBootstrapInstructions(
   return config.rolePrompt;
 }
 
+/** Inputs `resolveTeamStartupPlan` reads; the caller supplies them, so the plan touches no ambient state. */
+export interface TeamStartupPlanDeps {
+  pluginConfig: PluginConfig;
+  env: NodeJS.ProcessEnv;
+  resolveBinaryPath: (agentType: CliAgentType) => string;
+  resolveLeaderBranch: (cwd: string) => string;
+  /** Routing inputs read from disk; `undefined` when OMC_TEAM_TRACK_RECORD is off. */
+  routing?: TeamRoutingState;
+}
+
+/** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
+export interface StartupAllocation {
+  workerName: string;
+  taskIndex: number;
+  reason: string;
+}
+
+interface StartupAssignment {
+  agentType: CliAgentType;
+  model?: string;
+  reasoningEffort?: string;
+  role?: CanonicalTeamRole;
+  /** The role only when the task names it (task.role); it alone selects the read permission profile. */
+  permissionRole?: CanonicalTeamRole;
+  cliHome?: CliHome;
+}
+
+export interface TeamStartupPlan {
+  sanitizedTeamName: string;
+  instance: TeamInstanceBinding;
+  leaderCwd: string;
+  resolvedRouting: ReturnType<typeof buildResolvedRoutingSnapshot>;
+  externalModelsDefaults: ReturnType<typeof resolveExternalModelsDefaults>;
+  worktreeMode: TeamWorktreeMode;
+  autoMergeLeaderBranch: string | undefined;
+  /** Base branch of the worker PRs; set only with OMC_TEAM_PR_FLOW=1. */
+  prFlowBaseBranch: string | undefined;
+  workspaceMode: "single" | "worktree";
+  workerNames: string[];
+  dependencyByIndex: Map<number, string[]>;
+  /** Trust level per worker; empty when routing state is not loaded. */
+  workerTrust: ReadonlyMap<string, TrustLevel>;
+  startupAllocations: StartupAllocation[];
+  startupByWorker: Map<string, number>;
+  startupAssignments: Map<string, StartupAssignment>;
+  resolvedBinaryPaths: ReadonlyMap<CliAgentType, string>;
+  missingBinaryReasons: Array<{ agentType: CliAgentType; reason: string }>;
+}
+
+function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
+  return env.OMC_TEAM_WORKTREE_MODE;
+}
+
 /**
- * Start a team with the v2 event-driven runtime.
- * Creates state directories, writes config + task files, spawns workers via
- * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
- * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
+ * Resolve every startup decision that precedes the first team side effect:
+ * input validation, instance binding, routing snapshot, worktree mode, startup
+ * allocation, and provider binary paths. Reads only `config` and `deps` and
+ * writes no state; the only side effect is registering the config's custom
+ * providers in this process. Missing binaries are reported in `missingBinaryReasons`; the
+ * caller decides whether that is fatal.
  */
-export async function startTeamV2(
+export function resolveTeamStartupPlan(
   config: StartTeamV2Config,
-): Promise<TeamRuntimeV2> {
+  deps: TeamStartupPlanDeps,
+): TeamStartupPlan {
+  // An invalid permission switch fails before any pane exists, not in the middle of the launches.
+  parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }
@@ -8002,39 +8748,45 @@ export async function startTeamV2(
       ? { instanceId: config.instanceId }
       : {}),
   });
-  const leaderCwd = instance.cwd;
+  // leaderCwd is the working directory of the team: the leader panel, worker
+  // panels and worktrees, and git. It is the directory the team was started
+  // from. Team identity and state (locks, reservations, state root) stay at
+  // instance.cwd, the repository root, and state paths anchor on it themselves.
+  const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
   // all read this snapshot and never re-resolve. Config edits mid-lifetime
   // do NOT change routing — user must recreate the team to pick up changes.
-  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  const pluginCfg = deps.pluginConfig;
+  // An injected config skips loadConfig, so its custom providers are registered here.
+  registerCustomProviders(pluginCfg.team?.customProviders, deps.env);
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
-    process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
+    readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
   // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
-  const prFlow = process.env.OMC_TEAM_PR_FLOW === "1";
+  const prFlow = deps.env.OMC_TEAM_PR_FLOW === "1";
   if (prFlow && config.autoMerge) {
     throw new Error(
       "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
     );
   }
-  if (prFlow && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (prFlow && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
     );
   }
-  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (config.autoMerge && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
     );
   }
-  const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
+  const prFlowBaseBranch = prFlow ? deps.resolveLeaderBranch(leaderCwd) : undefined;
   if (prFlow && worktreeMode !== "named") {
     worktreeMode = "named";
   }
@@ -8048,7 +8800,7 @@ export async function startTeamV2(
         "auto-merge requires OMC_RUNTIME_V2=1 (this feature is v2-only).",
       );
     }
-    autoMergeLeaderBranch = resolveLeaderBranch(leaderCwd);
+    autoMergeLeaderBranch = deps.resolveLeaderBranch(leaderCwd);
     const stripped = autoMergeLeaderBranch
       .replace(/^refs\/heads\//i, "")
       .toLowerCase();
@@ -8069,12 +8821,12 @@ export async function startTeamV2(
   const agentTypes = config.agentTypes as CliAgentType[];
   const externalModelsDefaults = resolveExternalModelsDefaults(
     pluginCfg.externalModels?.defaults,
-    process.env,
+    deps.env,
   );
   const resolveDefaultModel = (agentType: CliAgentType): string | undefined => {
     return resolveDefaultWorkerModel(
       agentType,
-      process.env,
+      deps.env,
       externalModelsDefaults,
     );
   };
@@ -8082,46 +8834,91 @@ export async function startTeamV2(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: Array<{ workerName: string; taskIndex: number }> =
-    [];
+  const explicitAllocations: StartupAllocation[] = [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({ workerName: owner, taskIndex: i });
+      explicitAllocations.push({
+        workerName: owner,
+        taskIndex: i,
+        reason: "explicit owner",
+      });
     } else {
       unownedTaskIndices.push(i);
     }
   }
-  if (unownedTaskIndices.length > 0) {
-    const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
-      (idx) => ({
-        id: String(idx),
-        subject: config.tasks[idx].subject,
-        description: config.tasks[idx].description,
-        ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
-      }),
+  // A worker is stored with the (CLI, role) of its startup task: the task's resolved provider and role,
+  // else the fallback agent type and the configured role (workerRoleOf). Its trust and profile are read
+  // under that same pair. Allocation matches tasks on the configured role, as before; each unowned task is
+  // allocated on its own so every candidate is scored for the pair it would start with on that task.
+  // Without track record (OMC_TEAM_TRACK_RECORD off) candidates carry the configured role and nothing else.
+  const agentTypeOf = (i: number): CliAgentType =>
+    (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as CliAgentType;
+  const roleRoutingConfig = pluginCfg.team?.roleRouting as
+    | Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>>
+    | undefined;
+  const configuredRole = (i: number): string =>
+    workerRoleOf(undefined, config.workerRoles?.[i], agentTypeOf(i));
+  const storedIdentity = (
+    i: number,
+    taskIndex: number | undefined,
+  ): { cli: CliAgentType; role: string } => {
+    const fallback = agentTypeOf(i);
+    if (taskIndex === undefined) {
+      return { cli: fallback, role: configuredRole(i) };
+    }
+    const assignment = resolveTaskAssignment(
+      config.tasks[taskIndex]!,
+      resolvedRouting,
+      roleRoutingConfig,
+      fallback,
     );
-    const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => ({
-        name,
-        role:
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
-        currentLoad: 0,
-      }),
-    );
-    for (const r of allocateTasksToWorkers(
-      allocationTasks,
-      allocationWorkers,
-    )) {
+    return {
+      cli: assignment.agentType,
+      role: workerRoleOf(assignment.role, config.workerRoles?.[i], fallback),
+    };
+  };
+  const candidate = (
+    i: number,
+    currentLoad: number,
+    taskIndex: number,
+  ): WorkerAllocationInput => {
+    const name = workerNames[i]!;
+    if (!deps.routing) return { name, role: configuredRole(i), currentLoad };
+    const { cli, role } = storedIdentity(i, taskIndex);
+    const profile = workerProfile(deps.routing, role, cli);
+    const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+    return {
+      name,
+      role: configuredRole(i),
+      currentLoad,
+      ...(profile ? { profile } : {}),
+      trust: trustLevelFor(completions),
+    };
+  };
+  const startupAllocations: StartupAllocation[] = [...explicitAllocations];
+  const loads = workerNames.map(() => 0);
+  for (const idx of unownedTaskIndices) {
+    const task = config.tasks[idx]!;
+    const allocationTask: TaskAllocationInput = {
+      id: String(idx),
+      subject: task.subject,
+      description: task.description,
+      ...(task.role ? { role: task.role } : {}),
+      ...(typeof task.metadata?.risk === "string"
+        ? { risk: task.metadata!.risk as string }
+        : {}),
+    };
+    const candidates = workerNames.map((_, i) => candidate(i, loads[i]!, idx));
+    for (const r of allocateTasksToWorkers([allocationTask], candidates)) {
+      loads[workerNames.indexOf(r.workerName)]! += 1;
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
+        reason: r.reason,
       });
     }
   }
@@ -8134,24 +8931,23 @@ export async function startTeamV2(
       startupByWorker.set(allocation.workerName, allocation.taskIndex);
     }
   }
+  const workerTrust = new Map<string, TrustLevel>();
+  if (deps.routing) {
+    for (let i = 0; i < workerNames.length; i++) {
+      const { cli, role } = storedIdentity(i, startupByWorker.get(workerNames[i]!));
+      const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
+    }
+  }
 
   // Validate CLIs and pin absolute binary paths for effective startup
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
-  const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
-  const resolvedBinaryAttestations: Partial<
-    Record<CliAgentType, WorkerBinaryAttestation>
-  > = {};
+  const resolvedBinaryPaths = new Map<CliAgentType, string>();
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
   }> = [];
-  type StartupAssignment = {
-    agentType: CliAgentType;
-    model?: string;
-    reasoningEffort?: string;
-    role?: CanonicalTeamRole;
-  };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
   for (let i = 0; i < workerNames.length; i++) {
@@ -8167,6 +8963,7 @@ export async function startTeamV2(
             model: "",
             reasoningEffort: undefined,
             role: undefined,
+            cliHome: undefined,
           }
         : resolveTaskAssignment(
             config.tasks[taskIndex]!,
@@ -8183,44 +8980,115 @@ export async function startTeamV2(
         resolveDefaultModel(resolvedAssignment.agentType),
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
+      ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
+      ...(taskIndex !== undefined && resolvedAssignment.role && config.tasks[taskIndex]!.role
+        ? { permissionRole: resolvedAssignment.role }
+        : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
   }
+  // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
+  // Checked on the effective types, so a Codex worker reached through role routing is refused too.
+  for (const agentType of effectiveAgentTypes) {
+    assertSandboxAllowsWorktreeFlow({
+      agentType,
+      sandboxMode: deps.env.OMC_SANDBOX_MODE,
+      hasWorktree: workspaceMode === "worktree",
+      prFlow,
+      stackBase: isStackBaseEnabled(deps.env),
+    });
+  }
   for (const agentType of effectiveAgentTypes) {
     try {
-      resolvedBinaryPaths[agentType] =
-        resolvePreflightBinaryPath(agentType).path;
+      resolvedBinaryPaths.set(agentType, deps.resolveBinaryPath(agentType));
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       missingBinaryReasons.push({ agentType, reason });
     }
   }
-  if (missingBinaryReasons.length > 0) {
-    const missing = missingBinaryReasons
+
+  return {
+    sanitizedTeamName: sanitized,
+    instance,
+    leaderCwd,
+    resolvedRouting,
+    externalModelsDefaults,
+    worktreeMode,
+    autoMergeLeaderBranch,
+    prFlowBaseBranch,
+    workspaceMode,
+    workerNames,
+    dependencyByIndex,
+    workerTrust,
+    startupAllocations,
+    startupByWorker,
+    startupAssignments,
+    resolvedBinaryPaths,
+    missingBinaryReasons,
+  };
+}
+
+/**
+ * Start a team with the v2 event-driven runtime.
+ * Creates state directories, writes config + task files, spawns workers via
+ * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
+ * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
+ */
+export async function startTeamV2(
+  config: StartTeamV2Config,
+): Promise<TeamRuntimeV2> {
+  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
+  const trackRecordEnabled = isTeamRoutingEnabled();
+  const plan = resolveTeamStartupPlan(config, {
+    pluginConfig: pluginCfg,
+    env: process.env,
+    resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
+    resolveLeaderBranch,
+    routing: await loadTeamRoutingState(resolve(config.cwd)),
+  });
+  if (plan.missingBinaryReasons.length > 0) {
+    const missing = plan.missingBinaryReasons
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
-  for (const agentType of effectiveAgentTypes) {
-    const attestation = attestWorkerBinary(
-      agentType,
-      resolvedBinaryPaths[agentType]!,
-    );
-    if (attestation) resolvedBinaryAttestations[agentType] = attestation;
+  const {
+    sanitizedTeamName: sanitized,
+    instance,
+    leaderCwd,
+    resolvedRouting,
+    externalModelsDefaults,
+    worktreeMode,
+    autoMergeLeaderBranch,
+    prFlowBaseBranch,
+    workspaceMode,
+    workerNames,
+    dependencyByIndex,
+    startupByWorker,
+    startupAssignments,
+    resolvedBinaryPaths,
+  } = plan;
+  const agentTypes = config.agentTypes as CliAgentType[];
+  const resolvedBinaryAttestations = new Map<CliAgentType, WorkerBinaryAttestation>();
+  for (const [agentType, binaryPath] of resolvedBinaryPaths) {
+    // The attested file is the one the pane runs: the container runtime for a container team.
+    const attestation = attestWorkerBinary(agentType, hostLaunchBinary(binaryPath));
+    if (attestation) resolvedBinaryAttestations.set(agentType, attestation);
   }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
   try {
-    await cleanupStaleReservations(sanitized, leaderCwd);
+    await cleanupStaleReservations(sanitized, instance.cwd);
   } catch {
     // Best-effort; proceed even if cleanup fails
   }
 
-  return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+  return withTeamInstanceLifecycleLock(instance.cwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
-    for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
+    for (const [agentType, attestation] of resolvedBinaryAttestations) {
       assertWorkerBinaryAttested(agentType, attestation);
     }
     // Reserve the name before creating any state, worktree, pane, or provider
@@ -8245,18 +9113,22 @@ export async function startTeamV2(
         instance,
       );
     };
+    const startedContainers: Array<{
+      workerName: string;
+      descriptor: WorkerLaunchDescriptor;
+    }> = [];
     const rollbackAfterConfig = async (
       args: Omit<
         Parameters<typeof rollbackStartedNativeWorktreeStartup>[0],
-        "instance"
+        "instance" | "startedContainers"
       >,
     ): Promise<void> => {
       if (startupRollbackIssued) return;
       startupRollbackIssued = true;
-      await rollbackStartedNativeWorktreeStartup({ ...args, instance });
+      await rollbackStartedNativeWorktreeStartup({ ...args, instance, startedContainers });
     };
     try {
-      const pendingConfig = buildTeamInstancePendingConfig(instance);
+      const pendingConfig = buildTeamInstancePendingConfig(instance, leaderCwd);
       const pendingConfigPath = absPath(leaderCwd, TeamPaths.config(sanitized));
       await mkdir(join(pendingConfigPath, ".."), { recursive: true });
       await writeFile(
@@ -8279,11 +9151,17 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
+        permissionRole?: CanonicalTeamRole;
+        readGuard: boolean;
+        cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
       }
     >();
     try {
+      // A container launch record of an earlier team with this name must not bind the workers of this one.
+      forgetContainerLaunches(leaderCwd, sanitized);
+
       // Create state directories
       await mkdir(absPath(leaderCwd, TeamPaths.tasks(sanitized)), {
         recursive: true,
@@ -8292,7 +9170,7 @@ export async function startTeamV2(
         recursive: true,
       });
       await mkdir(
-        join(getOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
+        join(teamOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
         { recursive: true },
       );
 
@@ -8383,7 +9261,7 @@ export async function startTeamV2(
           outputFile && assignment.role
             ? renderCliWorkerOutputContract(assignment.role, outputFile)
             : undefined;
-        const binary = resolvedBinaryPaths[assignment.agentType];
+        const binary = resolvedBinaryPaths.get(assignment.agentType);
         if (!binary)
           throw new Error(
             `No validated binary available for ${assignment.agentType}`,
@@ -8412,19 +9290,28 @@ export async function startTeamV2(
             teamName: sanitized,
             workerName,
             cwd: worktree?.path ?? leaderCwd,
+            leaderCwd,
             resolvedBinaryPath: binary,
+            ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
+            ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
+            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
+            ...(outputFile ? { output_file: outputFile } : {}),
+            stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
           promptArgs,
         );
-        const attestation = resolvedBinaryAttestations[assignment.agentType];
+        const attestation = resolvedBinaryAttestations.get(assignment.agentType);
         const descriptor: WorkerLaunchDescriptor = attestation
           ? { ...builtDescriptor, binary_attestation: attestation }
           : builtDescriptor;
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
+          ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
+          readGuard: readGuardDecision(assignment.agentType, assignment.permissionRole, process.env),
+          ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
         });
@@ -8467,6 +9354,7 @@ export async function startTeamV2(
             ? { reviewerRole: true }
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
+          readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {
@@ -8509,14 +9397,16 @@ export async function startTeamV2(
       return {
         name: wName,
         index: i + 1,
-        role:
-          preparedLaunches.get(wName)?.role ??
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
+        role: workerRoleOf(
+          preparedLaunches.get(wName)?.role,
+          config.workerRoles?.[i],
+          (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as string,
+        ),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
+        ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
+        ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
+        ...(preparedLaunches.get(wName)?.permissionRole ? { read_guard: preparedLaunches.get(wName)!.readGuard } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -8569,6 +9459,8 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      track_record_enabled: trackRecordEnabled,
+      ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8638,6 +9530,8 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      track_record_enabled: teamConfig.track_record_enabled,
+      ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -8692,6 +9586,10 @@ export async function startTeamV2(
         if (!prepared) continue;
         const workerInfo = workersInfo[workerIndex];
         if (!workerInfo) continue;
+        startedContainers.push({
+          workerName: wName,
+          descriptor: prepared.descriptor,
+        });
         const workerLaunch = await spawnV2Worker({
           sessionName,
           ...(session.tmuxServerIdentity
@@ -8713,6 +9611,9 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
+          ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),
+          readGuard: prepared.readGuard,
+          ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
             : {}),
@@ -8913,6 +9814,7 @@ export async function startTeamV2(
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
+        await orchestratorByTeam.get(sanitized)?.handle.drainAndStop().catch(() => undefined);
         unregisterTeamOrchestrator(sanitized);
         await rollbackAfterConfig({
           teamName: sanitized,
@@ -9226,6 +10128,9 @@ async function processCliWorkerVerdictsUnderLock(
   );
   const logCursorTransitionMarkerFailure = createSwallowedErrorLogger(
     "team.runtime-v2.processCliWorkerVerdicts Cursor transition marker failed",
+  );
+  const logTrackRecordFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts track record failed",
   );
   const logCursorTransitionFailure = async (
     outputFile: string,
@@ -9970,6 +10875,9 @@ async function processCliWorkerVerdictsUnderLock(
                       verdict_findings: payload.findings,
                       verdict_role: payload.role,
                       verdict_source: "cli_worker_output_contract",
+                      ...(terminalStatus === "completed"
+                        ? await completionMetadataFor(sanitized, cwd, worker.name)
+                        : {}),
                     },
                     ...(terminalStatus === "failed"
                       ? {
@@ -10096,6 +11004,22 @@ async function processCliWorkerVerdictsUnderLock(
         await teamMarkTaskCompleted(sanitized, targetTaskId, cwd).catch(
           logCompletionMarkerFailure,
         );
+      }
+      // A status transition records the outcome; the verdict publish is the other path that completes a task.
+      try {
+        const published = await teamReadTask(sanitized, targetTaskId, cwd);
+        if (published) {
+          const durationMs = Date.now() - Date.parse(published.created_at);
+          await recordTeamTrackRecordOutcome(
+            sanitized,
+            cwd,
+            worker.name,
+            terminalStatus,
+            Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+          );
+        }
+      } catch (error) {
+        logTrackRecordFailure(error);
       }
     }
 
@@ -10497,14 +11421,19 @@ export async function monitorTeamV2(
 /**
  * Best-effort cleanup of stale (pending) team reservations owned by dead
  * processes. Acquires the lifecycle lock to ensure race-safe removal.
- * This allows new teams to be created even if a previous team's reservation
- * file was left behind due to process death during startup.
+ * A dead owner's reservation is released only when its state root is missing
+ * or empty. A non-empty root keeps its reservation by design: the reservation
+ * is then the only instance authority for that team's state. Recover such a
+ * team by shutting it down with its original instance id.
  */
 export async function cleanupStaleReservations(
   teamName: string,
   cwd: string,
 ): Promise<void> {
   const sanitized = sanitizeTeamName(teamName);
+  const logReleaseRefused = createSwallowedErrorLogger(
+    "team.runtime-v2.cleanupStaleReservations release refused",
+  );
   try {
     await withTeamInstanceLifecycleLock(
       cwd,
@@ -10559,8 +11488,17 @@ export async function cleanupStaleReservations(
           "pid" | "process_started_at"
         >;
         if (isProcessIdentityDead(ownerRecord)) {
-          // Owner process is dead; clean up this reservation
-          await unlink(reservationPath);
+          // Owner process is dead. Release through the failed-startup path:
+          // it removes an empty state root and refuses a non-empty one, so
+          // live team state keeps its instance authority.
+          try {
+            await releaseFailedStartupReservationUnderLock(
+              reservation as TeamInstanceReservation,
+            );
+          } catch (error) {
+            // Refused (for example a non-empty state root): the reservation stays.
+            logReleaseRefused(error);
+          }
         }
       },
       5_000,
@@ -10582,7 +11520,7 @@ export async function cleanupStaleReservations(
  * 4. Force kill remaining tmux panes
  * 5. Clean up state
  */
-export async function shutdownTeamV2(
+async function shutdownTeamState(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
@@ -10988,6 +11926,8 @@ export async function shutdownTeamV2(
     } else {
       await stopTeamCadence(sanitized);
     }
+    // Every exit of the shutdown asks a live service to flush: one that stops here must not keep merging.
+    await flushAutoMergeServiceAtShutdown(sanitized, cwd, config);
   };
 
   if (!config) {
@@ -11120,10 +12060,17 @@ export async function shutdownTeamV2(
       shutdownRequestTimes.set(w.name, requestedAt);
       // Write shutdown inbox
       const shutdownRoot = workerInstructionStateRoot(cwd, sanitized);
-      const shutdownAckPath = `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
+      // A read role cannot run Write, and Edit does not expand $OMC_TEAM_STATE_ROOT: it changes its ack at the absolute path, after a Read.
+      const isReadOnlyAck = isReadOnlyTeamWorker(w.launch_descriptor?.provider ?? w.worker_cli ?? "", w.permission_role);
+      const shutdownAckPath = isReadOnlyAck
+        ? absPath(cwd, TeamPaths.shutdownAck(sanitized, w.name))
+        : `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
+      const ackInstruction = isReadOnlyAck
+        ? `Edit your ack file at ${shutdownAckPath} (read it first, then replace its content) with the ack below`
+        : `Write your ack to: ${shutdownAckPath}`;
       const shutdownInbox = force
-        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
-        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
+        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
+        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
       await writeWorkerInbox(sanitized, w.name, shutdownInbox, cwd);
     } catch (err) {
       process.stderr.write(
@@ -11165,8 +12112,9 @@ export async function shutdownTeamV2(
       // readShutdownAck answers null for a missing file and for a failed read alike. Only a proven
       // absence, checked after the provider is dead (so no ack can follow), stops the wait: a read error,
       // a partial write or a stale ack keeps waiting for the ack, as before.
-      await stat(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)));
-      return false;
+      // The leader's placeholder for a read role is no ack, and a dead provider writes none after it. A partial or unreadable file keeps waiting.
+      const ack = JSON.parse(await readFile(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)), "utf-8")) as { status?: unknown };
+      return ack.status === "pending";
     } catch (error) {
       return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
     }
@@ -11548,6 +12496,34 @@ export async function shutdownTeamV2(
     }
   }
 
+  // Stopping a pane stops only the runtime client; a worker container is removed by name.
+  // Every container is tried before the shutdown is reported failed, so one failure does not leave the others running.
+  // Container names are keyed on the team's leader_cwd, not on the directory the command runs from.
+  const containerCwd = config.leader_cwd ?? cwd;
+  const containerFailures: string[] = [];
+  for (const worker of config.workers) {
+    if (
+      !worker.launch_descriptor ||
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, containerCwd)
+    )
+      continue;
+    try {
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, containerCwd);
+    } catch (err) {
+      containerFailures.push(
+        `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (containerFailures.length > 0) {
+    return {
+      outcome: "failed",
+      reason: "worker_container_cleanup_failed",
+      detail: containerFailures.join("; "),
+    };
+  }
+  forgetContainerLaunches(containerCwd, sanitized);
+
   // 5. Ralph completion logging
   if (ralph) {
     try {
@@ -11614,7 +12590,7 @@ export async function shutdownTeamV2(
       let worktreeCleanupFailure: string | null = null;
       let preservedWorktrees = 0;
       try {
-        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd);
+        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd, config?.leader_cwd);
         preservedWorktrees = worktreeCleanup.preserved.length;
       } catch (err) {
         preservedWorktrees = 1;
@@ -11656,12 +12632,29 @@ export async function shutdownTeamV2(
   );
 }
 
+/**
+ * Shuts a team down. Every shutdown path ends here: the CLI, the session end, the API and the MCP server. A cleaned team
+ * releases its spend reservation (scripts/lib/spend-launch.mjs), which counts until the team is cleaned.
+ */
+export async function shutdownTeamV2(
+  teamName: string,
+  cwd: string,
+  options: ShutdownOptionsV2 = {},
+): Promise<ShutdownTeamV2Result> {
+  const result = await shutdownTeamState(teamName, cwd, options);
+  if (result.outcome === "cleaned") {
+    const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // findActiveTeams — discover running teams
 // ---------------------------------------------------------------------------
 
 export async function findActiveTeamsV2(cwd: string): Promise<string[]> {
-  const root = join(getOmcRoot(cwd), "state", "team");
+  const root = join(teamOmcRoot(cwd), "state", "team");
   if (!existsSync(root)) return [];
   const entries = await readdir(root, { withFileTypes: true });
   const active: string[] = [];

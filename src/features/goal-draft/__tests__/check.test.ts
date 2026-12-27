@@ -92,4 +92,15 @@ describe('checkGoalCondition', () => {
     );
     expect(checkGoalCondition(text).errors).toContain('missing: Budget or On block');
   });
+
+  it('checks every Done when section and refuses a second one', () => {
+    const result = checkGoalCondition(GOOD.replace('Must not:', 'Done when: the result is robust. Must not:'));
+    expect(result.ok).toBe(false);
+    expect(result.errors).toEqual([
+      'Done when appears 2 times; write exactly one',
+      'Done when has no numbered items (1) 2) ...)',
+      'Done when needs a command in backticks, an exit code, or a paste request',
+      'subjective: robust',
+    ]);
+  });
 });

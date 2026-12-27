@@ -28,6 +28,8 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   writeFile(join(root, '.mcp.json'), '{}\n');
   writeFile(join(root, 'README.md'), '# readme\n');
   writeFile(join(root, 'LICENSE'), 'MIT\n');
+  writeFile(join(root, 'NOTICE-qwen-code.md'), '# Notice\n');
+  writeFile(join(root, 'LICENSES', 'Apache-2.0.txt'), 'Apache License\n');
   writeFile(join(root, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version }, null, 2));
 }
 
@@ -35,6 +37,25 @@ async function freshInstaller() {
   vi.resetModules();
   return await import('../index.js');
 }
+
+describe('copyPluginSyncPayload license files', () => {
+  it('copies the qwen-code notice and the Apache-2.0 text, which the ported skill scripts must carry', async () => {
+    vi.resetModules();
+    const { copyPluginSyncPayload } = await import('../index.js');
+    const sourceRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-src-'));
+    const targetRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-dst-'));
+    try {
+      writePayloadTree(sourceRoot);
+      const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(join(targetRoot, 'NOTICE-qwen-code.md'))).toBe(true);
+      expect(existsSync(join(targetRoot, 'LICENSES', 'Apache-2.0.txt'))).toBe(true);
+    } finally {
+      rmSync(sourceRoot, { recursive: true, force: true });
+      rmSync(targetRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('syncInstalledPluginPayload', () => {
   let tempRoot: string;
@@ -96,6 +117,81 @@ describe('syncInstalledPluginPayload', () => {
     expect(existsSync(join(cacheRoot, 'scripts', 'run.cjs'))).toBe(true);
     expect(existsSync(join(cacheRoot, 'commands', 'omc-setup.md'))).toBe(true);
     expect(JSON.parse(readFileSync(join(cacheRoot, 'package.json'), 'utf-8')).version).toBe('9.9.9-test');
+  });
+
+  it('does not repair an incomplete cache install from an older marketplace version', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    const sourceRoot = join(tempRoot, 'marketplace-source-older');
+
+    writePayloadTree(sourceRoot, '1.0.0');
+    mkdirSync(join(cacheRoot, 'agents'), { recursive: true });
+    writeFileSync(join(cacheRoot, 'agents', 'executor.md'), '# stale executor\n');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'oh-my-claudecode@omc': [{ installPath: cacheRoot, version: '9.0.0' }],
+        },
+      }, null, 2),
+    );
+    writeFileSync(
+      join(configDir, 'plugins', 'known_marketplaces.json'),
+      JSON.stringify({
+        omc: {
+          installLocation: sourceRoot,
+          source: { source: 'directory', path: sourceRoot },
+        },
+      }, null, 2),
+    );
+
+    const installer = await freshInstaller();
+    const result = installer.syncInstalledPluginPayload();
+
+    expect(result.synced).toBe(false);
+    expect(result.sourceRoot).toBeNull();
+    expect(existsSync(join(cacheRoot, 'package.json'))).toBe(false);
+    expect(readFileSync(join(cacheRoot, 'agents', 'executor.md'), 'utf-8')).toBe('# stale executor\n');
+  });
+
+  it('does not use an older marketplace source when the cache package.json version is not comparable', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    const sourceRoot = join(tempRoot, 'marketplace-source-older');
+
+    writePayloadTree(sourceRoot, '1.0.0');
+    mkdirSync(cacheRoot, { recursive: true });
+    writeFileSync(join(cacheRoot, 'package.json'), JSON.stringify({ version: 'garbage' }, null, 2));
+    mkdirSync(join(cacheRoot, 'agents'), { recursive: true });
+    writeFileSync(join(cacheRoot, 'agents', 'executor.md'), '# stale executor\n');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'oh-my-claudecode@omc': [{ installPath: cacheRoot, version: '9.0.0' }],
+        },
+      }, null, 2),
+    );
+    writeFileSync(
+      join(configDir, 'plugins', 'known_marketplaces.json'),
+      JSON.stringify({
+        omc: {
+          installLocation: sourceRoot,
+          source: { source: 'directory', path: sourceRoot },
+        },
+      }, null, 2),
+    );
+
+    const installer = await freshInstaller();
+    const result = installer.syncInstalledPluginPayload();
+
+    expect(result.synced).toBe(false);
+    expect(JSON.parse(readFileSync(join(cacheRoot, 'package.json'), 'utf-8')).version).toBe('garbage');
+    expect(readFileSync(join(cacheRoot, 'agents', 'executor.md'), 'utf-8')).toBe('# stale executor\n');
   });
 
   it('excludes marketplace sources that canonicalize to an installed cache target', async () => {

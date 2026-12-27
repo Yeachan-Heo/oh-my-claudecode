@@ -4,12 +4,20 @@ import { dirname, join } from 'path';
 import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import {
   projectMemoryAddDirectiveTool,
-  projectMemoryAddNoteTool,
+  projectMemoryReadTool,
+  projectMemoryRemoveDirectiveTool,
   projectMemoryWriteTool,
 } from '../memory-tools.js';
 
 
 const TEST_DIR = '/tmp/memory-tools-test';
+
+describe('memory-tools descriptions', () => {
+  it('limits the directive tool to rules with an expiry or priority, or explicit requests', () => {
+    expect(projectMemoryAddDirectiveTool.description).toContain('Use only for a rule that has an expiry or a priority');
+    expect(projectMemoryAddDirectiveTool.description).toContain('Ordinary remember requests belong in Claude Code auto memory');
+  });
+});
 
 // Mock validateWorkingDirectory to allow test directory
 vi.mock('../../lib/worktree-paths.js', async () => {
@@ -141,31 +149,173 @@ describe('memory-tools payload validation', () => {
     ]);
   });
 
-  it('should add a note when existing memory lacks customNotes', async () => {
+  it('keeps customNotes written before project_memory_add_note was removed: they still read and survive a directive write', async () => {
+    const memoryPath = getWorktreeProjectMemoryPath(TEST_DIR);
+    mkdirSync(dirname(memoryPath), { recursive: true });
+    const legacyNote = { timestamp: 1000, source: 'manual', category: 'deploy', content: 'Legacy note kept' };
+    writeFileSync(memoryPath, JSON.stringify({
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: TEST_DIR,
+      customNotes: [legacyNote],
+    }));
+
+    const read = await projectMemoryReadTool.handler({ section: 'notes', workingDirectory: TEST_DIR });
+    expect(read.content[0].text).toContain('Legacy note kept');
+
+    const added = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Legacy note test directive',
+      workingDirectory: TEST_DIR,
+    });
+    expect(added.isError).toBeUndefined();
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(saved.customNotes).toEqual([legacyNote]);
+  });
+
+  const writeBaseMemory = (userDirectives: unknown[] = []) => {
     const memoryPath = getWorktreeProjectMemoryPath(TEST_DIR);
     mkdirSync(dirname(memoryPath), { recursive: true });
     writeFileSync(memoryPath, JSON.stringify({
       version: '1.0.0',
       lastScanned: Date.now(),
       projectRoot: TEST_DIR,
+      userDirectives,
     }));
+    return memoryPath;
+  };
 
-    const result = await projectMemoryAddNoteTool.handler({
-      category: 'test',
-      content: 'Minimal project memory fixtures are supported',
+  const readDirectiveSection = async () => {
+    const result = await projectMemoryReadTool.handler({ section: 'directives', workingDirectory: TEST_DIR });
+    const text = result.content[0].text;
+    return JSON.parse(text.slice(text.indexOf('```json\n') + 8, text.lastIndexOf('\n```')));
+  };
+
+  it('stores a ttl as an expiry about one second from now', async () => {
+    const memoryPath = writeBaseMemory();
+
+    const before = Date.now();
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Expire soon',
+      ttl: '1s',
+      workingDirectory: TEST_DIR,
+    });
+    const after = Date.now();
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(result.isError).toBeUndefined();
+    expect(saved.userDirectives[0].expiresAt).toBeGreaterThanOrEqual(before + 1000);
+    expect(saved.userDirectives[0].expiresAt).toBeLessThanOrEqual(after + 1000);
+  });
+
+  it('rejects an invalid ttl without writing the directive', async () => {
+    const memoryPath = writeBaseMemory();
+
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Bad ttl',
+      ttl: '3x',
       workingDirectory: TEST_DIR,
     });
 
     const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain('Successfully added note');
-    expect(saved.customNotes).toEqual([
-      expect.objectContaining({
-        source: 'manual',
-        category: 'test',
-        content: 'Minimal project memory fixtures are supported',
-      }),
+    expect(result.content[0].text).toContain('invalid ttl');
+    expect(saved.userDirectives).toHaveLength(0);
+  });
+
+  // Before the fix the directive was saved, then formatExpiry threw a RangeError: the reply was not 'invalid ttl'.
+  it('rejects a ttl that runs past the last representable date without writing the directive', async () => {
+    const memoryPath = writeBaseMemory();
+
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Too far away',
+      ttl: '100000000d',
+      workingDirectory: TEST_DIR,
+    });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(result.content[0].text).toContain('invalid ttl');
+    expect(saved.userDirectives).toHaveLength(0);
+  });
+
+  it('reports an existing active duplicate and keeps its expiry instead of a success', async () => {
+    const memoryPath = writeBaseMemory();
+    const first = await projectMemoryAddDirectiveTool.handler({ directive: 'Use staging DB', ttl: '1h', workingDirectory: TEST_DIR });
+    const firstText = first.content[0].text;
+    expect(firstText).toContain('Successfully added directive');
+    expect(firstText).toMatch(/- \*\*Id:\*\* dir-[0-9a-f]{8}/);
+    expect(firstText).toContain('- **Expires:** ');
+
+    const second = await projectMemoryAddDirectiveTool.handler({ directive: 'Use staging DB', ttl: '1d', workingDirectory: TEST_DIR });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(second.content[0].text).toContain('already in project memory');
+    expect(second.content[0].text).not.toContain('Successfully added directive');
+    expect(second.content[0].text).toContain('was not applied');
+    expect(saved.userDirectives).toHaveLength(1);
+    expect(saved.userDirectives[0].expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+  });
+
+  it('rejects an expiresAt in the past without writing the directive', async () => {
+    const memoryPath = writeBaseMemory();
+
+    // Seconds passed where milliseconds are expected: a date in 1970.
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Seconds, not milliseconds',
+      expiresAt: 1_800_000_000,
+      workingDirectory: TEST_DIR,
+    });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(result.content[0].text).toContain('expiresAt is in the past');
+    expect(saved.userDirectives).toHaveLength(0);
+  });
+
+  it('lists directives with a stable id and an active flag', async () => {
+    writeBaseMemory([
+      { timestamp: 1_700_000_000_000, directive: 'Legacy rule', context: '', source: 'explicit', priority: 'normal' },
+      { timestamp: 1_700_000_000_001, directive: 'Expired rule', context: '', source: 'explicit', priority: 'normal', expiresAt: Date.now() - 1000 },
     ]);
+
+    const first = await readDirectiveSection();
+    const second = await readDirectiveSection();
+
+    expect(first[0]).toMatchObject({ directive: 'Legacy rule', active: true });
+    expect(first[0].id).toMatch(/^dir-[0-9a-f]{8}$/);
+    expect(first[1]).toMatchObject({ directive: 'Expired rule', active: false });
+    expect(second[0].id).toBe(first[0].id);
+  });
+
+  it('removes a directive by id and reports an unknown id', async () => {
+    writeBaseMemory();
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Keep me', workingDirectory: TEST_DIR });
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Drop me', workingDirectory: TEST_DIR });
+    const [, drop] = await readDirectiveSection();
+
+    const removed = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
+    expect(removed.isError).toBeUndefined();
+    expect(await readDirectiveSection()).toHaveLength(1);
+
+    const again = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
+    expect(again.content[0].text).toContain('directive not found');
+  });
+
+  it('reports a failed save instead of reporting directive removal', async () => {
+    const memoryPath = writeBaseMemory();
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Keep me', workingDirectory: TEST_DIR });
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Drop me', workingDirectory: TEST_DIR });
+    const [, drop] = await readDirectiveSection();
+
+    const storage = await import('../../hooks/project-memory/storage.js');
+    const saveSpy = vi.spyOn(storage, 'saveProjectMemory').mockRejectedValueOnce(new Error('disk full'));
+    try {
+      const removed = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
+      expect(removed.content[0].text).toContain('Error removing directive: disk full');
+      expect(removed.content[0].text).not.toContain('Removed directive');
+      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), expect.anything(), { throwOnError: true });
+      expect(JSON.parse(readFileSync(memoryPath, 'utf-8')).userDirectives).toHaveLength(2);
+    } finally {
+      saveSpy.mockRestore();
+    }
   });
 
   it('should allow normal-sized memory writes', async () => {

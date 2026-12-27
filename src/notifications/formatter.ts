@@ -118,6 +118,14 @@ export function formatSessionEnd(payload: NotificationPayload): string {
 }
 
 /**
+ * The reply goes into a code block: Telegram parses the message as Markdown and rejects an unmatched _, * or ` (HTTP 400),
+ * and a ``` inside the reply would close the block early. The replacement keeps the length of the text.
+ */
+function fenceSafe(text: string): string {
+  return text.replace(/`{3}/g, "'''");
+}
+
+/**
  * Format session-idle notification message.
  * Sent when Claude stops and no persistent mode is blocking (truly idle).
  */
@@ -133,6 +141,10 @@ export function formatSessionIdle(payload: NotificationPayload): string {
 
   if (payload.modesUsed && payload.modesUsed.length > 0) {
     lines.push(`**Modes:** ${payload.modesUsed.join(", ")}`);
+  }
+
+  if (payload.lastAssistantMessage) {
+    lines.push("", "**Last reply:**", "```", fenceSafe(payload.lastAssistantMessage), "```");
   }
 
   appendTmuxTail(lines, payload);
@@ -438,6 +450,27 @@ export function formatCompactStart(payload: NotificationPayload): string {
 }
 
 /**
+ * Format agent-stuck notification message.
+ * Sent when an agent reports with report_stuck and the agent-stuck event is enabled.
+ */
+export function formatAgentStuck(payload: NotificationPayload): string {
+  const lines = [`# Agent Stuck`, ""];
+  lines.push(`**Session:** \`${payload.sessionId}\``);
+
+  if (payload.stuckReport) {
+    lines.push(`**Category:** \`${payload.stuckReport.category}\``);
+    if (payload.stuckReport.detail) {
+      lines.push(`**Detail:** ${payload.stuckReport.detail}`);
+    }
+    lines.push("");
+  }
+
+  lines.push(buildFooter(payload, true));
+
+  return lines.join("\n");
+}
+
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -473,6 +506,25 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
   lines.push(buildFooter(payload, true));
 
   return lines.join("\n");
+}
+
+const WATCH_EVENT_TITLES: Record<string, string> = {
+  "git-commit": "Git commit",
+  "git-branch": "Git branch",
+  "tmux-stale": "tmux pane unchanged",
+  "tmux-keyword": "tmux keyword",
+  "github-pr": "GitHub pull request",
+  "github-run": "GitHub workflow run",
+  "github-status": "GitHub status",
+  "ws-event": "Websocket event",
+  "deploy-drift": "Plugin deploy drift",
+};
+
+/** Event-watch notification: title, project and the detail line. */
+function formatWatchEvent(payload: NotificationPayload): string {
+  const title = WATCH_EVENT_TITLES[payload.event] ?? payload.event;
+  const head = payload.projectName ? `**${title}** (${payload.projectName})` : `**${title}**`;
+  return [head, payload.contextSummary ?? ""].filter((line) => line !== "").join("\n");
 }
 
 /**
@@ -518,6 +570,18 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatAgentCall(payload);
     case "cron-output":
       return formatCronOutput(payload);
+    case "agent-stuck":
+      return formatAgentStuck(payload);
+    case "git-commit":
+    case "git-branch":
+    case "tmux-stale":
+    case "tmux-keyword":
+    case "github-pr":
+    case "github-run":
+    case "github-status":
+    case "ws-event":
+    case "deploy-drift":
+      return formatWatchEvent(payload);
     default:
       return payload.message || `Event: ${payload.event}`;
   }

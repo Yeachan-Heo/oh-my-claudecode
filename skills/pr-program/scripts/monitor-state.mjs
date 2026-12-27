@@ -2,7 +2,7 @@
 // Records one reconcile run of a PR program under <omc root>/state/pr-program/<id>/:
 // baseline.json (last complete snapshot) and monitor.json (run counters).
 // The omc root comes from resolveOmcStateRoot, the same resolver as the other skill scripts.
-// Writes are refused unless git ignores the state directory.
+// Writes are refused when the state directory is inside a git repository that does not ignore it.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -20,7 +20,7 @@ const UNIT_MS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 export class NotIgnoredError extends Error {
   constructor(path) {
-    super(`not_ignored: ${path} is not ignored by git; add .omc/ to .gitignore first`);
+    super(`not_ignored: ${path} is inside a git repository that does not ignore it; add its state directory to that repository's .gitignore first`);
     this.name = 'NotIgnoredError';
     this.code = 'not_ignored';
   }
@@ -37,12 +37,27 @@ export function stateDirFor(omcRoot, id) {
   return join(omcRoot, 'state', 'pr-program', id);
 }
 
-// git decides ignores relative to the directory that owns the omc root (the repository top level).
-function assertIgnored(omcRoot, path) {
-  const owner = dirname(omcRoot);
-  const target = relative(owner, path);
-  const result = spawnSync('git', ['-C', owner, 'check-ignore', '-q', '--', target], { stdio: 'ignore' });
-  if (result.status !== 0) throw new NotIgnoredError(target);
+function nearestExistingDir(path) {
+  let cursor = path;
+  while (!existsSync(cursor) && dirname(cursor) !== cursor) cursor = dirname(cursor);
+  return cursor;
+}
+
+// git decides ignores in the repository that contains the state directory. A directory outside every work tree
+// (OMC_STATE_DIR, a workspace without a repository, ~/.omc) is never committed, so there is nothing to ignore.
+function assertIgnored(path) {
+  const base = nearestExistingDir(dirname(path));
+  const env = { ...process.env, LC_ALL: 'C' };
+  const probe = spawnSync('git', ['-C', base, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8', env });
+  if (probe.error) throw new Error(`git is needed to check that ${path} is ignored: ${probe.error.message}`);
+  if (probe.status === 128 && /not a git repository/.test(probe.stderr)) return;
+  if (probe.status !== 0) throw new Error(`git rev-parse failed in ${base}: ${probe.stderr.trim()}`);
+  if (probe.stdout.trim() !== 'true') return;
+  const target = relative(base, path);
+  const check = spawnSync('git', ['-C', base, 'check-ignore', '-q', '--', target], { stdio: 'ignore', env });
+  if (check.status === 0) return;
+  if (check.status === 1) throw new NotIgnoredError(path);
+  throw new Error(`git check-ignore failed in ${base} (exit ${check.status})`);
 }
 
 function readJson(path) {
@@ -62,7 +77,7 @@ export async function recordRun({ root, id, current, every = null, resetBaseline
   const dir = stateDirFor(omcRoot, id);
   const monitorPath = join(dir, 'monitor.json');
   const baselinePath = join(dir, 'baseline.json');
-  assertIgnored(omcRoot, monitorPath);
+  assertIgnored(monitorPath);
   mkdirSync(dir, { recursive: true });
   if (resetBaseline) rmSync(baselinePath, { force: true });
 

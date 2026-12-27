@@ -4,6 +4,7 @@ import * as fsPromises from 'fs/promises';
 import { createHash } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { execFileSync } from 'node:child_process';
 
 import { TeamPaths, absPath } from '../state-paths.js';
 import {
@@ -366,6 +367,67 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
       'utf-8',
     ));
     expect(snapshot.completedEventTaskIds['1']).toBe(true);
+  });
+
+  it('records the worker HEAD as completion commit and starts a stacked dependent claim from it', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-completion-commit-');
+    const previousStackBase = process.env.OMC_TEAM_STACK_BASE;
+    process.env.OMC_TEAM_STACK_BASE = '1';
+    try {
+      const gitIn = (dir: string, args: string[]): string =>
+        execFileSync('git', args, { cwd: dir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+      gitIn(cwd, ['init', '-q']);
+      gitIn(cwd, ['config', 'user.email', 'test@test.com']);
+      gitIn(cwd, ['config', 'user.name', 'Test']);
+      await writeFile(join(cwd, 'README.md'), '# Test\n', 'utf-8');
+      gitIn(cwd, ['add', 'README.md']);
+      gitIn(cwd, ['commit', '-q', '-m', 'Initial commit']);
+
+      const { taskPath, teamRoot, instanceId } = await bootstrap({ verdict: 'approve' });
+      const configPath = join(teamRoot, 'config.json');
+      const config = JSON.parse(await readFile(configPath, 'utf-8'));
+      config.worktree_mode = 'named';
+      config.stack_base = true;
+      config.worker_count = 2;
+      config.workers.push({ name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] });
+      await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+
+      const { ensureWorkerWorktree } = await import('../git-worktree.js');
+      const base = ensureWorkerWorktree('role-routing-team', 'worker-1', cwd, {
+        mode: 'named',
+        requireCleanLeader: false,
+      })!;
+      const dependent = ensureWorkerWorktree('role-routing-team', 'worker-2', cwd, {
+        mode: 'named',
+        requireCleanLeader: false,
+      })!;
+      await writeFile(join(base.path, 'base.txt'), 'base\n', 'utf-8');
+      gitIn(base.path, ['add', 'base.txt']);
+      gitIn(base.path, ['commit', '-q', '-m', 'Base work']);
+      const baseCommit = gitIn(base.path, ['rev-parse', 'HEAD']);
+
+      const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
+      const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe('completed');
+      const task = JSON.parse(await readFile(taskPath, 'utf-8'));
+      expect(task.metadata?.worktree_completion_commit).toBe(baseCommit);
+
+      const { teamCreateTask, teamClaimTask } = await import('../team-ops.js');
+      await teamCreateTask('role-routing-team', {
+        subject: 'dependent',
+        description: 'layer two',
+        status: 'pending',
+        depends_on: ['1'],
+        base_task_id: '1',
+      }, cwd);
+      const claimed = await teamClaimTask('role-routing-team', '2', 'worker-2', null, cwd);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(gitIn(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    } finally {
+      if (previousStackBase === undefined) delete process.env.OMC_TEAM_STACK_BASE;
+      else process.env.OMC_TEAM_STACK_BASE = previousStackBase;
+    }
   });
 
   it('revise verdict transitions task to failed with verdict metadata', async () => {

@@ -10,11 +10,21 @@ import { findRuleFiles } from '../hooks/rules-injector/finder.js';
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
 
 describe('getClaudeConfigDir', () => {
+  // The lead's OMC_CLAUDE_CONFIG_DIR may be inherited (a provider worker's child): the cases that expect ~/.claude must not see it.
+  const originalLeadConfigDir = process.env.OMC_CLAUDE_CONFIG_DIR;
+  beforeEach(() => {
+    delete process.env.OMC_CLAUDE_CONFIG_DIR;
+  });
   afterEach(() => {
     if (originalConfigDir === undefined) {
       delete process.env.CLAUDE_CONFIG_DIR;
     } else {
       process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    }
+    if (originalLeadConfigDir === undefined) {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.OMC_CLAUDE_CONFIG_DIR = originalLeadConfigDir;
     }
   });
 
@@ -26,6 +36,37 @@ describe('getClaudeConfigDir', () => {
   it('falls back to ~/.claude when CLAUDE_CONFIG_DIR is empty', () => {
     process.env.CLAUDE_CONFIG_DIR = '   ';
     expect(getClaudeConfigDir()).toBe(normalize(join(homedir(), '.claude')));
+  });
+
+  it('reads OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is empty (a worker whose scrubbed environment dropped it)', () => {
+    process.env.CLAUDE_CONFIG_DIR = '';
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'lead-claude-config')));
+  });
+
+  it('the script helper reads OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is unset, as the TypeScript helper does', () => {
+    delete process.env.CLAUDE_CONFIG_DIR;
+    process.env.OMC_CLAUDE_CONFIG_DIR = '~/.omc-lead-alt';
+    const output = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "import { getClaudeConfigDir } from './scripts/lib/config-dir.mjs'; process.stdout.write(getClaudeConfigDir());",
+      ],
+      { cwd: process.cwd(), env: process.env, encoding: 'utf-8' },
+    );
+    expect(output).toBe(normalize(join(homedir(), '.omc-lead-alt')));
+  });
+
+  it('CLAUDE_CONFIG_DIR wins over OMC_CLAUDE_CONFIG_DIR', () => {
+    process.env.CLAUDE_CONFIG_DIR = join(tmpdir(), 'own-claude-config');
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    try {
+      expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'own-claude-config')));
+    } finally {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    }
   });
 
   it('returns an absolute custom path unchanged aside from normalization', () => {
@@ -244,5 +285,32 @@ describe('CLAUDE_CONFIG_DIR downstream integration', () => {
     const globalRules = candidates.filter(c => c.isGlobal);
 
     expect(globalRules.some(c => c.path.includes('tilde-rule.md'))).toBe(true);
+  });
+});
+
+// The shell helpers read the configuration directory the way the JS helpers do: CLAUDE_CONFIG_DIR, then OMC_CLAUDE_CONFIG_DIR (set for a provider
+// worker's child whose environment was scrubbed of CLAUDE_CONFIG_DIR), then ~/.claude.
+describe('shell config-dir helpers take the OMC_CLAUDE_CONFIG_DIR fallback', () => {
+  const LIB = join(process.cwd(), 'scripts', 'lib', 'config-dir.sh');
+  const DOCTOR = join(process.cwd(), 'skills', 'omc-doctor', 'config-dir.sh');
+  const runSh = (script: string, env: Record<string, string>) => execFileSync('sh', ['-c', script], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', HOME: '/home/omc-test', ...env },
+  });
+
+  it('resolve_claude_config_dir returns OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is unset', () => {
+    expect(runSh(`. "${LIB}"; resolve_claude_config_dir`, { OMC_CLAUDE_CONFIG_DIR: '/opt/omc-config' }).trim()).toBe('/opt/omc-config');
+  });
+
+  it('a blank CLAUDE_CONFIG_DIR takes the fallback too, as the JS helper does', () => {
+    expect(runSh(`. "${LIB}"; resolve_claude_config_dir`, { CLAUDE_CONFIG_DIR: '   ', OMC_CLAUDE_CONFIG_DIR: '/opt/omc-config' }).trim()).toBe('/opt/omc-config');
+  });
+
+  it('CLAUDE_CONFIG_DIR wins over the fallback', () => {
+    expect(runSh(`. "${LIB}"; resolve_claude_config_dir`, { CLAUDE_CONFIG_DIR: '/opt/claude-config', OMC_CLAUDE_CONFIG_DIR: '/opt/omc-config' }).trim()).toBe('/opt/claude-config');
+  });
+
+  it('the omc-doctor helper sets C from the fallback when CLAUDE_CONFIG_DIR is unset', () => {
+    expect(runSh(`. "${DOCTOR}"; printf %s "$C"`, { OMC_CLAUDE_CONFIG_DIR: '/opt/omc-config' })).toBe('/opt/omc-config');
   });
 });

@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -91,6 +92,13 @@ function forceSafeExit(message) {
     // Ignore stderr failures; the JSON decision is what matters.
   }
   writeSafeContinue(() => process.exit(0));
+}
+
+// Skip before the runtime imports and the Stop work (stdin wait) so DISABLE_OMC
+// and OMC_SKIP_HOOKS exit on the hook's own clock.
+if (shouldSkipPersistentModeHook()) {
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
 }
 
 const safetyTimeout = setTimeout(() => {
@@ -1566,7 +1574,14 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      // The finalize gate on re-entry releases with a message and never blocks. The discipline gate may block here; its block
+      // spends its counter when it goes out.
+      const reentryEndGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true }));
+      if (reentryEndGate?.decision === "block") {
+        console.log(JSON.stringify(settledBlockOutput(reentryEndGate)));
+        return;
+      }
+      console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
       return;
     }
     const autopilot = readStateFileWithSession(
@@ -1878,7 +1893,11 @@ async function main() {
 
           skillState.state.reinforcement_count = count + 1;
           skillState.state.last_checked_at = new Date().toISOString();
-          writeJsonFile(skillState.path, skillState.state);
+          // Block only once the count is saved: if the write fails, the next Stop would block again past the limit.
+          if (!writeJsonFile(skillState.path, skillState.state)) {
+            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            return;
+          }
 
           const skillName = skillState.state.skill_name || "unknown";
           let reason = `[SKILL ACTIVE: ${skillName}] The "${skillName}" skill is still executing (reinforcement ${count + 1}/${maxReinforcements}). Continue working on the skill's instructions. Do not stop until the skill completes its workflow.`;
@@ -1886,7 +1905,8 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          console.log(JSON.stringify({ continue: false, stopReason: reason }));
+          // A block keeps the turn open; continue:false would end it and override the other Stop hooks.
+          console.log(JSON.stringify({ decision: 'block', reason }));
           return;
         } else {
           // Reinforcement limit reached - clear state and allow stop
@@ -1901,8 +1921,41 @@ async function main() {
       }
     }
 
-    // No blocking needed
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false }));
+    if (endGate?.decision === "block") {
+      console.log(JSON.stringify(settledBlockOutput(endGate)));
+      return;
+    }
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
+    // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn. The module is loaded
+    // only with the switch on; a failed load releases the Stop.
+    let researchGate = null;
+    if (process.env.OMC_RESEARCH_GATE === "1" && data.stop_hook_active !== true) {
+      try {
+        const { checkResearchGate } = await import(pathToFileURL(join(__dirname, "lib", "research-gate.mjs")).href);
+        researchGate = await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+      } catch (error) {
+        process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
+      }
+    }
+    if (researchGate?.decision === "block") {
+      console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
+      return;
+    }
+
+    // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Reached only when the hook releases the stop.
+    if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
+    }
+
+    // No blocking needed. A finalize release keeps its system message.
+    const release = endGate ?? { continue: true, suppressOutput: true };
+    const systemMessage = [
+      release.systemMessage,
+      researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+    ].filter(Boolean).join("\n");
+    console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

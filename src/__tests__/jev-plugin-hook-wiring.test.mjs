@@ -155,34 +155,6 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(rows.filter((row) => row.point === 'intent')).toEqual([]);
   });
 
-  it('records skill-trigger from the UserPromptSubmit script', () => {
-    const context = makeContext();
-    runHook(context, 'keyword-detector.mjs', {
-      cwd: context.cwd,
-      prompt: '/oh-my-claudecode:ralph fix the regression',
-    }, 'skill-trigger');
-
-    expect(readPoint(context, 'skill-trigger')).toMatchObject({
-      point: 'skill-trigger',
-      state: { source: 'user-prompt-submit' },
-      heuristic: 'ralph',
-    });
-  });
-
-  it('records task-size with the existing classifier from the UserPromptSubmit script', () => {
-    const context = makeContext();
-    runHook(context, 'keyword-detector.mjs', {
-      cwd: context.cwd,
-      prompt: 'Refactor the architecture across the entire codebase.',
-    }, 'task-size');
-
-    expect(readPoint(context, 'task-size')).toMatchObject({
-      point: 'task-size',
-      state: { source: 'user-prompt-submit' },
-      heuristic: 'large',
-    });
-  });
-
   it('records model-routing from the PreToolUse script', () => {
     const context = makeContext();
     runHook(context, 'pre-tool-enforcer.mjs', {
@@ -277,18 +249,6 @@ describe('plugin hook script Jev wiring (#4120)', () => {
 
     const entry = readPoint(context, 'learner-extraction');
     expect(entry.state.assistant_message).toHaveLength(expected);
-  });
-
-  it('does not fabricate a Ralph verdict when the plugin Stop hook has no verifier', () => {
-    const context = makeContext();
-    const sessionId = createRalphState(context);
-    runHook(context, 'persistent-mode.mjs', {
-      cwd: context.cwd,
-      session_id: sessionId,
-      last_assistant_message: 'The task is complete.',
-    }, 'ralph-verdict');
-
-    expect(existsSync(join(context.logDir, 'shadow.jsonl'))).toBe(false);
   });
 
   it('records learner-extraction from the Stop hook assistant message', () => {

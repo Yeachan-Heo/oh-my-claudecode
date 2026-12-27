@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { createHash, randomBytes } from 'crypto';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
@@ -39,7 +40,8 @@ async function waitForPendingShutdowns(socketPath: string): Promise<void> {
 
 export interface LspDaemonTool {
   name: string;
-  handler: (args: Record<string, unknown>) => Promise<LspToolResult>;
+  /** Runs one call. context is the output settings of that call, not of the daemon process. */
+  handler: (args: Record<string, unknown>, context: OutputContext) => Promise<LspToolResult>;
 }
 
 export interface LspDaemonServerOptions {
@@ -429,7 +431,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       const token = Symbol(request.id);
       inFlight.set(request.id, token);
       Promise.resolve()
-        .then(() => tool.handler(request.args))
+        .then(() => tool.handler(request.args, request.context))
         .then(
           (result) => finish(request.id, token, { result }),
           (error: unknown) => finish(request.id, token, { error: errorMessage(error) }),

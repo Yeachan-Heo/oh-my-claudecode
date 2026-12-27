@@ -6,8 +6,9 @@
 // Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repository-id> follows the repository gh queries: GH_REPO when set (an unqualified target takes GH_HOST, else
-// the host gh resolves for it), else the repository `gh repo view` reports (so `gh repo set-default` is honored),
+// <repository-id> follows the repository gh queries: GH_REPO when set (OWNER/REPO, HOST/OWNER/REPO, a repository URL or
+// the scp form git@HOST:OWNER/REPO.git, each resolved by `gh repo view`; an unqualified OWNER/REPO takes GH_HOST, and without
+// GH_HOST the host gh selects; the forms give the same series for the same host; the key is the lowercase form), else the repository `gh repo view` reports (so `gh repo set-default` is honored),
 // else the Git top-level directory name and a short hash of its path, so repositories that share one workspace
 // state root keep separate series. The collector prints the written file on success.
 // Merge windows are UTC days: the 7 days that end on --date.
@@ -79,39 +80,47 @@ function repositoryRoot(directory) {
   return resolve(directory);
 }
 
-// The host, owner and repository from a gh repository URL.
-function repoFromUrl(url) {
-  const match = typeof url === 'string' && url.match(/^[a-z]+:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i);
-  return match ? `${match[1]}/${match[2]}/${match[3]}` : null;
+// Splits a repository reference into its host (null when it has none) and owner/repo path. Accepts a URL, the scp form
+// `[user@]host:owner/repo`, `HOST/OWNER/REPO`, `HOST:PORT/OWNER/REPO` and `OWNER/REPO`. A URL and a HOST:PORT keep the port in the host. User information, a
+// `.git` suffix and trailing slashes are dropped. Returns null when the value is not a repository reference.
+function parseRepoRef(value) {
+  if (typeof value !== 'string') return null;
+  const url = value.match(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/*$/i);
+  if (url) return { host: url[1], path: `${url[2]}/${url[3]}` };
+  const match = value.match(/^(?:[^/@:]*@)?(?:([^/:]+)(?::(\d+))?[/:])?([^/:]+)\/([^/]+?)(?:\.git)?\/*$/i);
+  if (!match) return null;
+  return { host: match[1] ? (match[2] ? `${match[1]}:${match[2]}` : match[1]) : null, path: `${match[3]}/${match[4]}` };
 }
 
-// The repository `gh repo view` reports; with a target, gh resolves it against the effective default host.
+// The HOST/OWNER/REPO that `gh repo view` reports; with a target, gh resolves it against the effective default host.
+// A reply without a host is no answer.
 function viewRepo(repo) {
   try {
     const args = repo ? ['repo', 'view', repo, '--json', 'url'] : ['repo', 'view', '--json', 'url'];
-    return repoFromUrl(ghJson(args).url);
+    const ref = parseRepoRef(ghJson(args).url);
+    return ref?.host ? `${ref.host}/${ref.path}` : null;
   } catch {
     return null;
   }
 }
 
-// The repository gh will query: GH_REPO overrides the local checkout, and a local checkout falls back to the
-// repository gh reports, which follows `gh repo set-default`, before the working directory.
+// The repository gh will query, as [HOST/]OWNER/REPO. GH_REPO overrides the local checkout, and a local checkout falls
+// back to the repository gh reports, which follows `gh repo set-default`. A GH_REPO reference keeps the host it names;
+// an unqualified one takes GH_HOST, and without GH_HOST gh picks the host. Every reference goes through `gh repo view`,
+// which resolves renamed repositories too. Without a gh answer, the reference itself names the target on its host.
 function ghTarget() {
   const ghRepo = process.env.GH_REPO?.trim();
-  if (ghRepo) {
-    if (ghRepo.split('/').length >= 3) return ghRepo;
-    const host = process.env.GH_HOST?.trim();
-    if (host) return `${host}/${ghRepo}`;
-    return viewRepo(ghRepo) ?? `github.com/${ghRepo}`;
-  }
-  return viewRepo(null);
+  if (!ghRepo) return viewRepo(null);
+  const ref = parseRepoRef(ghRepo) ?? { host: null, path: ghRepo };
+  const host = ref.host ?? (process.env.GH_HOST?.trim() || null);
+  return viewRepo(host ? `${host}/${ref.path}` : ref.path) ?? `${host ?? 'github.com'}/${ref.path}`;
 }
 
-// The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
+// The series identity follows the repository gh queries: GH_REPO overrides the local checkout. The target is keyed in
+// lowercase: gh reports its own letter case, a typed GH_REPO may differ, and both must give one series.
 function seriesIdentity(directory) {
-  const target = ghTarget();
-  if (target) return { key: `gh:${target}`, name: target.replace(/[^a-zA-Z0-9_-]+/g, '_') };
+  const target = ghTarget()?.toLowerCase();
+  if (target) return { key: `gh:${target}`, name: target.replace(/[^a-z0-9_-]+/g, '_') };
   const root = repositoryRoot(directory);
   return { key: root, name: basename(root) };
 }

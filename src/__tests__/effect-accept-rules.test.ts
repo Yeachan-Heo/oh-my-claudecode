@@ -93,6 +93,15 @@ describe('effect acceptance rule matching', () => {
     expect(findProtectedRule([release], 'PowerShell', { command: 'gh release create v1' })).toBeUndefined();
   });
 
+  it('matches a Monitor call, which runs its command in a shell', () => {
+    expect(findProtectedRule([release], 'Monitor', { command: 'gh release create v1' })).toBe(release);
+  });
+
+  it('does not match a Monitor call without a command string, even when its other input has the match text', () => {
+    expect(findProtectedRule([release], 'Monitor', { description: 'gh release create v1' })).toBeUndefined();
+    expect(findProtectedRule([release], 'Monitor', { command: 42, description: 'gh release create v1' })).toBeUndefined();
+  });
+
   it('does not match when the match text is absent or differs in case', () => {
     expect(findProtectedRule([release], 'Bash', { command: 'gh release list' })).toBeUndefined();
     expect(findProtectedRule([release], 'Bash', { command: 'GH RELEASE CREATE' })).toBeUndefined();
@@ -145,6 +154,8 @@ describe('effect acceptance rules file writes', () => {
     ['Bash', { command: 'echo [] > .omc/EFFECT-ACCEPT.JSON' }],
     ['PowerShell', { command: 'Set-Content .omc/effect-accept.json' }],
     ['Bash', { command: 'mv .omc .omc.bak' }],
+    ['Monitor', { command: 'echo [] > .omc/effect-accept.json' }],
+    ['Monitor', { command: 'rm -rf .omc' }],
     ['Bash', { command: 'rm -rf .omc' }],
     ['Bash', { command: "python3 -c \"import shutil; shutil.rmtree('.omc')\"" }],
     ['Write', { file_path: '/repo/.omc' }],
@@ -170,6 +181,7 @@ describe('effect acceptance guarded tools', () => {
   it.each([
     ['Bash', true],
     ['PowerShell', true],
+    ['Monitor', true],
     ['mcp__calendar__create', true],
     ['Read', false],
     ['Write', false],

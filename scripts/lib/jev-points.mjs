@@ -14,16 +14,12 @@
  * - `ts`     - the TypeScript hook side (src/hooks/jev/points.ts and the senders
  *              that call recordJudgment);
  * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
- *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs;
- * - `hook`   - the hooks-host module hooks/jev-compaction.mjs, which cannot
- *              import Node and reads its question shapes here (score criteria as
- *              an ordered list, the endpoint's {question, compare, focus} form
- *              for named questions).
+ *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs.
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
  * share one literal between their variants; paths with extra sets
- * (loop-continuation, compaction) carry their own.
+ * (loop-continuation) carry their own.
  *
  * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
@@ -35,12 +31,11 @@
 export const REGISTRY_VERSION = 1;
 
 /**
- * Points that `all` and `all:active` never enable: `compaction` sends more
- * than the bounded excerpts of the other points, and `delegation` and
+ * Points that `all` and `all:active` never enable: `delegation` and
  * `session-routing` are asked outside the hooks' own judgment path, so each
  * needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS = ['compaction', 'delegation', 'session-routing'];
+export const NAMED_ONLY_POINTS = ['delegation', 'session-routing'];
 
 /** Default excerpt limit for every point without its own entry below. */
 export const DEFAULT_EXCERPT_CHARS = 200;
@@ -52,12 +47,10 @@ export const DEFAULT_EXCERPT_CHARS = 200;
  */
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
   intent: 1000,
   'learner-extraction': 2000,
   'loop-continuation': 2000,
-  compaction: 4000,
+  'content-rule-judge': 2000,
 };
 
 /**
@@ -68,15 +61,11 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
 export const POINT_PRIORITY = {
   'model-routing': 'high',
   'loop-continuation': 'high',
-  'ralph-verdict': 'high',
   intent: 'medium',
-  'skill-trigger': 'medium',
-  'task-size': 'medium',
-  'slop-warning': 'low',
   'learner-extraction': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
-  compaction: 'medium',
+  'content-rule-judge': 'medium',
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
@@ -123,35 +112,6 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
       minor_progress: 'Minor progress',
       moderate_progress: 'Moderate progress',
       substantial_progress: 'Substantial progress',
-    },
-  },
-};
-
-// One list for both paths. gemini, cursor and antigravity are not in it: the
-// script path has no detector and no action for them, so neither path asks Jev
-// about them. TypeScript detection and action for them are unchanged. codex
-// stays as the script list had it, although the script has no detector for it.
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
     },
   },
 };
@@ -223,29 +183,6 @@ const CONTEXT_PRUNING_QUESTIONS = {
   },
 };
 
-const VERDICT_QUESTIONS = {
-  completion_criteria_met: {
-    type: 'noul',
-    instructions: 'Does the completion claim satisfy the PRD acceptance criteria for this mode?',
-    criteria: {
-      true: 'All acceptance criteria are demonstrably satisfied by the evidence',
-      false: 'At least one criterion is unmet or evidence is missing',
-    },
-  },
-};
-
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
-
 const LEARNER_EXTRACTION_QUESTIONS = {
   extractable_moment: {
     type: 'noul',
@@ -253,17 +190,6 @@ const LEARNER_EXTRACTION_QUESTIONS = {
     criteria: {
       true: 'Contains a reusable pattern, decision, or correction worth persisting',
       false: 'Routine work with nothing worth extracting',
-    },
-  },
-};
-
-const SLOP_WARNING_QUESTIONS = {
-  slop_advisory: {
-    type: 'noul',
-    instructions: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    criteria: {
-      true: 'Contains fallback/workaround phrasing outside doc or self-referential context',
-      false: 'No advisory-worthy language',
     },
   },
 };
@@ -277,88 +203,6 @@ const SIMPLIFIER_TRIGGER_QUESTIONS = {
       false: 'Change is already minimal or not code',
     },
   },
-};
-
-const COMPACTION_TS_QUESTIONS = {
-  'result-need': {
-    type: 'score',
-    instructions:
-      "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-      'Judge whether further work will use it, not whether it was needed before.',
-    criteria: {
-      not_needed: 'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-      probably_not_needed: 'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-      may_be_useful: 'May be useful: details that further work may come back to.',
-      needed: 'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-    },
-  },
-};
-
-// The hooks module sends the same question with the criteria as an ordered
-// low-to-high list (the shape the API requires for score questions).
-const COMPACTION_HOOK_MAIN_QUESTIONS = {
-  type: 'score',
-  instructions:
-    "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-    'Judge whether further work will use it, not whether it was needed before.',
-  criteria: [
-    'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-    'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-    'May be useful: details that further work may come back to.',
-    'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-  ],
-};
-
-// With OMC_JEV_COMPACT_QUESTION_NAME=1 the question names the result's key
-// (the keys are not sent to the model otherwise), in the endpoint's documented
-// shape. `<NAME>` stands for the result's question key (r1, r2, ...).
-const COMPACTION_HOOK_MAIN_NAMED_TEMPLATE = {
-  type: 'score',
-  instructions: {
-    question: 'How much will the tool result `results.<NAME>` still be needed for further work on the user\'s task (`task`)?',
-    compare: ['`results.<NAME>`', '`task`'],
-    focus: 'Judge whether further work will use it, not whether it was needed before.',
-  },
-  criteria: [
-    { what: 'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).' },
-    { what: 'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.' },
-    { what: 'May be useful: details that further work may come back to.' },
-    { what: 'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).' },
-  ],
-};
-
-// The pasted-text question of the compaction module (one request per tag).
-// No TypeScript side sends it.
-const COMPACTION_PASTE_QUESTIONS = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
-
-// The block-verdict questions of the compaction module
-// (OMC_JEV_COMPACT_BLOCKS). `full` is the default shape ({question, compare,
-// focus} instructions, criteria as {what} entries, `<NAME>` standing for the
-// block's question key b1, b2, ...); `shared` names the wording once in the
-// request's state and rates by the level names.
-const COMPACTION_BLOCK_QUESTIONS = {
-  question:
-    "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.",
-  focus: 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.',
-  levels: [
-    'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
-    'Probably not needed: it concerns a finished, abandoned or no task; the start (60 characters), the length and the file stay.',
-    'May be useful: work on an open task may come back to its details; the block stays word for word.',
-    'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
-  ],
-  rules:
-    "The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (60 characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays.",
-  sharedInstructionsTemplate: 'Rate the block `blocks.<NAME>` by the question and the levels in `block_assessment`.',
 };
 
 const DELEGATION_QUESTIONS = {
@@ -400,18 +244,6 @@ export const JEV_POINTS = {
       script: { questionSets: [LOOP_CONTINUATION_NOUL_QUESTIONS] },
     },
   },
-  'skill-trigger': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'keyword-detector',
-    summary: 'Which skill or mode should this prompt trigger?',
-    variants: {
-      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-    },
-  },
   'model-routing': {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -436,29 +268,6 @@ export const JEV_POINTS = {
       script: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
     },
   },
-  'ralph-verdict': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'Stop',
-    hook: 'ralph',
-    summary: 'Does the completion claim satisfy the PRD acceptance criteria?',
-    variants: {
-      ts: { questionSets: [VERDICT_QUESTIONS] },
-    },
-  },
-  'task-size': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'task-size-detector',
-    summary: 'Is this task small, medium or large?',
-    variants: {
-      ts: { questionSets: [TASK_SIZE_QUESTIONS] },
-      script: { questionSets: [TASK_SIZE_QUESTIONS] },
-    },
-  },
   'learner-extraction': {
     status: 'opt-in-evidenced',
     calibrationModel: 'not recorded',
@@ -469,18 +278,6 @@ export const JEV_POINTS = {
     variants: {
       ts: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
       script: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
-    },
-  },
-  'slop-warning': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'PreToolUse',
-    hook: 'pre-tool-enforcer',
-    summary: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    variants: {
-      ts: { questionSets: [SLOP_WARNING_QUESTIONS] },
-      script: { questionSets: [SLOP_WARNING_QUESTIONS] },
     },
   },
   'simplifier-trigger': {
@@ -495,23 +292,6 @@ export const JEV_POINTS = {
       script: { questionSets: [SIMPLIFIER_TRIGGER_QUESTIONS] },
     },
   },
-  compaction: {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'session.compact',
-    hook: 'jev-compaction module',
-    summary: 'How much will each tool result still be needed (plus: is a pasted tag the user\'s own writing, and is each block still needed word for word)?',
-    variants: {
-      ts: { questionSets: [COMPACTION_TS_QUESTIONS] },
-      hook: {
-        main: COMPACTION_HOOK_MAIN_QUESTIONS,
-        mainNamedTemplate: COMPACTION_HOOK_MAIN_NAMED_TEMPLATE,
-        pastes: COMPACTION_PASTE_QUESTIONS,
-        blocks: COMPACTION_BLOCK_QUESTIONS,
-      },
-    },
-  },
   delegation: {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -521,6 +301,18 @@ export const JEV_POINTS = {
     summary: 'Should this task go to an agent in this session or to a separate background session?',
     variants: {
       script: { questionSets: [DELEGATION_QUESTIONS] },
+    },
+  },
+  'content-rule-judge': {
+    status: 'experimental',
+    calibrationModel: 'not recorded',
+    blocking: false,
+    event: 'PreToolUse, PostToolUse, Stop',
+    hook: 'content-rules (scripts/lib/content-rule-judge.mjs)',
+    summary: 'Does this call or its response answer a classifier question of a content rule? The questions come from the rule file.',
+    // The questions are the classifier blocks of the rule file, so the point has no fixed question set.
+    variants: {
+      script: { questionSets: [] },
     },
   },
   'session-routing': {

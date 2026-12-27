@@ -197,6 +197,7 @@ function archiveFormat(path: string): ArchiveFormat {
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
+  if (format === 'zip') return openZip(path);
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
   const limit = format === 'tar.gz' ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
@@ -212,14 +213,32 @@ export async function openArchive(path: string): Promise<OpenArchive> {
   }
   const handle = await open(path, 'r');
   try {
-    if (format === 'tar') {
-      const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
-      return { format, entries: await openTarEntries(source), close: () => handle.close() };
-    }
+    const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
+    return { format, entries: await openTarEntries(source), close: () => handle.close() };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+/**
+ * Opens a zip by its file name, whatever the extension: a .docx, .xlsx or .pptx file is a zip package too. The entries
+ * are read on demand, as in openArchive.
+ */
+export async function openZip(path: string): Promise<OpenArchive> {
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
+  if (info.size > MAX_ARCHIVE_BYTES) {
+    throw new Error(
+      `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
+    );
+  }
+  const handle = await open(path, 'r');
+  try {
     const entries = new Map<string, ArchiveEntry>();
     const records = await readZipDirectory(handle, info.size);
     for (const record of records) addZipEntry(entries, handle, record);
-    return { format, entries, close: () => handle.close() };
+    return { format: 'zip', entries, close: () => handle.close() };
   } catch (error) {
     await handle.close();
     throw error;

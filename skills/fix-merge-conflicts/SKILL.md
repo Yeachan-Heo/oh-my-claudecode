@@ -1,6 +1,6 @@
 ---
 name: fix-merge-conflicts
-description: "Resolve merge conflicts non-interactively: start the integration, read both sides' intent from their commits, preserve both intents, validate on the resolved tree. Never force-pushes shared branches."
+description: "Resolve merge conflicts non-interactively, keeping both intents; never force-pushes."
 aliases: []
 metadata:
   credits:
@@ -18,6 +18,8 @@ A conflict is two intents meeting in one file. Resolution that flattens
 either intent is a bug with a clean git status.
 
 ## Workflow
+
+When the `conflict` tool group is on (`OMC_ENABLE_TOOLS=conflict`), `conflict_list` numbers the conflict blocks of a file and `conflict_resolve` replaces one block; use them instead of editing the markers by hand. The choice of side is still step 4.
 
 1. **Establish ownership**: you resolve conflicts on a branch you own, against
    a base others own. Conflicts on a shared branch get reported to the
@@ -58,7 +60,7 @@ either intent is a bug with a clean git status.
    `git rebase --continue` repeatedly until `git status` shows no active
    rebase. Validate that final tree before pushing. Then commit the resolution with a message naming what each side
    wanted. No force-push to shared branches, ever; a rebased own-branch
-   uses `--force-with-lease` — unless a caller (e.g. `babysit`) forbids
+   uses `--force-with-lease` — unless a caller forbids
    rebase and force-push entirely, in which case merge-commit resolution is
    the only path.
 

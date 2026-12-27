@@ -37,7 +37,7 @@ export function dailyChainLimit(): number {
  */
 export const INTENT_ID_PATTERN = /^[\w.-]{1,256}$/;
 
-/** Long-lived serial lock: a live owner is never stale (isLockStale requires a dead pid). */
+/** Long-lived serial lock: a live owner keeps it held; isLockStale reaps it only when the owner is dead or its PID was reused (start identity differs, same PID namespace). */
 const SERIAL_STALE_MS = 24 * 60 * 60 * 1000;
 
 export interface ChainSlotPermit {

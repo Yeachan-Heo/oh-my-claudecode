@@ -1,6 +1,7 @@
 import chalk from 'chalk';
 import {
   generateSessionFrictionReportWithMatchCount,
+  type SessionFrictionHygiene,
   type SessionFrictionReport,
   type SessionFrictionSession,
 } from '../../features/session-friction-report/index.js';
@@ -11,6 +12,7 @@ export interface SessionFrictionReportCommandOptions {
   since?: string;
   project?: string;
   json?: boolean;
+  hygiene?: boolean;
   workingDirectory?: string;
 }
 
@@ -28,6 +30,23 @@ function formatTimestamp(timestamp?: string): string {
   if (!timestamp) return 'unknown time';
   const parsed = new Date(timestamp);
   return Number.isNaN(parsed.getTime()) ? timestamp : parsed.toISOString();
+}
+
+function percent(value: number | null): string {
+  return value === null ? 'n/a' : `${Math.round(value * 100)}%`;
+}
+
+function formatHygiene(hygiene: SessionFrictionHygiene): string[] {
+  const lines = [
+    `   Hygiene: hook events ${percent(hygiene.hookEventDensity)} (${hygiene.hookRecords} of ${hygiene.records}), `
+      + `hook text ${percent(hygiene.hookCharDensity)} of transcript bytes, `
+      + `immaterial results ${percent(hygiene.immaterialDensity)}, `
+      + `tool uses with a result ${percent(hygiene.attributionCoverage)} (${hygiene.toolUsesWithResult} of ${hygiene.toolUses})`,
+  ];
+  if (hygiene.repeatedActionLabels.length > 0) {
+    lines.push(`   Repeated actions: ${hygiene.repeatedActionLabels.map(({ label, count }) => `${label} x${count}`).join('; ')}`);
+  }
+  return lines;
 }
 
 function topSignal(session: SessionFrictionSession): string {
@@ -62,6 +81,7 @@ export function formatSessionFrictionReport(report: SessionFrictionReport, match
     lines.push(`   Size/turns: ${formatBytes(session.transcriptBytes)}, ${session.userTurns} user turns, ${session.assistantTurns} assistant turns`);
     lines.push(`   Tools/errors: ${session.toolCalls + session.replayToolCalls} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
     lines.push(`   Context estimate: ${context}; largest message: ${formatBytes(session.largestMessageBytes)}`);
+    if (session.hygiene) lines.push(...formatHygiene(session.hygiene));
     lines.push(`   Main signal: ${topSignal(session)}`);
   });
 
@@ -77,6 +97,7 @@ export async function sessionFrictionReportCommand(
     sessionId: options.session,
     since: options.since,
     project: options.project,
+    hygiene: options.hygiene,
     workingDirectory: options.workingDirectory,
   });
 

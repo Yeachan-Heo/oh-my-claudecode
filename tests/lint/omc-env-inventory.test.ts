@@ -233,6 +233,10 @@ describe("OMC_* environment variable inventory", () => {
     ).toEqual([]);
   });
 
+  it("keeps the names in sorted order", () => {
+    expect(listed).toEqual([...listed].sort());
+  });
+
   it("names each variable once and classes it public or internal", () => {
     expect(new Set(listed).size).toBe(listed.length);
     for (const entry of inventory.variables) {

@@ -3,15 +3,15 @@
  * Self-contained module with no external dependencies.
  */
 
-import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants } from 'fs';
-import { dirname, basename, join } from 'path';
+import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants, realpathSync, lstatSync } from 'fs';
+import { dirname, basename, isAbsolute, join, relative, sep } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { processStartIdentity, acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind, acquireRecoveryClaim, readRecoveryClaim, releaseRecoveryClaim, sameRecoveryClaim, isEmergencyOwnerLive } from './state-lock.mjs';
 export { acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind };
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
 // never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
-// ENOTREG is not mirrored, since every caller here treats any error alike. The standalone hooks/lib copy set does not ship
-// regular-file.mjs, so this function is duplicated in atomic-write.mjs and state-root.mjs; keep both copies byte for byte.
+// ENOTREG is not mirrored, since every caller here treats any error alike. This copy is kept in atomic-write.mjs and
+// state-root.mjs; keep both copies byte for byte.
 function readRegularText(path) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   try {
@@ -147,6 +147,52 @@ export function atomicWriteFileSync(filePath, content) {
   }
 }
 
+/**
+ * Refuses a write whose target folder resolves outside the output folder. Both paths go through symlinks, so a link to a
+ * folder outside the output folder is caught before anything is written. A link at the file itself is not followed:
+ * atomicWriteFileSync renames over it.
+ *
+ * The folder of filePath may not exist yet: the nearest existing entry above it is resolved and checked.
+ *
+ * @param {string} outRoot Output folder as given by the user
+ * @param {string} filePath File the caller is about to write
+ */
+export function assertWriteInside(outRoot, filePath) {
+  const root = realpathSync(outRoot);
+  const folder = relative(root, realpathSync(nearestExistingEntry(dirname(filePath))));
+  if (folder === '..' || folder.startsWith(`..${sep}`) || isAbsolute(folder)) {
+    throw new Error(`refusing to write ${filePath}: its folder resolves outside ${outRoot}`);
+  }
+}
+
+/**
+ * Refuses a path that is a link: writeFileSync would follow it and write outside the output folder. A missing path is allowed.
+ *
+ * @param {string} path File the caller is about to write
+ */
+export function refuseLinkAt(path) {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
+}
+
+// The first entry from the path upwards that exists. A link counts as an entry; the caller resolves it with realpathSync.
+function nearestExistingEntry(path) {
+  for (let probe = path; ; probe = dirname(probe)) {
+    try {
+      lstatSync(probe);
+      return probe;
+    } catch (error) {
+      if (dirname(probe) === probe) throw error;
+    }
+  }
+}
+
 function readEmergencyJournal(path) {
   try {
     const journal = JSON.parse(readRegularText(path));
@@ -193,7 +239,7 @@ function sameFile(path, expected) {
 
 function reconcileEmergencyPublicationTemps(filePath, authorizeState) {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(`^${base}\\.emergency-(journal\\.json|recovery\\.claim|quarantine\\.[0-9a-f-]{36}\\.payload)\\.(\\d+)\\.([^.]+)\\.([0-9a-f-]{36})\\.tmp$`, 'i');
   let names;
   try { names = readdirSync(directory); } catch (error) { return error?.code === 'ENOENT'; }
@@ -250,7 +296,7 @@ function recoveryGenerationsAuthorized(filePath, journal, authorizeState) {
  * claim publications are never attributable to the caller and must survive. */
 function hasUnattributableRecoveryClaimArtifact(filePath, recoveryClaim) {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const tempPattern = new RegExp(`^${base}\\.emergency-recovery\\.claim\\.\\d+\\.[^.]+\\.[0-9a-f-]{36}\\.tmp$`, 'i');
   try {
     if (readdirSync(directory).some((name) => tempPattern.test(name))) return true;
@@ -392,7 +438,12 @@ function recoverDeadEmergencyStateFile(filePath, authorizeState) {
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
   }
   if (hasPrimary) {
-    if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
+    // The transaction already completed, or an unrelated replacement won before
+    // capture: the newer primary stays and only this journal is finished.
+    // An unreadable primary (digest null) is not evidence of a replacement.
+    const primaryDigest = digest(filePath);
+    if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) return finalize();
+    if (!hasQuarantine && journal.phase === 'prepared' && primaryDigest === originalDigest) {
       if (intent === 'publish' && digest(payloadPath) !== intendedDigest) return false;
       if (!owned()) return false;
       if (!captureAndUnlinkPrimary(filePath, journal.quarantinePath, originalDigest)) {

@@ -274,6 +274,46 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ['ls -a x', 'ls -a x'],
     ['pip install -U pkg:1', 'pip install -U pkg:1'],
     ['mysql -u root | tee x; ssh -p 22 host', 'mysql -u root | tee x; ssh -p 22 host'],
+    // a password on the line after a backslash (LF or CRLF) is masked, for login and for mysql
+    [`docker login -p \\\n${SECRET}`, `docker login -p \\\n***`],
+    [`docker login -p \\\r\n${SECRET}`, `docker login -p \\\r\n***`],
+    [`mysql -u a -p \\\n${SECRET}`, `mysql -u a -p \\\n***`],
+    [`mysql -u a -p \\\r\n${SECRET}`, `mysql -u a -p \\\r\n***`],
+    // a line continuation (CRLF) between the login tool and its subcommand keeps them adjacent words
+    [`docker \\\r\n  login -p ${SECRET}`, `docker \\\r\n  login -p ***`],
+    // an option with a value keeps the subcommand whatever the value looks like: a tool name, a substitution
+    [`helm --kube-context prod-oc registry login -p ${SECRET}`, 'helm --kube-context prod-oc registry login -p ***'],
+    [`helm --kube-context docker-desktop registry login -p ${SECRET}`, 'helm --kube-context docker-desktop registry login -p ***'],
+    [`docker --context my-helm login -p ${SECRET}`, 'docker --context my-helm login -p ***'],
+    [`docker --context "$(cat ctx)" login -p ${SECRET}`, 'docker --context "$(cat ctx)" login -p ***'],
+    [`docker --context $(cat ctx) login -p ${SECRET}`, 'docker --context $(cat ctx) login -p ***'],
+    // an option without a value before the subcommand of helm, before or after `registry`
+    [`helm --debug registry login -p ${SECRET}`, 'helm --debug registry login -p ***'],
+    [`helm registry --debug login -p ${SECRET}`, 'helm registry --debug login -p ***'],
+    [`helm --insecure-skip-tls-verify registry login -p ${SECRET}`, 'helm --insecure-skip-tls-verify registry login -p ***'],
+    [`helm --kube-context=k3d-docker registry login -p ${SECRET}`, 'helm --kube-context=k3d-docker registry login -p ***'],
+    [`helm --registry-config ~/.docker registry login -p ${SECRET}`, 'helm --registry-config ~/.docker registry login -p ***'],
+    [`helm --kube-context /helm registry login -p ${SECRET}`, 'helm --kube-context /helm registry login -p ***'],
+    [`helm -n ns --debug registry login -p ${SECRET}`, 'helm -n ns --debug registry login -p ***'],
+    [`helm --debug -n ns registry login -p ${SECRET}`, 'helm --debug -n ns registry login -p ***'],
+    // a value that is a path named like a tool keeps the subcommand readable, with or without `=`
+    [`docker --config /tmp/helm login -p ${SECRET}`, 'docker --config /tmp/helm login -p ***'],
+    [`docker --config=/opt/helm login -p ${SECRET}`, 'docker --config=/opt/helm login -p ***'],
+    [`docker --context /helm login -p ${SECRET}`, 'docker --context /helm login -p ***'],
+    [`docker --context=/helm login -p ${SECRET}`, 'docker --context=/helm login -p ***'],
+    // a substitution at the start of an option value keeps its word whole: a suffix touching it is the same word (`$(pwd)/cfg`, `$(cat c)-prod`)
+    [`docker --config $(pwd)/cfg login -p ${SECRET}`, 'docker --config $(pwd)/cfg login -p ***'],
+    [`docker --config \`pwd\`/cfg login -p ${SECRET}`, 'docker --config `pwd`/cfg login -p ***'],
+    [`helm --kubeconfig $(pwd)/kc registry login -p ${SECRET}`, 'helm --kubeconfig $(pwd)/kc registry login -p ***'],
+    [`helm --kube-context $(cat c)-prod registry login -p ${SECRET}`, 'helm --kube-context $(cat c)-prod registry login -p ***'],
+    [`docker --context $(cat env)-prod login -p ${SECRET}`, 'docker --context $(cat env)-prod login -p ***'],
+    // an empty value after `--password=` ends at the blank: the option after it is not the value, and a token after it is still masked
+    // (the generic password rule of jev-mask.mjs reads the word after `password=` as its value, so that word goes too)
+    [`cmd --password= --token ${SECRET}`, 'cmd --password= *** ***'],
+    [`curl --pass= --token ${SECRET}`, 'curl --pass= *** ***'],
+    [`docker login -u u --password= --password ${SECRET}`, 'docker login -u u --password= *** ***'],
+    [`cmd --secret= -u bob:${SECRET}`, 'cmd --secret= *** bob:***'],
+    [`cmd --cookie= --api-key ${SECRET}`, 'cmd --cookie= --api-key ***'],
     // a password that holds a separator in quotes
     [`mysql -p'a;b ${SECRET}' -e x`, 'mysql -p*** -e x'],
     // wget and the others
@@ -1596,6 +1636,54 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['git', 'log', '-S', 'login', '-p', 'src/auth.ts'])).toEqual(['git', 'log', '-S', 'login', '-p', 'src/auth.ts']);
     expect(asArgv(['ssh', 'login.cluster.edu', '-p', '2222'])).toEqual(['ssh', 'login.cluster.edu', '-p', '2222']);
   });
+
+  it('masks the password of a login that has global options of its tool before it, with or without a value, in text and in arrays', () => {
+    // an option with a value, in the two forms (`--context x`, `--context=x`), a cluster of several, and a short letter with its value
+    expect(asText(`docker --context x login -p ${SECRET}`)).toBe('docker --context x login -p ***');
+    expect(asText(`docker --context=x login -p ${SECRET}`)).toBe('docker --context=x login -p ***');
+    expect(asText(`docker -H tcp://h:2376 --log-level debug login -p ${SECRET} reg`)).toBe('docker -H tcp://h:2376 --log-level debug login -p *** reg');
+    expect(asText(`podman --remote --root /var/lib/containers login -p${SECRET} registry`)).toBe('podman --remote --root /var/lib/containers login -p*** registry');
+    expect(asText(`nerdctl --namespace k8s.io login -p ${SECRET} reg`)).toBe('nerdctl --namespace k8s.io login -p *** reg');
+    expect(asText(`helm --kube-context x registry login -p ${SECRET}`)).toBe('helm --kube-context x registry login -p ***');
+    expect(asText(`docker --context "work" login -p ${SECRET}`)).not.toContain(SECRET);
+    expect(asText(`docker --context 'work' login -p '${SECRET}'`)).not.toContain(SECRET);
+    expect(asText(`docker --context x login --password ${SECRET}`)).toBe('docker --context x login --password ***');
+    expect(asText(`docker --context x login --password=${SECRET}`)).toBe('docker --context x login --password=***');
+    // an option that takes no value is taken for one, so the login after it still counts (fail closed)
+    expect(asText(`docker --debug login -p ${SECRET}`)).toBe('docker --debug login -p ***');
+    // a word after the options that is no value of one ends the reading: the -p of a run is no login's
+    expect(asText(`docker --context x run --name login -p 80:80 img`)).toBe('docker --context x run --name login -p 80:80 img');
+    expect(asText(`docker --context x run -p 8080:80 img`)).toBe('docker --context x run -p 8080:80 img');
+    expect(asText(`docker --context x login`)).toBe('docker --context x login');
+    expect(asText(`docker --context x; login -p 80:80`)).toBe('docker --context x; login -p 80:80');
+    expect(asArgv(['docker', '--context', 'x', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context=x', 'login', '-p', SECRET])).toEqual(['docker', '--context=x', 'login', '-p', '***']);
+    expect(asArgv(['nerdctl', '--namespace', 'k8s.io', 'login', '-p', SECRET])).toEqual(['nerdctl', '--namespace', 'k8s.io', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--kube-context', 'x', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'x', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'x', 'login', '-p', SECRET], { maxChars: MAX })).toEqual(['docker', '--context', 'x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80'])).toEqual(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80']);
+    expect(asArgv(['docker', '--context', 'x', 'login'])).toEqual(['docker', '--context', 'x', 'login']);
+    // the same forms as the text rows: a value that looks like a tool, a path, a helm option without a value before or after `registry`
+    expect(asArgv(['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'my-helm', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'my-helm', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'helm-x', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'helm-x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--config', '/tmp/helm', 'login', '-p', SECRET])).toEqual(['docker', '--config', '/tmp/helm', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--debug', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--debug', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['helm', 'registry', '--debug', 'login', '-p', SECRET])).toEqual(['helm', 'registry', '--debug', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', '***']);
+  });
+  it('masks the password of a login whose tool is glued to a substitution (`$(pwd)/docker`), in text and in arrays', () => {
+    // the word after a substitution is the rest of its shell word, and a tool name in it still starts the login
+    expect(asText(`$(brew --prefix)/bin/docker login -p ${SECRET}`)).toBe('$(brew --prefix)/bin/docker login -p ***');
+    expect(asText(`$(pwd)/docker login -p ${SECRET}`)).toBe('$(pwd)/docker login -p ***');
+    expect(asText(`$(pwd)/docker login -u u -p ${SECRET}`)).toBe('$(pwd)/docker login -u u -p ***');
+    expect(asText(`$(go env GOPATH)/bin/helm registry login -p ${SECRET}`)).toBe('$(go env GOPATH)/bin/helm registry login -p ***');
+    expect(asText(`\`pwd\`/nerdctl login -p ${SECRET}`)).toBe('`pwd`/nerdctl login -p ***');
+    expect(asText(`docker --config $(pwd)/docker login -p ${SECRET}`)).toBe('docker --config $(pwd)/docker login -p ***');
+    expect(asArgv(['$(pwd)/docker', 'login', '-p', SECRET])).toEqual(['$(pwd)/docker', 'login', '-p', '***']);
+    expect(asArgv(['$(pwd)/helm', 'registry', 'login', '-p', SECRET])).toEqual(['$(pwd)/helm', 'registry', 'login', '-p', '***']);
+  });
 });
 
 describe('maskJevState: random commands, each with one option, against the table', () => {
@@ -1702,10 +1790,24 @@ describe('maskJevState: the cost of the options is the window, not the input', (
   });
 
   it('reads repeated serialized login lists in linear time', () => {
-    const text = `[${'"docker","login","-p","x",'.repeat(8000)}"x"]`;
-    const started = cpuMs();
-    const out = maskJevState({ t: text });
-    expect(cpuMs() - started).toBeLessThan(500);
-    expect(out.t).toContain('***');
+    // Two sizes in one process, as in the test above: 2000 and 8000 repeats (about 52 KB and 208 KB), best of three runs
+    // each. Linear work gives a ratio near 4 and quadratic work near 16. The limit of 8 is the geometric middle of the two:
+    // linear has a 2x margin and quadratic is 2x over. The floor of 25 ms keeps a very fast small run from making the limit
+    // too tight. The 8000 size is the one the former absolute check used.
+    const login = (n) => `[${'"docker","login","-p","x",'.repeat(n)}"x"]`;
+    const time = (n) => {
+      const text = login(n);
+      const best = [];
+      for (let i = 0; i < 3; i++) {
+        const started = cpuMs();
+        maskJevState({ t: text });
+        best.push(cpuMs() - started);
+      }
+      return Math.min(...best);
+    };
+    const small = time(2000);
+    const large = time(8000);
+    expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 25) * 8);
+    expect(maskJevState({ t: login(8000) }).t).toContain('***');
   });
 });

@@ -1,0 +1,10 @@
+Reads a single file and returns its numbered lines.
+
+<instruction>
+Use this tool for one known file. Pass the path relative to the repository root.
+Set limit to read only the first lines of a large file.
+</instruction>
+
+<critical>
+NEVER pass a directory; list directories with the find tool instead.
+</critical>

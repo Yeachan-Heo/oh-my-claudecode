@@ -7,15 +7,20 @@ async function main() {
   // Read stdin (timeout-protected, see issue #240/#459)
   const input = await readStdin();
 
+  let data;
+  let result = { continue: true, suppressOutput: true };
   try {
-    const data = JSON.parse(input);
+    data = JSON.parse(input);
     const { processPermissionRequest } = await import('../dist/hooks/permission-handler/index.js');
-    const result = await processPermissionRequest(data);
-    console.log(JSON.stringify(result));
+    result = await processPermissionRequest(data);
   } catch (error) {
     console.error('[permission-handler] Error:', error.message);
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }
+  // Only a request left to the user is reported as blocked. An auto-allowed command carries a decision and nothing waits on the user.
+  if (process.env.OMC_HERDR_BRIDGE === '1' && result.hookSpecificOutput?.decision === undefined) {
+    await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PermissionRequest', data ?? {}), () => {});
+  }
+  console.log(JSON.stringify(result));
 }
 
 main();

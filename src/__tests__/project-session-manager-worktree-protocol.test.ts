@@ -177,11 +177,11 @@ cmd_feature demo 'Demo Feature'
     const cases = [
       {
         name: 'cmd_review', creator: 'psm_create_pr_worktree',
-        sideEffects: ['psm_render_template', 'psm_create_tmux_session', 'psm_launch_claude', 'psm_add_session', 'context_file'],
+        sideEffects: ['psm_render_template', 'psm_create_tmux_session', 'psm_launch_claude', 'psm_add_session', 'psm_write_worktree_file'],
       },
       {
         name: 'cmd_fix', creator: 'psm_create_issue_worktree',
-        sideEffects: ['psm_render_template', 'psm_create_tmux_session', 'psm_launch_claude', 'psm_add_session', 'fix_context_file'],
+        sideEffects: ['psm_render_template', 'psm_create_tmux_session', 'psm_launch_claude', 'psm_add_session', 'psm_write_worktree_file'],
       },
       {
         name: 'cmd_feature', creator: 'psm_create_feature_worktree',

@@ -1,4 +1,5 @@
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
+import { EventEmitter } from 'events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -13,6 +14,12 @@ vi.mock('child_process', async (importOriginal) => {
 /** A shell command that writes `chars` characters of JSON string, then exits 0. */
 function printJsonString(chars: number): string {
   const code = `process.stdout.write(JSON.stringify('x'.repeat(${chars})))`;
+  return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+}
+
+/** A shell command that writes a first chunk (JSON padded to `firstLength`) and a delayed second chunk. */
+function writeChunks(payload: string, firstLength: number, secondCode: string): string {
+  const code = `const p = ${JSON.stringify(payload)}; process.stdout.write(p + ' '.repeat(${firstLength} - p.length), () => setTimeout(() => process.stdout.write(${secondCode}), 50))`;
   return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
 }
 
@@ -48,6 +55,26 @@ describe('callProvider', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('kills a SIGTERM-ignoring process tree after the grace period', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'provider-term-ignore-'));
+    try {
+      const beat = join(dir, 'beat');
+      const code = `process.on('SIGTERM', () => {}); setInterval(() => require('fs').appendFileSync(${JSON.stringify(beat)}, '.'), 20)`;
+      const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} && true`;
+
+      await expect(callProvider(command, { op: 'accept' }, 1_000)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      const beforeGrace = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(readFileSync(beat, 'utf8').length).toBeGreaterThan(beforeGrace);
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      const settled = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(readFileSync(beat, 'utf8').length).toBe(settled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reports spawn_failed when the process cannot be started', async () => {
     vi.mocked(spawn).mockImplementationOnce(() => {
       throw new Error('spawn EAGAIN');
@@ -55,9 +82,50 @@ describe('callProvider', () => {
     await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
   });
 
+  it('reports spawn_failed when the child emits an asynchronous error', async () => {
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: () => undefined });
+    const stdin = Object.assign(new EventEmitter(), { end: () => undefined });
+    const child = Object.assign(new EventEmitter(), { stdout, stdin });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      setTimeout(() => child.emit('error', new Error('spawn EAGAIN')), 0);
+      return child as unknown as ChildProcess;
+    });
+    await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
+  });
+
+  it('returns the child failure when stdin emits EPIPE before close', async () => {
+    const stdout = new EventEmitter();
+    const stdin = Object.assign(new EventEmitter(), { end: () => undefined });
+    const child = Object.assign(new EventEmitter(), { stdout, stdin });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      setTimeout(() => {
+        stdin.emit('error', new Error('EPIPE'));
+        child.emit('close', 1);
+      }, 0);
+      return child as unknown as ChildProcess;
+    });
+    await expect(callProvider('exit 1', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'exit_code' });
+  });
+
   it('accepts an answer just under the output cap and refuses one over it as invalid_output', async () => {
     await expect(callProvider(printJsonString(1_000), { op: 'accept' }, 10_000)).resolves.toMatchObject({ ok: true });
     await expect(callProvider(printJsonString(70_000), { op: 'accept' }, 10_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('refuses a later chunk after a complete answer at the output cap instead of parsing the prefix', async () => {
+    const command = writeChunks('{"ok":true}', 64 * 1024, JSON.stringify('NOT JSON'));
+    await expect(callProvider(command, { op: 'accept' }, 10_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('refuses a chunk that crosses the output cap instead of keeping it whole', async () => {
+    const command = writeChunks('{"ok":true}', 50_000, `' '.repeat(20_000)`);
+    await expect(callProvider(command, { op: 'accept' }, 10_000)).resolves.toEqual({
       ok: false,
       failure: 'invalid_output',
     });
@@ -76,6 +144,54 @@ describe('readProviderDecision', () => {
     });
     expect(readProviderDecision({ decision: 'no_change', receipt_id: 'r1', projection: {} })).toMatchObject({
       decision: 'no_change',
+    });
+  });
+
+  it.each(['object', 'array'] as const)(
+    'refuses a %s projection nested deeper than a receipt can be serialized',
+    (container) => {
+      let projection: unknown = { leaf: 1 };
+      for (let i = 0; i < 5_000; i += 1) projection = container === 'object' ? { next: projection } : [projection];
+      expect(
+        readProviderDecision({
+          decision: 'accepted',
+          receipt_id: 'r1',
+          projection: container === 'object' ? projection : { items: projection },
+        }),
+      ).toBeUndefined();
+    },
+  );
+
+  it('refuses a projection containing a non-finite number', () => {
+    const value = JSON.parse('{"decision":"accepted","receipt_id":"r1","projection":{"amount":1e400}}') as unknown;
+    expect(readProviderDecision(value)).toBeUndefined();
+  });
+
+  it('refuses provider output containing invalid UTF-8', async () => {
+    const code = `process.stdout.write(Buffer.concat([Buffer.from('{"receipt_id":"bad'), Buffer.from([0xff]), Buffer.from('"}')]))`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    await expect(callProvider(command, { op: 'accept' }, 5_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('refuses truncated UTF-8 at EOF', async () => {
+    const code = `process.stdout.write(Buffer.concat([Buffer.from('{"receipt_id":"r1"}'), Buffer.from([0xe2])]))`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    await expect(callProvider(command, { op: 'accept' }, 5_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('accepts a valid multibyte character split across stdout chunks', async () => {
+    const code = `const b = Buffer.from('{"decision":"accepted","receipt_id":"€","projection":{}}'); const i = b.indexOf(0xe2) + 1; process.stdout.write(b.subarray(0, i), () => setTimeout(() => process.stdout.write(b.subarray(i)), 50));`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    const result = await callProvider(command, { op: 'accept' }, 5_000);
+    expect(result).toEqual({
+      ok: true,
+      value: { decision: 'accepted', receipt_id: '€', projection: {} },
     });
   });
 

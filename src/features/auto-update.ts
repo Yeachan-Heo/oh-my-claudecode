@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
 import { join, dirname, resolve } from 'path';
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync, type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
@@ -30,6 +30,8 @@ import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+// Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
+import { emitUpdateTelemetry, flushUpdateTelemetry } from '../../scripts/lib/update-telemetry.mjs';
 
 /** GitHub repository information */
 export const REPO_OWNER = 'Yeachan-Heo';
@@ -432,6 +434,8 @@ function syncInstalledPluginRegistryVersion(
         }
         const pluginEntry = entry as Record<string, unknown>;
         const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
+        // The recorded commit belongs to the old version; a new version has none until its next install.
+        if (pluginEntry.version !== newVersion) delete pluginEntry.gitCommitSha;
         pluginEntry.version = newVersion;
         pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
         updated = true;
@@ -671,6 +675,8 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
+  /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+  telemetry?: { enabled?: boolean; endpoint?: string };
 }
 
 /**
@@ -702,6 +708,7 @@ export function getOMCConfig(): OMCConfig {
       claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
+      telemetry: config.telemetry,
     };
   } catch {
     // If config file is invalid, default to disabled for security
@@ -723,28 +730,6 @@ export function isSilentAutoUpdateEnabled(): boolean {
  */
 export function isAutoUpgradePromptEnabled(): boolean {
   return getOMCConfig().autoUpgradePrompt !== false;
-}
-
-/**
- * Check if team feature is enabled
- * Returns false by default - requires explicit opt-in
- * Checks ~/.claude/settings.json first, then env var fallback
- */
-export function isTeamEnabled(): boolean {
-  try {
-    const settingsPath = join(getClaudeConfigDir(), 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      const val = settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-      if (val === '1' || val === 'true') {
-        return true;
-      }
-    }
-  } catch {
-    // Fall through to env check
-  }
-  const envVal = process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-  return envVal === '1' || envVal === 'true';
 }
 
 /**
@@ -975,11 +960,32 @@ export function compareVersions(a: string, b: string): number {
   return compareSemver(a, b);
 }
 
+export interface CheckForUpdatesOptions {
+  /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
+  background?: boolean;
+}
+
 /**
  * Check for available updates
  */
-export async function checkForUpdates(): Promise<UpdateCheckResult> {
+export async function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  emitUpdateTelemetry({ event: 'update_check_started', installMethod });
+  try {
+    const result = await fetchUpdateCheck(installed);
+    emitUpdateTelemetry({
+      event: 'update_check_completed',
+      installMethod,
+      result: result.updateAvailable ? 'available' : 'up_to_date',
+    });
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function fetchUpdateCheck(installed: VersionMetadata | null): Promise<UpdateCheckResult> {
   const release = await fetchLatestRelease();
 
   const currentVersion = installed?.version ?? null;
@@ -1130,17 +1136,47 @@ function resolveOmcBinaryPath(): string {
   }), 'omc');
 }
 
-/**
- * Download and execute the install script to perform an update
- */
-export async function performUpdate(options?: {
+export interface PerformUpdateOptions {
   skipConfirmation?: boolean;
   verbose?: boolean;
   standalone?: boolean;
   clean?: boolean;
   unattended?: boolean;
-}): Promise<UpdateResult> {
+  /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
+  background?: boolean;
+  /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+  logFile?: string;
+}
+
+/**
+ * Download and execute the install script to perform an update
+ */
+export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  const blockedBySession = !options?.standalone && shouldBlockStandaloneUpdateInCurrentSession();
+  emitUpdateTelemetry({ event: 'update_install_started', installMethod });
+  try {
+    const result = await runPerformUpdate(options, installed);
+    if (result.success) {
+      emitUpdateTelemetry({ event: 'update_install_completed', installMethod, result: 'installed' });
+    } else {
+      emitUpdateTelemetry({
+        event: 'update_install_failed',
+        installMethod,
+        result: blockedBySession ? 'blocked_plugin_session' : 'failed',
+      });
+    }
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function runPerformUpdate(
+  options: PerformUpdateOptions | undefined,
+  installed: VersionMetadata | null,
+): Promise<UpdateResult> {
   const previousVersion = installed?.version ?? null;
 
   try {
@@ -1205,9 +1241,12 @@ export async function performUpdate(options?: {
         const reconcileTimeoutMs = options?.unattended
           ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
           : UPDATE_RECONCILE_TIMEOUT_MS;
+        // Unattended runs have no console: their hand-edit warnings go to the silent update log.
+        const reconcileSink = options?.unattended
+          ? (text: string) => silentLog(text, options.logFile)
+          : (text: string) => console.warn(text);
         const reconcileExecOptions = {
           encoding: 'utf-8' as const,
-          stdio: options?.verbose ? 'inherit' as const : 'pipe' as const,
           timeout: reconcileTimeoutMs,
           env: {
             ...process.env,
@@ -1223,19 +1262,17 @@ export async function performUpdate(options?: {
             // cmd /s strips the first and the last quote of the whole line, so the
             // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
             const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
-            // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
-            // execFileSync forwards it to spawnSync at runtime.
             const windowsReconcileOptions = {
               ...reconcileExecOptions,
               windowsHide: true,
               windowsVerbatimArguments: true,
             };
-            execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
+            runReconcileChild(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions, options?.verbose ?? false, reconcileSink);
           } else {
-            execFileSync(omcPath, reconcileArgs, {
+            runReconcileChild(omcPath, reconcileArgs, {
               ...reconcileExecOptions,
               ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
-            });
+            }, options?.verbose ?? false, reconcileSink);
           }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
@@ -1375,7 +1412,7 @@ export function backgroundUpdateCheck(callback?: (result: UpdateCheckResult) => 
   }
 
   // Run the check asynchronously without blocking
-  checkForUpdates()
+  checkForUpdates({ background: true })
     .then(result => {
       if (callback) {
         callback(result);
@@ -1484,6 +1521,22 @@ function saveSilentUpdateState(state: SilentUpdateState): void {
 }
 
 /**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+export function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+  const result = spawnSync(command, args, {
+    ...options,
+    encoding: 'utf-8',
+    stdio: verbose ? 'inherit' : ['ignore', 'pipe', 'pipe'] as Array<'ignore' | 'pipe'>,
+  });
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  if (stderr.trim() !== '') sink(stderr.trimEnd());
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Command failed: ${command} ${args.join(' ')}\n${stderr}`.trimEnd());
+}
+
+/**
  * Log message to silent update log file (if configured)
  */
 function silentLog(message: string, logFile?: string): void {
@@ -1561,7 +1614,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
   try {
     // Check for updates
-    const checkResult = await checkForUpdates();
+    const checkResult = await checkForUpdates({ background: true });
 
     if (!checkResult.updateAvailable) {
       silentLog(`No update available (current: ${checkResult.currentVersion})`, logFile);
@@ -1582,7 +1635,9 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     const result = await performUpdate({
       skipConfirmation: true,
       verbose: false,
-      unattended: true
+      unattended: true,
+      background: true,
+      logFile,
     });
 
     if (result.success) {

@@ -167,6 +167,52 @@ describe('auto-merge publication', () => {
     expect(events().filter(event => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(1);
   });
 
+  it('retires a receiver from an older pending fan-out after a newer publication rebases it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    config.instanceId = 'same-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'launch';
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    await fixture.commitFile(sender.name, 'first.txt', 'first\n');
+    const parked = join(repoRoot, 'fixture-hooks', 'parked-once');
+    installGitHook('post-merge', [
+      `if [ ! -f "${parked}" ]; then`,
+      `  touch "${parked}"`,
+      '  git symbolic-ref -q HEAD && git checkout -b parked',
+      'else',
+      `  git -C "${receiver.worktreePath}" checkout -- README.md`,
+      'fi',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    const original = fixture.getBranchSha(leaderBranch);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    git(repoRoot, 'checkout', leaderBranch);
+    commit(repoRoot, 'discarded.txt', 'leader only\n');
+    await fixture.commitFile(sender.name, 'second.txt', 'second\n');
+    await handle.pollOnce();
+    const newer = fixture.getBranchSha(leaderBranch);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(newer);
+
+    git(repoRoot, 'reset', '--hard', original);
+    expect(existsSync(join(repoRoot, 'discarded.txt'))).toBe(false);
+    rmSync(join(repoRoot, 'fixture-hooks', 'post-merge'), { force: true });
+    config.serviceGeneration = 2;
+    config.serviceAttemptId = 'recovery';
+    const restarted = await start();
+    await handle.drainAndStop();
+    await restarted.registerWorker(receiver.name);
+    await restarted.registerWorker(sender.name);
+    await restarted.pollOnce();
+    await restarted.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(original);
+    expect(existsSync(join(repoRoot, 'discarded.txt'))).toBe(false);
+  });
+
   it('rejects a post-merge reset that keeps only the worker history', async () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
@@ -214,7 +260,7 @@ describe('auto-merge publication', () => {
     const { repoRoot } = config;
     const handle = await start();
     await handle.registerWorker('worker-1');
-    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const sha = await fixture.commitFile('worker-1', 'README.md', 'worker\n');
     const hook = installGitHook('post-merge', 'pwd >> "$0.calls"');
     const inbox = () => readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
     writeFileSync(join(repoRoot, 'README.md'), 'local');
@@ -272,7 +318,10 @@ describe('auto-merge publication', () => {
       const { repoRoot } = config;
       const handle = await start();
       await handle.registerWorker('worker-1');
-      const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      const sha = blocker === 'staged'
+        ? await fixture.commitFile('worker-1', 'README.md', 'worker readme\n')
+        : fixture.getBranchSha(fixture.workers[0].branch);
       const base = git(repoRoot, 'rev-parse', 'HEAD');
       const path = blocker === 'untracked' ? 'result.txt' : 'README.md';
       writeFileSync(join(repoRoot, path), 'local');

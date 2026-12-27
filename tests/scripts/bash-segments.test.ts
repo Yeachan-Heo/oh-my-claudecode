@@ -66,6 +66,22 @@ describe('splitSimpleCommands', () => {
     expect(splitSimpleCommands('   ')).toMatchObject({ ok: false });
   });
 
+  it('ends a simple command at a line break outside quotes when newlineSeparates is set, skipping empty lines', () => {
+    expect(splitSimpleCommands('ls\nrm x')).toMatchObject({ ok: false });
+    const result = splitSimpleCommands('ls\n\n  \nrm x', { newlineSeparates: true });
+    expect(result.ok).toBe(true);
+    expect(result.segments.map((s: { words: string[] }) => s.words)).toEqual([['ls'], ['rm', 'x']]);
+    expect(result.segments.map((s: { operatorBefore: string | null }) => s.operatorBefore)).toEqual([null, ';']);
+  });
+
+  it('lets a line break follow && or | and keeps that operator before the next command', () => {
+    const result = splitSimpleCommands('a &&\n\nb |\nc\n', { newlineSeparates: true });
+    expect(result.ok).toBe(true);
+    expect(result.segments.map((s: { words: string[] }) => s.words)).toEqual([['a'], ['b'], ['c']]);
+    expect(result.segments.map((s: { operatorBefore: string | null }) => s.operatorBefore)).toEqual([null, '&&', '|']);
+    expect(splitSimpleCommands('ls &&\n', { newlineSeparates: true })).toMatchObject({ ok: false });
+  });
+
   it('refuses control constructs and an expansion in the command word', () => {
     expect(splitSimpleCommands('for f in a; do ls $f; done')).toMatchObject({ ok: false });
     expect(splitSimpleCommands('if true; then ls; fi')).toMatchObject({ ok: false });

@@ -91,16 +91,16 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     const skillInjector = promptHooks.find((hook: any) => hookText(hook).includes('skill-injector.mjs'));
 
     expect(keywordDetector?.timeout).toBe(30);
-    expect(skillInjector?.timeout).toBe(30);
+    expect(skillInjector?.timeout).toBe(120);
 
     const hooksDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'HOOKS.md'), 'utf-8');
     const referenceDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'REFERENCE.md'), 'utf-8');
 
     expect(hooksDoc).toContain('| `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |');
-    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts and, when its switches are set, the top-of-mind block (see below) | 30s outer host fuse; 12s trusted Worker limit |');
-    expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full 30s outer fuse.');
+    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` and, when its switches are set, the top-of-mind block (see below) | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |');
+    expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full outer fuse: 30s for `keyword-detector.mjs`, and 120s for `skill-injector.mjs`');
     expect(referenceDoc).toContain('| **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`');
-    expect(referenceDoc).toContain('30s outer fuse per command; 8s, 12s trusted Worker limits');
+    expect(referenceDoc).toContain('30s outer fuse per command, 120s for skill-injector; 8s, 12s trusted Worker limits');
     expect(referenceDoc).toContain('A command that never starts the runner can take the entire 30s per-command fuse');
   });
 
@@ -125,6 +125,28 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     }));
 
     expect(values).toEqual([8000, 12000, 4000, 27000]);
+  });
+
+  it('lifts the skill-injector Worker cap to the media budget only while OMC_MEDIA_UNDERSTANDING=1', () => {
+    const trustedPluginRoot = join(__dirname, '..', '..');
+    const policyProbe = `
+      const runner = require(process.argv[1]);
+      const root = process.argv[2];
+      const skill = require('node:path').join(root, 'scripts', 'skill-injector.mjs');
+      const outer = { event: 'UserPromptSubmit', timeoutMs: 120000 };
+      process.stdout.write(JSON.stringify(runner.resolveTrustedWorkerTimeoutMs(skill, outer)));
+    `;
+    const run = (media?: string): number => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.OMC_MEDIA_UNDERSTANDING;
+      if (media !== undefined) env.OMC_MEDIA_UNDERSTANDING = media;
+      return JSON.parse(execFileSync(NODE, ['-e', policyProbe, RUN_CJS_PATH, trustedPluginRoot], { encoding: 'utf-8', env }));
+    };
+    expect(run()).toBe(12000);
+    expect(run('0')).toBe(12000);
+    const lifted = run('1');
+    expect(lifted).toBeGreaterThanOrEqual(110_000);
+    expect(lifted).toBeLessThanOrEqual(120_000);
   });
 
   it('exits 0 when no target argument is provided', () => {
@@ -548,6 +570,7 @@ describe('run.cjs trusted hook Worker selection', () => {
     ['post-tool-verifier.mjs', 'PostToolUse'],
     ['project-memory-posttool.mjs', 'PostToolUse'],
     ['post-tool-rules-injector.mjs', 'PostToolUse'],
+    ['computer-guard.mjs', 'PreToolUse'],
   ])('uses a Worker for exact trusted per-tool hook %s', (script, event) => {
     const root = join(tmpDir, `${script}-root`);
     const target = join(root, 'scripts', script);
@@ -558,6 +581,7 @@ describe('run.cjs trusted hook Worker selection', () => {
 
   it.each([
     ['context-guard-stop.mjs', 'Stop'],
+    ['text-toolcall-guard.mjs', 'Stop'],
     ['pre-compact.mjs', 'PreCompact'],
     ['permission-handler.mjs', 'PermissionRequest'],
   ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {
@@ -566,6 +590,110 @@ describe('run.cjs trusted hook Worker selection', () => {
     createTrustedPlugin(root, { [script]: workerProbe }, event);
 
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
+  });
+
+  it('codeSimplifierPreCheck exits unless the global config enables codeSimplifier', () => {
+    const omcHome = join(tmpDir, 'cs-precheck-home');
+    const config = join(omcHome, 'config.json');
+    const target = '/plugin/scripts/code-simplifier.mjs';
+    const env = { OMC_HOME: omcHome };
+    mkdirSync(omcHome, { recursive: true });
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, '{ not json');
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, JSON.stringify({ codeSimplifier: { enabled: false } }));
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, JSON.stringify({ codeSimplifier: { enabled: true } }));
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBeNull();
+    expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/budget-guard.mjs', env)).toBeNull();
+  });
+
+  it('codeSimplifierPreCheck agrees with the hook reading global-omc-config.mjs', async () => {
+    // @ts-expect-error the global OMC config is a standalone hook-safe JavaScript module
+    const { readGlobalOmcConfig, isCodeSimplifierEnabled } = await import('../../scripts/lib/global-omc-config.mjs');
+    const bodies: Array<string | undefined> = [undefined, '{ not json', JSON.stringify({ codeSimplifier: { enabled: true } })];
+    const previous = process.env.OMC_HOME;
+    try {
+      bodies.forEach((body, index) => {
+        const omcHome = join(tmpDir, `cs-drift-${index}`);
+        mkdirSync(omcHome, { recursive: true });
+        if (body !== undefined) writeFileSync(join(omcHome, 'config.json'), body);
+        process.env.OMC_HOME = omcHome;
+        const hookEnabled = isCodeSimplifierEnabled(readGlobalOmcConfig());
+        expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/code-simplifier.mjs', { OMC_HOME: omcHome })).toBe(hookEnabled ? null : 0);
+      });
+    } finally {
+      if (previous === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = previous;
+    }
+  });
+
+  it('budgetGuardPreCheck exits only for OMC_BUDGET_ENFORCE=off outside stop-primary', () => {
+    const target = '/plugin/scripts/budget-guard.mjs';
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off' })).toBe(0);
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off', OMC_STOP_PRIMARY: '1' })).toBeNull();
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'shadow' })).toBeNull();
+    expect(runCjsModule.budgetGuardPreCheck(target, {})).toBeNull();
+  });
+
+  it('codeSimplifierPreCheck follows readGlobalOmcConfig without OMC_HOME', async () => {
+    // @ts-expect-error the global OMC config is a standalone hook-safe JavaScript module
+    const { readGlobalOmcConfig, isCodeSimplifierEnabled } = await import('../../scripts/lib/global-omc-config.mjs');
+    const enabled = JSON.stringify({ codeSimplifier: { enabled: true } });
+    const disabled = JSON.stringify({ codeSimplifier: { enabled: false } });
+    // XDG cases only exist where the config root is XDG_CONFIG_HOME; win32 and darwin read HOME/.omc alone.
+    const cases = [
+      { xdg: false, files: { '.omc/config.json': enabled } },
+      { xdg: true, files: { 'xdg/omc/config.json': enabled } },
+      { xdg: true, files: { 'xdg/omc/config.json': disabled, '.omc/config.json': enabled } },
+    ];
+    const keys = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'OMC_HOME'] as const;
+    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const xdgSupported = process.platform !== 'win32' && process.platform !== 'darwin';
+    try {
+      cases.forEach(({ xdg, files }, index) => {
+        if (xdg && !xdgSupported) return;
+        const home = join(tmpDir, `compat-home-${index}`);
+        for (const [relative, body] of Object.entries(files)) {
+          mkdirSync(join(home, relative, '..'), { recursive: true });
+          writeFileSync(join(home, relative), body);
+        }
+        process.env.HOME = home;
+        process.env.USERPROFILE = home;
+        process.env.XDG_CONFIG_HOME = join(home, 'xdg');
+        delete process.env.OMC_HOME;
+        const hookEnabled = isCodeSimplifierEnabled(readGlobalOmcConfig());
+        expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/code-simplifier.mjs', { ...process.env })).toBe(hookEnabled ? null : 0);
+      });
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+  });
+
+  it('skips code-simplifier with an empty continue when the global config disables it', () => {
+    const root = join(tmpDir, 'code-simplifier-disabled-root');
+    const target = join(root, 'scripts', 'code-simplifier.mjs');
+    const marker = join(tmpDir, 'code-simplifier-disabled-ran.txt');
+    createTrustedPlugin(root, { 'code-simplifier.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'ran'); process.stdout.write('child');" }, 'Stop');
+    const omcHome = join(root, 'omc-home');
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: false } }));
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome })).toMatchObject({ status: 0, stdout: '{"continue":true}\n' });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('skips budget-guard with empty stdout when OMC_BUDGET_ENFORCE is off', () => {
+    const root = join(tmpDir, 'budget-off-root');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    const marker = join(tmpDir, 'budget-off-ran.txt');
+    createTrustedPlugin(root, { 'budget-guard.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'ran'); process.stdout.write('child');" }, 'Stop');
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_BUDGET_ENFORCE: 'off' })).toMatchObject({ status: 0, stdout: '' });
+    expect(existsSync(marker)).toBe(false);
   });
 
   it.each([
@@ -577,7 +705,11 @@ describe('run.cjs trusted hook Worker selection', () => {
     const target = join(root, 'scripts', script);
     createTrustedPlugin(root, { [script]: workerProbe }, event);
 
-    expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'child' });
+    // code-simplifier.mjs starts its child only while the global config enables codeSimplifier.
+    const omcHome = join(root, 'omc-home');
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome, OMC_BUDGET_ENFORCE: 'shadow' })).toMatchObject({ status: 0, stdout: 'child' });
   });
 
   it('keeps the real budget-guard exit code 2 and stderr when it blocks', () => {
@@ -657,12 +789,16 @@ describe('run.cjs trusted hook Worker selection', () => {
     // A .git entry makes the state-root probe run git instead of skipping it.
     mkdirSync(join(fixture, '.git'), { recursive: true });
     mkdirSync(fakeBin, { recursive: true });
+    const omcHome = join(tmpDir, `stalled-git-omc-home-${script}`);
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
     writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
 
     const started = Date.now();
     const result = run(target, {
       CLAUDE_PLUGIN_ROOT: root,
       PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_HOME: omcHome,
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
     }, [], JSON.stringify({ cwd: fixture, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: message }));

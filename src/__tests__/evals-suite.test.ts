@@ -17,6 +17,7 @@ const REQUIRED_CASES = [
   'omc-doctor-trigger',
   'remember-trigger',
   'tdd-trigger',
+  'tdd-prompt-guard',
   'cancel-trigger',
   'autopilot-trigger',
   'ignores-unrelated-question',

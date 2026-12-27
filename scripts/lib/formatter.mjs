@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { commandInvocation } from './windows-shim.mjs';
 
 const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'formatters.json'), 'utf8')).formatters;
 // One budget for the detection probes and the formatter runs of one edit. The hook entry that runs them has the 3 s timeout every hook has
@@ -27,8 +28,6 @@ const PROBE_TIMEOUT_MS = 2_000;
 // A formatter started by the registered hook must stop before the hook runner's worker timeout, so its deadline keeps this cushion
 // from the enclosing worker deadline. That cushion covers finalizing the hook response after the formatter cleanup timer runs.
 const FORMAT_DEADLINE_CUSHION_MS = 500;
-// A .cmd or .bat file starts only through a shell, which spawnSync does not use here.
-const NEEDS_SHELL = /\.(?:cmd|bat)$/i;
 const ERROR_TEXT_CHARS = 200;
 
 function isPlainObject(value) {
@@ -150,15 +149,28 @@ function isExecutableFile(path) {
   }
 }
 
-function findExecutable(name) {
-  const suffixes = process.platform === 'win32'
-    ? ['', ...(process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)]
-    : [''];
-  for (const dir of (process.env.PATH || '').split(delimiter)) {
+// The suffixes a program file may carry. On Windows only the PATHEXT ones: the extensionless file npm writes beside a shim is a
+// shell script, not a program.
+function executableSuffixes() {
+  if (process.platform !== 'win32') return [''];
+  return (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);
+}
+
+// The PATH a child environment sets, under any key case as Windows reads it; without one, the process PATH.
+function pathOf(environment) {
+  const key = Object.keys(environment).find((name) => name.toUpperCase() === 'PATH');
+  return key === undefined ? process.env.PATH : environment[key];
+}
+
+function findExecutable(name, pathValue = process.env.PATH) {
+  const suffixes = executableSuffixes();
+  // A name that already carries a PATHEXT suffix, such as eslint.CMD, is the file itself: no suffix is added to it.
+  const named = suffixes.some((suffix) => name.toUpperCase().endsWith(suffix.toUpperCase()));
+  for (const dir of (pathValue || '').split(delimiter)) {
     if (!dir) continue;
-    for (const suffix of suffixes) {
+    for (const suffix of named ? [''] : suffixes) {
       const candidate = join(dir, `${name}${suffix}`);
-      if (!NEEDS_SHELL.test(candidate) && isExecutableFile(candidate)) return candidate;
+      if (isExecutableFile(candidate)) return candidate;
     }
   }
   return null;
@@ -203,13 +215,13 @@ function declaresPackage(manifest, name) {
     && ['dependencies', 'devDependencies'].some((field) => isPlainObject(manifest[field]) && Object.hasOwn(manifest[field], name));
 }
 
-// The bin of a package the nearest package.json declares, from that package's node_modules/.bin.
+// The bin of a package the nearest package.json declares, from that package's node_modules/.bin. On Windows npm writes the bin
+// as a .cmd shim beside the extensionless file, and that shim is the one started.
 function packageBin(name, bin, context) {
-  // On Windows the bin is a shell shim or a .cmd file: spawnSync cannot start either, so the package formatters do not run there.
-  if (process.platform === 'win32') return null;
+  const shim = process.platform === 'win32' ? `${bin}.cmd` : bin;
   for (const dir of ancestorsWithin(context.file, context.root)) {
     if (!declaresPackage(readJsonOrNull(join(dir, 'package.json')), name)) continue;
-    const path = join(dir, 'node_modules', '.bin', bin);
+    const path = join(dir, 'node_modules', '.bin', shim);
     if (existsSync(path)) return path;
   }
   return null;
@@ -388,6 +400,15 @@ async function holds(predicate, context) {
   return false;
 }
 
+// A relative command is named without its suffix: on Windows Composer writes ./vendor/bin/pint as pint.bat, so the first suffix
+// that names a program file is used.
+function relativeProgram(path) {
+  for (const suffix of executableSuffixes()) {
+    if (isExecutableFile(`${path}${suffix}`)) return `${path}${suffix}`;
+  }
+  return path;
+}
+
 // The argv to run for an entry on this file, or null when a requirement is not met.
 async function planFor(entry, file, root, deadline) {
   const context = { file, root, program: null, manifestDir: null, deadline };
@@ -399,7 +420,9 @@ async function planFor(entry, file, root, deadline) {
   // manifest's directory, so a nested Composer project uses its own vendor/bin/pint rather than the repository root's.
   const base = context.manifestDir ?? root;
   const relative = context.program === null && (command.startsWith('./') || command.startsWith('../'));
-  const program = relative ? resolve(base, command) : context.program ?? command;
+  // On Windows a bare command, such as one a user entry names, is looked up on PATH, so its .CMD or .EXE file is the program run.
+  const onPath = process.platform === 'win32' && !/[\\/]/.test(command) ? findExecutable(command, pathOf(entry.environment ?? {})) : null;
+  const program = relative ? relativeProgram(resolve(base, command)) : context.program ?? onPath ?? command;
   const argv = [program];
   for (const arg of args) {
     if (arg === '$RUSTFMT_EDITION_ARGS') {
@@ -447,15 +470,17 @@ function runProcess(program, args, { cwd, env, timeoutMs }) {
   return new Promise((done) => {
     let child;
     try {
-      child = spawn(program, args, {
+      const invocation = commandInvocation(program, args);
+      child = spawn(invocation.file, invocation.args, {
         cwd,
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
     } catch (error) {
-      done({ status: null, signal: null, stdout: '', stderr: '', error: error.code ?? 'spawn failed' });
+      done({ status: null, signal: null, stdout: '', stderr: '', error: error.code ?? error.message });
       return;
     }
     let stdout = '';
@@ -492,12 +517,23 @@ function runProcess(program, args, { cwd, env, timeoutMs }) {
   });
 }
 
+// The environment of one formatter run: this process's, with the entry's variables over it. Windows reads PATH under any key case, so an
+// entry that sets PATH replaces this process's PATH key of any case. Otherwise the child would hold two PATH keys and could read the
+// process PATH instead of the entry's.
+function childEnvironmentOf(environment) {
+  const env = { ...process.env };
+  if (process.platform === 'win32' && Object.keys(environment).some((key) => /^path$/i.test(key))) {
+    for (const key of Object.keys(env)) if (/^path$/i.test(key)) delete env[key];
+  }
+  return { ...env, ...environment };
+}
+
 // Runs one formatter and turns its result into the outcome of the formatter loop.
 async function runFormatter(plan, root, deadline) {
   const [program, ...args] = plan.argv;
   const result = await runProcess(program, args, {
     cwd: plan.cwd ?? root,
-    env: { ...process.env, ...plan.environment },
+    env: childEnvironmentOf(plan.environment),
     timeoutMs: timeoutWithin(FORMAT_TIMEOUT_MS, deadline),
   });
   if (result.error) return { ok: false, error: result.error };

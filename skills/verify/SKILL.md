@@ -7,6 +7,12 @@ description: Verify that a change really works before you claim completion
 
 Use this skill when the user wants confidence that a feature, fix, or refactor actually works.
 
+## Iron Law
+
+```text
+NO COMPLETION CLAIM WITHOUT FRESH EVIDENCE ON THE CURRENT COMMIT
+```
+
 ## Goal
 Turn vague “it should work” claims into concrete evidence.
 
@@ -44,9 +50,26 @@ Record one row per scenario:
 
 A row without an artifact path is not PASS. A row reused without a commit is not PASS. Use PASS, FAIL, or INCONCLUSIVE as the verdict.
 
+## Rationalization table
+
+| Excuse | Reality |
+|--------|---------|
+| "The tests passed before my last edit" | Evidence without a commit, or produced before a change to a file it covers, is INCONCLUSIVE. Rerun on the current commit. |
+| "I'm confident it works" | Do not say a change is complete without evidence. Run the command and keep its output. |
+| "A typecheck passed, so the behaviour is covered" | Passing tests count only when they cover every stated requirement. Name the requirement a typecheck misses. |
+| "Manual check looks fine, no artifact needed" | A result without an artifact is INCONCLUSIVE, not PASS. |
+| "The full run is slow, so the final gate can skip it" | A `full run` of every check is mandatory before the final gate. |
+
 ## Output
 - What was verified
 - Which commands/tests were run
 - What passed
 - What failed or remains unverified
+
+## Terminal State
+
+```text
+This phase is complete ONLY when every evidence row has a PASS, FAIL, or INCONCLUSIVE verdict, every PASS or FAIL row has an artifact, and a row without an artifact is INCONCLUSIVE. A change with no realistic verification path is complete once that is stated.
+Then report. In a launch or team run, return to the caller. Do not start another skill (`omc-review` included) and do not begin new implementation from here.
+```
 

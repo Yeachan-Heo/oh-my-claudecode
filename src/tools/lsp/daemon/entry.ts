@@ -9,7 +9,7 @@
 
 import { hardenWindowsExeSearch } from '../../../utils/windows-search.js';
 import { disconnectAll } from '../client.js';
-import { lspTools } from '../../lsp-tools.js';
+import { lspLocalTools } from '../../lsp-tools.js';
 import { readLspDaemonStatus, resolveLspDaemonPaths } from './ensure.js';
 import { startLspDaemonServer, type LspDaemonTool } from './server.js';
 
@@ -29,7 +29,7 @@ async function runDaemon(): Promise<void> {
   const server = await startLspDaemonServer({
     socketPath: argValue('--socket'),
     pidPath: argValue('--pid'),
-    tools: lspTools as unknown as LspDaemonTool[],
+    tools: lspLocalTools as unknown as LspDaemonTool[],
     onExit: async () => {
       await disconnectAll();
       process.exit(0);

@@ -75,6 +75,26 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(picks.slice(1).every((p) => p.reason === 'sticky')).toBe(true);
   });
 
+  it('gives each worker lease the account with the fewest live leases, then list order', () => {
+    const f = fixture(join(tmp.dir, 'lease-spread'));
+    const first = accounts.lease(f.profile, f.env, { owner: 'worker-1', pid: process.pid, now: T0 });
+    const second = accounts.lease(f.profile, f.env, { owner: 'worker-2', pid: process.pid, now: T0 });
+    expect([first.account, second.account]).toEqual(['a', 'b']);
+    expect(readState(f.dir).leases['worker-2']).toMatchObject({ account: 'b', pid: process.pid });
+  });
+
+  it('drops the lease of a dead process before it counts the leases of the next choice', () => {
+    const f = fixture(join(tmp.dir, 'lease-dead'));
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    expect(accounts.lease(f.profile, f.env, { owner: 'live-1', pid: process.pid, now: T0 }).account).toBe('a');
+    // A lease of a process that has ended, on account b: it must not count against b.
+    const state = readState(f.dir);
+    state.leases['dead-1'] = { account: 'b', pid: dead, startedAt: T0 };
+    writeFileSync(pathsOf(f.dir).state, `${JSON.stringify(state)}\n`);
+    expect(accounts.lease(f.profile, f.env, { owner: 'live-2', pid: process.pid, now: T0 }).account).toBe('b');
+    expect(readState(f.dir).leases['dead-1']).toBeUndefined();
+  });
+
   it('orders the pool by priority, then by list order, lower value first', () => {
     const f = fixture(join(tmp.dir, 'priority'), [account('c'), account('b', { priority: 2 }), account('a', { priority: 1 })]);
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');

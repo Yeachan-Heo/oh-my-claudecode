@@ -3,18 +3,19 @@
  * key advice, and the rule that the user registry decides the target of a name.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { delimiter, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
   classifyHostInfo,
   classifyPowerShellProbe,
+  hostInfoPath,
   writeSshHostInfo,
   type SshHostInfo,
 } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { resolveSshExecutable, sshTools, terminateActiveSshProcesses } from '../ssh-tools.js';
+import { createSshTools, resolveSshExecutable, sshTools, terminateActiveSshProcesses } from '../ssh-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type SshTool = {
@@ -104,6 +105,25 @@ describe('ssh_exec registration', () => {
       'ssh_exec',
     );
     expect(sshExec.annotations).toEqual({ openWorldHint: true, destructiveHint: true });
+  });
+});
+
+describe('ssh_exec argument validation', () => {
+  it.each([
+    ['missing host', { command: 'uptime' }],
+    ['missing command', { host: 'prod' }],
+    ['wrong host type', { host: 1, command: 'uptime' }],
+    ['wrong command type', { host: 'prod', command: 42 }],
+    ['wrong cwd type', { host: 'prod', command: 'uptime', cwd: 5 }],
+    ['timeout below 1', { host: 'prod', command: 'uptime', timeout: 0 }],
+    ['timeout above 600', { host: 'prod', command: 'uptime', timeout: 601 }],
+    ['non-integer timeout', { host: 'prod', command: 'uptime', timeout: 1.5 }],
+    ['string timeout', { host: 'prod', command: 'uptime', timeout: '10' }],
+  ])('rejects %s with isError and starts no ssh', async (_label, args) => {
+    const result = await sshExec.handler(args);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Invalid arguments');
+    expect(existsSync(log)).toBe(false);
   });
 });
 
@@ -216,6 +236,63 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
+  it('returns a structured isError when ssh cannot be launched (ENOENT)', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin);
+    process.env.PATH = emptyBin;
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not run for "prod"');
+    expect(result.content[0].text).toContain('ENOENT');
+  });
+
+  it('returns a structured isError when ssh cannot be executed (EACCES)', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'ssh'), 0o644);
+    process.env.PATH = bin;
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not run for "prod"');
+    expect(result.content[0].text).toContain('EACCES');
+  });
+
+  it('reports OpenSSH negotiation failures at exit 255 as a connection failure', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh(
+      "echo 'Unable to negotiate with 127.0.0.1 port 22: no matching key exchange method found. Their offer: diffie-hellman-group1-sha1' >&2; exit 255",
+    );
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
+  it('reports OpenSSH disconnect diagnostics at exit 255 as a connection failure', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh(
+      "printf 'Received disconnect from 127.0.0.1 port 22:2: Too many authentication failures\\nDisconnected from 127.0.0.1 port 22\\n' >&2; exit 255",
+    );
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
+  it('reads the project host registry of the working directory given to createSshTools', async () => {
+    const repoB = join(root, 'repo-b');
+    mkdirSync(repoB);
+    execFileSync('git', ['init', '-q'], { cwd: repoB });
+    mkdirSync(join(repoB, '.omc'));
+    writeUserHosts([]);
+    writeFileSync(join(repoB, '.omc', 'ssh-hosts.json'), JSON.stringify([{ name: 'prod', host: 'b.example.com' }]));
+    installFakeSsh('exit 0');
+    const bound = createSshTools(repoB)[0] as unknown as SshTool;
+    await bound.handler({ host: 'prod', command: 'uptime' });
+    const args = argv();
+    expect(args).toContain('b.example.com');
+    expect(args).not.toContain('deploy@example.com');
+  });
+
   it('caps the output at 32 KB and says how many bytes were cut', async () => {
     installFakeSsh("head -c 40000 /dev/zero | tr '\\0' 'a'");
     const result = await sshExec.handler({ host: 'prod', command: 'big' });
@@ -314,6 +391,7 @@ describe('classifyHostInfo', () => {
     ['OMC_HOSTINFO|$OSTYPE|$SHELL|$BASH_VERSION', 'windows', 'unknown'],
     ['"OMC_HOSTINFO|Windows_NT|C:\\\\Windows\\\\system32\\\\cmd.exe|"', 'windows', 'cmd'],
     ['"OMC_HOSTINFO|%OS%|%COMSPEC%|"', 'windows', 'cmd'],
+    ['"OMC_HOSTINFO|$OSTYPE|$SHELL|$BASH_VERSION"', 'windows', 'unknown'],
   ])('reads %j as %s/%s', (output, os, shell) => {
     expect(classifyHostInfo(output)).toEqual({ os, shell });
   });
@@ -444,6 +522,26 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
     expect(existsSync(`${log}.ps`)).toBe(false);
+  });
+
+  it.each([
+    ['a null record', null],
+    ['a string record', 'invalid'],
+    ['a number record', 42],
+    ['an array record', ['linux']],
+    ['an empty object', {}],
+    ['an unknown os', { os: 'plan9', shell: 'bash' }],
+    ['an unknown shell', { os: 'linux', shell: 'fish' }],
+    ['a non-string os', { os: 1, shell: 'bash' }],
+    ['a non-string shell', { os: 'linux', shell: 1 }],
+  ])('ignores a cache record with %s and re-probes the host', async (_label, badRecord) => {
+    const file = hostInfoPath({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 });
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(badRecord));
+    installProbingSsh('OMC_HOSTINFO|linux-gnu|/bin/bash|5.2');
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ os: 'linux', shell: 'bash' });
   });
 
   it('keeps the command result when the probe fails, and stores nothing', async () => {

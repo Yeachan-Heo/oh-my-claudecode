@@ -59,8 +59,6 @@ import {
   restoreVerificationRequestIfAbsent,
   type VerificationState,
 } from '../ralph/index.js';
-import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
-import type { UserStory } from '../ralph/prd.js';
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
@@ -75,6 +73,7 @@ import { truncatePromptForEcho } from '../../lib/truncate-prompt.js';
 import { isModeActive } from '../mode-registry/index.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowState } from '../autopilot/named-workflow-resume-validator.js';
 import type { AutopilotState } from '../autopilot/types.js';
+import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 
 export interface ToolErrorState {
   tool_name: string;
@@ -93,7 +92,7 @@ export interface PersistentModeResult {
    * Which mode triggered the block.
    * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
    */
-  mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
+  mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'research-gate' | 'none';
   /** Additional metadata */
   metadata?: {
     todoCount?: number;
@@ -774,6 +773,32 @@ export function shouldSendIdleNotification(
   return true;
 }
 
+function repoStateCooldownFields(repoState?: IdleNotificationRepoState | null): IdleNotificationCooldownRecord {
+  return repoState ? { repoSignature: repoState.signature, backlogZero: repoState.backlogZero } : {};
+}
+
+/**
+ * Merge the given fields into the cooldown record of the session and, when the repo state has a zero backlog, into the
+ * global record too. Stored fields the caller does not set are kept, so a write of one kind never drops the other.
+ */
+function writeIdleNotificationCooldownFields(
+  stateDir: string,
+  sessionId: string | undefined,
+  fields: IdleNotificationCooldownRecord,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
+  const globalPath = getGlobalIdleNotificationCooldownPath(stateDir);
+  try {
+    atomicWriteJsonSync(cooldownPath, { ...readIdleNotificationCooldownRecord(cooldownPath), ...fields });
+    if (repoState?.backlogZero && cooldownPath !== globalPath) {
+      atomicWriteJsonSync(globalPath, { ...readIdleNotificationCooldownRecord(globalPath), ...fields });
+    }
+  } catch {
+    // ignore write errors
+  }
+}
+
 /**
  * Record that the session-idle notification was sent at the current timestamp.
  */
@@ -782,22 +807,24 @@ export function recordIdleNotificationSent(
   sessionId?: string,
   repoState?: IdleNotificationRepoState | null,
 ): void {
-  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
-  try {
-    const record: IdleNotificationCooldownRecord = {
-      lastSentAt: new Date().toISOString(),
-    };
-    if (repoState) {
-      record.repoSignature = repoState.signature;
-      record.backlogZero = repoState.backlogZero;
-    }
-    atomicWriteJsonSync(cooldownPath, record);
-    if (repoState?.backlogZero && cooldownPath !== getGlobalIdleNotificationCooldownPath(stateDir)) {
-      atomicWriteJsonSync(getGlobalIdleNotificationCooldownPath(stateDir), record);
-    }
-  } catch {
-    // ignore write errors
-  }
+  writeIdleNotificationCooldownFields(
+    stateDir,
+    sessionId,
+    { lastSentAt: new Date().toISOString(), ...repoStateCooldownFields(repoState) },
+    repoState,
+  );
+}
+
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export function recordRepoStateSent(
+  stateDir: string,
+  sessionId?: string,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  if (!repoState) return;
+  writeIdleNotificationCooldownFields(stateDir, sessionId, repoStateCooldownFields(repoState), repoState);
 }
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
@@ -885,29 +912,47 @@ type TranscriptContentBlock = {
   content?: unknown;
 };
 
+/** Who sent a message that arrived on its own, as Claude Code stamps it. */
+type TranscriptMessageOrigin = {
+  handback?: boolean;
+  senderTaskId?: string;
+  handbackReportText?: string;
+  handbackNote?: string;
+  flagged?: unknown;
+};
+
 type TranscriptApprovalEntry = {
   timestamp?: string;
   message?: {
     content?: TranscriptContentBlock[] | string;
   };
+  toolUseResult?: {
+    agentId?: string;
+    handback?: string;
+  };
+  origin?: TranscriptMessageOrigin;
+  attachment?: {
+    origin?: TranscriptMessageOrigin;
+  };
 };
 
 type ReviewerApprovalPath = 'architect' | 'critic' | 'codex';
 
-/** One reviewer-authored tool result, with the transcript time it landed. */
+/** One reviewer-authored tool result or hand-back, with when its reviewer was spawned. */
 type ReviewerOutput = {
   text: string;
-  at: number | null;
+  spawnedAt: number | null;
 };
 
 const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, or the tool_result that answers one; everything
- * else in a multi-megabyte transcript is skipped without parsing.
+ * tool_use, a codex command, the tool_result that answers one, or the message
+ * that hands a subagent's report back; everything else in a multi-megabyte
+ * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
 
 function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | null {
   if (typeof subagentType !== 'string') {
@@ -1052,12 +1097,11 @@ function matchesVerificationReviewerPath(
 }
 
 /**
- * Reviewer-authored tool results in the scanned window, in transcript order.
- *
- * Approval and rejection both have to be attributed to the reviewer that the
- * current verification request spawned — a stale verdict left anywhere else in
- * the transcript must not decide the current story. Attribution lives here so
- * the two callers cannot drift apart.
+ * Reviewer-authored tool results and hand-backs in the scanned window, in
+ * transcript order. Each output carries the time its reviewer was spawned, so a
+ * caller can tell which request the reviewer answers. A stale verdict left
+ * anywhere else in the transcript must not decide the current story. Attribution
+ * lives here so the two callers cannot drift apart.
  */
 function collectReviewerOutputs(
   transcriptPath: string,
@@ -1075,7 +1119,10 @@ function collectReviewerOutputs(
     return [];
   }
 
-  const reviewerToolUses = new Map<string, ReviewerApprovalPath>();
+  // tool_use id -> spawn time of the reviewer it started (null when untimed).
+  const reviewerToolUses = new Map<string, number | null>();
+  // reviewer agent id -> spawn time of that reviewer.
+  const reviewerAgentIds = new Map<string, number | null>();
   const outputs: ReviewerOutput[] = [];
 
   for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
@@ -1090,20 +1137,40 @@ function collectReviewerOutputs(
       continue;
     }
 
+    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    const at = Number.isFinite(parsedAt) ? parsedAt : null;
+
+    // A hand-back arrives as its own message, whose origin Claude Code stamps.
+    // A flag or a note there means its safety review did not pass the report.
+    // It only counts when a reviewer this transcript spawned sent it. Approval
+    // is then bound by the request-id tag; rejection by the caller's spawn time.
+    const origin = entry.attachment?.origin ?? entry.origin;
+    if (origin?.handback === true) {
+      const text = origin.handbackReportText;
+      const spawnedAt = origin.senderTaskId ? reviewerAgentIds.get(origin.senderTaskId) : undefined;
+      if (
+        !('flagged' in origin) &&
+        !origin.handbackNote &&
+        spawnedAt !== undefined &&
+        verificationState?.request_id &&
+        typeof text === 'string'
+      ) {
+        outputs.push({ text, spawnedAt });
+      }
+      continue;
+    }
+
     const blocks = entry.message?.content;
     if (!Array.isArray(blocks)) {
       continue;
     }
-
-    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-    const at = Number.isFinite(parsedAt) ? parsedAt : null;
 
     for (const block of blocks) {
       if (block?.type === 'tool_use' && block.id && block.name) {
         if (REVIEWER_TASK_TOOL_NAMES.has(block.name)) {
           const reviewerPath = normalizeReviewerPath((block.input as Record<string, unknown> | undefined)?.subagent_type);
           if (reviewerPath && matchesVerificationReviewerPath(reviewerPath, verificationState)) {
-            reviewerToolUses.set(block.id, reviewerPath);
+            reviewerToolUses.set(block.id, at);
           }
           continue;
         }
@@ -1111,7 +1178,7 @@ function collectReviewerOutputs(
         if (REVIEWER_COMMAND_TOOL_NAMES.has(block.name)) {
           const command = (block.input as Record<string, unknown> | undefined)?.command;
           if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
-            reviewerToolUses.set(block.id, 'codex');
+            reviewerToolUses.set(block.id, at);
           }
         }
 
@@ -1122,13 +1189,22 @@ function collectReviewerOutputs(
         continue;
       }
 
-      if (!reviewerToolUses.has(block.tool_use_id)) {
+      const spawnedAt = reviewerToolUses.get(block.tool_use_id);
+      if (spawnedAt === undefined) {
+        continue;
+      }
+
+      if (entry.toolUseResult?.agentId) {
+        reviewerAgentIds.set(entry.toolUseResult.agentId, spawnedAt);
+      }
+      // Handed back: read from its own message above, never from this result.
+      if (entry.toolUseResult?.handback) {
         continue;
       }
 
       const text = extractTranscriptText(block.content);
       if (text) {
-        outputs.push({ text, at });
+        outputs.push({ text, spawnedAt });
       }
     }
   }
@@ -1291,8 +1367,9 @@ function checkArchitectApprovalInTranscript(
 /**
  * Check for architect rejection in session transcript.
  *
- * A rejection is only accepted from the reviewer that the active verification
- * request spawned, and only from a turn at or after that request was created.
+ * A rejection is only accepted from a reviewer that the active verification
+ * request spawned, meaning one spawned at or after that request was created.
+ * Hand-backs are matched the same way; their wording never names the request.
  * `detectArchitectRejection()` matches loose wording without any correlation,
  * so reading raw transcript text would let a previous story's rejection mark
  * the story now under review as incomplete.
@@ -1341,9 +1418,10 @@ function checkArchitectRejectionInTranscript(
         (content) => hasRejectionSignal(content),
       );
       for (const output of outputs) {
-        // An output with no timestamp cannot be placed relative to the request,
-        // so it is not treated as this request's verdict.
-        if (sinceMs !== null && (output.at === null || output.at < sinceMs)) {
+        // Only a reviewer spawned at or after this request was created can answer
+        // it. A reviewer spawned earlier answered an older request, and a spawn
+        // without a timestamp cannot be placed, so neither decides this one.
+        if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
           continue;
         }
         const result = detectArchitectRejection(output.text);
@@ -1356,23 +1434,6 @@ function checkArchitectRejectionInTranscript(
     }
   }
   return { rejected: false, feedback: '' };
-}
-
-/**
- * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
- * under review's acceptance criteria, or every PRD story's criteria for
- * completion-scope verification. The resolver bounds the string before
- * send/log.
- */
-function verificationCriteriaExcerpt(
-  workingDir: string,
-  sessionId: string | undefined,
-  story?: UserStory | null,
-): string {
-  const criteria = story?.acceptanceCriteria
-    ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
-    ?? [];
-  return criteria.join('; ');
 }
 
 /**
@@ -1493,22 +1554,6 @@ async function checkRalphLoop(
     if (sessionId) {
       // Check for architect approval
       if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
-        // Jev ralph-verdict shadow: the detected approval is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: true,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (!verdict) {
-          // Jev active-mode override: completion verdict is false, continue loop
-          return {
-            shouldBlock: true,
-            message: '[jev-verdict] completion criteria not met; continuing iteration',
-            mode: 'ralph',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           const consumed = consumeStoryArchitectApproval(
             workingDir,
@@ -1615,22 +1660,6 @@ async function checkRalphLoop(
         ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
         : { rejected: false, feedback: '' };
       if (verificationState && rejection.rejected) {
-        // Jev ralph-verdict shadow: the detected rejection is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: false,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (verdict) {
-          // Jev active-mode override: completion verdict is true, exit loop
-          return {
-            shouldBlock: false,
-            message: '[jev-verdict] completion criteria met; exiting iteration',
-            mode: 'none',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
         }
@@ -2811,6 +2840,15 @@ async function resolvePersistentModeBlock(
     }
   } catch {
     // If skill-state module is unavailable, skip gracefully
+  }
+
+  // Priority 3: Research gate (OMC_RESEARCH_GATE=1), last after every mode. Mirrors the research gate block of
+  // scripts/persistent-mode.mjs; a re-entry of a continuation (stop_hook_active) is not blocked again.
+  if (process.env.OMC_RESEARCH_GATE === '1' && stopContext?.stop_hook_active !== true) {
+    const gate = await checkResearchGate(workingDir, sessionId, process.env);
+    if (gate?.decision === 'block') {
+      return { shouldBlock: true, message: gate.reason, mode: 'research-gate' };
+    }
   }
 
   // No blocking needed. An inactive or terminal mode result is reported here when nothing else blocked.

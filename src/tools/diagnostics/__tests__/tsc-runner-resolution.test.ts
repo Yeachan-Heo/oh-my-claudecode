@@ -5,13 +5,14 @@ import { join } from 'node:path';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  return { ...actual, execFile: vi.fn() };
+  return { ...actual, execFile: vi.fn(), execFileSync: vi.fn() };
 });
 
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { runTscDiagnostics } from '../tsc-runner.js';
 
 const execFileMock = vi.mocked(execFile);
+const execFileSyncMock = vi.mocked(execFileSync);
 const originalPlatform = process.platform;
 const originalComspec = process.env.COMSPEC;
 const fixtures: string[] = [];
@@ -53,6 +54,7 @@ function setPlatform(platform: NodeJS.Platform): void {
 
 beforeEach(() => {
   execFileMock.mockReset();
+  execFileSyncMock.mockReset();
 });
 
 afterEach(() => {
@@ -152,5 +154,26 @@ describe('tsc executable resolution', () => {
     expect(result.diagnostics).toEqual([
       expect.objectContaining({ file: 'input.ts', line: 1, column: 7, code: 'TS2322' }),
     ]);
+  });
+
+  it('runs the compiler without blocking the event loop', async () => {
+    setPlatform('linux');
+    const directory = project(true);
+    execFileMock.mockImplementation(((_file: string, _args: string[], _options: Record<string, unknown>, callback: ExecCallback) => {
+      setTimeout(() => callback(null, '', ''), 30);
+    }) as unknown as typeof execFile);
+
+    const pending = runTscDiagnostics(directory);
+    let timerFired = false;
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        timerFired = true;
+        resolve();
+      }, 5);
+    });
+
+    expect(timerFired).toBe(true);
+    await expect(pending).resolves.toMatchObject({ success: true, errorCount: 0 });
+    expect(execFileSyncMock).not.toHaveBeenCalled();
   });
 });

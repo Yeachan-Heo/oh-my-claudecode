@@ -71,6 +71,10 @@ describe('omc numeric options', () => {
     expect(frictionLimit.defaultValue).toBe(10);
     expect(frictionLimit.parseArg?.('1', undefined)).toBe(1);
 
+    const memoryLimit = option(command(command(program, 'memory'), 'search'), '--limit');
+    expect(memoryLimit.defaultValue).toBe(10);
+    expect(memoryLimit.parseArg?.('3', undefined)).toBe(3);
+
     expect(option(search, '--since').parseArg).toBeUndefined();
   });
 
@@ -91,6 +95,8 @@ describe('omc numeric options', () => {
     { args: ['session', 'search', 'foo', '--limit', 'abc'], option: '--limit', message: 'at least 1' },
     { args: ['session', 'search', 'foo', '--context', '-1'], option: '--context', message: 'at least 0' },
     { args: ['session', 'friction', 'report', '--limit', '0'], option: '--limit', message: 'at least 1' },
+    { args: ['memory', 'search', 'foo', '--limit', '1.5'], option: '--limit', message: 'at least 1' },
+    { args: ['memory', 'search', 'foo', '--limit', '10abc'], option: '--limit', message: 'at least 1' },
     { args: ['wait', 'daemon', 'start', '--interval', 'abc'], option: '--interval', message: 'at least 1' },
     { args: ['wait', 'daemon', 'start', '--interval', '-5'], option: '--interval', message: 'at least 1' },
     { args: ['wait', 'detect', '--lines', '10x'], option: '--lines', message: 'at least 1' },

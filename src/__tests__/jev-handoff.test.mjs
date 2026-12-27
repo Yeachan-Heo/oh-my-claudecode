@@ -503,17 +503,22 @@ function sparseTranscript(path, bytes, rows = []) {
   if (rows.length) appendFileSync(path, '\n' + rows.join('\n') + '\n');
 }
 
-// A global active ultragoal state file (the hook reads it also from a subagent's context).
-function activeUltragoal(world) {
-  mkdirSync(world.stateDir, { recursive: true });
-  writeFileSync(join(world.stateDir, 'ultragoal-state.json'), JSON.stringify({
-    active: true,
-    current_phase: 'execution',
-    started_at: new Date().toISOString(),
-    last_checked_at: new Date().toISOString(),
-    objective: 'test objective',
-    project_path: world.project,
-  }));
+// The active ultragoal state of each given session (default: SID), in that session's directory and with its session_id.
+// A state in the shared directory without session_id names no session and is not an active run, so it is not written.
+function activeUltragoal(world, ...sids) {
+  for (const sid of sids.length ? sids : [SID]) {
+    const dir = join(world.stateDir, 'sessions', sid);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ultragoal-state.json'), JSON.stringify({
+      active: true,
+      session_id: sid,
+      current_phase: 'execution',
+      started_at: new Date().toISOString(),
+      last_checked_at: new Date().toISOString(),
+      objective: 'test objective',
+      project_path: world.project,
+    }));
+  }
 }
 
 function noUltragoal(world) {
@@ -700,7 +705,7 @@ describe('handoff hook (OMC_JEV_HANDOFF=1)', () => {
   it('a subagent (agent_id) at a transcript over the limit passes with a handoff-subagent row', () => {
     const world = newWorld();
     sparseTranscript(world.transcriptSub, 25 * MIB + 1);
-    activeUltragoal(world);
+    activeUltragoal(world, SID, SID_SUB);
     const run = runHook(world, 'Read', { file_path: '/etc/hosts' }, { sid: SID_SUB, transcript: world.transcriptSub, agentId: 'agent-1' });
     assert.equal(denied(run.output), false, `the subagent must pass: ${JSON.stringify(run.output)}`);
     const rows = handoffRows(world).filter((row) => row.action === 'handoff-subagent');
@@ -977,7 +982,7 @@ describe('handoff hook (OMC_JEV_HANDOFF=1)', () => {
   it('an Agent call of a subagent in handoff mode does not end the hook early: it gets the "Spawning agent" context as outside the mode', () => {
     const world = newWorld();
     sparseTranscript(world.transcriptSub, 25 * MIB + 1);
-    activeUltragoal(world);
+    activeUltragoal(world, SID, SID_SUB);
     const run = runHook(world, 'Agent', { subagent_type: 'oh-my-claudecode:executor', prompt: 'x' }, { sid: SID_SUB, transcript: world.transcriptSub, agentId: 'agent-9' });
     assert.equal(denied(run.output), false, `the subagent must pass: ${JSON.stringify(run.output)}`);
     assert.match(contextOf(run.output), /Spawning agent/, `the Spawning agent context in handoff mode: ${JSON.stringify(run.output).slice(0, 400)}`);

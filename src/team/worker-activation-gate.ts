@@ -26,6 +26,8 @@ export interface RecoveryActivationGate {
   providerArgv: string[];
   agentType?: string;
   binaryAttestation?: WorkerBinaryAttestation;
+  /** Set when the owner had OMC_WORKER_BINARY_ATTEST on: a missing binaryAttestation then refuses the spawn. */
+  attestationRequired?: boolean;
   cwd: string;
   env?: NodeJS.ProcessEnv;
   pollIntervalMs?: number;
@@ -128,7 +130,7 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     });
     // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
     // launched, and activation, adoption and service reconciliation can take long enough to swap the CLI.
-    if (gate.binaryAttestation) {
+    if (gate.binaryAttestation || gate.attestationRequired === true) {
       try {
         assertWorkerBinaryAttested(gate.agentType ?? 'worker', gate.binaryAttestation, true);
       } catch (error) {

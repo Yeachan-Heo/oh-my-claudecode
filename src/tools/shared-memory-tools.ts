@@ -13,6 +13,7 @@
  */
 
 import { z } from 'zod';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import {
   writeEntry,
@@ -58,7 +59,7 @@ export const sharedMemoryWriteTool: ToolDefinition<{
   handler: async (args) => {
     try {
       const root = validateWorkingDirectory(args.workingDirectory);
-      const entry = writeEntry(args.namespace, args.key, args.value, args.ttl, root);
+      const entry = writeEntry(args.namespace, args.key, maskForStorage(args.value), args.ttl, root);
 
       let text = `Successfully wrote to shared memory.\n\n- **Namespace:** ${entry.namespace}\n- **Key:** ${entry.key}\n- **Updated:** ${entry.updatedAt}`;
       if (entry.ttl) {

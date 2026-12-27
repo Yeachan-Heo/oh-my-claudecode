@@ -329,6 +329,33 @@ describe('doc-sync scan', () => {
     expect(result.docs).toHaveLength(30);
   });
 
+  it('reports a mapped page past the 30-file cap when it is passed with --doc', () => {
+    const cwd = makeRepo();
+    for (let i = 0; i < 31; i++) write(cwd, `note-${String(i).padStart(2, '0')}.md`, '# Note\n');
+    write(cwd, 'zz/REFERENCE.md', '# Reference\n\nEntry point: `src/old.ts`.\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'docs']);
+    appendFileSync(join(cwd, 'zz/REFERENCE.md'), '\nUnreviewed local note.\n');
+    expect(scan(cwd).docs.map((d) => d.path)).not.toContain('zz/REFERENCE.md');
+    const result = scan(cwd, ['--doc', 'zz/REFERENCE.md']);
+    expect(result.capped).toBe(true);
+    expect(result.docs).toHaveLength(31);
+    expect(result.docs.find((d) => d.path === 'zz/REFERENCE.md')?.dirty).toBe(true);
+    expect(run(cwd, ['scan', '--doc', 'missing.md']).status).toBe(1);
+  });
+
+  it('accepts a tracked page at any depth with --doc and still rejects an untracked or outside path', () => {
+    const cwd = makeRepo();
+    write(cwd, 'skills/map/SKILL.md', '# Map\n\nEntry point: `src/old.ts`.\n');
+    write(cwd, 'skills/map/DRAFT.md', '# Draft\n');
+    git(cwd, ['add', 'skills/map/SKILL.md']);
+    const result = scan(cwd, ['--doc', 'skills/map/SKILL.md']);
+    expect(result.docs.map((d) => d.path)).toContain('skills/map/SKILL.md');
+    expect(scan(cwd).docs.map((d) => d.path)).not.toContain('skills/map/SKILL.md');
+    expect(run(cwd, ['scan', '--doc', 'skills/map/DRAFT.md']).status).toBe(1);
+    expect(run(cwd, ['scan', '--doc', '../outside.md']).status).toBe(1);
+  });
+
   it('uses HEAD~1 as the comparison base when the current branch is main', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);
@@ -337,6 +364,20 @@ describe('doc-sync scan', () => {
     expect(result.base).toBe(git(cwd, ['rev-parse', 'HEAD~1']).trim());
     const readme = result.docs.find((d) => d.path === 'README.md');
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('compares with the merge base when --base names a branch that moved on after the branch point', () => {
+    const cwd = makeRepo();
+    git(cwd, ['checkout', '-q', 'main']);
+    write(cwd, 'src/added-on-main.ts', 'export const added = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'main moves on']);
+    git(cwd, ['checkout', '-q', 'feature']);
+
+    const result = scan(cwd, ['--base', 'main']);
+
+    expect(result.base).toBe(git(cwd, ['merge-base', 'HEAD', 'main']).trim());
+    expect(result.diff_stat).not.toContain('added-on-main');
   });
 
   it('exits 1 when there is no main, no master, and no remote to compare with', () => {

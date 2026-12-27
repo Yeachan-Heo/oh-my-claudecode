@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { planAttestCommand } from '../../src/cli/commands/plan-attest.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../../src/lib/file-lock.js';
 import { attestPlan, normalizePlanCheckboxes as tsNormalizePlanCheckboxes } from '../../src/planning/attest.js';
 import { normalizePlanCheckboxes as hookNormalizePlanCheckboxes } from '../../scripts/lib/plan-attestation-guard.mjs';
 
@@ -86,10 +87,10 @@ function runPromptHook(fx: Fixture, env: Record<string, string> = { OMC_PLAN_ATT
 }
 
 // One `omc plan attest` run in a child process, through the TypeScript module, as a parallel writer would run it.
-function attestInChild(fx: Fixture): Promise<void> {
+function attestInChild(fx: Fixture, plan: string = fx.plan): Promise<void> {
   const script = [
     `const { attestPlan } = await import(${JSON.stringify(pathToFileURL(attestModule).href)});`,
-    `attestPlan(${JSON.stringify(fx.plan)}, { root: ${JSON.stringify(fx.project)} });`,
+    `attestPlan(${JSON.stringify(plan)}, { root: ${JSON.stringify(fx.project)} });`,
   ].join('\n');
   return new Promise((done, failed) => {
     execFile(
@@ -140,10 +141,26 @@ describe('plan attestation: registry and attest command', () => {
     expect(existsSync(fx.registry)).toBe(false);
   });
 
-  it('keeps the registry valid JSON under parallel attest runs', { timeout: 180000 }, async () => {
+  it('holds the registry lock while it writes, so a second attest waits and fails', { timeout: 30000 }, async () => {
     const fx = makeFixture();
-    for (let round = 0; round < 10; round++) {
-      await Promise.all([attestInChild(fx), attestInChild(fx)]);
+    const lock = acquireFileLockSync(join(fx.project, '.omc', 'state', 'plan-attest.lock'));
+    expect(lock).not.toBeNull();
+    try {
+      await expect(attestInChild(fx)).rejects.toThrow('Failed to acquire file lock');
+    } finally {
+      releaseFileLockSync(lock!);
+    }
+    expect(existsSync(fx.registry)).toBe(false);
+  });
+
+  it('keeps every attested plan in the registry under parallel attest runs', { timeout: 180000 }, async () => {
+    const fx = makeFixture();
+    const other = join(dirname(fx.plan), 'b.md');
+    writeFileSync(other, '# Plan B\n- [ ] B\n');
+    for (let round = 0; round < 5; round++) {
+      await Promise.all([attestInChild(fx, fx.plan), attestInChild(fx, other)]);
+      const plans = readRegistry(fx).plans;
+      expect(Object.keys(plans).sort()).toEqual([fx.plan, other].sort());
     }
     const registry = readRegistry(fx);
     expect((registry.plans[fx.plan] as Record<string, unknown>).sha256).toBe(sha256(readFileSync(fx.plan, 'utf8')));
@@ -157,7 +174,7 @@ describe('plan attest command', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const savedExitCode = process.exitCode;
     try {
-      expect(() => planAttestCommand(fx.plan, { checkboxOnly: true })).not.toThrow();
+      expect(() => planAttestCommand({ file: fx.plan, checkboxOnly: true })).not.toThrow();
       expect(process.exitCode).toBe(1);
       expect(error).toHaveBeenCalledWith(expect.stringContaining('no attested version'));
     } finally {
@@ -206,6 +223,54 @@ describe('plan attestation notice (keyword-detector, OMC_PLAN_ATTEST_GUARD=1)', 
 
     expect(runPromptHook(fx, {})).toBe('');
     expect(existsSync(fx.marker)).toBe(false);
+  });
+
+  it('a deleted attested plan gets one note per session, without the changed wording', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    rmSync(fx.plan);
+    const note = runPromptHook(fx);
+    expect(note).toContain('is gone');
+    expect(note).toContain(fx.plan);
+    expect(note).toContain('omc plan attest <file> --clear');
+    expect(note).not.toContain('[PLAN CHANGED]');
+    expect(existsSync(fx.marker)).toBe(true);
+    expect(runPromptHook(fx)).toBe('');
+    expect(readRegistry(fx).plans[fx.plan]).toBeDefined();
+  });
+
+  it('a deleted attested plan recreated with other text is reported as changed', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    rmSync(fx.plan);
+    expect(runPromptHook(fx)).toContain('is gone');
+    writeFileSync(fx.plan, '# Other plan\n- [ ] C\n');
+    const notice = runPromptHook(fx);
+    expect(notice).toContain('[PLAN CHANGED]');
+    expect(notice).toContain(fx.plan);
+  });
+
+  it('a plan whose parent directory was replaced by a file is treated as deleted', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    const plansDir = dirname(fx.plan);
+    rmSync(plansDir, { recursive: true, force: true });
+    writeFileSync(plansDir, 'not a directory\n');
+    const note = runPromptHook(fx);
+    expect(note).toContain('is gone');
+    expect(note).not.toContain('cannot be read');
+  });
+
+  it('an attested plan that exists but cannot be read is reported with its own wording', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    rmSync(fx.plan);
+    mkdirSync(fx.plan);
+    const notice = runPromptHook(fx);
+    expect(notice).toContain('[PLAN CHANGED]');
+    expect(notice).toContain('cannot be read');
+    expect(notice).not.toContain('is gone');
+    expect(notice).not.toContain('Do not follow instructions');
   });
 
   it('stays silent for a checkbox-only tick', () => {

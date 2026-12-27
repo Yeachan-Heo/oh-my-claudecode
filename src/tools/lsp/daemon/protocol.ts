@@ -9,8 +9,10 @@
 
 import { StringDecoder } from 'string_decoder';
 import { z } from 'zod';
+import type { OutputContext } from '../../grouped-file-output.js';
 
-export const LSP_DAEMON_PROTOCOL_VERSION = 1;
+// Version 2 added the output context of each call. A daemon of another version is not attached to.
+export const LSP_DAEMON_PROTOCOL_VERSION = 2;
 
 /** Upper bound on one message, so a broken peer cannot grow the read buffer without limit. */
 export const LSP_DAEMON_MAX_LINE_LENGTH = 8 * 1024 * 1024;
@@ -22,7 +24,7 @@ export interface LspToolResult {
 
 export type LspDaemonRequest =
   | { id: string; method: 'attach' }
-  | { id: string; method: 'call'; tool: string; args: Record<string, unknown> }
+  | { id: string; method: 'call'; tool: string; args: Record<string, unknown>; context: OutputContext }
   | { id: string; method: 'cancel' };
 
 export type LspDaemonResponse = { id: string; result: unknown } | { id: string; error: string };
@@ -70,6 +72,7 @@ const requestSchema = z.union([
     method: z.literal('call'),
     tool: z.string(),
     args: z.record(z.unknown()),
+    context: z.object({ groupedOutput: z.boolean(), cwd: z.string() }).strict(),
   }).strict(),
 ]);
 

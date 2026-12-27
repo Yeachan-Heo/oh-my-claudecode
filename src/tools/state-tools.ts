@@ -380,6 +380,7 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
@@ -793,6 +794,60 @@ function clearSessionOwnedStateCandidates(
     (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
     teamCleanup,
   );
+}
+
+// Compares project roots by their real location, so a symlinked project_path names the directory it points at.
+function canonicalProjectRoot(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+// A ralph state of this session can live under another project root: the converged copy under ~/.omc names that root in
+// project_path. isStateCandidateForProject hides such a copy from this root, so the roots are read from the same-session
+// copies before that filter applies.
+function collectRalphSessionProjectRoots(sessionCopies: StateFileDiscovery[], root: string): string[] {
+  const current = canonicalProjectRoot(root);
+  const roots = new Set<string>();
+  for (const copy of sessionCopies) {
+    const projectPath = copy.state.project_path;
+    if (typeof projectPath !== 'string' || projectPath.trim().length === 0) continue;
+    const projectRoot = canonicalProjectRoot(projectPath);
+    if (projectRoot === current) continue;
+    if (probeGitTopLevel(projectRoot).status !== 'ok') continue;
+    roots.add(projectRoot);
+  }
+  return [...roots];
+}
+
+// Clears this session's ralph copies under each foreign project root. A copy is removed only while it is still the snapshot
+// that was read and still owned by this session, so another session's state is never touched.
+function clearRalphSessionStateInProjectRoots(
+  projectRoots: string[],
+  sessionId: string,
+): { cleared: number; hadFailure: boolean } {
+  let cleared = 0;
+  let hadFailure = false;
+  for (const projectRoot of projectRoots) {
+    const copies = discoverStatePaths(getConvergedStateCandidates('ralph', projectRoot, sessionId), 'ralph')
+      .filter((copy) => getStateSessionOwner(copy.state) === sessionId &&
+        typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === projectRoot);
+    if (copies.length === 0) continue;
+    const signalSource = copies.find((copy) => copy.path === getSessionStatePath('ralph', projectRoot, sessionId)) ?? copies[0];
+    try { writeSessionCancelSignal(projectRoot, sessionId, 'ralph', signalSource); } catch { /* clearing still proceeds */ }
+    for (const copy of copies) {
+      const outcome = clearStateFileLockedIf(
+        copy.path,
+        (current) => JSON.stringify(current) === copy.snapshot && getStateSessionOwner(current) === sessionId,
+      );
+      if (outcome === 'cleared') cleared += 1;
+      else if (existsSync(copy.path)) hadFailure = true;
+    }
+  }
+  return { cleared, hadFailure };
 }
 
 function clearCompletedSessionStateCandidates(
@@ -1273,6 +1328,21 @@ function specApprovalFields(path: unknown, root: string): { approved_spec_path: 
   return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
 }
 
+// Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other at iteration 1 without session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
+function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
+  if (next.active !== true) return false;
+  const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
+    ? next[key] !== current[key]
+    : !hasSessionId && next.iteration === 1 && current[key] !== undefined;
+  const otherRun = differs('prompt') || differs('task_description');
+  const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+  if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
+  return otherRun || restarted;
+}
+
 export const stateWriteTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_WRITE_MODES>;
   active: z.ZodOptional<z.ZodBoolean>;
@@ -1289,7 +1359,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A ralph write continues an active ralph run as an update, whatever the owner, but an active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero. A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1373,6 +1443,8 @@ export const stateWriteTool: ToolDefinition<{
       if (started_at !== undefined) builtState.started_at = started_at;
       if (completed_at !== undefined) builtState.completed_at = completed_at;
       if (error !== undefined) builtState.error = error;
+      // Ralph's Stop hook reads the owner and start time from the file itself, so ralph state stores both (D066-N1).
+      if (sessionId && mode === 'ralph') builtState.session_id = sessionId;
 
       // Merge custom state fields (explicit params take precedence)
       if (state) {
@@ -1383,6 +1455,8 @@ export const stateWriteTool: ToolDefinition<{
         }
       }
 
+      // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
+      if (mode === 'ralph' && typeof builtState.project_path !== 'string') builtState.project_path = resolve(root);
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
       }
@@ -1490,7 +1564,21 @@ export const stateWriteTool: ToolDefinition<{
         const result = writeStateFileLockedCreateIf(
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
-          () => stateWithMeta,
+          (current) => {
+            // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
+            // A ralph write without session_id continues an active ralph run as an update, so the fields it does not name are kept (D066-N1,
+            // from #6171). A ralph write that starts a new run starts from zero and takes no field of the old run.
+            const sameActiveRun = current?.active === true && (mode === 'ralph'
+              ? !startsNewRalphRun(current, stateWithMeta, Boolean(sessionId))
+              : getStateSessionOwner(current) === sessionId);
+            writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
+            if (writtenState.active === true) {
+              // An active run always records when it started and which session owns it.
+              if (writtenState.started_at === undefined) writtenState.started_at = new Date().toISOString();
+              if (sessionId && writtenState.session_id === undefined) writtenState.session_id = sessionId;
+            }
+            return writtenState;
+          },
         );
         if (result !== 'written') {
           throw new Error(result === 'failed'
@@ -1678,6 +1766,20 @@ export const stateClearTool: ToolDefinition<{
         ].map((candidate) => [candidate.path, candidate])).values()];
         const directStatePath = getSessionStatePath(mode, root, sessionId);
         const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
+        // Foreign project roots are cleared before any state under this root: if that fails, the local state stays as it was.
+        const foreignRalphProjectRoots = mode === 'ralph'
+          ? collectRalphSessionProjectRoots(
+            discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode)
+              .filter((candidate) => getStateSessionOwner(candidate.state) === sessionId),
+            root,
+          )
+          : [];
+        const crossProjectCleanup = foreignRalphProjectRoots.length > 0
+          ? clearRalphSessionStateInProjectRoots(foreignRalphProjectRoots, sessionId)
+          : { cleared: 0, hadFailure: false };
+        if (crossProjectCleanup.hadFailure) {
+          throw new Error(`ralph state under another project root could not be cleared for session ${sessionId}; state under ${root} was left unchanged`);
+        }
         const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
         const namedPrimaryPaths = new Set(namedPrimaries.map((candidate) => candidate.path));
         let directCleared = 0;
@@ -1816,7 +1918,7 @@ export const stateClearTool: ToolDefinition<{
           runtimeCleanup.cleared,
           ownerSessionId,
         );
-        const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
+        const clearedStateOrArtifacts = directCleared + crossProjectCleanup.cleared + completedSessionCleanup.cleared +
           sessionCleanup.cleared +
           legacyCleanup.cleared +
           convergedCleanup.cleared +

@@ -714,5 +714,17 @@ describe('git-worktree', () => {
 
       expectPlainCopy(info.path);
     });
+
+    it('refuses a dangling .git directory without OMC_PRESERVE_DIRTY and keeps its files', () => {
+      const info = createWorkerWorktree(teamName, 'worker-dangling', repoDir);
+      rmSync(info.path, { recursive: true, force: true });
+      execFileSync('git', ['worktree', 'prune'], { cwd: repoDir, stdio: 'pipe' });
+      mkdirSync(info.path, { recursive: true });
+      writeFileSync(join(info.path, '.git'), 'gitdir: /nonexistent/worktrees/worker-dangling\n');
+      writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
+
+      expect(() => removeWorkerWorktree(teamName, 'worker-dangling', repoDir)).toThrow(/worktree_dirty/);
+      expect(readFileSync(join(info.path, 'dirty.txt'), 'utf-8')).toBe('kept\n');
+    });
   });
 });

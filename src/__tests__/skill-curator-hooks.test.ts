@@ -23,6 +23,14 @@ async function gateFor(): Promise<SpawnGate> {
   return mod.shouldSpawnSkillCuratorChild;
 }
 
+const LOCK_GUARD_URL = pathToFileURL(join(process.cwd(), 'scripts', 'lib', 'skill-curator-lock.mjs')).href;
+type LockGuard = (
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+) => string | null;
+
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
 const SKILL_CURATOR_CHILD_FLAG = '--run-skill-curator';
@@ -93,6 +101,14 @@ function runPreTool(toolName: string, filePath: string, extra: Record<string, st
     timeout: 60000,
     windowsHide: true,
   });
+}
+
+function lockSkill(path: string): void {
+  const savedHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = omcHome;
+  setSkillFlag(path, 'locked', true, Date.now());
+  if (savedHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedHome;
 }
 
 function decisionOf(result: ReturnType<typeof runPreTool>): string | undefined {
@@ -178,6 +194,101 @@ describe('skill curator lock guard through a symlink', () => {
 
     expect(decisionOf(result)).toBe('deny');
     expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+});
+
+describe('skill curator lock guard on a copied compatibility entry', () => {
+  it('denies Edit on the file-copy fallback of a locked learned skill', () => {
+    // Without symlink permission the learner copies the skill to ~/.claude/skills/<name>/SKILL.md instead of linking
+    // it. The copy has its own real path, so the lock must match it by the compat path.
+    const learnedDir = join(homeDir, '.claude', 'skills', 'omc-learned');
+    const learned = join(learnedDir, 'copied.md');
+    const body = '---\nid: copied\nname: copied\ndescription: d\ntriggers: [copied]\nsource: extracted\n---\n\n# copied\n';
+    mkdirSync(learnedDir, { recursive: true });
+    writeFileSync(learned, body);
+    const compat = join(homeDir, '.claude', 'skills', 'copied', 'SKILL.md');
+    mkdirSync(dirname(compat), { recursive: true });
+    writeFileSync(compat, body);
+    lockSkill(learned);
+
+    const result = runPreTool('Edit', compat, { OMC_SKILL_CURATOR: '1' });
+
+    expect(decisionOf(result)).toBe('deny');
+    expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+
+  it('leaves an independent native skill with the same name editable', () => {
+    // ensureClaudeCodeUserSkillCompat refuses to replace a native skill directory, so a different file at the compat
+    // path is not the learned skill's copy and its lock must not reach it.
+    const learnedDir = join(homeDir, '.claude', 'skills', 'omc-learned');
+    const learned = join(learnedDir, 'native.md');
+    mkdirSync(learnedDir, { recursive: true });
+    writeFileSync(learned, '---\nid: native\nname: native\nsource: extracted\n---\n\n# learned\n');
+    const native = join(homeDir, '.claude', 'skills', 'native', 'SKILL.md');
+    mkdirSync(dirname(native), { recursive: true });
+    writeFileSync(native, '# a different native skill\n');
+    lockSkill(learned);
+
+    const result = runPreTool('Edit', native, { OMC_SKILL_CURATOR: '1' });
+
+    expect(decisionOf(result)).not.toBe('deny');
+  });
+});
+
+describe('skill curator lock guard with unreadable usage state', () => {
+  it('denies edits to learned skills when usage.json does not parse', () => {
+    const corruptHome = join(tmp, 'omc-home-corrupt');
+    const usageFile = join(corruptHome, 'state', 'skill-curator', 'usage.json');
+    mkdirSync(dirname(usageFile), { recursive: true });
+    writeFileSync(usageFile, '{ not json');
+    const learned = join(homeDir, '.claude', 'skills', 'omc-learned', 'corrupt-state.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, '# learned\n');
+    const free = join(projectDir, 'unrelated.md');
+    writeFileSync(free, '# unrelated\n');
+    const native = join(homeDir, '.claude', 'skills', 'corrupt-state', 'SKILL.md');
+    mkdirSync(dirname(native), { recursive: true });
+    writeFileSync(native, '# a different native skill\n');
+
+    const denied = runPreTool('Edit', learned, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+    const allowed = runPreTool('Edit', free, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+    const nativeAllowed = runPreTool('Edit', native, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+
+    expect(decisionOf(denied)).toBe('deny');
+    expect(denied.stdout).toMatch(/usage file cannot be read/);
+    expect(decisionOf(allowed)).not.toBe('deny');
+    expect(decisionOf(nativeAllowed)).not.toBe('deny');
+  });
+});
+
+describe('skill curator lock guard on Windows home resolution', () => {
+  it('reads the lock state from HOME when USERPROFILE and OMC_HOME are unset', async () => {
+    const home = join(tmp, 'win-home');
+    const claudeDir = join(home, '.claude');
+    const learned = join(claudeDir, 'skills', 'omc-learned', 'win.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, '# learned\n');
+    const usageFile = join(home, '.omc', 'state', 'skill-curator', 'usage.json');
+    mkdirSync(dirname(usageFile), { recursive: true });
+    writeFileSync(usageFile, JSON.stringify({ [learned]: { locked: true } }));
+
+    const env: NodeJS.ProcessEnv = { ...hookEnv(), HOME: home, CLAUDE_CONFIG_DIR: claudeDir, OMC_SKILL_CURATOR: '1' };
+    delete env.USERPROFILE;
+    delete env.OMC_HOME;
+    delete env.XDG_STATE_HOME;
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const mod = (await import(/* @vite-ignore */ LOCK_GUARD_URL)) as { skillCuratorLockDeny: LockGuard };
+
+      expect(mod.skillCuratorLockDeny('Edit', { file_path: learned }, home, env)).toMatch(/locked learned skill/);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
   });
 });
 

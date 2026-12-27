@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claudeInvocation, claudeSessionArgs, registerTermCommand, termInitScript } from '../commands/term.js';
+import { claudeInvocation } from '../../platform/claude-invocation.js';
+import { claudeSessionArgs, registerTermCommand, termInitScript } from '../commands/term.js';
 
 const hasShell = (shell: string): boolean => spawnSync(shell, ['-c', 'exit 0']).status === 0;
 

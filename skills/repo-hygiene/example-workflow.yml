@@ -1,0 +1,251 @@
+# Example for repositories that use oh-my-claudecode. It is not run by this repository.
+# Copy it to .github/workflows/ in your own repository and set ANTHROPIC_API_KEY as a repository secret.
+# The scan and fix jobs install the plugin before their model steps: `claude plugin marketplace add` with the release tag in
+# OMC_RELEASE_TAG, then `claude plugin install oh-my-claudecode@omc`. Each install step then stops the job (exit 1) when the
+# installed plugin has no skills/repo-hygiene/SKILL.md, so the prompts never run as plain text. No release tag ships
+# repo-hygiene yet: v5.21.0 and v5.22.0 do not contain it. Bump OMC_RELEASE_TAG to the first release that does.
+# The install syntax is the one README.md documents; the marketplace name `omc` is from .claude-plugin/marketplace.json.
+# Stack: the fix job runs `npm ci`, `npx tsc`, `npx vitest run` and `npm run lint`, so the repository needs an npm project with
+# a package-lock.json, TypeScript, Vitest and a `lint` script. Other stacks need their own commands in the fix job and its allowedTools.
+#
+# Three jobs keep the write token away from the model:
+#   scan    reads the repository, writes findings; no write scope.
+#   fix     the model edits and commits in a checkout; no write scope, no GitHub token.
+#           It exports its commits as patch files.
+#   publish the only job with a write scope. It runs no model and no repository code:
+#           it applies the patch files to a fresh checkout with git am, checks the result and pushes.
+name: repo-hygiene
+
+on:
+  # No schedule: each run pushes a new repo-hygiene/<run_id> branch, and a weekly run would stack unmerged ones.
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    # contents: read lets actions/checkout clone a private repository; no write scope.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Install the oh-my-claudecode plugin at the release tag
+        env:
+          OMC_RELEASE_TAG: v5.22.0
+        run: |
+          set -euo pipefail
+          claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
+          claude plugin install oh-my-claudecode@omc
+          # Fail closed: without this skill the prompts below would run as plain text.
+          if [ -z "$(find "$HOME/.claude" -path '*/skills/repo-hygiene/SKILL.md' -print -quit)" ]; then
+            echo "oh-my-claudecode ${OMC_RELEASE_TAG} has no repo-hygiene skill; set OMC_RELEASE_TAG to a release that ships it" >&2
+            exit 1
+          fi
+      - name: Scan phase (read-only, no GitHub credentials)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR"
+          claude -p "/oh-my-claudecode:repo-hygiene scan. Work dir: $WORKDIR" --allowedTools "Read" "Grep" "Glob" "Write"
+      - name: Stop when the scan wrote failure.md
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/failure.md" ]; then
+            { echo "## Repo hygiene scan failed"; echo; cat "$WORKDIR/failure.md"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Show the report-only findings
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/report-only.md" ]; then
+            { echo "## Repo hygiene report-only findings"; echo; cat "$WORKDIR/report-only.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hygiene-findings
+          path: ${{ runner.temp }}/hygiene/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  fix:
+    needs: scan
+    runs-on: ubuntu-latest
+    # No write scope. This job runs the model, so it must not hold a token that can push.
+    permissions:
+      contents: read
+    outputs:
+      base: ${{ steps.branch.outputs.base }}
+      commits: ${{ steps.export.outputs.commits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - name: Install repository dependencies
+        run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: hygiene-findings
+          path: ${{ runner.temp }}/hygiene/
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Install the oh-my-claudecode plugin at the release tag
+        env:
+          OMC_RELEASE_TAG: v5.22.0
+        run: |
+          set -euo pipefail
+          claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
+          claude plugin install oh-my-claudecode@omc
+          # Fail closed: without this skill the prompts below would run as plain text.
+          if [ -z "$(find "$HOME/.claude" -path '*/skills/repo-hygiene/SKILL.md' -print -quit)" ]; then
+            echo "oh-my-claudecode ${OMC_RELEASE_TAG} has no repo-hygiene skill; set OMC_RELEASE_TAG to a release that ships it" >&2
+            exit 1
+          fi
+      - name: Create the fix branch
+        id: branch
+        run: |
+          set -euo pipefail
+          git config user.name "repo-hygiene"
+          git config user.email "repo-hygiene@users.noreply.github.com"
+          # Commits do not run hooks; a hook the model writes later is not trusted by the publish job.
+          git config core.hooksPath /dev/null
+          git checkout -b "repo-hygiene/${GITHUB_RUN_ID}"
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Fix phase (no GitHub token; the allowed commands can read ANTHROPIC_API_KEY)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: $WORKDIR" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git add:*)" "Bash(git commit:*)" "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(npx tsc:*)" "Bash(npx vitest run:*)" "Bash(npm run lint:*)"
+      - name: Stop when the fix phase wrote failure.md
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/failure.md" ]; then
+            { echo "## Repo hygiene fix phase failed"; echo; cat "$WORKDIR/failure.md"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Export the fix commits as patches
+        id: export
+        env:
+          BASE: ${{ steps.branch.outputs.base }}
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR/patches"
+          git format-patch "$BASE..HEAD" -o "$WORKDIR/patches" > /dev/null
+          echo "commits=$(git rev-list --count "$BASE..HEAD")" >> "$GITHUB_OUTPUT"
+      - name: Upload the patches and the PR text
+        if: steps.export.outputs.commits != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hygiene-fix
+          path: |
+            ${{ runner.temp }}/hygiene/patches/
+            ${{ runner.temp }}/hygiene/pr-title.txt
+            ${{ runner.temp }}/hygiene/pr-body.md
+          if-no-files-found: error
+      - name: Show the fix findings, including the ones not committed
+        if: always()
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/findings.json" ]; then
+            { echo "## Repo hygiene fix findings (fixes and reportOnly, with statuses)"; echo; echo '```json'; cat "$WORKDIR/findings.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the fix findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hygiene-fix-findings
+          path: ${{ runner.temp }}/hygiene/findings.json
+          if-no-files-found: warn
+
+  publish:
+    needs: fix
+    if: needs.fix.outputs.commits != '0'
+    runs-on: ubuntu-latest
+    # The only write scope in the pipeline. This job runs no model and no repository code.
+    permissions:
+      contents: write
+    env:
+      BASE: ${{ needs.fix.outputs.base }}
+      BRANCH: repo-hygiene/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hygiene-fix
+          path: ${{ runner.temp }}/hygiene/
+      - name: Refuse patches that touch .github/
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          for patch in "$WORKDIR"/patches/*.patch; do
+            if grep -qE '^(diff --git|rename (from|to)|copy (from|to)|---|\+\+\+) .*\.github/' "$patch"; then
+              echo "refusing $patch: it touches .github/" >&2
+              exit 1
+            fi
+          done
+      - name: Apply the patches on a fresh branch
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          git config user.name "repo-hygiene"
+          git config user.email "repo-hygiene@users.noreply.github.com"
+          git checkout -b "$BRANCH" "$BASE"
+          git -c core.hooksPath=/dev/null am "$WORKDIR"/patches/*.patch
+      - name: Check the applied commits do not touch .github/
+        run: |
+          set -euo pipefail
+          # The grep above reads patch text, and git apply accepts quoted names that hide .github/ from it.
+          # This check reads the paths git applied, before anything is pushed. --no-renames lists both sides of a
+          # rename: with rename detection on, a file moved out of .github/ would be listed only under its new name.
+          changed="$(git -c core.quotePath=false diff --no-renames --name-only -z "$BASE"..HEAD | tr '\0' '\n' | grep -E '^\.github/' || true)"
+          if [ -n "$changed" ]; then
+            echo "refusing: the applied commits change files under .github/:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+      - name: Push the fix branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
+      - name: Publish the PR text in the job summary
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          {
+            echo "## Proposed pull request"
+            echo
+            cat "$WORKDIR/pr-title.txt"
+            echo
+            cat "$WORKDIR/pr-body.md"
+          } >> "$GITHUB_STEP_SUMMARY"

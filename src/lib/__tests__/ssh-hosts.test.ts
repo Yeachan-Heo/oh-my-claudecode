@@ -147,6 +147,13 @@ describe('loadSshHosts', () => {
     expect(warnings.join('\n')).toContain('prod');
   });
 
+  it('keeps a user name reserved when its user entry fails validation, instead of falling back to the project entry', () => {
+    writeUserHosts([{ name: 'prod', host: 'user.example.com', key: join(root, 'missing-key') }]);
+    writeProjectHosts([{ name: 'prod', host: 'project.example.com' }]);
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings.join('\n')).toContain('"prod" is already registered in the user registry');
+  });
+
   it('skips an invalid entry with a warning and keeps the valid ones', () => {
     writeUserHosts([
       { name: 'good', host: 'good.example.com' },
@@ -163,6 +170,69 @@ describe('loadSshHosts', () => {
     writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), '{not json');
     expect(loadSshHosts()).toEqual([]);
     expect(warnings).toHaveLength(1);
+  });
+
+  it('skips project hosts when the existing user registry cannot be loaded', () => {
+    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+    writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), '{not json');
+    writeProjectHosts([{ name: 'prod', host: 'project.example.com' }]);
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (user) is ignored');
+  });
+
+  it.skipIf(process.platform === 'win32')('skips project hosts when the user registry is a dangling symlink', () => {
+    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+    symlinkSync(join(root, 'missing-user-hosts.json'), join(process.env.OMC_HOME as string, 'ssh-hosts.json'));
+    writeProjectHosts([{ name: 'prod', host: 'project.example.com' }]);
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (user) is ignored');
+  });
+
+  it('rejects a bound session directory when the git probe fails instead of using the central non-git registry', () => {
+    const sessionDir = join(root, 'session');
+    mkdirSync(sessionDir);
+    const stateDir = join(root, 'central-state');
+    mkdirSync(join(stateDir, 'non-git'), { recursive: true });
+    writeFileSync(
+      join(stateDir, 'non-git', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'central.example.com' }]),
+    );
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedPath = process.env.PATH;
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin);
+    process.env.OMC_STATE_DIR = stateDir;
+    process.env.PATH = emptyBin;
+    try {
+      expect(loadSshHosts(sessionDir)).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings.join('\n')).toContain('ssh host registry (project) skipped:');
+    } finally {
+      process.env.PATH = savedPath;
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('reads the central non-git registry for a genuine non-git bound session directory', () => {
+    const sessionDir = join(root, 'plain-session');
+    mkdirSync(sessionDir);
+    const stateDir = join(root, 'central-state');
+    mkdirSync(join(stateDir, 'non-git'), { recursive: true });
+    writeFileSync(
+      join(stateDir, 'non-git', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'plain', host: 'plain.example.com' }]),
+    );
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      expect(loadSshHosts(sessionDir)).toEqual([{ name: 'plain', host: 'plain.example.com', scope: 'project' }]);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
   });
 
   it('skips a duplicate name inside one file, keeping the first entry', () => {
@@ -384,6 +454,26 @@ describe('projectSshHostsPath', () => {
 describe('sshTargetArgs', () => {
   it('puts the fixed connection options first and "--" directly before a bare host', () => {
     expect(sshTargetArgs({ name: 'prod', host: 'example.com' })).toEqual([...FIXED_OPTIONS, '--', 'example.com']);
+  });
+
+  it('quotes the known_hosts path, so a temporary directory with a space stays one ssh argument', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com' }, '/tmp/John Smith/omc-ssh-root-1/known_hosts')).toEqual([
+      ...FIXED_OPTIONS,
+      '-o',
+      'UserKnownHostsFile="/tmp/John Smith/omc-ssh-root-1/known_hosts"',
+      '--',
+      'example.com',
+    ]);
+  });
+
+  it('escapes a backslash and a quote inside the quoted known_hosts path', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com' }, 'C:\\Users\\a "b"\\known_hosts')).toEqual([
+      ...FIXED_OPTIONS,
+      '-o',
+      'UserKnownHostsFile="C:\\\\Users\\\\a \\"b\\"\\\\known_hosts"',
+      '--',
+      'example.com',
+    ]);
   });
 
   it('adds -p and -i before "--", and user@host as the target', () => {

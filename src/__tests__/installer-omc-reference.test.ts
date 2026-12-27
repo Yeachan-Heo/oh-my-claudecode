@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createHash } from 'node:crypto';
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
@@ -35,7 +37,10 @@ vi.mock('fs', async () => {
       actual.existsSync(withRedirect(pathLike))
     ),
     readFileSync: vi.fn((pathLike: Parameters<typeof actual.readFileSync>[0], options?: Parameters<typeof actual.readFileSync>[1]) =>
-      actual.readFileSync(withRedirect(pathLike), options as never)
+      // A numeric file descriptor is not a path; it passes through unchanged.
+      typeof pathLike === 'number'
+        ? actual.readFileSync(pathLike, options as never)
+        : actual.readFileSync(withRedirect(pathLike), options as never)
     ),
     readdirSync: vi.fn((pathLike: Parameters<typeof actual.readdirSync>[0], options?: Parameters<typeof actual.readdirSync>[1]) =>
       actual.readdirSync(withRedirect(pathLike), options as never)
@@ -47,6 +52,12 @@ async function loadInstallerWithEnv(claudeConfigDir: string, homeDir: string) {
   vi.resetModules();
   process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
   process.env.HOME = homeDir;
+  // homedir() reads USERPROFILE on Windows; the config overrides below keep the install inside homeDir.
+  vi.stubEnv('USERPROFILE', homeDir);
+  vi.stubEnv('CODEX_HOME', join(homeDir, '.codex'));
+  vi.stubEnv('OMC_HOME', join(homeDir, '.omc'));
+  vi.stubEnv('CLAUDE_MCP_CONFIG_PATH', undefined);
+  vi.stubEnv('OMC_MCP_REGISTRY_PATH', undefined);
   return import('../installer/index.js');
 }
 
@@ -141,6 +152,7 @@ describe('installer bundled + standalone skill sync', () => {
       process.env.HOME = originalHome;
     }
 
+    vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
     vi.resetModules();
   });
@@ -170,6 +182,41 @@ describe('installer bundled + standalone skill sync', () => {
     }
 
     expect(existsSync(join(claudeConfigDir, 'skills', 'plan', 'SKILL.md'))).toBe(false);
+  });
+
+  it('runs the map helper from a standalone --no-plugin install without plugin environment metadata', async () => {
+    const installer = await loadInstallerWithEnv(claudeConfigDir, homeDir);
+    const result = installer.install({
+      skipClaudeCheck: true,
+      skipHud: true,
+      noPlugin: true,
+    });
+
+    expect(result.success).toBe(true);
+    const mapDir = join(claudeConfigDir, 'skills', 'map');
+    expect(existsSync(join(mapDir, 'select.mjs'))).toBe(true);
+    expect(existsSync(join(mapDir, 'playbooks', 'index.json'))).toBe(true);
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: claudeConfigDir, HOME: homeDir };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_PLUGIN_ROOT;
+    const { recipes } = JSON.parse(readFileSync(join(mapDir, 'playbooks', 'index.json'), 'utf8')) as {
+      recipes: Record<string, { owner: string }>;
+    };
+    for (const [id, { owner }] of Object.entries(recipes)) {
+      const args = `--playbook ${id} do this task`;
+      const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+        input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+        encoding: 'utf8',
+        env,
+      });
+      expect(run.status, `${id}: ${run.stderr}`).toBe(0);
+      const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
+      expect(dispatch).toEqual({ skill: owner === 'plan' ? 'omc-plan' : owner, args });
+      // The target must be an installed user skill registered under that exact name.
+      const target = readFileSync(join(claudeConfigDir, 'skills', dispatch.skill, 'SKILL.md'), 'utf8');
+      expect(/^name:\s*(\S+)\s*$/m.exec(target)?.[1]).toBe(dispatch.skill);
+    }
   });
 
   it('installs bundled skills when no enabled OMC plugin is configured', async () => {
@@ -247,13 +294,43 @@ describe('installer bundled + standalone skill sync', () => {
     });
 
     expect(result.success).toBe(true);
+    expect(result.installedSkills).toContain('plan/SKILL.md');
+    expect(result.installedSkills).not.toContain('omc-plan/SKILL.md');
+    expect(existsSync(join(claudeConfigDir, 'skills', 'plan', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(claudeConfigDir, 'skills', 'omc-plan', 'SKILL.md'))).toBe(false);
     expect(existsSync(join(claudeConfigDir, 'skills', 'ultragoal', 'SKILL.md'))).toBe(true);
+
+    const mapDir = join(claudeConfigDir, 'skills', 'map');
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: claudeConfigDir, HOME: homeDir };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_PLUGIN_ROOT;
+    const { recipes } = JSON.parse(readFileSync(join(mapDir, 'playbooks', 'index.json'), 'utf8')) as {
+      recipes: Record<string, { owner: string }>;
+    };
+    for (const [id, { owner }] of Object.entries(recipes)) {
+      const args = `--playbook ${id} do this task`;
+      const run = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+        input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+        encoding: 'utf8',
+        env,
+      });
+      expect(run.status, `${id}: ${run.stderr}`).toBe(0);
+      const { dispatch } = JSON.parse(run.stdout) as { dispatch: { skill: string; args: string } };
+      const expectedSkill = owner === 'plan' ? 'omc-plan' : owner;
+      expect(dispatch).toEqual({ skill: expectedSkill, args });
+      // The fallback layout installs raw directories; discovery registers the frontmatter name.
+      const installedSkill = readFileSync(join(claudeConfigDir, 'skills', owner, 'SKILL.md'), 'utf8');
+      expect(/^name:\s*(\S+)\s*$/m.exec(installedSkill)?.[1]).toBe(dispatch.skill);
+    }
   });
 
   it('re-syncs bundled skills on repeated noPlugin installs so local skill edits can be validated', async () => {
     const installedSkillDir = join(claudeConfigDir, 'skills', 'ultragoal');
     mkdirSync(installedSkillDir, { recursive: true });
-    writeFileSync(join(installedSkillDir, 'SKILL.md'), 'name: ultragoal\n\nstale content\n');
+    const staleSkill = 'name: ultragoal\n\nstale content\n';
+    writeFileSync(join(installedSkillDir, 'SKILL.md'), staleSkill);
+    writeFileSync(join(installedSkillDir, '.omc-managed'), `omc-managed\n${createHash('sha256').update(staleSkill).digest('hex')}  SKILL.md\n`);
 
     const installer = await loadInstallerWithEnv(claudeConfigDir, homeDir);
     const result = installer.install({

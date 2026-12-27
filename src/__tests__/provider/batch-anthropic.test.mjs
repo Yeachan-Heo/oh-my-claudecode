@@ -51,6 +51,8 @@ function serve(state) {
       const one = path.match(/^\/v1\/messages\/batches\/([^/]+)$/);
       // state.stall: the batch read sends its headers and never its body.
       if (req.method === 'GET' && one && state.stall) { res.writeHead(200, { 'content-type': 'application/json' }); res.flushHeaders(); return; }
+      // state.limited: the batch read answers 429 with a Retry-After longer than the collect timeout.
+      if (req.method === 'GET' && one && state.limited) { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' }); res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } })); return; }
       if (req.method === 'GET' && one && state.batches[one[1]]) { send(200, batchView(one[1])); return; }
       const results = path.match(/^\/v1\/messages\/batches\/([^/]+)\/results$/);
       if (req.method === 'GET' && results && state.batches[results[1]]) {
@@ -829,6 +831,20 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
       expect(Date.now() - started).toBeLessThan(10000);
     } finally {
       state.stall = false;
+    }
+  }, 30000);
+
+  it('a 429 whose Retry-After runs past the timeout is not waited out: the stall line names the error and the collect returns', async () => {
+    const task = await submitPlan('plan-limit.json', plan([{ id: 'y', source: 'a.md', target: 'limit/y.md' }]));
+    state.limited = true;
+    try {
+      const started = Date.now();
+      const out = await run(['collect', task, '--timeout', '1'], { cwd: project, env, timeout: 20000 });
+      expect(out.status).toBe(0);
+      expect(out.stdout).toContain('stalled at the timeout (HTTP 429: slow down)');
+      expect(Date.now() - started).toBeLessThan(10000);
+    } finally {
+      state.limited = false;
     }
   }, 30000);
 

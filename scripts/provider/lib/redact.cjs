@@ -5,9 +5,12 @@
 // replaced; labels such as "Bearer" or "sk-" stay so the message is still readable.
 // Order matters: narrower patterns run before the generic long-token pattern.
 
-const SPECIFIC_SECRET_PATTERNS = [
-  [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+const BEARER_PATTERN = [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'];
+const CREDENTIAL_SHAPE_PATTERNS = [
+  BEARER_PATTERN,
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
+  // Stripe-style secret and restricted keys, live and test: the prefix, then 16 or more letters and digits.
+  [/\b(sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}/g, '$1[REDACTED]'],
   [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g, '$1[REDACTED]'],
   [/\b(AIza)[0-9A-Za-z_-]{30,}/g, '$1[REDACTED]'],
   // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
@@ -16,12 +19,19 @@ const SPECIFIC_SECRET_PATTERNS = [
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
   [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
   [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
+  // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included. Without an END line, the header and the key lines after it are masked when at least one key line follows; the first other line ends the block, so a header quoted in prose masks nothing after it. The newlines of a match are kept,
+  // so a masked text keeps its line numbers. A JSON-escaped line break (\r\n or \n) and a quote after the last line also end a block. A body line is base64 with a JSON-escaped slash (\/) allowed; a short last line (1 to 15 characters, ending the text, the quote or a line break) is masked only when it ends with `=`, or holds a digit, `+`, `/`, or both upper and lower case letters.
+  // The END search stops at the next BEGIN line, so each unclosed header costs time only up to that line and a text of many headers stays linear.
+  [/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:(?:(?!-----BEGIN )[\s\S])*?-----END \1-----|(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))|(?=\r*(?:\r?\n|(?:\\r)?\\n|$|"))))*(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:(?:[A-Za-z0-9+=]|\/|\\\/){16,}|(?=(?:[A-Za-z0-9+=]|\/|\\\/){0,14}=(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n))|(?:[A-Za-z0-9+=]|\/|\\\/){0,14}(?:[0-9+]|\/|\\\/)|[A-Za-z]{0,14}[a-z][A-Za-z]{0,14}[A-Z]|[A-Za-z]{0,14}[A-Z][A-Za-z]{0,14}[a-z])(?:[A-Za-z0-9+=]|\/|\\\/){1,15}(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n)))(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))|(?:(?:[A-Za-z0-9+=]|\/|\\\/){16,}|(?=(?:[A-Za-z0-9+=]|\/|\\\/){0,14}=(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n))|(?:[A-Za-z0-9+=]|\/|\\\/){0,14}(?:[0-9+]|\/|\\\/)|[A-Za-z]{0,14}[a-z][A-Za-z]{0,14}[A-Z]|[A-Za-z]{0,14}[A-Z][A-Za-z]{0,14}[a-z])(?:[A-Za-z0-9+=]|\/|\\\/){1,15}(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n)))(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))|(?=\r*(?:\r?\n|(?:\\r)?\\n|$|"))))*)/g, (block) => `[REDACTED]${'\n'.repeat(block.split('\n').length - 1)}`],
   // Provider keys have the form <hex>.<chars>. The whole key is masked, so no
   // tail after the dot is left behind; the hex part must not sit inside a longer word.
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],
-  // Headers and credential parameters written inline (x-api-key:, api_key=, Authorization: with or without Bearer).
-  [/\b((?:x-api-key|api-key|api_key|apikey|authorization)\s*[:=]\s*(?:Bearer\s+)?)[^\s"']+/gi, '$1[REDACTED]'],
 ];
+
+// Headers and credential parameters written inline (x-api-key:, api_key=, Authorization: with or without Bearer). The package text of the
+// webchat leaves them out (advisor-input.cjs masks its own inline credentials): a code line such as `apiKey: string;` holds one.
+const INLINE_CREDENTIAL_PATTERN = [/\b((?:x-api-key|api-key|api_key|apikey|authorization)\s*[:=]\s*(?:Bearer\s+)?)[^\s"']+/gi, '$1[REDACTED]'];
+const SPECIFIC_SECRET_PATTERNS = [...CREDENTIAL_SHAPE_PATTERNS, INLINE_CREDENTIAL_PATTERN];
 
 // The generic pattern: any run of 40 or more [A-Za-z0-9_=-] characters. It also matches commit SHAs and long identifiers, so text kept for later reading
 // (maskSpecific) leaves it out.
@@ -43,4 +53,15 @@ function maskSpecific(text) {
   return applyPatterns(text, SPECIFIC_SECRET_PATTERNS);
 }
 
-module.exports = { mask, maskSpecific, SECRET_PATTERNS };
+// The credential shapes without the inline headers and parameters (INLINE_CREDENTIAL_PATTERN).
+function maskCredentialShapes(text) {
+  return applyPatterns(text, CREDENTIAL_SHAPE_PATTERNS);
+}
+
+// The credential shapes without the bearer rule: a file masks only the Authorization header (advisor-input.cjs maskFileSecrets), not a bare `bearer <word>`.
+const SHAPE_PATTERNS_EXCEPT_BEARER = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => pattern !== BEARER_PATTERN);
+function maskCredentialShapesExceptBearer(text) {
+  return applyPatterns(text, SHAPE_PATTERNS_EXCEPT_BEARER);
+}
+
+module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, SECRET_PATTERNS };

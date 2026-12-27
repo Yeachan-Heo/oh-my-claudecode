@@ -8,7 +8,15 @@ export interface TaskListItem {
   /** The group the task belongs to (the heading of TODO.md); set only by the task list tool. */
   phase?: string;
   id?: string;
+  /** The event the task waits for; `state` is set only by `omc gate check --tasks`. */
+  gate?: TaskListGate;
 }
+
+/** The gate of a task: a timer until a time, a GitHub Actions run, or a pull request. */
+export type TaskListGate =
+  | { type: 'timer'; until: string; state?: 'satisfied' | 'open' | 'failed' }
+  | { type: 'gh_run'; id: string; state?: 'satisfied' | 'open' | 'failed' }
+  | { type: 'gh_pr'; number: number; state?: 'satisfied' | 'open' | 'failed' };
 
 /** The list of one agent as the reader returns it. */
 export interface TaskListRecord {
@@ -66,6 +74,51 @@ export function hookEnv(data: { cwd?: unknown } | null | undefined, env?: NodeJS
 export function recordListCall(data: TaskListCallInput, env?: NodeJS.ProcessEnv, now?: number): TaskListRecord | null;
 /** The list of one agent with the events not yet folded; null without a list. */
 export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** The list of a list file (no lock, no write): its fold with the events not yet folded; null without a list. */
+export function readListFile(path: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** Sets the gate state of the gated items of a list file under its lock; true when the file was written. */
+export function setGateStates(path: string, stateOf: (gate: TaskListGate) => TaskListGate['state'] | undefined, env?: NodeJS.ProcessEnv): boolean;
 export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
+/** The text the list keeps for a text: trimmed, masked and cut as the list saves it. */
+export function listTextOf(text: string): string;
+/** The items of the list after one call, or null when the call is not taken: another tool, a refused list call, or a broken file the call does not replace. */
+export function nextList(record: { items?: unknown } | null, data: Partial<TaskListCallInput>, env?: NodeJS.ProcessEnv, broken?: boolean): TaskListItem[] | null;
+
+/** One record of the event journal: the list after one published fold, and the operation of the last call that fold took in. */
+export interface JournalRecord {
+  v: number;
+  seq: number;
+  ts: string;
+  session_id: string;
+  agent: string;
+  op: 'replace' | 'start' | 'done' | 'drop' | 'advance' | 'create' | 'update' | 'complete';
+  tool: string;
+  items: TaskListItem[];
+}
+
+/** The records after a checkpoint. truncated: the checkpoint is below the retained window, and records is then empty. */
+export interface JournalRead {
+  truncated: boolean;
+  since: number;
+  /** The oldest number on disk; null when the records were read in order without a listing. */
+  floor: number | null;
+  head: number;
+  records: JournalRecord[];
+  /** The number of a listed record that cannot be read, or a number missing at or below head: after the returned records the batch stops before it. */
+  hole?: number;
+}
+
+/** Written when OMC_TASK_JOURNAL=1 and OMC_TASK_LIST=1: whether the journal of list changes is on. */
+export function journalOn(env?: NodeJS.ProcessEnv): boolean;
+/** The directory of the journal under the log directory. */
+export function journalDir(env?: NodeJS.ProcessEnv): string;
+/** The records after a checkpoint, oldest first, at most limit. */
+export function readJournal(since: number, limit: number, env?: NodeJS.ProcessEnv): JournalRead;
+
+export function journalHead(env?: NodeJS.ProcessEnv): number;
+/** Removes the records no retention floor protects; the number removed. */
+export function pruneJournal(env?: NodeJS.ProcessEnv, now?: number): number;
+/** Every this many records, a prune runs. */
+export const JOURNAL_PRUNE_EVERY: number;

@@ -136,7 +136,7 @@ describe('drainAndStop — drain timeout', () => {
     writeFileSync(path, 'local');
 
     expect(await handle.drainAndStop()).toEqual({
-      unmerged: [{ workerName: 'worker-1', reason: 'publication-blocked' }],
+      unmerged: [{ workerName: 'worker-1', reason: 'leader-blocked' }],
     });
     expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
     expect(fixture.getBranchSha(fixture.workers[0].branch)).toBe(sha);

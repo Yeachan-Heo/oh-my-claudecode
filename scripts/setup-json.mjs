@@ -5,7 +5,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 hardenWindowsExeSearch();
 
 const [action, input, output, value, version] = process.argv.slice(2);
-const source = (action === 'task' || action === 'complete') && !existsSync(input)
+const source = (action === 'task' || action === 'complete' || action === 'star') && !existsSync(input)
   ? '{}'
   : readFileSync(input, 'utf8').replace(/^\uFEFF/, '');
 // Node 20 lacks JSON.rawJSON. Validate first, then replace numbers with

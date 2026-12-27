@@ -17,7 +17,7 @@ const SURFACE_BUDGET_BYTES = 34290;
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 /** The environment the surface is linted with: every opt-in group the server can enable. */
-const LINT_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_DESKTOP: '1' };
+const LINT_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_DESKTOP: '1', OMC_MEETINGS: '1' };
 
 /**
  * Existing texts the lint flags. Their wording is changed by a separate draft; no other exception is allowed.
@@ -83,8 +83,8 @@ function fakeTool(description: string, schema: z.ZodRawShape = {}): ToolDef {
 
 describe('tool surface lint', () => {
   it('finds no flagged text in tool descriptions, schema fields and instructions with every group enabled', () => {
-    const env = LINT_ENV;
-    expect(surfaceViolations(buildAllTools(env), optInInstructions(env))).toEqual([]);
+    const tools = buildAllTools(LINT_ENV);
+    expect(surfaceViolations(tools, optInInstructions(tools))).toEqual([]);
   });
 
   it('lints the desktop tools too', () => {

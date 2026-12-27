@@ -175,6 +175,27 @@ describe('Project Memory Storage', () => {
       const loaded = await loadProjectMemory(projectRoot);
       expect(loaded?.techStack.packageManager).toBe('yarn');
     });
+
+    it('throws on a write failure when throwOnError is set', async () => {
+      const blocked = path.join(tempDir, 'blocked-state');
+      await fs.writeFile(blocked, 'not a directory');
+      process.env.OMC_STATE_DIR = blocked;
+      const memory = createBaseMemory(projectRoot);
+      await expect(saveProjectMemory(projectRoot, memory, { throwOnError: true })).rejects.toThrow();
+    });
+  });
+
+  describe('saveProjectMemory with publishing on', () => {
+    it('still writes the memory file when the memory has no customNotes array', async () => {
+      process.env.OMC_MEMORY_PUBLISH = '1';
+      try {
+        const memory = { ...createBaseMemory(projectRoot), customNotes: undefined } as unknown as ProjectMemory;
+        await saveProjectMemory(projectRoot, memory);
+        expect(await loadProjectMemory(projectRoot)).not.toBeNull();
+      } finally {
+        delete process.env.OMC_MEMORY_PUBLISH;
+      }
+    });
   });
 
   describe('loadProjectMemory', () => {
