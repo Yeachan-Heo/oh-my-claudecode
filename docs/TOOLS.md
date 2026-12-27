@@ -2646,6 +2646,7 @@ Keys added for the modes:
 - Where the data goes: the callee's voice goes to Deepgram (Flux speech recognition). The agent's words go to Fish Audio (speech output). The text of the conversation goes to a `claude` session with `fastModel`, as in fast mode. Twilio carries the call audio.
 - The call lasts at most 10 minutes. Twilio stops it at 660 seconds, and the session ends it 10 minutes after the stream starts.
 - If the stream cannot start from the settings (the key or the voice is missing), the call runs as `classic` and the result gives the reason. If the stream fails during the call, Twilio returns to the call's action address and the call continues as `classic` from the callee's last words; the report has a `Fallback` line that names `stream`.
+- Stream needs a policy other than `none`: the call's `policy`, or `defaultPolicy` when the call names none. With `none` the call is refused before a number is dialled, named or from `defaultMode`.
 - `continue_call` is refused on a stream call. `speak_to_user` and `steer_call` work as on a fast call.
 - Stream needs the `twilio` provider and `OMC_TWILIO_AUTH_TOKEN`; it is not available on `telnyx` or `plivo`.
 

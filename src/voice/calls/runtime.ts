@@ -74,6 +74,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
   const { config, env } = options;
   const stateDir = options.stateDir ?? defaultVoiceStateDir();
   const provider = options.provider ?? buildProvider(config, env);
+  const instructionsFile = config.fastInstructionsFile;
   // The relay and the stream calls write their records through the manager, which opens their sessions through them: both are
   // set right after the manager, before any call can be made.
   let relay: Relay | undefined;
@@ -94,6 +95,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       if (relay === undefined) throw new Error(`fast calls need the twilio provider, not ${config.provider}`);
       return relay.open(record);
     },
+    readInstructions: instructionsFile === undefined ? undefined : () => readFastInstructions(instructionsFile),
     now: options.now,
   });
   const startAgent = withFastInstructions(config, options.startFast ?? startFastAgent);

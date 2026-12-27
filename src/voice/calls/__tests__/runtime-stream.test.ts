@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CallsConfig } from '../config.js';
-import { MockProvider } from '../core.js';
+import { MockProvider, formatCallReport, type ConsultInput } from '../core.js';
 import type { FastAgent, StartFastAgent } from '../fast-agent.js';
 import type { StreamDeps } from '../stream-session.js';
 import { createVoiceRuntime } from '../runtime.js';
@@ -89,13 +89,18 @@ const agentStub: FastAgent = {
 let root: string;
 let provider: MockProvider;
 
-function runtimeFor(cfg: CallsConfig, env: NodeJS.ProcessEnv, startFast?: StartFastAgent) {
+function runtimeFor(
+  cfg: CallsConfig,
+  env: NodeJS.ProcessEnv,
+  startFast?: StartFastAgent,
+  consult: (input: ConsultInput) => Promise<string> = async () => 'ok',
+) {
   return createVoiceRuntime({
     config: cfg,
     env,
     provider,
     stateDir: join(root, 'state'),
-    consult: async () => 'ok',
+    consult,
     deliver: async () => undefined,
     startFast,
   });
@@ -195,6 +200,44 @@ describe('stream calls in the voice runtime', () => {
     runtimeFor(config({ fastInstructionsFile: file }), fullEnv(), startFast);
     await mocks.streamDeps.current!.startAgent({ task: TASK, policy: 'owner', model: 'haiku' });
     expect(startFast).toHaveBeenCalledWith(expect.objectContaining({ instructions: 'Mów krótko.\n' }));
+  });
+
+  it.each(['stream', 'fast'] as const)('gives the standing instructions to the turns of a %s call that fell back to classic', async (mode) => {
+    const file = join(root, 'instructions.md');
+    writeFileSync(file, 'Mów krótko.\n');
+    const consult = vi.fn(async (_input: ConsultInput) => 'Dobrze.');
+    (mode === 'stream' ? mocks.streamOpen : mocks.relayOpen).mockRejectedValueOnce(new Error(`${mode}: the line closed`));
+    const runtime = runtimeFor(config({ fastInstructionsFile: file }), fullEnv(), undefined, consult);
+    const record = await runtime.manager.initiate({ to: TO, task: TASK, mode });
+    expect(record).toMatchObject({ mode: 'classic', fallback: { from: mode } });
+    expect(await runtime.manager.continueCall(record.callId)).toBe('Dobrze.');
+    expect(consult).toHaveBeenCalledWith(expect.objectContaining({ instructions: 'Mów krótko.\n' }));
+    await runtime.close();
+  });
+
+  it('gives a classic call that never went live no instructions', async () => {
+    const file = join(root, 'instructions.md');
+    writeFileSync(file, 'Mów krótko.\n');
+    const consult = vi.fn(async (_input: ConsultInput) => 'Dobrze.');
+    const runtime = runtimeFor(config({ fastInstructionsFile: file }), fullEnv(), undefined, consult);
+    const record = await runtime.manager.initiate({ to: TO, task: TASK });
+    await runtime.manager.continueCall(record.callId);
+    expect(consult.mock.calls[0][0].instructions).toBeUndefined();
+    await runtime.close();
+  });
+
+  it('keeps a fallen-back call open when the instructions file cannot be read, and names the reason', async () => {
+    const file = join(root, 'missing.md');
+    const consult = vi.fn(async (_input: ConsultInput) => 'Dobrze.');
+    mocks.streamOpen.mockRejectedValueOnce(new Error('stream: the line closed'));
+    const runtime = runtimeFor(config({ fastInstructionsFile: file }), fullEnv(), undefined, consult);
+    const record = await runtime.manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+    expect(await runtime.manager.continueCall(record.callId)).toBe('Dobrze.');
+    expect(consult.mock.calls[0][0].instructions).toBeUndefined();
+    const current = runtime.manager.get(record.callId);
+    expect(current.state).not.toBe('failed');
+    expect(formatCallReport(current)).toContain(`Owner instructions not read: calls.json fastInstructionsFile ${file} cannot be read: ENOENT.\n`);
+    await runtime.close();
   });
 
   it('speaks an owner line on a stream call through its session, and refuses continue on it', async () => {

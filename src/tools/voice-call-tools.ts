@@ -124,6 +124,9 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
           if (!isSet(env.OMC_FISH_API_KEY)) throw new Error('stream mode needs OMC_FISH_API_KEY in the environment.');
           if (!isSet(env.OMC_DEEPGRAM_API_KEY)) throw new Error('stream mode needs OMC_DEEPGRAM_API_KEY in the environment.');
         }
+        if ((args.policy ?? runtime.config.defaultPolicy) === 'none') {
+          throw new Error('stream mode needs a policy other than none: the live session would speak for the agent.');
+        }
       }
       await runtime.ensureReceiver();
       const record = await manager.initiate({ to: args.to, task: args.task, policy: args.policy, mode });

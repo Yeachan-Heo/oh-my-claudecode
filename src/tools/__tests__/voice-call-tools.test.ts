@@ -500,12 +500,40 @@ describe('voice_call modes and the receiver', () => {
   });
 
   it('places a stream call on the twilio provider and names the mode', async () => {
-    // The reply names policy none, so this call keeps that policy. The stand-in session does not refuse it.
-    const runtime = await streamRuntime({ defaultPolicy: 'none' });
+    const runtime = await streamRuntime();
     const reply = replyOf(await initiate(runtime, { mode: 'stream' }));
-    expect(reply).toMatch(/Call [0-9a-f-]{36} initiated \(stream, policy none\)\./);
+    expect(reply).toMatch(/Call [0-9a-f-]{36} initiated \(stream, policy owner\)\./);
     expect(reply).not.toContain('Fallback to classic');
     expect(runtime.manager.list()).toEqual([expect.objectContaining({ mode: 'stream', state: 'initiated' })]);
+  });
+
+  /** Runs one initiate_call that must be refused, and checks that the provider dialled no number. */
+  async function expectStreamRefusedBeforeDialing(runtime: VoiceRuntime, args: Record<string, unknown>, message: string) {
+    const dial = vi.spyOn(MockProvider.prototype, 'initiate');
+    try {
+      const result = await initiate(runtime, args);
+      expect(result).toHaveProperty('isError', true);
+      expect(replyOf(result)).toContain(message);
+      expect(dial).not.toHaveBeenCalled();
+      expect(runtime.manager.list()).toEqual([]);
+    } finally {
+      dial.mockRestore();
+    }
+  }
+
+  it('refuses a named stream mode with policy none, and does not dial', async () => {
+    const runtime = await streamRuntime({ defaultPolicy: 'none' });
+    await expectStreamRefusedBeforeDialing(runtime, { mode: 'stream' }, 'stream mode needs a policy other than none');
+  });
+
+  it('refuses a named stream mode whose call policy is none, even when the settings allow a policy', async () => {
+    const runtime = await streamRuntime({ defaultPolicy: 'owner' });
+    await expectStreamRefusedBeforeDialing(runtime, { mode: 'stream', policy: 'none' }, 'stream mode needs a policy other than none');
+  });
+
+  it('refuses a stream mode from the settings with policy none, and does not dial', async () => {
+    const runtime = await streamRuntime({ defaultMode: 'stream', defaultPolicy: 'none' });
+    await expectStreamRefusedBeforeDialing(runtime, {}, 'stream mode needs a policy other than none');
   });
 
   it('refuses continue_call on a stream call and lets speak_to_user through', async () => {

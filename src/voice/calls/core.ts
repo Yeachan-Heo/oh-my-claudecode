@@ -44,6 +44,8 @@ export interface CallRecord {
   reportedAt?: string;
   /** Set when a live call moved to classic: the mode it left, why, and when. */
   fallback?: Fallback;
+  /** Why the owner's instructions could not be read for the last turn of a call that fell back. Cleared when they read again. */
+  instructionsError?: string;
   /** The timing of each fast turn. Only calls that began in a live mode have it. */
   turns?: TurnTiming[];
 }
@@ -150,6 +152,8 @@ export interface ConsultInput {
   /** True for the first line of a call, when it has just been answered. Defaults to heard === null. */
   opening?: boolean;
   policy: CallPolicy;
+  /** The owner's standing instructions. Set only on a turn of a call that fell back to classic from a live mode. */
+  instructions?: string;
 }
 
 export interface CallManagerOptions {
@@ -164,6 +168,8 @@ export interface CallManagerOptions {
   consult: (input: ConsultInput) => Promise<string>;
   /** Opens the live session of a fast or stream call. Runs after the record is written and before the number is dialled. */
   openLive?: (record: CallRecord) => Promise<LiveCall>;
+  /** Reads the owner's standing instructions. Throws when the file cannot be read; the turn then goes without them. */
+  readInstructions?: () => string;
   now?: () => number;
   newId?: () => string;
 }
@@ -338,11 +344,29 @@ export class CallManager implements LiveCallWriter {
       heard,
       opening,
       policy: record.policy,
+      instructions: this.instructionsOf(record),
     });
     // The call may have ended while the agent wrote the line; a line is not written to a finished call.
     const current = this.get(callId);
     if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
     return spoken;
+  }
+
+  /**
+   * The owner's standing instructions for a turn of a call that fell back to classic. A file that cannot be read leaves the turn
+   * without them, and the reason goes on the record. The text itself is never stored.
+   */
+  private instructionsOf(record: CallRecord): string | undefined {
+    if (record.fallback === undefined || this.options.readInstructions === undefined) return undefined;
+    try {
+      const instructions = this.options.readInstructions();
+      if (record.instructionsError !== undefined) this.write({ ...this.get(record.callId), instructionsError: undefined });
+      return instructions;
+    } catch (error) {
+      const message = reason(error);
+      if (record.instructionsError !== message) this.write({ ...this.get(record.callId), instructionsError: message });
+      return undefined;
+    }
   }
 
   private writeAgentLine(callId: string, text: string): void {
@@ -587,6 +611,7 @@ export function formatCallReport(record: CallRecord): string {
   const lines = [`Voice call ${record.callId} to ${record.to}: ${state}.`, `Task: ${record.task}`];
   if (isLiveMode(record.mode) || record.fallback !== undefined) {
     if (record.fallback !== undefined) lines.push(`Fallback: ${record.fallback.from} to classic at ${record.fallback.at}: ${record.fallback.reason}.`);
+    if (record.instructionsError !== undefined) lines.push(`Owner instructions not read: ${record.instructionsError}.`);
     lines.push(turnsLine(record.turns ?? []));
     lines.push('Turn times end at the first text sent to the provider. They do not include speech recognition or the voice of the provider.');
   }

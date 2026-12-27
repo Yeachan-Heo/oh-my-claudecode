@@ -42,7 +42,11 @@ describe('voice call manager', () => {
   let provider: MockProvider;
   let store: CallStore;
 
-  const build = (defaultPolicy: 'none' | 'safe-read-only' = 'safe-read-only', openLive?: (record: CallRecord) => Promise<LiveCall>) =>
+  const build = (
+    defaultPolicy: 'none' | 'safe-read-only' = 'safe-read-only',
+    openLive?: (record: CallRecord) => Promise<LiveCall>,
+    readInstructions?: () => string,
+  ) =>
     new CallManager({
       provider,
       store,
@@ -53,6 +57,7 @@ describe('voice call manager', () => {
       now: () => clock,
       newId: () => 'call-1',
       openLive,
+      readInstructions,
     });
 
   beforeEach(() => {
@@ -486,6 +491,45 @@ describe('voice call manager', () => {
     const TO = '+48500000000';
     const TASK = 'umów wizytę';
     const openLiveCall = (live: FakeLive) => vi.fn(async (_record: CallRecord): Promise<LiveCall> => live);
+
+    it('gives the owner instructions to the turns of a call that fell back to classic', async () => {
+      const manager = build('safe-read-only', openLiveCall(fakeLive()), () => 'Nie podawaj ceny.');
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      manager.fallBackToClassic('call-1', 'stream: the line to Deepgram closed');
+      await manager.continueCall('call-1');
+      expect(consult.mock.calls[0][0]).toMatchObject({ instructions: 'Nie podawaj ceny.' });
+    });
+
+    it('gives no instructions to a plain classic call, and does not read the file for it', async () => {
+      const read = vi.fn(() => 'Nie podawaj ceny.');
+      const manager = build('safe-read-only', undefined, read);
+      await manager.initiate({ to: TO, task: TASK });
+      await manager.continueCall('call-1');
+      expect(consult.mock.calls[0][0].instructions).toBeUndefined();
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('runs the turn without the instructions when the file cannot be read, keeps the call open, and reads again on the next turn', async () => {
+      let readable = false;
+      const read = () => {
+        if (!readable) throw new Error('calls.json fastInstructionsFile /x cannot be read: ENOENT');
+        return 'Nie podawaj ceny.';
+      };
+      const manager = build('safe-read-only', openLiveCall(fakeLive()), read);
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      manager.fallBackToClassic('call-1', 'stream: the line to Deepgram closed');
+      expect(await manager.continueCall('call-1')).toBe('Dobrze, sprawdzę.');
+      expect(consult.mock.calls[0][0].instructions).toBeUndefined();
+      expect(manager.get('call-1')).toMatchObject({
+        mode: 'classic',
+        instructionsError: 'calls.json fastInstructionsFile /x cannot be read: ENOENT',
+      });
+      expect(manager.get('call-1').state).not.toBe('failed');
+      readable = true;
+      await manager.continueCall('call-1');
+      expect(consult.mock.calls[1][0].instructions).toBe('Nie podawaj ceny.');
+      expect(manager.get('call-1').instructionsError).toBeUndefined();
+    });
 
     it('gives the provider the 660 s time limit for a stream call', async () => {
       const manager = build('safe-read-only', openLiveCall(fakeLive()));

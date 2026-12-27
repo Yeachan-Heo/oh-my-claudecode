@@ -28,6 +28,8 @@ export function turnPrompt(input: ConsultInput): string {
   return [
     'You speak for the owner on a phone call. Answer in one short sentence, in the language the callee uses.',
     POLICY_LINES[input.policy],
+    // The same lines as the brief of a live session, so the owner's instructions read alike on both paths.
+    ...(input.instructions === undefined ? [] : ["The owner's standing instructions for this call. Follow them.", input.instructions]),
     `Task: ${input.task}`,
     ...(input.notes.length > 0 ? ['Owner notes:', ...input.notes.map((note) => `- ${note}`)] : []),
     ...(situation === undefined ? [] : [situation]),
