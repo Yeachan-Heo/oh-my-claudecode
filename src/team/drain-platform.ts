@@ -472,8 +472,19 @@ export function captureActiveGitLocks(
       budget.pins++;
     } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
   };
+  // A child scanned before it applies -C still has its parent's cwd. Key each
+  // lookup by cwd so that early result is not reused after the child moves.
+  const lookupKey = (pid: number, invocation: GitInvocation): string | undefined => {
+    try {
+      return [pid, stats.get(pid)?.start ?? '', readlinkSync(`/proc/${pid}/cwd`), ...invocation.globalArgs].join('\0');
+    } catch {
+      return undefined;
+    }
+  };
   const sameRepository = (pid: number, invocation: GitInvocation): boolean => {
-    const cacheKey = `repo:${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}`;
+    const key = lookupKey(pid, invocation);
+    if (!key) return false;
+    const cacheKey = `repo:${key}`;
     const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveChildCommonDir(pid, invocation.globalArgs, deadline));
     if (!resolved) return false;
     try {
@@ -523,7 +534,9 @@ export function captureActiveGitLocks(
       if (!lock || !lstatSync(lock, { throwIfNoEntry: false })?.isFile()) continue;
       const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
       if (sameFile(lock, target)) continue;
-      const cacheKey = `${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}:${value}`;
+      const key = lookupKey(pid, invocation);
+      if (!key) continue;
+      const cacheKey = `revision:${key}\0${value}`;
       const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveRevision(pid, invocation.globalArgs, value, deadline));
       if (resolved) pin(pid, name, resolved);
     }

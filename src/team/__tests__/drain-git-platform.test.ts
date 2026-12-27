@@ -12,10 +12,14 @@ import { processTreePids } from '../drain-batch.js';
 const revisionQueries: Array<{ timeout?: number; args?: readonly string[] }> = [];
 const commonQueries: Array<{ timeout?: number; args?: readonly string[] }> = [];
 let failingLookup: string | undefined;
+let reportedCwd: { pid: number; cwd: string } | undefined;
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    readlinkSync: ((path: Parameters<typeof actual.readlinkSync>[0]) =>
+      reportedCwd && path === `/proc/${reportedCwd.pid}/cwd` ? reportedCwd.cwd : actual.readlinkSync(path)
+    ) as typeof actual.readlinkSync,
     readFileSync: ((path: Parameters<typeof actual.readFileSync>[0], ...rest: unknown[]) => {
       if (typeof path === 'string' && /\/proc\/\d+\/task\/\d+\/children$/.test(path)) {
         const error = new Error('ENOENT') as NodeJS.ErrnoException;
@@ -366,6 +370,41 @@ fi
       if (second) stopChild(second.child);
       await first.closed;
       if (second) await second.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('looks up the repository again after a child applies -C', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const other = join(dirname(repo), 'other-repo');
+    execFileSync('git', ['clone', '-q', repo, other], { stdio: 'ignore' });
+    const hooks = join(root!, 'moved-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const foreign = start(['-C', other, 'update-ref', 'refs/heads/target', sha], hooks);
+    try {
+      await vi.waitFor(() => expect(existsSync(join(hooks, 'reference-transaction.ready'))).toBe(true),
+        { timeout: 5000, interval: 10 });
+      const cache: LookupCache = new Map();
+      const budget = { pins: 0, exhausted: false };
+      const capture = () =>
+        captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, foreign.child.pid, cache);
+      commonQueries.length = 0;
+      reportedCwd = { pid: foreign.child.pid!, cwd: repo };
+      capture();
+      expect(commonQueries).toHaveLength(1);
+      reportedCwd = undefined;
+      const lock = join(common, 'refs/heads/target.lock');
+      mkdirSync(dirname(lock), { recursive: true });
+      writeFileSync(lock, `${sha}\n`);
+      capture();
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'refs/heads/target.lock'))).toBe(false);
+      expect(commonQueries).toHaveLength(2);
+    } finally {
+      reportedCwd = undefined;
+      stopChild(foreign.child);
+      await foreign.closed;
     }
   });
 
