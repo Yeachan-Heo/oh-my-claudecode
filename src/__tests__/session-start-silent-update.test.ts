@@ -384,6 +384,26 @@ describeUnix('standalone SessionStart hook: silentAutoUpdate', () => {
   }, CASE_TIMEOUT_MS);
 });
 
+// Windows relay: the flag runs `omc update --background` through PATH and waits for it. The detached node process that starts the flag on
+// Windows is not checked by this suite; only the flag itself runs here.
+describeUnix('--run-silent-update relay', () => {
+  it('runs omc update --background through PATH and exits when omc exits', () => {
+    const fixture = newFixture();
+    const relayBin = join(fixture.home, 'relay-bin');
+    mkdirSync(relayBin, { recursive: true });
+    writeStub(relayBin, 'omc', 'echo "omc $*" >> "$OMC_TEST_LOG"\nexit 0\n');
+
+    execFileSync(process.execPath, [HOOK, '--run-silent-update'], {
+      input: '',
+      encoding: 'utf-8',
+      env: { ...process.env, PATH: [relayBin, process.env.PATH ?? ''].join(delimiter), OMC_TEST_LOG: fixture.log },
+      timeout: HOOK_TIMEOUT_MS,
+    });
+
+    expect(readFileSync(fixture.log, 'utf-8')).toBe('omc update --background\n');
+  }, CASE_TIMEOUT_MS);
+});
+
 // The hook's omcPluginEnabled() mirrors hasEnabledOmcPlugin() in src/installer/index.ts. The installer reads its SETTINGS_FILE, which is
 // this layout's CLAUDE_DIR/settings.json. Each case writes the same settings to that file and to the hook's config dir, asks the
 // installer, and checks that the real hook starts the update exactly when the installer finds no enabled OMC plugin.
