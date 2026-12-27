@@ -12,6 +12,7 @@ import { writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { runRecall } from '../recall.js';
 import { startFakeService, writeProviderFiles, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const SESSION = 'session-disable-external-llm';
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
@@ -19,13 +20,17 @@ const ON = { OMC_MEMORY_RECALL: 'on' };
 const REMOTE_JUDGE = 'https://judge.example/v1/chat';
 const REMOTE_RERANK = 'https://rerank.example/v1';
 const REMOTE_MEMORY = 'https://memory.example.test';
+const REMOTE_EMBED = 'https://embeddings.example.test/v1';
 const APPROVED = 'Deploy tylko w czwartek po 14:00';
 const FREE = 'Deploy checklist notes in full.';
+/** Variables that decide the security switch and the embedding endpoint; each test starts without them. */
+const CLEARED_ENV = ['OMC_SECURITY', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL'] as const;
 
 let root: string;
 let home: string;
 let savedHome: string | undefined;
 let savedIndex: string | undefined;
+let savedEnv: Record<string, string | undefined> = {};
 let service: FakeService | null = null;
 
 function wikiPage(filename: string, title: string, content: string, extra: Partial<WikiPageFrontmatter> = {}): WikiPage {
@@ -53,11 +58,17 @@ function seedPages(): void {
   writePage(root, wikiPage('checklist.md', 'Deploy checklist', FREE, { recall: true }));
 }
 
-/** Writes the project file that turns the switch on for the recall root, as a user would. */
-async function setSwitch(on: boolean): Promise<void> {
+/** Writes the project file that turns the switch on for `dir` (the recall root by default), as a user would. */
+async function setSwitch(on: boolean, dir: string = root): Promise<void> {
   if (!on) return;
-  await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
-  await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+  await fsp.mkdir(path.join(dir, '.claude'), { recursive: true });
+  await fsp.writeFile(path.join(dir, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+}
+
+/** Makes the process run in `dir`, as a session started there does. The security cache is cleared for the new directory. */
+function runningIn(dir: string): void {
+  vi.spyOn(process, 'cwd').mockReturnValue(dir);
+  clearSecurityConfigCache();
 }
 
 function judgeAnswer(relevant: number[]): Response {
@@ -82,6 +93,10 @@ beforeEach(async () => {
   savedIndex = process.env.OMC_MEMORY_INDEX;
   process.env.HOME = home;
   process.env.OMC_MEMORY_INDEX = '1';
+  savedEnv = Object.fromEntries(CLEARED_ENV.map(key => [key, process.env[key]]));
+  for (const key of CLEARED_ENV) delete process.env[key];
+  // The working directory is a neutral one, so the project file of the repository does not decide a test.
+  runningIn(home);
 });
 
 afterEach(async () => {
@@ -92,6 +107,11 @@ afterEach(async () => {
   else process.env.HOME = savedHome;
   if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
   else process.env.OMC_MEMORY_INDEX = savedIndex;
+  for (const key of CLEARED_ENV) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  clearSecurityConfigCache();
   await fsp.rm(root, { recursive: true, force: true });
   await fsp.rm(home, { recursive: true, force: true });
 });
@@ -185,5 +205,84 @@ describe('disableExternalLLM and the external memory search', () => {
     await recall(env);
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('disableExternalLLM and the project directory', () => {
+  it('applies the switch of the project root when the process runs in another directory: judge and provider get no request', async () => {
+    await setSwitch(true);
+    seedPages();
+    runningIn(home);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+
+    const context = await recall({ ...env, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).toContain(APPROVED);
+    expect(context).not.toContain(FREE);
+  });
+
+  it('applies the switch of the project root when the process runs in another directory: no remote embedding request', async () => {
+    await setSwitch(true);
+    seedPages();
+    runningIn(home);
+    process.env.OMC_EMBED_URL = REMOTE_EMBED;
+    process.env.OMC_EMBED_MODEL = 'text-embedding-3-small';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"data":[]}'));
+
+    const context = await recall(ON);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).toContain(APPROVED);
+  });
+
+  it('applies a switch that is only in the working directory to the judge, the reranker and the provider', async () => {
+    const app = path.join(root, 'packages', 'app');
+    await setSwitch(true, app);
+    seedPages();
+    runningIn(app);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    const providerEnv = writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
+
+    await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
+    await recall({ ...ON, OMC_MEMORY_RERANK_URL: REMOTE_RERANK });
+    await recall({ ...ON, ...providerEnv });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls a judge at the literal address [::1] with the switch set', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: 'http://[::1]:9/judge' });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(context).toContain(FREE);
+  });
+
+  it('calls a reranker at the literal address 127.0.0.1 with the switch set', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => rerankAnswer());
+
+    const context = await recall({ ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9' });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(context).toContain(FREE);
+  });
+
+  it('with the switch set, a remote judge is not configured and a local reranker still works', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => rerankAnswer());
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9' });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('http://127.0.0.1:9/rerank');
+    expect(context).toContain(FREE);
   });
 });

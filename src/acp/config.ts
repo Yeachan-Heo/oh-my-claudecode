@@ -12,7 +12,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getSecurityConfig, isExternalLLMDisabled } from '../lib/security-config.js';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { getOmcRoot, sameCanonicalPath } from '../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../utils/paths.js';
 import { AcpError } from './jsonrpc.js';
@@ -138,7 +138,7 @@ export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec
  * external provider. `cwd` is the directory the agent runs in (`--cwd`), so its project file counts.
  */
 export function externalAliasBlocked(alias: string, cwd: string = process.cwd()): boolean {
-  return alias !== 'claude' && (isExternalLLMDisabled() || getSecurityConfig(cwd).disableExternalLLM);
+  return alias !== 'claude' && isExternalLLMDisabled(cwd);
 }
 
 export function assertAgentAllowed(alias: string, cwd: string = process.cwd()): void {

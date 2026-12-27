@@ -132,8 +132,9 @@ describe('ACP external providers under disableExternalLLM', () => {
     expect(externalAliasBlocked('claude')).toBe(false);
   });
 
-  it('refuses a non-claude alias when the project file of the --cwd directory sets disableExternalLLM', () => {
-    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+  it('refuses a non-claude alias when the project file of the --cwd directory sets disableExternalLLM', async () => {
+    const actual = await vi.importActual<typeof import('../../lib/security-config.js')>('../../lib/security-config.js');
+    vi.mocked(isExternalLLMDisabled).mockImplementation(actual.isExternalLLMDisabled);
     const dir = mkdtempSync(join(tmpdir(), 'omc-acp-security-'));
     try {
       mkdirSync(join(dir, '.claude'));
@@ -146,7 +147,8 @@ describe('ACP external providers under disableExternalLLM', () => {
   });
 
   it('omc acp run refuses an alias that the --cwd project file blocks, before the adapter starts', async () => {
-    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    const actual = await vi.importActual<typeof import('../../lib/security-config.js')>('../../lib/security-config.js');
+    vi.mocked(isExternalLLMDisabled).mockImplementation(actual.isExternalLLMDisabled);
     const { cwd, log } = projectWithAlias([]);
     mkdirSync(join(cwd, '.claude'));
     writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
