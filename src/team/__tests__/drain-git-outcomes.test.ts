@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readFileSync, readlinkSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
@@ -88,7 +88,8 @@ describe('Team drain Git outcomes', () => {
     const handle = await start();
     if (process.platform !== 'win32') {
       const dir = git(handle.getState().mergerWorktreePath, 'rev-parse', '--absolute-git-dir');
-      expect(readlinkSync(join(dir, 'HEAD'))).toBe('refs/heads/' + config.leaderBranch);
+      // The merger is detached: symlink refs must never attach it to the leader branch.
+      expect(readFileSync(join(dir, 'HEAD'), 'utf8').trim()).toBe(fixture.getBranchSha(config.leaderBranch));
     }
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');

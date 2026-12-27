@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: "Desktop control through the qwen-cua-driver MCP server, opt-in with OMC_COMPUTER=1: read the window state before acting, verify after, and stop at guard denials."
+description: "Desktop control via qwen-cua-driver MCP, opt-in with OMC_COMPUTER=1; verify each action."
 ---
 
 # Computer Use

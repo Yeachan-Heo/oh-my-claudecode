@@ -38,8 +38,8 @@ const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
 
 /** The table's names for the registry's variant keys, in display order. */
-const PATH_LABELS = { ts: 'ts', script: 'node', hook: 'hook' };
-const PATH_ORDER = ['ts', 'script', 'hook'];
+const PATH_LABELS = { ts: 'ts', script: 'node' };
+const PATH_ORDER = ['ts', 'script'];
 
 /** The type labels of one question set, in set order. */
 function setTypes(set) {
@@ -51,42 +51,28 @@ function setTypes(set) {
   return labels;
 }
 
-/**
- * "Noul + Score" for one sending path. The ts and script variants hold
- * question sets; the hooks-host compaction module holds the main score
- * question plus the optional paste question and the optional block verdicts
- * (the blocks are rated by level, like a score question). The named main
- * template is the same question in the named shape, not another type.
- */
+/** "Noul + Score" for one sending path: the labels of its question sets, in set order. */
 function pathTypes(variant) {
-  if (variant?.questionSets) {
-    const labels = [];
-    for (const set of variant.questionSets) {
-      for (const label of setTypes(set)) {
-        if (!labels.includes(label)) labels.push(label);
-      }
+  const labels = [];
+  for (const set of variant.questionSets) {
+    for (const label of setTypes(set)) {
+      if (!labels.includes(label)) labels.push(label);
     }
-    return labels.join(' + ') || '—';
   }
-  return ['Score', 'Noul paste', 'block score'].join(' + ');
+  return labels.join(' + ') || '—';
 }
 
 /**
  * The Type cell. One label ("Noul + Score") when every sending path of the
  * point asks the same types; otherwise the types per path
  * ("ts: Noul + Score; node: Noul"), so a reader of one path sees the whole
- * contract. The hooks-host compaction path also says that its paste and
- * block questions depend on their options.
+ * contract.
  */
 function typeCell(point) {
   const { variants } = JEV_POINTS[point];
   const cells = PATH_ORDER.filter((path) => variants[path]).map((path) => {
     const types = pathTypes(variants[path]);
-    const shown =
-      path === 'hook'
-        ? `${types} (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS)`
-        : types;
-    return { types, shown: `${PATH_LABELS[path]}: ${shown}` };
+    return { types, shown: `${PATH_LABELS[path]}: ${types}` };
   });
   const distinct = new Set(cells.map((cell) => cell.types));
   if (distinct.size === 1) return cells[0].types;

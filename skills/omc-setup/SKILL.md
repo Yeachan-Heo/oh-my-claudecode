@@ -1,6 +1,6 @@
 ---
 name: omc-setup
-description: Install or refresh oh-my-claudecode for plugin, npm, and local-dev setups from the canonical setup flow
+description: "Install or refresh oh-my-claudecode for plugin, npm, or local-dev setups."
 level: 2
 ---
 
@@ -91,6 +91,13 @@ bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh
 ```
 
 The script is the sole cache resolver. It accepts only complete plugin roots (canonical `docs/CLAUDE.md`, coordinator artifact, and `wiki` skill), chooses a strict full-SemVer cache version, verifies the compiled-source handshake, and fails closed on coordinator protocol or status disagreement. Do not download configuration or mutate `CLAUDE.md` outside that coordinator.
+
+## Uninstall
+
+`/plugin uninstall` removes the plugin files but leaves OMC's entries in the Claude config directory. Run the uninstall script first, while the plugin is still installed:
+
+1. Resolve the absolute path of this plugin's `scripts/uninstall.sh` first: expand `${CLAUDE_PLUGIN_ROOT}` to its real value, check that the file exists, and never show the variable itself. Then ask the user to run `bash /absolute/path/scripts/uninstall.sh` in their own terminal and answer `y`. The script prompts on the terminal, so this session cannot answer it. It removes OMC's hook registrations and HUD statusLine from `settings.json` and the OMC block from `CLAUDE.md`; other text is kept, and backups are written as `settings.json.bak` and `CLAUDE.md.bak`.
+2. Then run `/plugin uninstall oh-my-claudecode@oh-my-claudecode`.
 
 ## Pre-Setup Check: Already Configured?
 

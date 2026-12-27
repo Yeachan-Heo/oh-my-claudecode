@@ -146,7 +146,7 @@ node "$S" cache-stale
 
 The fix for a missing or outdated CLAUDE.md (the rule of "Fix: Missing/Outdated CLAUDE.md" in the skill, whose condition the skill keeps):
 
-Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block: in `preserve` style when a `CLAUDE-omc.md` companion exists (the file-split layout that Step 4 accepts), so the companion is updated and `CLAUDE.md` keeps its import; otherwise in `overwrite` style (`global`), so the text of the file outside the OMC block stays and the OMC block is written inline in CLAUDE.md. It runs with `CLAUDE_CONFIG_DIR` set to the normalized configuration directory (`$C`), so it reads the same profile as the diagnostics. If a `CLAUDE-omc.md` companion has content outside its OMC block or no single managed block at all, the block refuses and writes nothing rather than replace that content. If `CLAUDE.md` ends inside an open code fence, HTML comment, or raw HTML block while a companion exists, the block refuses as well: the coordinator appends the companion import after that block, where it would not load. If `CLAUDE.md` names a `CLAUDE-*.md` companion other than a direct `CLAUDE-omc.md` (a different name, case variant, or path-qualified import), the block refuses and writes nothing: the coordinator can only keep the `CLAUDE-omc.md` split, and an inline OMC block beside that import would load both versions. The block also binds the script to the plugin root the diagnostics read (`CLAUDE_PLUGIN_ROOT` when it exists or is a managed-cache path, otherwise an existing `OMC_PLUGIN_ROOT`; if neither is usable, setup keeps its cache resolution and also prefers a newer complete version of the current profile's cache over its own package); when that root lies outside the managed plugin cache, setup repairs with it instead of a registered cache installation, and a missing managed-cache root keeps the current profile's cache policy, so the version written is the one the diagnostics compare. The script backs up an existing file before it changes it, and its `Coordinator backup:` lines give each path. The script refuses a symlinked target. The script refuses a symlinked target. It does not install the optional `wiki` skill, so an existing skill in the configuration directory is left untouched. Run this block whole, in one Bash call:
+Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block: in `preserve` style when a `CLAUDE-omc.md` companion exists (the file-split layout that Step 4 accepts), so the companion is updated and `CLAUDE.md` keeps its import; otherwise in `overwrite` style (`global`), so the text of the file outside the OMC block stays and the OMC block is written inline in CLAUDE.md. It runs with `CLAUDE_CONFIG_DIR` set to the normalized configuration directory (`$C`), so it reads the same profile as the diagnostics. If a `CLAUDE-omc.md` companion has content outside its OMC block or no single managed block at all, the block refuses and writes nothing rather than replace that content. If `CLAUDE.md` ends inside an open code fence, HTML comment, or raw HTML block while a companion exists, the block refuses as well: the coordinator appends the companion import after that block, where it would not load. If `CLAUDE.md` names a `CLAUDE-*.md` companion other than a direct `CLAUDE-omc.md` (a different name, case variant, or path-qualified import), the block refuses and writes nothing: the coordinator can only keep the `CLAUDE-omc.md` split, and an inline OMC block beside that import would load both versions. The block also binds the script to the plugin root the diagnostics read (`CLAUDE_PLUGIN_ROOT` when it exists or is a managed-cache path, otherwise an existing `OMC_PLUGIN_ROOT`; if neither is usable, setup keeps its cache resolution and also prefers a newer complete version of the current profile's cache over its own package); when that root lies outside the managed plugin cache, setup repairs with it instead of a registered cache installation, and a missing managed-cache root keeps the current profile's cache policy, so the version written is the one the diagnostics compare. The script backs up an existing file before it changes it, and its `Coordinator backup:` lines give each path. The script refuses a symlinked target. The script refuses a symlinked target. It does not install the optional `wiki` skill, so an existing skill in the configuration directory is left untouched. The source is pinned to the active plugin's own bundled `docs/CLAUDE.md` from the installed release, never a moving branch or unverified URL. Before running it, show the user the proposed content from that file and a diff against the existing CLAUDE.md (or state that it is a new file) and obtain explicit user confirmation; without that confirmation, write nothing. Run this block whole, in one Bash call:
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
@@ -758,3 +758,56 @@ K() { D="$C/$1.bak-$(date -u +%Y%m%d%H%M%S)-$$"; [ ! -e "$D" ] && [ ! -L "$D" ] 
 ```
 
 **Note**: Only move (never delete) if these contain oh-my-claudecode-related files. If user has custom agents/commands/skills, warn them and ask before moving.
+
+## step-10
+
+The load check of Step 10, printed by the skill with this section, and the diagnosis of its output.
+
+The load check reads the plugin's `hooks/hooks.json` and `.mcp.json`, parses every hook script without running it (`node --check`), imports the `dist` modules the hook scripts import, statically or dynamically, and the HUD module in one child process with a throwaway HOME, and starts each MCP server with an `initialize` request. No hook and no tool runs. It stops at the first failing stage.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" load-check
+```
+
+**Diagnosis**:
+- If it prints `load: hooks ok`, `load: modules ok` and `load: mcp ok`: OK
+- If it prints `load: hooks FAILED: <detail>`: CRITICAL - a file that a hook names is missing or does not parse, so that hook cannot run in a session; name the file from the detail. A manifest that cannot be read or is invalid is a plugin manifest error: point to `/plugin` for it and do not diagnose the manifest here
+- If it prints `load: modules FAILED: CRITICAL missing <path>` or `load: modules FAILED: WARN missing <path>`: CRITICAL for an installed plugin, WARN in a git checkout whose build has not run (the detail carries the severity). Name the path; the fix is to reinstall the plugin through `/plugin`, or to run the build in a checkout
+- If it prints `load: modules FAILED: dist import failed: <detail>`: CRITICAL - a dist module throws when imported; name the module from the detail and reinstall the plugin through `/plugin` if the build is broken
+- If it prints `load: mcp FAILED: <detail>`: CRITICAL - the MCP server of `.mcp.json` does not start or does not answer `initialize`; name the server and the detail. A `.mcp.json` that cannot be read is a manifest error: point to `/plugin`
+- If no `load:` line says FAILED but the output lacks one of the three `ok` lines, or the command fails: WARN - the load check could not run; say so, name no cause
+
+## step-5
+
+The Ralph checks of Step 5, printed by the skill with this section (the rule for what the printed text means stays in the skill):
+
+```bash
+node --version || echo "Node for Ralph: MISSING"
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { command -v node >/dev/null 2>&1 && { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; }; if [ -n "$H" ] && [ -f "$H/config-dir.sh" ]; then . "$H/config-dir.sh"; else C="${CLAUDE_CONFIG_DIR:-}"; case "$C" in *[![:space:]]*);; *) C="${OMC_CLAUDE_CONFIG_DIR:-}";; esac; C=${C#"${C%%[![:space:]]*}"}; C=${C%"${C##*[![:space:]]}"}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${C#??};; esac; case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; O=; R=$C; while [ -n "$R" ]; do P=${R%%/*}; case $R in */*) R=${R#*/};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${O%/*};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${O:-/};; *) C=${O#/}; C=${C:-.};; esac;; esac; fi
+mkdir -p "$C" 2>/dev/null
+touch "$C/.omc-write-probe" 2>/dev/null && rm -f "$C/.omc-write-probe" && echo "Config dir writable" || echo "Config dir NOT writable"
+```
+
+## report-issue
+
+The user can paste this text into the issue report. The block prints the versions, the install channel, the system, the results of the checks above and the last rows of the crash journal, with paths, addresses and secrets removed; nothing is sent.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" report
+```
+
+## sqlite
+
+The SQLite engine check (the full-text, code and semantic indexes) of Step 5, printed by the skill with this section, and the diagnosis of its output.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" sqlite
+```
+
+**Diagnosis**:
+- If it prints `sqlite: better-sqlite3 has FTS5`: OK
+- If it prints `sqlite: node:sqlite serves the indexes`: OK - the indexes work on the built-in engine; the next line is the rebuild command for better-sqlite3 (optional)
+- If it prints `sqlite: no engine has FTS5`: WARN - the full-text, code and semantic indexes are off until the next line's rebuild command is run (it needs a C compiler and the Node headers)

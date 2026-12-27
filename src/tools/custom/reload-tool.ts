@@ -6,6 +6,7 @@ import type { ToolDef } from '../../mcp/tool-registry.js';
 import { notifyCustomToolsChanged, reloadCustomTools } from './state.js';
 import { errorResult } from './shared.js';
 
+/** @deprecated The custom_tools_reload tool is deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export const customToolsReloadTool: ToolDef = {
   name: 'custom_tools_reload',
   description:

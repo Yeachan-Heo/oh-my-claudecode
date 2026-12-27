@@ -8,12 +8,13 @@
 // it releases with a message. The discipline gate may block a re-entrant Stop; its counter bounds that block like any other.
 // A discipline block carries its fallback: the finalize verdict as it is without discipline. settleEndGate spends the discipline
 // counter when the block goes out; when the counter is not written, the Stop takes the fallback with DISCIPLINE_UNWRITTEN_MESSAGE.
+// The fresh-test check (OMC_FRESH_TEST) never blocks: it runs only when no other gate answers (see freshTestAt).
 import { Buffer } from 'node:buffer';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { claimsCompletion } from './completion-claim.mjs';
-import { DISCIPLINE_STATE_FILE, disciplineOn, disciplineStopBlock } from './discipline.mjs';
+import { DISCIPLINE_STATE_FILE, disciplineOn, disciplineStopBlock, freshTestMode } from './discipline.mjs';
 import { gitHead } from './finalize-receipts.mjs';
 import { evaluateFinalizeFromReceipts } from './finalize-verdict.mjs';
 import { readProjectFinalizeSection } from './finalize-config.mjs';
@@ -166,8 +167,47 @@ export function settledBlockOutput(settled) {
  */
 export function evaluateEndGates(options) {
   try {
-    return gate(options);
+    return gate(options) ?? freshTestAt(options);
   } catch {
     return null;
   }
+}
+
+const FRESH_TEST_REMINDER_FILE = 'fresh-test-reminder.json';
+const FRESH_TEST_SHADOW_FILE = 'fresh-test-shadow.jsonl';
+const FRESH_TEST_REMINDER = '[OMC] Note for the user: files changed after the last passing test, lint or typecheck run, so this completion claim has no fresh test behind it. Ask the agent to run the check again; only one command with no pipe or chain counts as a passing check.';
+
+/** Marks a fresh-test reminder as shown. Call it once the Stop's system message that carries it has gone out; other results have nothing to mark. */
+export function endGateShown(result) {
+  if (typeof result?.shown !== 'function') return;
+  try {
+    result.shown();
+  } catch {
+    // the reminder comes again on the next Stop
+  }
+}
+
+// The fresh-test check reads the discipline counts: lastEditSeq is the last code edit, lastVerifySeq the last passing check
+// (a failed check is never counted). A completion claim with an edit after its last passing check is stale. Mode `shadow` logs
+// each claim's verdict to fresh-test-shadow.jsonl and releases nothing. Mode `on` releases the Stop once per edit with a reminder.
+// Neither mode blocks, and a re-entrant Stop is never reminded, so the check cannot hold a Stop open.
+function freshTestAt({ omcRoot, sessionId, data, reentry }) {
+  const mode = freshTestMode();
+  if (mode === 'off' || reentry || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;
+  if (!claimsCompletion(messageTail(data))) return null;
+  const dir = sessionDir(omcRoot, sessionId);
+  const state = readJson(join(dir, DISCIPLINE_STATE_FILE)) ?? {};
+  const edit = Number.isInteger(state.lastEditSeq) ? state.lastEditSeq : null;
+  const verify = Number.isInteger(state.lastVerifySeq) ? state.lastVerifySeq : null;
+  const stale = edit !== null && (verify === null || verify < edit);
+  if (mode === 'shadow') {
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, FRESH_TEST_SHADOW_FILE), `${JSON.stringify({ at: new Date().toISOString(), lastEditSeq: edit, lastVerifySeq: verify, stale })}\n`);
+    return null;
+  }
+  if (!stale) return null;
+  const reminderFile = join(dir, FRESH_TEST_REMINDER_FILE);
+  if (readJson(reminderFile)?.seq === edit) return null;
+  // The mark is written by endGateShown, once the reminder is in an output: a Stop that another mode blocks keeps it for the next Stop.
+  return { ...release(FRESH_TEST_REMINDER), shown: () => writeFileSync(reminderFile, `${JSON.stringify({ seq: edit })}\n`) };
 }

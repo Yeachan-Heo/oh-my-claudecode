@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Draft a PR body from OMC's paper trail — the smallest visual that proves the change, evidence consumed from the verify protocol (never re-collected), reversibility from the ADR test on the diff, glossary language throughout.
+description: "Draft a PR body or description from OMC paper trail: proof visual, reversibility, glossary."
 metadata:
   credits:
     summary-visuals: show-me
@@ -48,6 +48,8 @@ Show the whole block only when most of it is new, omitted context would hide own
 ### Evidence
 
 Consume the verify protocol's output — BUILD, TEST, LINT, FUNCTIONALITY evidence, freshness rule inherited. Present before/after pairs: the exact check that failed before and passes after, quoted from the output itself. When the change is visual, prefer a captured screenshot; `qa-tester` can drive the runtime for one. Never re-collect evidence here and never claim evidence the verify pass did not produce.
+
+Attaching evidence files to the PR (uploads, switches, exit codes, blockers): see `attachments.md` in this directory.
 
 ### Reversibility
 

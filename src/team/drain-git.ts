@@ -515,7 +515,13 @@ exec git "$@"`;
         }
       }
     }
-    if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files', 'diff'].includes(args[0])))) {
+    // Moving the leader branch writes its ref from the leader worktree or the
+    // repository root, so that invocation needs the same hook proxy as a merge.
+    const leaderRefWrite = (args[0] === 'merge' && args[1] === '--ff-only')
+      || (args[0] === 'update-ref' && args.includes(leaderRef));
+    const proxied = (cwd === mergerPath && ['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files', 'diff'].includes(args[0]))
+      || leaderRefWrite;
+    if (!scratch || !leaderLock || (!audit && !proxied)) {
       return run(cwd, args);
     }
 

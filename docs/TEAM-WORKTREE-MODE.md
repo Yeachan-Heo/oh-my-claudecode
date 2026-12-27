@@ -50,6 +50,10 @@ Config, manifest, worker identity, and status surfaces should expose the same lo
 
 `omc team shutdown --force` skips the task-status gate and graceful waits. It does not bypass instance ownership checks or worker/provider cleanup verification. If cleanup cannot be verified, shutdown returns a non-cleaned result and preserves the worktrees and team state. CLI errors include the outcome and reason/detail; preserved outcomes include affected worker names. Some failures also emit details on stderr. Resolve the worker/provider state and retry shutdown, or have an operator or janitor inspect and clean up the retained paths.
 
+## Claude Code folder trust
+
+A worker's Claude Code session stops at the "Yes, I trust this folder" dialog when it starts in a folder Claude Code has not seen before, such as a new worktree. `omc team` never answers that dialog, because trusting a folder enables its settings and hooks. The start then fails with `claude_directory_consent_required`, and `omc team` prints the folder to trust. Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", exit Claude Code, and run `omc team` again.
+
 ## CLI and status expectations
 
 `omc team status <team-name> --json` should make the workspace contract observable. JSON consumers should be able to find `workspace_mode`, `worktree_mode`, `team_state_root`, and each worker's worktree metadata without reading private files directly.

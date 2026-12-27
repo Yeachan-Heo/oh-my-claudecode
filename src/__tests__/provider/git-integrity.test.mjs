@@ -25,11 +25,11 @@ describe.skipIf(process.platform === 'win32')('git integrity digest', () => {
   });
   afterAll(() => tmp.cleanup());
 
-  it('(24) gitDigest: repeatable, covers config (relevant keys), hooks and info/*, same from a subdirectory and from a worktree, null outside a repository; compareDigest rules and the 20-item limit', () => {
+  it('(24) gitDigest: repeatable, covers config, hooks and info/*, same from a subdirectory and from a worktree, null outside a repository; compareDigest rules and the 20-item limit', () => {
     const s1 = gitDigest(repo);
     const s2 = gitDigest(repo);
     expect(s1 && s1.digest === s2.digest).toBe(true);
-    expect(s1.entries.some((w) => w[0] === 'config (relevant keys)')).toBe(true);
+    expect(s1.entries.some((w) => w[0] === 'config')).toBe(true);
     expect(s1.entries.some((w) => w[0].startsWith('hooks/'))).toBe(true);
     expect(s1.entries.some((w) => w[0] === 'info/exclude')).toBe(true);
     expect(gitDigest(join(tmp.dir, 'no-such-dir'))).toBeNull();
@@ -48,10 +48,10 @@ describe.skipIf(process.platform === 'win32')('git integrity digest', () => {
     writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     expect(compareDigest(s1, gitDigest(repo))).toMatch(/added hooks\/pre-commit/);
 
-    // A change of an unrelated config key does not count; a change of a relevant key does.
+    // Every config key counts: the whole config is hashed, so an unrelated key changes the digest too.
     const beforeUnrelated = gitDigest(repo);
     writeFileSync(join(repo, '.git', 'config'), `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[core]\n\trepositoryformatversion-unrelated = 1\n`, 'utf8');
-    expect(compareDigest(beforeUnrelated, gitDigest(repo))).toBeNull();
+    expect(compareDigest(beforeUnrelated, gitDigest(repo))).toMatch(/changed config/);
     writeFileSync(join(repo, '.git', 'config'), `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[alias]\n\tx = !true\n`, 'utf8');
     expect(compareDigest(s1, gitDigest(repo))).toMatch(/changed config/);
 

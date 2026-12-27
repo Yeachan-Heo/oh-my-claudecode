@@ -179,6 +179,10 @@ describe('Claude MCP config path follows CLAUDE_CONFIG_DIR', () => {
     const syncedDatabase = { command: 'node', args: ['-e', '3'] };
     const ownDatabase = { command: 'node', args: ['-e', '9'] };
     const statePath = (): string => join(testRoot, '.omc', 'state', 'mcp-registry-state.json');
+    // The state also records the SHA-256 digests each sync left per file (1121a5ce1e); their values are checked in mcp-registry.test.ts.
+    const digestsOf = (...names: string[]): Record<string, { claude: unknown; registry: unknown }> => Object.fromEntries(
+      names.map((name) => [name, { claude: expect.any(String), registry: expect.any(String) }]),
+    );
 
     it('keeps a profile server named in a state from an older sync of the file next to the profile', () => {
       // An older OMC synced the registry into <profiles>/.claude.json and recorded
@@ -209,6 +213,7 @@ describe('Claude MCP config path follows CLAUDE_CONFIG_DIR', () => {
           [resolve(siblingConfigPath)]: ['team-docs'],
           [resolve(profileConfigPath)]: ['team-docs'],
         },
+        syncedByClaudeConfig: { [resolve(profileConfigPath)]: digestsOf('team-docs') },
       });
     });
 
@@ -221,6 +226,7 @@ describe('Claude MCP config path follows CLAUDE_CONFIG_DIR', () => {
       expect(readJson(statePath())).toEqual({
         managedServers: ['database', 'team-docs'],
         managedServersByClaudeConfig: { [resolve(defaultConfigPath)]: ['database', 'team-docs'] },
+        syncedByClaudeConfig: { [resolve(defaultConfigPath)]: digestsOf('database', 'team-docs') },
       });
 
       // `database` leaves the registry, and the next sync is for a profile with
@@ -261,6 +267,10 @@ describe('Claude MCP config path follows CLAUDE_CONFIG_DIR', () => {
         managedServersByClaudeConfig: {
           [resolve(defaultConfigPath)]: ['database', 'team-docs'],
           [resolve(profileConfigPath)]: ['database', 'team-docs'],
+        },
+        syncedByClaudeConfig: {
+          [resolve(defaultConfigPath)]: digestsOf('database', 'team-docs'),
+          [resolve(profileConfigPath)]: digestsOf('database', 'team-docs'),
         },
       });
 
@@ -343,6 +353,7 @@ describe('Claude MCP config path follows CLAUDE_CONFIG_DIR', () => {
       expect(readJson(statePath())).toEqual({
         managedServers: ['team-docs'],
         managedServersByClaudeConfig: { [resolve(profileConfigPath)]: ['team-docs'] },
+        syncedByClaudeConfig: { [resolve(profileConfigPath)]: digestsOf('team-docs') },
       });
 
       delete process.env.CLAUDE_CONFIG_DIR;

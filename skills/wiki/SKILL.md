@@ -17,6 +17,8 @@ Process knowledge into wiki pages. A single ingest can touch multiple pages.
 wiki_ingest({ title: "Auth Architecture", content: "...", tags: ["auth", "architecture"], category: "architecture" })
 ```
 
+Sources: a `file:<path>` source names a project file by its path from the project root (e.g. `file:src/a.ts`). Its hash is stored with the page. A later read of the page (`wiki_read`, `wiki_query`, `wiki_lookup`) adds a `**Check:**` line when the file changed or is gone. A plain Read of the page file also gets these lines, but only with the plugin installed (its post-tool hook); a standalone hook install does not. Other source ids (session IDs) are not checked. An ingest never takes a source off a page by itself; `removeSources` does, and an ingest reports the file sources whose file is not found.
+
 ### Query
 Search across all wiki pages by keywords and tags. Returns matching pages with snippets — YOU (the LLM) synthesize answers with citations from the results.
 
@@ -58,9 +60,6 @@ Pages are organized by category: `architecture`, `decision`, `pattern`, `debuggi
 
 ## Cross-References
 Use `[[page-name]]` wiki-link syntax to create cross-references between pages.
-
-## Auto-Capture
-At session end, significant discoveries are automatically captured as session-log pages. Configure via `wiki.autoCapture` in `.omc-config.json` (default: enabled).
 
 ## Hard Constraints
 - NO vector embeddings — query uses keyword + tag matching only

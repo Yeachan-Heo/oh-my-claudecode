@@ -6,7 +6,7 @@
 // any other kind runs as it is.
 import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, readSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const COMMAND_FILE = /\.(?:cmd|bat)$/i;
@@ -18,8 +18,15 @@ const NODE_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-S\s+)?)?node\s*$/;
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
 // (a registry setting), and a double quote ends the argument. A Windows file name cannot hold a double quote, so a path with one
-// is refused as well. A line break or a NUL is refused too, since it ends the command line.
-const UNSAFE_FOR_CMD = /[\r\n\0"%!]/;
+// is refused as well. A line break or a NUL is refused too, since it ends the command line. The message names the character only,
+// never the text, since the text may be a prompt.
+const UNSAFE_FOR_CMD = [
+  [/[\r\n]/, 'a line break'],
+  [/\0/, 'a NUL character'],
+  [/"/, 'a double quote'],
+  [/%/, 'a percent sign'],
+  [/!/, 'a bang'],
+];
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -88,9 +95,11 @@ export function binScriptOf(shim) {
 }
 
 // One argument for cmd.exe. Inside double quotes cmd.exe reads & | < > ( ) ^ and spaces as text, so the argument is only quoted.
+// The program that receives the line reads a backslash right before the closing quote as an escaped quote, so that run is doubled.
 function quoteForCmd(arg) {
-  if (UNSAFE_FOR_CMD.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
-  return `"${arg}"`;
+  const found = UNSAFE_FOR_CMD.filter(([pattern]) => pattern.test(arg)).map(([, name]) => name);
+  if (found.length > 0) throw new Error(`cannot pass an argument through cmd.exe: it holds ${found.join(', ')}`);
+  return `"${arg.replace(/\\+$/, (run) => run + run)}"`;
 }
 
 /**
@@ -103,4 +112,18 @@ export function commandInvocation(program, args, { platform = process.platform, 
   if (script !== null) return { file: process.execPath, args: [script, ...args], windowsVerbatimArguments: false };
   const line = [program, ...args].map(quoteForCmd).join(' ');
   return { file: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
+}
+
+// The absolute file a bare command name starts on Windows: the first absolute PATH entry holding name with a PATHEXT extension, in the
+// default PATHEXT order (.com, .exe, .bat, .cmd). A PATH entry may be wrapped in double quotes, as Windows allows. Null when no entry holds it.
+export function findWindowsCommand(name, pathValue = process.env.PATH ?? '') {
+  for (const entry of pathValue.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (!dir || !isAbsolute(dir)) continue;
+    for (const extension of ['.com', '.exe', '.bat', '.cmd']) {
+      const candidate = join(dir, `${name}${extension}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
 }

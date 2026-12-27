@@ -65,6 +65,16 @@ describe("createStdinApprovalGate", () => {
     await expect(gate.prompt(REQUEST)).resolves.toBe("denied");
   });
 
+  it("keeps a last line without a newline for the next prompt", async () => {
+    const stdin = new PassThrough();
+    stdin.write("y\ny");
+    const gate = createStdinApprovalGate(stdin);
+    await expect(gate.prompt(REQUEST)).resolves.toBe("approved");
+    const second = gate.prompt(REQUEST);
+    stdin.end();
+    await expect(second).resolves.toBe("approved");
+  });
+
   it("fails closed to denied on immediate EOF", async () => {
     const stdin = new PassThrough();
     stdin.end();

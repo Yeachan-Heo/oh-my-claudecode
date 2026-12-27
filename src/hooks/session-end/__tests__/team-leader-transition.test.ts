@@ -390,7 +390,6 @@ describe('team leader handover on /clear and /resume', () => {
     await executeSessionEndAction(
       'team-cleanup',
       { directory: dir, sessionId: OLD_SESSION } as unknown as Parameters<typeof executeSessionEndAction>[1],
-      Date.now() + 5_000,
     );
 
     expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();

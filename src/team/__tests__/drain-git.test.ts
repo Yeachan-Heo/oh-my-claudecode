@@ -101,8 +101,11 @@ describe('Team drain Git operations', () => {
     await handle.registerWorker('worker-1');
     await fixture.commitFile('worker-1', 'keep/in.txt', 'included\n');
     const sha = await fixture.commitFile('worker-1', 'skip/new.bin', 'excluded\n');
-    git(merger, 'config', 'filter.excluded.smudge', 'touch smudge-called; exit 1');
-    git(merger, 'config', 'filter.excluded.required', 'true');
+    // The smudge filter belongs to the merger checkout under test; the leader
+    // worktree still takes the merged files when advanceLeader fast-forwards it.
+    git(merger, 'config', 'extensions.worktreeConfig', 'true');
+    git(merger, 'config', '--worktree', 'filter.excluded.smudge', 'touch smudge-called; exit 1');
+    git(merger, 'config', '--worktree', 'filter.excluded.required', 'true');
 
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(existsSync(join(merger, 'smudge-called'))).toBe(false);
@@ -215,7 +218,7 @@ describe('Team drain Git operations', () => {
     const checkout = join(config.repoRoot, 'fixture-hooks', 'post-checkout');
     writeFileSync(checkout, '#!/bin/sh\ntouch "$0.called"\n', { mode: 0o755 });
 
-    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'leader-blocked' }] });
     expect(existsSync(checkout + '.called')).toBe(true);
     expect(existsSync(hook + '.veto')).toBe(true);
     expect(ancestryStatus(sha)).toBe(1);

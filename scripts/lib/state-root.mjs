@@ -92,6 +92,15 @@ function primaryGitRoot(gitRoot) {
   return gitRoot;
 }
 
+/**
+ * The primary worktree of the repository that `directory` belongs to, for any of its worktrees: one shared state root per
+ * repository, so the questions of the agents are the same wherever the work runs. A directory outside git is its own.
+ */
+export function sharedProjectDir(directory) {
+  const gitRoot = findGitRootFs(directory);
+  return gitRoot === null ? resolve(directory) : primaryGitRoot(gitRoot);
+}
+
 function findGitRootFs(directory) {
   // PATH-independent git-root discovery: walk up for a `.git` entry (a
   // directory for normal repos, a file for linked worktrees/submodules).
@@ -217,16 +226,33 @@ export function anchoredOmcRootSync(directory) {
   if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
   const gitRoot = probeGitRoot(directory)?.root;
   if (!gitRoot) return null;
-  // Mirror the canonical resolver: a Git submodule's state lives in the
-  // superproject's .omc, not the submodule checkout. The inline fallback
-  // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-  // <superproject>/.omc, splitting the state tree.
-  let top = gitRoot;
+  return join(stateTopOf(gitRoot), '.omc');
+}
+
+// Mirror the canonical resolver: a Git submodule's state lives in the
+// superproject's .omc, not the submodule checkout. The inline fallback
+// otherwise returns <superproject>/sub/.omc where getOmcRoot returns
+// <superproject>/.omc, splitting the state tree.
+function stateTopOf(gitRoot) {
   try {
     const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-    if (superproject) top = superproject;
+    if (superproject) return superproject;
   } catch {}
-  return join(top, '.omc');
+  return gitRoot;
+}
+
+/**
+ * The project root that holds the .omc of a directory: the workspace root, or the git top (the superproject for a submodule).
+ * Null outside both, where the state root is the home .omc.
+ *
+ * @param {string} directory - Directory the hook runs in
+ * @returns {string | null} Absolute path of the project root, or null
+ */
+export function projectRootOf(directory) {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return workspaceRoot;
+  const gitRoot = probeGitRoot(directory)?.root;
+  return gitRoot ? stateTopOf(gitRoot) : null;
 }
 
 /**
@@ -387,6 +413,12 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
     throw new Error('Invalid omcRoot: must be a non-empty path');
   }
   const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
+  return inlineSessionStatePaths(omcRoot, stateName, sessionId, options);
+}
+
+// The canonical layout of resolveSessionStatePaths (state/sessions/<session>/<fileName>), shared by the async hook
+// adapter and the synchronous write-path helper below.
+function inlineSessionStatePaths(omcRoot, stateName, sessionId, options) {
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
   if ((options.fileName !== undefined || options.omcRoot !== undefined)
@@ -412,6 +444,24 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+/**
+ * Synchronous session-scoped write path for a hook that cannot await (the pressure ledger), with an explicit state root:
+ * the canonical layout state/sessions/<session>/<fileName> of resolveSessionStatePaths, with the same session-id validation.
+ *
+ * @param {string} stateRoot - The resolved .omc state root
+ * @param {string} stateName - State name (e.g., "pressure-output")
+ * @param {string} sessionId - Session identifier
+ * @param {{fileName?: string, hashInvalidSessionId?: boolean}} [options] - Optional exact JSON filename or session ID hashing.
+ * @returns {string} Absolute write path of the session-scoped state file
+ */
+export function resolveSessionStateWritePathSync(stateRoot, stateName, sessionId, options = {}) {
+  if (typeof stateRoot !== 'string' || stateRoot.trim() === '') {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const omcRoot = resolve(stateRoot);
+  return inlineSessionStatePaths(omcRoot, stateName, sessionId, { ...options, omcRoot }).writePath;
 }
 
 /**

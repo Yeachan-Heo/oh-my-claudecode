@@ -236,6 +236,10 @@ Before blocking or falling back on Windows:
 3. If psmux/tmux is available, continue the normal Team flow; do not emit WSL-required guidance.
 4. Only when no tmux-compatible binary is available, tell the user to install psmux for native Windows support or use WSL2 as an alternative.
 
+## Run cost limit
+
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+
 ## Communication Patterns
 
 ### Teammate to Lead (task completion report)
@@ -359,18 +363,16 @@ This is especially useful when the task scope is unclear and benefits from exter
 
 ## Team + Ralph Composition
 
-When the user invokes `/team ralph`, says "team ralph", or combines both keywords, team mode wraps itself in Ralph's persistence loop. This provides:
+When the user invokes `/team ralph`, team mode wraps itself in Ralph's persistence loop. This provides:
 
 - **Team orchestration** -- multi-agent staged pipeline with specialized agents per stage
 - **Ralph persistence** -- retry on failure, architect verification before completion, iteration tracking
 
 ### Activation
 
-Team+Ralph activates when:
+`/team ralph "task"` or `/oh-my-claudecode:team ralph "task"` itself turns on the composition. A `MAGIC KEYWORD: RALPH` hook message is not required: the quoted form produces none, and an unquoted task may produce one. The lead writes both linked states as described under [State Linkage](#state-linkage).
 
-1. User invokes `/team ralph "task"` or `/oh-my-claudecode:team ralph "task"`
-2. Keyword detector finds both `team` and `ralph` in the prompt
-3. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
+Team itself is explicit-only: the keyword detector never starts it from the word "team" in a prompt.
 
 ### State Linkage
 
