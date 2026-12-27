@@ -402,35 +402,69 @@ function childHeadPinContext(gitDir: string, common: string, drainDir: string): 
 
 const MAX_HEAD_SYMLINKS = 8;
 
+type RefFile =
+  | { kind: 'content'; content: string }
+  | { kind: 'target'; target: string }
+  | { kind: 'missing' }
+  | { kind: 'error' };
+
+// Git stores symrefs as `ref: <name>` files or, with core.preferSymlinkRefs,
+// as native symlinks whose target names a ref in the shared store. Resolve
+// native symlinks by that ref name so a linked worktree does not follow the
+// link relative to its own private git directory.
+function readRefFile(path: string): RefFile {
+  let stat;
+  try {
+    stat = lstatSync(path, { throwIfNoEntry: false });
+  } catch {
+    return { kind: 'error' };
+  }
+  if (!stat) return { kind: 'missing' };
+  try {
+    if (stat.isSymbolicLink()) return { kind: 'target', target: readlinkSync(path) };
+    if (!stat.isFile()) return { kind: 'error' };
+    return { kind: 'content', content: readFileSync(path, 'utf8') };
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
 // Follow HEAD in the child's worktree. Empty means detached HEAD. Undefined
 // means the chain could not be verified, so no lock may be claimed.
 function resolveHeadChain(writer: string, common: string): string[] | undefined {
-  let content: string;
-  try {
-    const head = checkoutFile(writer, 'HEAD');
-    if (!head) return undefined;
-    content = readFileSync(head, 'utf8');
-  } catch {
-    return undefined;
-  }
+  const head = checkoutFile(writer, 'HEAD');
+  if (!head) return undefined;
+  const headData = readRefFile(head);
+  if (headData.kind === 'missing' || headData.kind === 'error') return undefined;
+  let content = headData.kind === 'content' ? headData.content : '';
+  let nextTarget = headData.kind === 'target' ? headData.target : undefined;
   const chain: string[] = [];
   const seen = new Set<string>();
   for (;;) {
-    const trimmed = content.trim();
-    if (!trimmed.startsWith('ref:')) return chain;
-    if (!/^ref:\s+/.test(trimmed)) return undefined;
-    const target = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    let target: string;
+    if (nextTarget !== undefined) {
+      target = nextTarget;
+      nextTarget = undefined;
+    } else {
+      const trimmed = content.trim();
+      if (!trimmed.startsWith('ref:')) return chain;
+      if (!/^ref:\s+/.test(trimmed)) return undefined;
+      target = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    }
     if (!target.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(target)) return undefined;
     if (seen.has(target) || chain.length >= MAX_HEAD_SYMLINKS) return undefined;
     seen.add(target);
     chain.push(target);
     const ref = checkoutFile(common, target);
     if (!ref) return undefined;
-    try {
-      content = readFileSync(ref, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return chain;
-      return undefined;
+    const refData = readRefFile(ref);
+    if (refData.kind === 'missing') return chain;
+    if (refData.kind === 'error') return undefined;
+    if (refData.kind === 'target') {
+      nextTarget = refData.target;
+      content = '';
+    } else {
+      content = refData.content;
     }
   }
 }
@@ -504,13 +538,31 @@ export function captureActiveGitLocks(
   const pids = [...new Set([...(rootPid ? [rootPid] : []), ...trackedWriters(scratch, rootPid).map(writer => writer.pid)]
     .flatMap(procDescendants))];
   const stats = new Map<number, { state: string; ppid: number; start: string }>();
-  const hasChild = new Set<number>();
   for (const pid of pids) {
     const stat = processStat(pid);
     if (!stat) continue;
     stats.set(pid, stat);
-    hasChild.add(stat.ppid);
   }
+  const preparedChecks = new Map<number, boolean>();
+  // A closed lock can prove ownership only while the writer is paused in its
+  // reference-transaction prepared callback. A committed/aborted callback or
+  // another child can outlive the locks that transaction already released.
+  const inPreparedHook = (pid: number): boolean => {
+    const cached = preparedChecks.get(pid);
+    if (cached !== undefined) return cached;
+    const found = pids.some(candidate => {
+      const proc = stats.get(candidate);
+      if (!proc || proc.ppid !== pid || proc.state === 'Z' || proc.state === 'X') return false;
+      try {
+        const argv = readFileSync(`/proc/${candidate}/cmdline`, 'utf8').split('\0').filter(Boolean);
+        return argv.at(-1) === 'prepared' && argv.some(arg => basename(arg) === 'reference-transaction');
+      } catch {
+        return false;
+      }
+    });
+    preparedChecks.set(pid, found);
+    return found;
+  };
   let openLocks: Set<string> | undefined;
   const ownsOpen = (identity: LockIdentity): boolean => {
     openLocks ??= openLockIdentities(pids);
@@ -522,12 +574,9 @@ export function captureActiveGitLocks(
     const identity = { dev: stat.dev, ino: stat.ino };
     if (ownsOpen(identity)) return identity;
     if (openOnly || !lockMatches(lock, expected)) return undefined;
-    // A writer that reached a hook or was stopped after opening its lock is
-    // no longer waiting for a foreign mutex. Do not infer ownership from
-    // matching contents alone: a foreign writer can hold the same OID.
-    const proc = stats.get(pid);
-    if (!proc) return undefined;
-    return proc.state === 'T' || proc.state === 't' || hasChild.has(pid) ? identity : undefined;
+    // A foreign writer can hold the same lock content. Claim a closed lock
+    // only while this writer's prepared hook holds the transaction.
+    return inPreparedHook(pid) ? identity : undefined;
   };
   const pinLock = (pid: number, lock: string, target: string, expected: string, openOnly = false) => {
     if (Date.now() >= deadline) return;

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -482,6 +482,39 @@ fi
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('does not claim a closed lock while the writer blocks in committed', async () => {
+    const { repo, common, scratch, start } = activeFixture();
+    execFileSync('git', ['update-ref', 'refs/heads/gone', 'HEAD'], { cwd: repo });
+    const hooks = join(root!, 'committed-hooks');
+    mkdirSync(hooks);
+    const ready = join(hooks, 'reference-transaction.ready');
+    writeFileSync(join(hooks, 'reference-transaction'), [
+      '#!/bin/sh',
+      'if [ "$1" = committed ]; then',
+      '  cat >/dev/null',
+      '  touch "$0.ready"',
+      '  sleep 60',
+      'fi',
+      'exit 0',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const writer = start(['update-ref', '-d', 'refs/heads/gone'], hooks);
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000, interval: 10 });
+      const lock = join(common, 'refs/heads/gone.lock');
+      expect(existsSync(lock)).toBe(false);
+      // A later deletion writer now holds the same ref's empty lock.
+      writeFileSync(lock, '');
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'refs/heads/gone.lock'))).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux')('looks up the repository again after a child applies -C', async () => {
     const { repo, common, scratch, sha, start } = activeFixture();
     const other = join(dirname(repo), 'other-repo');
@@ -765,6 +798,52 @@ fi
       await Promise.all([foreign.closed, ours.closed]);
     }
   });
+
+  it.skipIf(process.platform !== 'linux')('resolves native symlink HEAD refs in a linked worktree', async () => {
+    const { repo, common, scratch, sha } = activeFixture();
+    const newSha = commitForHead(repo, sha);
+    execFileSync('git', ['config', 'core.preferSymlinkRefs', 'true'], { cwd: repo });
+    execFileSync('git', ['branch', 'leader'], { cwd: repo });
+    execFileSync('git', ['symbolic-ref', 'refs/heads/alias', 'refs/heads/leader'], { cwd: repo });
+    const linked = join(root!, 'native-linked-head');
+    execFileSync('git', ['worktree', 'add', '-q', linked, 'leader'], { cwd: repo });
+    execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/alias'], { cwd: linked });
+    const linkedDir = join(common, 'worktrees', 'native-linked-head');
+    expect(lstatSync(join(linkedDir, 'HEAD')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(linkedDir, 'HEAD'))).toBe('refs/heads/alias');
+    expect(lstatSync(join(common, 'refs/heads/alias')).isSymbolicLink()).toBe(true);
+    const hooks = join(root!, 'native-head-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const writer = spawn('git', [
+      '-c', `core.hooksPath=${hooks}`, '-c', 'core.filesRefLockTimeout=10000', 'update-ref', 'HEAD', newSha,
+    ], { cwd: linked, stdio: 'ignore', detached: true });
+    const closed = new Promise<void>(resolve => writer.once('close', () => resolve()));
+    try {
+      const headLock = join(linkedDir, 'HEAD.lock');
+      const aliasLock = join(common, 'refs/heads/alias.lock');
+      const leaderLock = join(common, 'refs/heads/leader.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(join(hooks, 'reference-transaction.ready'))).toBe(true);
+        expect(existsSync(headLock)).toBe(true);
+        expect(existsSync(aliasLock)).toBe(true);
+        expect(existsSync(leaderLock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.pid);
+      expect(budget.pins).toBe(3);
+      expect(lstatSync(join(scratch, 'worktrees/native-linked-head/HEAD-pin'), { bigint: true }).ino)
+        .toBe(lstatSync(headLock, { bigint: true }).ino);
+      expect(lstatSync(join(scratch, 'refs/heads/alias.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(aliasLock, { bigint: true }).ino);
+      expect(lstatSync(join(scratch, 'refs/heads/leader.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(leaderLock, { bigint: true }).ino);
+    } finally {
+      stopChild(writer);
+      await closed;
+    }
+  }, 10000);
 
   it.skipIf(process.platform !== 'linux')('bounds stdin batch parsing by the capture deadline', async () => {
     const { repo, common, scratch, sha } = activeFixture();
