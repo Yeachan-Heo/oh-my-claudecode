@@ -5,7 +5,7 @@
  * public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
  * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
 import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
@@ -16,6 +16,41 @@ const MAX_SILENT_ROUNDS = 3;
 const POLL_PAUSE_SECONDS = 1;
 /** The CallStatus values of a call that has ended. */
 const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
+/** How many completed Gather responses are kept per manager for redelivered requests. */
+const COMPLETED_GATHER_LIMIT = 64;
+
+/** The completed responses of Gather deliveries, kept past the consumption of their pending turn. */
+const completedGathers = new WeakMap<CallManager, Map<string, IngressResult>>();
+
+/** The action address of a new Gather, with the delivery identity Twilio echoes back when it posts the result. */
+function gatherActionUrl(publicBaseUrl: string, callId: string): string {
+  return `${publicBaseUrl}${twilioAnswerPath(callId)}&gather=${encodeURIComponent(randomUUID())}`;
+}
+
+function requestFingerprint(target: string, params: Readonly<Record<string, string>>): string {
+  const sorted = Object.keys(params)
+    .sort()
+    .map((key) => [key, params[key]]);
+  return JSON.stringify([target, sorted]);
+}
+
+function completedGather(manager: CallManager, key: string): IngressResult | undefined {
+  return completedGathers.get(manager)?.get(key);
+}
+
+function rememberCompletedGather(manager: CallManager, key: string, result: IngressResult): void {
+  let responses = completedGathers.get(manager);
+  if (responses === undefined) {
+    responses = new Map();
+    completedGathers.set(manager, responses);
+  }
+  if (responses.has(key)) return;
+  responses.set(key, result);
+  if (responses.size > COMPLETED_GATHER_LIMIT) {
+    const oldest = responses.keys().next().value;
+    if (oldest !== undefined) responses.delete(oldest);
+  }
+}
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -130,7 +165,7 @@ export class TwilioProvider implements CallProvider {
   }
 
   async say(target: CallTarget, text: string): Promise<void> {
-    const action = this.settings.publicBaseUrl + twilioAnswerPath(target.callId);
+    const action = gatherActionUrl(this.settings.publicBaseUrl, target.callId);
     await this.post(`/Calls/${encodeURIComponent(target.providerCallId)}.json`, {
       Twiml: gatherTwiml(action, this.settings.language, this.settings.voice, text),
     });
@@ -164,7 +199,8 @@ export interface TwilioWebhookDeps {
  * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
  * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
- * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. The status of an ended
+ * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. A redelivered Gather
+ * replays its completed response and starts no second turn. The status of an ended
  * call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
  */
 export async function handleTwilioWebhook(
@@ -203,15 +239,31 @@ export async function handleTwilioWebhook(
   const waitMs = deps.waitMs ?? WEBHOOK_WAIT_MS;
   const speech = (params.SpeechResult ?? '').trim();
   const firstHit = record.state === 'initiated' || record.state === 'ringing';
+  const gather = url.searchParams.get('gather');
+  // A redelivered Gather keeps its identity past the pending turn: replay its completed response instead of starting another turn.
+  const deliveryKey =
+    gather !== null && gather !== ''
+      ? `${callId}\n${gather}`
+      : speech !== '' || firstHit
+        ? `${callId}\n${requestFingerprint(request.target, params)}`
+        : undefined;
+  if (deliveryKey !== undefined) {
+    const completed = completedGather(deps.manager, deliveryKey);
+    if (completed !== undefined) return completed;
+  }
+  const done = (result: IngressResult): IngressResult => {
+    if (deliveryKey !== undefined) rememberCompletedGather(deps.manager, deliveryKey, result);
+    return result;
+  };
   let turn = await deps.manager.takeTurn(callId, waitMs);
   if (turn.state === 'none') {
     // No turn in flight. A gather with no speech after the call began is a silent round and starts no turn.
     if (speech === '' && !firstHit) {
       if (deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
         deps.manager.setState(callId, 'completed');
-        return xml(hangupTwiml());
+        return done(xml(hangupTwiml()));
       }
-      return xml(gatherTwiml(action, deps.language, deps.voice, ''));
+      return done(xml(gatherTwiml(gatherActionUrl(deps.publicBaseUrl, callId), deps.language, deps.voice, '')));
     }
     // The webhook can overtake the reply that places the call, and that reply can be lost; the signed CallSid names the call.
     if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
@@ -221,14 +273,14 @@ export async function handleTwilioWebhook(
   }
   if (turn.state === 'failed') {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}`, hungUp: true });
-    return xml(hangupTwiml());
+    return done(xml(hangupTwiml()));
   }
   if (turn.state === 'running') {
     // The turn runs past the webhook wait: the call is held, and this address is asked again.
-    return xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect>`));
+    return done(xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect>`)));
   }
   // A ready turn is spoken once: it was taken above. A turn taken by another webhook leaves the gather silent.
-  return xml(gatherTwiml(action, deps.language, deps.voice, turn.state === 'ready' ? turn.spoken : ''));
+  return done(xml(gatherTwiml(gatherActionUrl(deps.publicBaseUrl, callId), deps.language, deps.voice, turn.state === 'ready' ? turn.spoken : '')));
 }
 
 /** Twilio reports how a call ended. A final status ends the call here; a repeated report finds the call final and changes nothing. */

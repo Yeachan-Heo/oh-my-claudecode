@@ -131,7 +131,7 @@ describe('Twilio classic voice', () => {
     expect(result.contentType).toBe('text/xml');
     expect(result.body).toContain('<Say language="pl-PL">Witam</Say>');
     expect(result.body).toContain('input="speech"');
-    expect(result.body).toContain('action="https://voice.example.com/voice/twilio?callId=call-1"');
+    expect(result.body).toMatch(/action="https:\/\/voice\.example\.com\/voice\/twilio\?callId=call-1&amp;gather=[^"]+"/);
     expect(manager.get('call-1').state).toBe('answered');
   });
 

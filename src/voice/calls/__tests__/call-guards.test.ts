@@ -57,8 +57,7 @@ function gatedConsult() {
   return { consult, release: (line: string) => release(line) };
 }
 
-function twilioRequest(callId: string, params: Record<string, string>) {
-  const target = `/voice/twilio?callId=${callId}`;
+function twilioRequest(callId: string, params: Record<string, string>, target = `/voice/twilio?callId=${callId}`) {
   const headers = { 'x-twilio-signature': twilioSignature(TWILIO_TOKEN, PUBLIC + target, params) };
   return { request: { target, headers } as unknown as IngressRequest, params };
 }
@@ -108,6 +107,41 @@ describe('a repeated webhook with the same speech', () => {
     const transcript = manager.get(call.callId).transcript;
     expect(transcript.filter((line) => line.who === 'callee')).toHaveLength(1);
     expect(transcript.filter((line) => line.who === 'agent')).toHaveLength(1);
+  });
+
+  it('twilio: a sequentially redelivered Gather replays its response and starts no second turn', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'Dzień dobry' };
+    const { request } = twilioRequest(call.callId, params);
+    const first = await handleTwilioWebhook(deps, request, params);
+    const second = await handleTwilioWebhook(deps, request, params);
+    expect(second).toEqual(first);
+    expect(consult).toHaveBeenCalledTimes(1);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'Dzień dobry')).toHaveLength(1);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
+  });
+
+  it('twilio: distinct Gather deliveries with the same speech run their own turns and replay only their own response', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'tak' };
+    const firstRequest = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&gather=g1`);
+    const secondRequest = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&gather=g2`);
+    const first = await handleTwilioWebhook(deps, firstRequest.request, params);
+    expect(await handleTwilioWebhook(deps, firstRequest.request, params)).toEqual(first);
+    await handleTwilioWebhook(deps, secondRequest.request, params);
+    expect(consult).toHaveBeenCalledTimes(2);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'tak')).toHaveLength(2);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(2);
   });
 
   it('plivo: two parallel answer webhooks give one opening turn and one spoken line', async () => {
