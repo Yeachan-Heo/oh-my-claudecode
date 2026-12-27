@@ -2081,6 +2081,8 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
   try {
     mkdirSync(dirname(writePath), { recursive: true });
     let workflowIntegrityFailure = false;
+    // The existing state was kept, not written: a named workflow run owns it, or it is unreadable. The mode then starts no run here.
+    let stateNotWritten = false;
     const locked = withStateFileLockSync(writePath, () => {
       if (!recoverEmergencyStateFile(writePath)) return;
       // A legacy autopilot activation must never replace named state. Own
@@ -2090,17 +2092,20 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
           const current = JSON.parse(readFileSync(writePath, 'utf8'));
           if (hasWorkflowMarker(current)) {
             if (!hasValidWorkflowDescriptor(current, sessionId)) workflowIntegrityFailure = true;
+            stateNotWritten = true;
             return;
           }
         } catch {
           // A malformed existing state is not safe to replace while serialized.
+          stateNotWritten = true;
           return;
         }
       }
       atomicWriteFileSync(writePath, JSON.stringify(state, null, 2));
     });
     if (!locked.acquired) return getStateFileLockFailureMessage();
-    return workflowIntegrityFailure ? 'workflow_descriptor_integrity_failed' : null;
+    if (workflowIntegrityFailure) return 'workflow_descriptor_integrity_failed';
+    return stateNotWritten ? 'state_not_written' : null;
   } catch { return null; }
 }
 
@@ -3657,6 +3662,7 @@ async function main() {
     const stateModes = isPastedEchoPrompt
       ? []
       : resolved.filter(m => ['ralph', 'ultragoal', 'autopilot', 'ralplan'].includes(m.name));
+    const activatedModes = [];
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
         // Only a slash command at the start of the raw prompt counts as the user's
@@ -3670,6 +3676,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput('workflow_descriptor_integrity_failed')));
         return;
       }
+      if (activationError === 'state_not_written') continue;
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
           hookNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
@@ -3677,11 +3684,13 @@ async function main() {
         commitHookNotes();
         return;
       }
+      activatedModes.push(mode.name);
     }
 
-    // The prompt's prerequisites are saved only after the run's state is written, so the state of the run exists when the first tool call
-    // is checked. A ralph the gate redirected or the size filter dropped is not in stateModes and starts nothing.
-    await startPromptPrerequisites(directory, sessionId, prompt, stateModes.map((m) => m.name));
+    // The prompt's prerequisites are saved only for the runs whose state the loop above has written, so the state of the run exists when the
+    // first tool call is checked. A mode whose state was kept (a named workflow run) starts nothing. A ralph the gate redirected or the size
+    // filter dropped is not in stateModes and starts nothing either.
+    await startPromptPrerequisites(directory, sessionId, prompt, activatedModes);
 
     // Record mode changes to flow trace
     if (tracer) {

@@ -14,6 +14,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STATE_FILE = 'prompt-prerequisites-state.json';
 const SESSION = 'prereq-session';
 const RALPH_PROMPT = 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
+// Activation needs the explicit form ("use ultragoal ...", "$ultragoal ..."); a bare leading word does not start the mode.
+const ULTRAGOAL_PROMPT = 'use ultragoal to fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
 const EDIT = { file_path: 'src/notes.md', old_string: 'Notes', new_string: 'Notes!' };
 const ENABLED = { promptPrerequisites: { enabled: true } };
 const OFF = { OMC_HOOK_DISPATCHER: 'off' };
@@ -153,9 +155,25 @@ function entriesUnder(dir: string): string[] {
 
 // The prompt state of a session, wherever the project's state root keeps it.
 function stateOf(sb: Sandbox, sessionId = SESSION): string | undefined {
-  const suffix = `${sep}sessions${sep}${sessionId}${sep}${STATE_FILE}`;
+  return stateFileNamed(sb, STATE_FILE, sessionId);
+}
+
+// A state file of the session under the project's state root, by its name (for the run states the requirements belong to).
+function stateFileNamed(sb: Sandbox, fileName: string, sessionId = SESSION): string | undefined {
+  const suffix = `${sep}sessions${sep}${sessionId}${sep}${fileName}`;
   return entriesUnder(sb.project).find((path) => path.endsWith(suffix));
 }
+
+// The named workflow needs Linux with flock, as the hook itself requires (isWorkflowRuntimeSupported).
+function flockAvailable(): boolean {
+  try {
+    execFileSync('flock', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const NAMED_WORKFLOW_RUNTIME = process.platform === 'linux' && flockAvailable();
 
 function stateJson(path: string): PromptState {
   return JSON.parse(readFileSync(path, 'utf8')) as PromptState;
@@ -350,15 +368,20 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
+  // "fix it" is a ralph invocation (fix is a command verb) with no path, symbol or other well-specified signal, so the ralplan gate redirects
+  // it. The control is the same sections with a path in the task: the gate lets it through and the run starts.
   it('starts no prerequisites when the ralplan gate redirects an underspecified ralph', () => {
     const control = sandbox(ENABLED);
-    submit(control);
+    const controlOut = submit(control);
+    expect(stateFileNamed(control, 'ralph-state.json')).toBeDefined();
     expect(stateOf(control)).toBeDefined();
+    expect(controlOut.hookSpecificOutput?.additionalContext ?? '').not.toContain('RALPLAN GATE');
 
     const sb = sandbox(ENABLED);
-    submit(sb, 'ralph make it better\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
+    const out = submit(sb, 'ralph fix it\n\n## MEMORY\nsupermemory search\n');
+    expect(out.hookSpecificOutput?.additionalContext ?? '').toContain('RALPLAN GATE');
+    expect(stateFileNamed(sb, 'ralph-state.json')).toBeUndefined();
     expect(stateOf(sb)).toBeUndefined();
-    expect(existsSync(join(sb.project, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json'))).toBe(false);
   });
 
   it('starts no prerequisites for a ralph the user disabled', () => {
@@ -412,6 +435,88 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb, 'ralph fix src/notes.md, ok?');
     expect(stateOf(sb)).toBeUndefined();
   });
+
+  it('saves the prerequisites when a plain autopilot keyword starts a run', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb, 'autopilot fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
+    expect(stateFileNamed(sb, 'autopilot-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+  });
+
+  // A named workflow run is started by the hook with its transcript (read from the config directory), as the workflow hook requires. The
+  // plain autopilot prompt that follows finds that run active: it keeps the run's state and starts nothing, so the requirements stay the run's.
+  it.skipIf(!NAMED_WORKFLOW_RUNTIME)('saves the prerequisites of a named autopilot workflow, and a plain autopilot prompt keeps them', () => {
+    const sb = sandbox({
+      promptPrerequisites: { enabled: true },
+      autopilot: { workflows: { 'release-flow': { version: 1, stages: ['ralplan', 'execution'] } } },
+    });
+    writeFileSync(join(sb.project, 'src', 'other.md'), '# Other\n');
+    const configDir = join(sb.base, 'claude-config');
+    const transcript = join(configDir, 'projects', `${SESSION}.jsonl`);
+    mkdirSync(dirname(transcript), { recursive: true });
+    writeFileSync(transcript, '');
+    const env = { CLAUDE_CONFIG_DIR: configDir };
+    const input = (prompt: string) => ({ hook_event_name: 'UserPromptSubmit', session_id: SESSION, prompt, transcript_path: transcript });
+
+    runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow ship the release\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'), sb, env);
+    const run = stateFileNamed(sb, 'autopilot-state.json');
+    expect(run).toBeDefined();
+    expect(JSON.parse(readFileSync(run as string, 'utf8')).workflow?.workflowName).toBe('release-flow');
+    expect(stateOf(sb)).toBeDefined();
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+
+    runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+  });
+
+  it('starts the requirements of a mode that executionKeywords names: ultragoal', () => {
+    const sb = sandbox({ promptPrerequisites: { enabled: true, executionKeywords: ['ultragoal'] } });
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+  });
+
+  it('starts no requirements for ultragoal under the default executionKeywords (ralph and autopilot)', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('ends the requirements of an ultragoal run once its state is no longer active', () => {
+    const sb = sandbox({ promptPrerequisites: { enabled: true, executionKeywords: ['ultragoal'] } });
+    submit(sb, ULTRAGOAL_PROMPT);
+    const run = stateFileNamed(sb, 'ultragoal-state.json');
+    expect(run).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+    writeFileSync(run as string, JSON.stringify({ active: false, session_id: SESSION }));
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // The project root's enabled holds under a subdirectory section that does not name it: the sections merge key by key.
+  it('keeps the project root enabled under a subdirectory section that does not name it', () => {
+    const sb = sandbox(ENABLED);
+    const web = join(sb.project, 'web');
+    mkdirSync(join(web, '.claude'), { recursive: true });
+    writeFileSync(join(web, '.claude', 'omc.jsonc'), JSON.stringify({ promptPrerequisites: { blockingTools: ['Write'] } }));
+    submit(sb, RALPH_PROMPT, SESSION, {}, web);
+    expect(stateOf(sb)).toBeDefined();
+  });
+
+  it('lets the subdirectory enabled: false win over the project root', () => {
+    const control = sandbox(ENABLED);
+    submit(control);
+    expect(stateOf(control)).toBeDefined();
+
+    const sb = sandbox(ENABLED);
+    const web = join(sb.project, 'web');
+    mkdirSync(join(web, '.claude'), { recursive: true });
+    writeFileSync(join(web, '.claude', 'omc.jsonc'), JSON.stringify({ promptPrerequisites: { enabled: false } }));
+    submit(sb, RALPH_PROMPT, SESSION, {}, web);
+    expect(stateOf(sb)).toBeUndefined();
+  });
 });
 
 describe('state_clear on prompt prerequisites', () => {
@@ -457,20 +562,22 @@ describe('state_clear on prompt prerequisites', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
-  // The session has no requirements file. The old code locked and created files for the prompt state here; this one creates none.
-  it('creates no prompt-prerequisites file or lock without the key, when the session has no requirements file', async () => {
+  // The session lives only in the home directory, and the project has no state for it. Without a session, state_clear visits the session of
+  // the home directory; the old code then took a lock in the project for it, which created the project's session directory. This one creates
+  // nothing there. The home state is removed first, so the visit is shown to have happened.
+  it('creates no session directory in the project without the key, when state_clear runs without a session', async () => {
     const sb = sandbox();
     enter(sb);
-    const session = join(sb.project, '.omc', 'state', 'sessions', SESSION);
-    mkdirSync(session, { recursive: true });
-    writeFileSync(join(session, 'ralph-state.json'), JSON.stringify({ active: true, session_id: SESSION }));
-    expect(existsSync(join(session, 'ralph-state.json'))).toBe(true);
-    const before = new Set([...entriesUnder(sb.project), ...entriesUnder(sb.home)]);
-    const result = await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
+    const homeState = join(sb.home, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
+    mkdirSync(dirname(homeState), { recursive: true });
+    writeFileSync(homeState, JSON.stringify({ active: true, session_id: SESSION }));
+    const projectSession = join(sb.project, '.omc', 'state', 'sessions', SESSION);
+    expect(existsSync(homeState)).toBe(true);
+    expect(existsSync(projectSession)).toBe(false);
+    const result = await stateClearTool.handler({ mode: 'ralph', workingDirectory: sb.project });
     expect(result.isError).toBeFalsy();
-    expect(existsSync(join(session, 'ralph-state.json'))).toBe(false);
-    const created = [...entriesUnder(sb.project), ...entriesUnder(sb.home)].filter((path) => !before.has(path));
-    expect(created.filter((path) => path.includes('prompt-prerequisites'))).toEqual([]);
+    expect(existsSync(homeState)).toBe(false);
+    expect(existsSync(projectSession)).toBe(false);
   });
 
   // Without a session, the modes ralph and autopilot clear every session of the root; another mode clears none of them.
