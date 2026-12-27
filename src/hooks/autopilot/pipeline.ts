@@ -42,6 +42,7 @@ import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
 } from "../../config/plan-output.js";
+import { loadConfig } from "../../config/loader.js";
 import { validateNamedWorkflowStateStructure } from "./named-workflow-resume-validator.js";
 
 
@@ -736,6 +737,7 @@ function buildContext(
   tracking: PipelineTracking,
 ): PipelineContext {
   const namedWorkflow = hasNamedWorkflowMarkers(state);
+  const planConfig = loadConfig(state.project_path || process.cwd());
   return {
     idea: namedWorkflow
       ? state.prompt || ""
@@ -746,8 +748,8 @@ function buildContext(
       ? {}
       : {
           specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-          planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-          openQuestionsPath: resolveOpenQuestionsPlanPath(),
+          planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+          openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
         }),
     config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
   };

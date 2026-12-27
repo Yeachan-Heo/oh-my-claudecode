@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import {
   appendShadowRecord,
   clearShadowLog,
@@ -16,11 +16,12 @@ import {
   SHADOW_LOG_MAX_RECORDS,
   type ShadowComparisonRecord,
 } from '../index.js';
-import { findPluginHooksJson } from '../shadow.js';
+import { findPluginHooksJson, shadowLogPath } from '../shadow.js';
 import { processHook } from '../../bridge.js';
 
-const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC'] as const;
+const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC', 'OMC_STATE_DIR'] as const;
 let savedEnv: Record<string, string | undefined> = {};
+let stateDir = '';
 
 beforeEach(() => {
   savedEnv = {};
@@ -28,6 +29,8 @@ beforeEach(() => {
     savedEnv[key] = process.env[key];
     delete process.env[key];
   }
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-shadow-state-'));
+  process.env.OMC_STATE_DIR = stateDir;
   resetShadowRegistryCache();
   clearShadowLog();
 });
@@ -37,6 +40,7 @@ afterEach(() => {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
+  rmSync(stateDir, { recursive: true, force: true });
   resetShadowRegistryCache();
   clearShadowLog();
 });
@@ -155,6 +159,38 @@ describe('shadow telemetry — bounded, in-process (#3707)', () => {
     expect(readShadowLog()).toHaveLength(2);
     clearShadowLog();
     expect(readShadowLog()).toHaveLength(0);
+  });
+});
+
+describe('shadow log — file record while enabled', () => {
+  it('appends one JSON line per observation only while OMC_HOOK_SHADOW is on', async () => {
+    const file = shadowLogPath();
+    expect(await runShadowObservation('keyword-detector', { continue: true }, 3)).toBeNull();
+    expect(existsSync(file)).toBe(false);
+
+    process.env.OMC_HOOK_SHADOW = '1';
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    const lines = readFileSync(file, 'utf-8').trim().split('\n');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({ hookType: 'keyword-detector', event: 'UserPromptSubmit' });
+  });
+
+  it('keeps user text out of the file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    await runShadowObservation('keyword-detector', { continue: true, message: 'secret user text C' }, 3);
+    expect(readFileSync(shadowLogPath(), 'utf-8')).not.toContain('secret user text C');
+  });
+
+  it('does not fail the observation when the log cannot be written', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    // The state directory is a regular file, so the log directory cannot be created.
+    const logDir = dirname(shadowLogPath());
+    mkdirSync(dirname(logDir), { recursive: true });
+    writeFileSync(logDir, 'not a directory');
+
+    const result = await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(result).not.toBeNull();
+    expect(readShadowLog()).toHaveLength(1);
   });
 });
 

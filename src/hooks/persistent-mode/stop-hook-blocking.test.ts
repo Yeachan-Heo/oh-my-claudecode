@@ -392,6 +392,24 @@ describe("Stop Hook Blocking Contract", () => {
       expect(result.mode).toBe("none");
     });
 
+    it("does not leak legacy autoresearch state whose session_id is not a string", async () => {
+      const sessionId = "autoresearch-session-c";
+      writeLegacyModeState(tempDir, "autoresearch-state.json", {
+        active: true,
+        session_id: 42,
+        mission_slug: "malformed-owner-demo",
+        current_phase: "running",
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        deadline_at: new Date(Date.now() + 60_000).toISOString(),
+        iteration: 1,
+      });
+
+      const result = await checkPersistentModes(sessionId, tempDir);
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe("none");
+    });
+
     it("releases expired autoresearch discovered through the legacy shared bridge", async () => {
       const sessionId = "autoresearch-legacy-expired";
       const statePath = join(tempDir, ".omc", "state", "autoresearch-state.json");

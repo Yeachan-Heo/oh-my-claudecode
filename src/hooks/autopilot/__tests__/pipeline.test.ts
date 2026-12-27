@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -174,6 +174,27 @@ describe("Stage Adapters", () => {
       expect(prompt).toContain("Solo Mode");
       expect(prompt).toContain(EXECUTION_COMPLETION_SIGNAL);
       expect(prompt).toContain("short execution summary under 100 words");
+    });
+
+    it("names the configured plan output directory when the context has no plan path", () => {
+      const dir = mkdtempSync(join(tmpdir(), "exec-plan-path-"));
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = dir;
+      try {
+        mkdirSync(join(dir, ".claude"), { recursive: true });
+        writeFileSync(join(dir, ".claude", "omc.jsonc"), '{"planOutput":{"directory":"docs/plans"}}');
+        const prompt = executionAdapter.getPrompt({
+          idea: "test",
+          directory: dir,
+          config: { ...DEFAULT_PIPELINE_CONFIG, execution: "solo" },
+        });
+        expect(prompt).toContain("docs/plans/autopilot-impl.md");
+        expect(prompt).not.toContain(".omc/plans/autopilot-impl.md");
+      } finally {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 

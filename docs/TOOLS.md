@@ -2199,7 +2199,7 @@ Parameters: `query` (required), `count` (1 to 20, default 10).
 
 ### Providers
 
-`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned. Under `disableExternalLLM` (or `OMC_SECURITY=strict`) the `perplexity` provider refuses the call and sends nothing; the other providers are not checked against that setting.
 
 | Provider | Priority | Environment |
 |----------|----------|-------------|

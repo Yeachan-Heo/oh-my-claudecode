@@ -3,9 +3,9 @@
  *
  * Runs the registry dispatcher observably beside the current hook pipeline
  * and produces shadow-vs-legacy comparison records without changing any
- * decision (plan §8 step 5). Observation is in-process only: a bounded
- * ring buffer retains recent records for inspection by tests/doctor without
- * persisting to the filesystem (no ceremony layer, no state dir to clean up).
+ * decision (plan §8 step 5). Records stay in a bounded in-process ring buffer
+ * for tests and doctor summaries. With OMC_HOOK_SHADOW on, each record is also
+ * appended to state/hook-shadow.jsonl under the OMC state root.
  *
  * Privacy-preserving (plan §9): records contain only hook ids, events,
  * durations, decision-shape digests, error classes, and verdicts — never
@@ -19,6 +19,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
 import type {
@@ -189,6 +190,22 @@ export function appendShadowRecord(record: ShadowComparisonRecord): void {
   }
 }
 
+/** Path of the shadow observation log under the OMC state root. */
+export function shadowLogPath(): string {
+  return path.join(getOmcRoot(resolveToWorktreeRoot()), 'state', 'hook-shadow.jsonl');
+}
+
+/** Append one record to the shadow log. A failed write is ignored: observation never changes the hook result. */
+function persistShadowRecord(record: ShadowComparisonRecord): void {
+  try {
+    const file = shadowLogPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
+  } catch {
+    // Advisory only: the legacy decision has already been made.
+  }
+}
+
 /** Read the in-process shadow observation buffer. */
 export function readShadowLog(): ShadowComparisonRecord[] {
   return [...shadowBuffer];
@@ -265,6 +282,7 @@ export async function runShadowObservation(
       ...(verdict !== null ? { verdict } : {}),
     };
     appendShadowRecord(record);
+    persistShadowRecord(record);
     return record;
   } catch (error) {
     // Shadow observation is advisory and always fails open.
