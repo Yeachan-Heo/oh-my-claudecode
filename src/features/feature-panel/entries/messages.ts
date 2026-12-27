@@ -94,7 +94,7 @@ const group: GroupFile = {
       id: 'email',
       group: 'messages',
       title: 'Email channel',
-      summary: 'Read mail from allowed senders and reply by email; start with omc channel launch --sources email.',
+      summary: 'Read mail from allowed senders; replying needs OMC_CHANNEL_MESSAGE_TOOL=1. Launch with --sources email.',
       // mcp/sources/email.ts emailSourceEnabled: OMC_EMAIL === "1"; channel-server-main.ts registers the source only then
       switch: { kind: 'env', env: 'OMC_EMAIL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -107,6 +107,7 @@ const group: GroupFile = {
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'command', run: 'omc channel launch --sources email' },
         { kind: 'env', anyOf: ['OMC_EMAIL_ADDRESS'] },
+        { kind: 'env', anyOf: ['OMC_CHANNEL_MESSAGE_TOOL'] },
         { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'] },
         { kind: 'env', anyOf: ['OMC_CHANNEL_ALLOWED_SENDERS'] },
         { kind: 'program', anyOf: ['himalaya'] },
@@ -117,7 +118,7 @@ const group: GroupFile = {
       id: 'openclaw',
       group: 'messages',
       title: 'OpenClaw wake-up',
-      summary: 'Plugin only: send prompts, tool calls, questions and stop events to your OpenClaw gateway.',
+      summary: 'Send prompts, tool calls, questions and stop events to your OpenClaw gateway.',
       // scripts/keyword-detector.mjs and cli/commands/adapt.ts: OMC_OPENCLAW === "1"
       switch: { kind: 'env', env: 'OMC_OPENCLAW', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -202,7 +203,7 @@ const group: GroupFile = {
       effects: [
         { kind: 'runs-program', when: 'on', text: 'With ingress in trigger.json, starts a push receiver on 127.0.0.1 at its port. While it is on, the trigger takes the whole mailbox.' },
         { kind: 'costs-money', when: 'on', text: 'With isolated delivery (the default), each admitted mail starts one claude run, which costs model usage.' },
-        { kind: 'sends-data', when: 'on', text: 'With deliver true, the reply goes to your enabled notification platforms.' },
+        { kind: 'sends-data', when: 'on', text: 'With deliver true, the reply of an isolated run goes to your enabled Telegram or Discord bot; no other platform gets it.' },
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['email'] }],
