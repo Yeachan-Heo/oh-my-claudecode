@@ -235,7 +235,8 @@ const features: FeatureEntry[] = [
     needs: [
       { kind: 'command', run: 'omc jev-onnx install-runtime' },
       { kind: 'command', run: 'omc jev-onnx download <model>' },
-      { kind: 'env', anyOf: ['OMC_JEV_ENDPOINT'] },
+      // src/hooks/jev/config.ts reads it in the session, where settings.json supplies it.
+      { kind: 'env', anyOf: ['OMC_JEV_ENDPOINT'], readBy: 'session' },
     ],
     docs: 'docs/JEV.md',
   },

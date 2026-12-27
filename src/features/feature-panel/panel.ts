@@ -13,7 +13,7 @@ import { ADAPTERS } from './adapters/index.js';
 import { readConfigKey, removeConfigKey, setConfigKey, type ConfigRead, type ConfigValue } from './config-store.js';
 import { GROUPS } from './groups.js';
 import { missingNeeds, type NeedContext } from './needs.js';
-import { loadedBySettings, REGISTRY, variableOf } from './registry.js';
+import { loadedBySettings, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
 import type {
@@ -216,6 +216,8 @@ function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
 
 /** Adds the note of `unloadedNameOf` to the switch of a `both` feature. */
 function withUnloadedNote(feature: FeatureEntry, ctx: Ctx, resolved: Resolved): Resolved {
+  // A switch with a value the registry does not know keeps its own diagnosis: the doctor names that value, not the plain shell.
+  if (resolved.state === 'custom') return resolved;
   const name = unloadedNameOf(feature, ctx);
   if (name === undefined) return resolved;
   const note = `Commands in a plain shell do not see ${name}; set it in the shell too.`;
@@ -500,8 +502,8 @@ function buildPanel(deps: PanelDeps): Built {
     valueOf(name) {
       const found = featureCtx.layers.lookup(name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
-      // A command-line feature reads only the shell and the switches that omc loads: a value of another setting in settings.json is not seen.
-      if (found.source === 'settings' && feature.surface === 'cli' && !loadedBySettings(deps.registry, name)) return undefined;
+      // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
+      if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name)) return undefined;
       return found.value;
     },
     processEnv: deps.env,

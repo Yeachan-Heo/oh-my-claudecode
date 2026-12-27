@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
-import { loadedBySettings, variableOf } from './registry.js';
+import { settingsValueSeen, variableOf } from './registry.js';
 import type {
   CheckName,
   ConfigFile,
@@ -204,8 +204,8 @@ function needContextOf(run: Run): NeedContext {
     valueOf(name) {
       const found = lookupOf(run.files, name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
-      // A command-line feature reads only the shell and the switches that omc loads: a value of another setting in settings.json is not seen.
-      if (found.source === 'settings' && run.entry.surface === 'cli' && !loadedBySettings(run.deps.registry, name)) return undefined;
+      // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
+      if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) return undefined;
       return found.value;
     },
     processEnv: run.deps.env,
@@ -535,7 +535,7 @@ function valueFindings(run: Run, name: string): Finding[] {
   if (ENV_NAME.test(name)) {
     const found = lookupOf(run.files, name);
     if (found === undefined) return [ok(`${name}: not set.`)];
-    if (found.source === 'settings' && run.entry.surface === 'cli' && !loadedBySettings(run.deps.registry, name)) {
+    if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) {
       return [
         problem(
           `${name} is set in settings.json only; omc commands read the shell, not settings.json.`,
