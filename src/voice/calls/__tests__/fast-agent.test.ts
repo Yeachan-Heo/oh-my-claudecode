@@ -13,6 +13,7 @@ dir="$FAKE_CLAUDE_DIR"
 printf '%s\\0' "$@" > "$dir/argv"
 printf '%s' "$DISABLE_OMC" > "$dir/disable-omc"
 printf '%s' "$CLAUDE_CODE_EFFORT_LEVEL" > "$dir/effort"
+printf '%s' "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" > "$dir/disable-claude-mds"
 pwd -P > "$dir/cwd"
 printf '%s\\n' "$$" >> "$dir/pids"
 respond() {
@@ -60,6 +61,7 @@ describe('fast claude agent', () => {
   let savedPath: string | undefined;
   let savedDisableOmc: string | undefined;
   let savedEffort: string | undefined;
+  let savedDisableClaudeMds: string | undefined;
 
   const file = (name: string, content: string): void => writeFileSync(join(root, name), content);
   const lines = (name: string): string[] =>
@@ -84,10 +86,12 @@ describe('fast claude agent', () => {
     savedPath = process.env.PATH;
     savedDisableOmc = process.env.DISABLE_OMC;
     savedEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL;
+    savedDisableClaudeMds = process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
     process.env.PATH = `${join(root, 'bin')}:${savedPath ?? ''}`;
     process.env.FAKE_CLAUDE_DIR = root;
     delete process.env.DISABLE_OMC;
     delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+    delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
   });
 
   afterEach(() => {
@@ -98,6 +102,8 @@ describe('fast claude agent', () => {
     else process.env.DISABLE_OMC = savedDisableOmc;
     if (savedEffort === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
     else process.env.CLAUDE_CODE_EFFORT_LEVEL = savedEffort;
+    if (savedDisableClaudeMds === undefined) delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
+    else process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = savedDisableClaudeMds;
     delete process.env.FAKE_CLAUDE_DIR;
     rmSync(root, { recursive: true, force: true });
   });
@@ -333,13 +339,15 @@ describe('fast claude agent', () => {
     expect(firstSent).toContain('callee: Kiedy Pan może?');
   });
 
-  it('passes DISABLE_OMC and low effort to the child even when the parent has high', async () => {
+  it('passes DISABLE_OMC, low effort and no CLAUDE.md files to the child even when the parent has other values', async () => {
     process.env.DISABLE_OMC = '0';
     process.env.CLAUDE_CODE_EFFORT_LEVEL = 'high';
+    process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '0';
     await start();
 
     expect(readFileSync(join(root, 'disable-omc'), 'utf8')).toBe('1');
     expect(readFileSync(join(root, 'effort'), 'utf8')).toBe('low');
+    expect(readFileSync(join(root, 'disable-claude-mds'), 'utf8')).toBe('1');
   });
 
   it('after close the child has exited and its temporary directory is gone', async () => {

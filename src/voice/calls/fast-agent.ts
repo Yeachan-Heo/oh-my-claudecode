@@ -532,9 +532,10 @@ export const startFastAgent: StartFastAgent = (options) => {
   const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
   let spawned: ChildProcessWithoutNullStreams;
   try {
+    // The callee is a stranger: the owner's CLAUDE.md files must not reach this session, or it could repeat them.
     spawned = spawn('claude', claudeArgs(options), {
       cwd: dir,
-      env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low' },
+      env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
