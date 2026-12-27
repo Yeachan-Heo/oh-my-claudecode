@@ -249,6 +249,29 @@ const file: GroupFile = {
       docs: 'docs/HOOKS.md',
     },
     {
+      id: 'rtk-check',
+      group: 'cost',
+      title: 'Dry-run check of rtk rewrites',
+      summary: 'Let omc rtk-check show how rtk would rewrite a command, without running the command.',
+      switch: { kind: 'env', env: 'OMC_RTK_CHECK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'rtk rewrite may record a tee-read entry, as the rtk-check command says.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the rtk program on each omc rtk-check call to show how it would rewrite a command.',
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['rtk'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'headroom',
       group: 'cost',
       title: 'Route API calls through headroom',
@@ -585,27 +608,6 @@ const file: GroupFile = {
       kind: 'value',
       name: 'OMC_HEADROOM_MODE',
       feature: 'headroom',
-    },
-    {
-      kind: 'option',
-      name: 'OMC_RTK_CHECK',
-      feature: 'rtk',
-      title: 'Dry-run check of rtk rewrites',
-      summary: 'Enable omc rtk-check: a dry-run rtk rewrite. A plain shell skips settings.json; export OMC_RTK_CHECK=1 there.',
-      switch: { kind: 'env', env: 'OMC_RTK_CHECK', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'writes-files',
-          when: 'on',
-          text: 'rtk rewrite may record a tee-read entry, as the rtk-check command says.',
-        },
-        {
-          kind: 'runs-program',
-          when: 'on',
-          text: 'Runs the rtk program on each omc rtk-check call to show how it would rewrite a command.',
-        },
-      ],
     },
     {
       kind: 'value',

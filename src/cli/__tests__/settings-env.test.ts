@@ -199,4 +199,31 @@ describe('registry switches that omc loads at start', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('the rtk-check switch from the registry is loaded for omc rtk-check, and a shell value wins', () => {
+    const rtk = envSwitchOf('rtk-check');
+    const argv = ['node', 'omc', 'rtk-check', 'git', 'status'];
+    const dir = configDir('registry-rtk-check', { env: { [rtk.env]: rtk.on } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(loaded.get(rtk.env)).toBe(rtk.on);
+    expect(env[rtk.env]).toBe(rtk.on);
+
+    // Control: a value the registry does not know is not loaded.
+    const unknown = configDir('registry-rtk-check-unknown', { env: { [rtk.env]: 'not-a-known-value' } });
+    const unknownLoaded = settingsEnv.loadSettingsSwitches({
+      env: {}, argv, configDir: unknown, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(unknownLoaded.has(rtk.env)).toBe(false);
+
+    // A shell value wins over the file, also the off value.
+    const shell: NodeJS.ProcessEnv = { [rtk.env]: rtk.off };
+    const shellLoaded = settingsEnv.loadSettingsSwitches({
+      env: shell, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(shellLoaded.has(rtk.env)).toBe(false);
+    expect(shell[rtk.env]).toBe(rtk.off);
+  });
 });
