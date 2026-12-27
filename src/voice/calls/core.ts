@@ -28,6 +28,8 @@ export interface CallRecord {
   /** Set with `failed`: `stale`, `initiate: <reason>`, `turn: <reason>` or `provider: <reason>`. */
   failure?: string;
   providerCallId?: string;
+  /** The provider has ended the connection, or was told to. A failed call without it can still be connected. */
+  hungUp?: boolean;
   /** Unguessable part of the media WebSocket path, used by the realtime mode only. */
   streamSecret: string;
   createdAt: string;
@@ -168,13 +170,16 @@ export class CallManager {
     return record;
   }
 
-  /** Moves a call to a new state from the provider or the receiver. A finished call does not change. */
-  setState(callId: string, state: CallState, options: { providerCallId?: string; failure?: string } = {}): CallRecord {
+  /** Moves a call to a new state from the provider or the receiver. A finished call only records that it was hung up. */
+  setState(callId: string, state: CallState, options: { providerCallId?: string; failure?: string; hungUp?: boolean } = {}): CallRecord {
     const record = this.get(callId);
-    if (TERMINAL.includes(record.state)) return record;
+    if (TERMINAL.includes(record.state)) {
+      return options.hungUp && !record.hungUp ? this.write({ ...record, hungUp: true }) : record;
+    }
     return this.write({
       ...record,
       state,
+      hungUp: options.hungUp ?? record.hungUp,
       providerCallId: options.providerCallId ?? record.providerCallId,
       failure: state === 'failed' ? options.failure : undefined,
     });
@@ -322,14 +327,20 @@ export class CallManager {
     return this.append(this.get(callId), 'owner', text);
   }
 
-  /** Hangs up and marks the call completed. A failed hangup leaves the call as it was. */
+  /**
+   * Hangs up and marks the call completed. A failed call that can still be connected is hung up too, and stays failed.
+   * A failed hangup leaves the call as it was.
+   */
   async end(callId: string): Promise<CallRecord> {
     const record = this.get(callId);
-    if (TERMINAL.includes(record.state)) return record;
-    if (record.providerCallId !== undefined) {
-      await this.options.provider.hangup({ callId, providerCallId: record.providerCallId });
+    if (record.state === 'completed' || record.hungUp) return record;
+    if (record.providerCallId === undefined) {
+      return record.state === 'failed' ? record : this.write({ ...record, state: 'completed' });
     }
-    return this.write({ ...record, state: 'completed' });
+    await this.options.provider.hangup({ callId, providerCallId: record.providerCallId });
+    // A webhook can change the call while the provider hangs up.
+    const latest = this.get(callId);
+    return this.write({ ...latest, state: latest.state === 'failed' ? 'failed' : 'completed', hungUp: true });
   }
 
   /** Every call, in the order they were first written, after the reaper has run. */

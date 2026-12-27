@@ -52,14 +52,20 @@ export function mailPrompt(envelope: string): string {
   ].join('\n');
 }
 
+/** The file that holds the reply of the run for one dedupe key. The hash keeps keys apart that differ only in replaced characters. */
+export function replyPath(outDir: string, key: string): string {
+  const label = key.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+  return join(outDir, `${label}-${createHash('sha256').update(key).digest('hex')}.md`);
+}
+
 /**
- * Runs claude once with the prompt on stdin and writes its reply to `<outDir>/<sha256 of key>.md`. Resolves with the file
+ * Runs claude once with the prompt on stdin and writes its reply to the file that replyPath names. Resolves with the file
  * path. A failed run rejects and writes nothing.
  */
 export async function runIsolated(input: { key: string; prompt: string; outDir: string }): Promise<string> {
   const reply = await claudeReply(input.prompt);
   mkdirSync(input.outDir, { recursive: true, mode: 0o700 });
-  const file = join(input.outDir, `${createHash('sha256').update(input.key).digest('hex')}.md`);
+  const file = replyPath(input.outDir, input.key);
   writeFileSync(file, reply, { mode: 0o600 });
   return file;
 }

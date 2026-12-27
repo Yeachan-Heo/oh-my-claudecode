@@ -133,6 +133,8 @@ describe('Twilio classic voice', () => {
     const record: CallRecord = manager.get('call-1');
     expect(record.state).toBe('failed');
     expect(record.failure).toMatch(/^turn: the reply has no JSON object/);
+    // The TwiML above already hangs up.
+    expect(record.hungUp).toBe(true);
   });
 
   it('ends a classic call when Twilio reports it completed, and a repeated report changes nothing', async () => {
