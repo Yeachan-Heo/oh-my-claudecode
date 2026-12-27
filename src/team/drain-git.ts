@@ -14,8 +14,8 @@ import {
 } from './drain-batch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
@@ -217,8 +217,14 @@ function leaderTrackedPaths(worktree: string, base: string, candidates: string[]
   return new Set(files.stdout.split('\0'));
 }
 
-function leaderExpectedBlobs(worktree: string, commit: string, candidates: string[], timeout: number, deadline: number): Map<string, string> | undefined {
-  const blobs = new Map<string, string>();
+interface LeaderTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+}
+
+function leaderTreeEntries(worktree: string, commit: string, candidates: string[], timeout: number, deadline: number): Map<string, LeaderTreeEntry> | undefined {
+  const entries = new Map<string, LeaderTreeEntry>();
   const chunks: string[][] = [];
   let chunk: string[] = [];
   let bytes = 0;
@@ -244,11 +250,146 @@ function leaderExpectedBlobs(worktree: string, commit: string, candidates: strin
       const tab = entry.indexOf('\t');
       if (tab === -1) continue;
       const meta = entry.slice(0, tab).split(' ');
-      if (meta.length < 3 || meta[1] !== 'blob') continue;
-      blobs.set(entry.slice(tab + 1), meta[2].toLowerCase());
+      if (meta.length < 3) continue;
+      entries.set(entry.slice(tab + 1), { mode: meta[0], type: meta[1], oid: meta[2].toLowerCase() });
     }
   }
-  return blobs;
+  return entries;
+}
+
+function leaderHead(worktree: string, timeout: number, deadline: number): string | undefined {
+  const result = spawnSync('git', ['-c', 'core.fsmonitor=false', 'rev-parse', '--verify', 'HEAD'], {
+    cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
+    timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) return undefined;
+  return result.stdout.trim().toLowerCase();
+}
+
+function leaderTrackedCandidates(worktree: string, base: string, commit: string, timeout: number, deadline: number): string[] {
+  const query = (args: string[]) => spawnSync('git', args, {
+    cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
+    timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+  });
+  const head = query(['-c', 'core.fsmonitor=false', 'rev-parse', '--verify', 'HEAD']);
+  if (head.error || head.status !== 0 || head.stdout.trim().toLowerCase() !== base.toLowerCase()) return [];
+  const diff = query([
+    '--literal-pathspecs', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-renames',
+    '--name-only', '--diff-filter=MDT', '-z', base, commit, '--',
+  ]);
+  if (diff.error || diff.status !== 0) return [];
+  const changed = diff.stdout.split('\0').filter(Boolean);
+  const clean: string[] = [];
+  let chunk: string[] = [];
+  let bytes = 0;
+  const flush = () => {
+    if (chunk.length === 0) return;
+    const dirty = query([
+      '--literal-pathspecs', '-c', 'core.fsmonitor=false', 'diff-index', '--name-only', '-z', base, '--', ...chunk,
+    ]);
+    if (!dirty.error && dirty.status === 0) {
+      const dirtyNames = new Set(dirty.stdout.split('\0').filter(Boolean));
+      for (const name of chunk) if (!dirtyNames.has(name)) clean.push(name);
+    }
+    chunk = [];
+    bytes = 0;
+  };
+  for (const name of changed) {
+    const size = Buffer.byteLength(name) + 1;
+    if (chunk.length > 0 && bytes + size > 20_000) flush();
+    chunk.push(name);
+    bytes += size;
+  }
+  flush();
+  return clean;
+}
+
+function checkoutQueryBuffer(worktree: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, deadline: number): Buffer | undefined {
+  const budget = Math.floor(Math.min(timeout, deadline - Date.now()));
+  if (budget <= 0) return undefined;
+  const result = spawnSync('git', args, {
+    cwd: worktree, env: checkoutQueryEnv(env), windowsHide: true,
+    timeout: budget, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (result.error || result.status !== 0 || !Buffer.isBuffer(result.stdout)) return undefined;
+  return result.stdout;
+}
+
+function checkoutRepresentation(worktree: string, source: string, name: string, oid: string, timeout: number, deadline: number): Buffer | undefined {
+  return checkoutQueryBuffer(worktree, [
+    '-c', 'core.fsmonitor=false', 'cat-file', '--filters', '--path', name, oid,
+  ], { GIT_ATTR_SOURCE: source }, timeout, deadline);
+}
+
+function rawBlob(worktree: string, oid: string, timeout: number, deadline: number): Buffer | undefined {
+  return checkoutQueryBuffer(worktree, ['cat-file', 'blob', oid], {}, timeout, deadline);
+}
+
+type LeaderPathState =
+  | { kind: 'absent' }
+  | { kind: 'symlink'; target: Buffer }
+  | { kind: 'file'; content: Buffer; exec: boolean }
+  | { kind: 'other' };
+
+function readLeaderPathState(path: string): LeaderPathState | undefined {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : undefined;
+  }
+  try {
+    if (stat.isSymbolicLink()) return { kind: 'symlink', target: Buffer.from(readlinkSync(path), 'utf8') };
+    if (stat.isFile()) return { kind: 'file', content: readFileSync(path), exec: (stat.mode & 0o100) !== 0 };
+  } catch {
+    return undefined;
+  }
+  return { kind: 'other' };
+}
+
+function matchesLeaderEntry(worktree: string, source: string, name: string, entry: LeaderTreeEntry | undefined, state: LeaderPathState, timeout: number, deadline: number): boolean | undefined {
+  if (!entry) return state.kind === 'absent';
+  if (entry.type !== 'blob') return false;
+  if (entry.mode === '120000') {
+    if (state.kind !== 'symlink') return false;
+    return gitBlobOid(state.target, entry.oid.length) === entry.oid;
+  }
+  if (entry.mode !== '100644' && entry.mode !== '100755') return false;
+  if (state.kind !== 'file') return false;
+  if (process.platform !== 'win32' && state.exec !== (entry.mode === '100755')) return false;
+  const expected = checkoutRepresentation(worktree, source, name, entry.oid, timeout, deadline);
+  if (!expected) return undefined;
+  return expected.equals(state.content);
+}
+
+function restoreLeaderBase(worktree: string, name: string, baseEntry: LeaderTreeEntry | undefined, baseCommit: string, timeout: number, deadline: number): boolean {
+  const path = checkoutFile(worktree, name);
+  if (!path || !baseEntry || baseEntry.type !== 'blob') return false;
+  const state = readLeaderPathState(path);
+  if (!state || state.kind === 'other') return false;
+  try {
+    if (baseEntry.mode === '120000') {
+      const target = rawBlob(worktree, baseEntry.oid, timeout, deadline);
+      if (!target) return false;
+      if (state.kind !== 'absent') unlinkSync(path);
+      mkdirSync(dirname(path), { recursive: true });
+      symlinkSync(target.toString('utf8'), path);
+      return true;
+    }
+    if (baseEntry.mode !== '100644' && baseEntry.mode !== '100755') return false;
+    const content = checkoutRepresentation(worktree, baseCommit, name, baseEntry.oid, timeout, deadline);
+    if (!content) return false;
+    if (state.kind === 'absent') mkdirSync(dirname(path), { recursive: true });
+    else if (state.kind === 'symlink') unlinkSync(path);
+    writeFileSync(path, content);
+    if (process.platform !== 'win32') {
+      const mode = lstatSync(path).mode & 0o777;
+      chmodSync(path, baseEntry.mode === '100755' ? (mode | 0o111) : (mode & ~0o111));
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function gitBlobOid(content: Buffer, oidLength: number): string {
@@ -258,9 +399,10 @@ function gitBlobOid(content: Buffer, oidLength: number): string {
     .digest('hex');
 }
 
-// Recover an interrupted fast-forward checkout in the leader worktree. Only
-// files that were absent before that checkout, are untracked in the leader
-// index, and match the interrupted merge commit's blob are moved aside.
+// Recover an interrupted fast-forward checkout in the leader worktree. Added
+// files are moved aside and modified, deleted, type or mode-changed tracked
+// paths are restored to base when they match the interrupted checkout state.
+// Anything ambiguous is left in place and reported.
 function recoverLeaderCheckout(journal: string, timeout: number, deadline: number): boolean {
   let parsed: unknown;
   try {
@@ -269,36 +411,86 @@ function recoverLeaderCheckout(journal: string, timeout: number, deadline: numbe
     return false;
   }
   if (!parsed || typeof parsed !== 'object') return false;
-  const { worktree, base, commit, candidates } = parsed as Record<string, unknown>;
+  const { worktree, base, commit, candidates, tracked } = parsed as Record<string, unknown>;
   if (typeof worktree !== 'string' || !worktree || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/i.test(base) ||
       typeof commit !== 'string' || !/^[0-9a-f]{40,64}$/i.test(commit) ||
-      !Array.isArray(candidates) || candidates.some(name => typeof name !== 'string' || !name)) return false;
+      !Array.isArray(candidates) || candidates.some(name => typeof name !== 'string' || !name) ||
+      (tracked !== undefined && (!Array.isArray(tracked) || tracked.some(name => typeof name !== 'string' || !name)))) return false;
   if (!lstatSync(worktree, { throwIfNoEntry: false })?.isDirectory()) return true;
   const names = candidates as string[];
-  const tracked = leaderTrackedPaths(worktree, base, names, timeout, deadline);
-  if (!tracked) return false;
-  const untracked = names.filter(name => !tracked.has(name));
-  if (untracked.length === 0) return true;
-  const blobs = leaderExpectedBlobs(worktree, commit, untracked, timeout, deadline);
-  if (!blobs) return false;
+  const trackedNames = (tracked ?? []) as string[];
+  const indexTracked = leaderTrackedPaths(worktree, base, names, timeout, deadline);
+  if (!indexTracked) return false;
+  const untracked = names.filter(name => !indexTracked.has(name));
+  if (untracked.length === 0 && trackedNames.length === 0) return true;
+  let head: string | undefined;
+  if (trackedNames.length > 0) {
+    head = leaderHead(worktree, timeout, deadline);
+    if (head === undefined) return false;
+  }
+  const canRestoreTracked = trackedNames.length > 0 && head === base.toLowerCase();
+  const baseEntries = canRestoreTracked
+    ? leaderTreeEntries(worktree, base, trackedNames, timeout, deadline) : new Map<string, LeaderTreeEntry>();
+  if (!baseEntries) return false;
+  const targetNames = [...untracked, ...(canRestoreTracked ? trackedNames : [])];
+  const commitEntries = targetNames.length > 0
+    ? leaderTreeEntries(worktree, commit, targetNames, timeout, deadline) : new Map<string, LeaderTreeEntry>();
+  if (!commitEntries) return false;
   const proven: string[] = [];
+  const uncertain: string[] = [];
   for (const name of untracked) {
-    remaining(deadline);
-    const oid = blobs.get(name);
-    if (!oid) continue;
-    const path = checkoutFile(worktree, name);
-    if (!path) continue;
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile() && !stat?.isSymbolicLink()) continue;
-    let content: Buffer;
-    try {
-      content = stat.isSymbolicLink() ? Buffer.from(readlinkSync(path), 'utf8') : readFileSync(path);
-    } catch {
+    if (Date.now() >= deadline) {
+      uncertain.push(name);
       continue;
     }
-    if (gitBlobOid(content, oid.length) === oid) proven.push(name);
+    const entry = commitEntries.get(name);
+    if (!entry || entry.type !== 'blob') continue;
+    const path = checkoutFile(worktree, name);
+    if (!path) continue;
+    const state = readLeaderPathState(path);
+    if (!state || (state.kind !== 'file' && state.kind !== 'symlink')) continue;
+    const matched = matchesLeaderEntry(worktree, commit, name, entry, state, timeout, deadline);
+    if (matched === true) proven.push(name);
+    else uncertain.push(name);
   }
-  setAsideCheckout(worktree, proven, deadline);
+  if (canRestoreTracked) {
+    for (const name of trackedNames) {
+      if (Date.now() >= deadline) {
+        uncertain.push(name);
+        continue;
+      }
+      const baseEntry = baseEntries.get(name);
+      const targetEntry = commitEntries.get(name);
+      if ((baseEntry && baseEntry.type !== 'blob') || (targetEntry && targetEntry.type !== 'blob')) {
+        uncertain.push(name);
+        continue;
+      }
+      const path = checkoutFile(worktree, name);
+      if (!path) {
+        uncertain.push(name);
+        continue;
+      }
+      const state = readLeaderPathState(path);
+      if (!state || state.kind === 'other') {
+        uncertain.push(name);
+        continue;
+      }
+      if (matchesLeaderEntry(worktree, base, name, baseEntry, state, timeout, deadline) === true) continue;
+      if (matchesLeaderEntry(worktree, commit, name, targetEntry, state, timeout, deadline) === true &&
+          restoreLeaderBase(worktree, name, baseEntry, base, timeout, deadline)) continue;
+      uncertain.push(name);
+    }
+  } else if (trackedNames.length > 0 && head !== commit.toLowerCase()) {
+    uncertain.push(...trackedNames);
+  }
+  try {
+    setAsideCheckout(worktree, proven, deadline);
+  } finally {
+    if (uncertain.length > 0) {
+      const shown = uncertain.slice(0, 20).join(', ');
+      console.warn(`[team/merge-orchestrator] Interrupted leader checkout left unverified paths in place: ${shown}${uncertain.length > 20 ? ` (+${uncertain.length - 20} more)` : ''}`);
+    }
+  }
   return true;
 }
 
@@ -689,12 +881,14 @@ exec git "$@"`;
       const commit = args.at(-1);
       if (commit && /^[0-9a-f]{40,64}$/i.test(commit)) {
         const replaceable = replaceableAdditions(cwd);
-        if (replaceable.length) {
+        const tracked = leaderTrackedCandidates(cwd, checkoutBase, commit.toLowerCase(), 5000, deadline);
+        if (replaceable.length || tracked.length) {
           return journaled('leader-checkout.json', {
             worktree: cwd,
             base: checkoutBase,
             commit: commit.toLowerCase(),
             candidates: replaceable,
+            tracked,
           });
         }
       }

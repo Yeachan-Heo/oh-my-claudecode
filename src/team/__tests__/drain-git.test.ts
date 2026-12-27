@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHook } from 'node:async_hooks';
 import childProcess, { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -20,6 +20,29 @@ describe('Team drain Git operations', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  function installLeaderCheckoutStop(prefix: string, extra: string[] = []) {
+    const filter = join(fixture.repoRoot, '..', `${prefix}-filter`);
+    const pidFile = join(fixture.repoRoot, '..', `${prefix}.pids`);
+    writeFileSync(filter, [
+      '#!/bin/sh',
+      'cat',
+      'if [ "$PWD" -ef "$OMC_TEST_LEADER" ]; then',
+      ...extra,
+      '  kill -STOP "$PPID" || exit 1',
+      '  trap "" TERM',
+      '  touch "$OMC_TEST_PID_FILE.started"',
+      '  sleep 5',
+      '  touch "$OMC_TEST_PID_FILE.finished"',
+      'fi',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('OMC_TEST_LEADER', fixture.repoRoot);
+    vi.stubEnv('OMC_TEST_FILTER', filter);
+    vi.stubEnv('OMC_TEST_PID_FILE', pidFile);
+    git(fixture.repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_FILTER"');
+    return { pidFile };
+  }
 
   it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s even with driver diagnostics', async (mode) => {
     const { repoRoot, leaderBranch } = config;
@@ -757,5 +780,149 @@ describe('Team drain Git operations', () => {
     expect(fixture.getBranchSha(leaderBranch)).not.toBe(base);
     expect(readFileSync(join(repoRoot, 'a-first.txt'), 'utf8')).toBe('first\n');
     expect(readFileSync(join(repoRoot, 'notes.txt'), 'utf8')).toBe('leader notes\n');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('recovers a tracked file modified by an interrupted final leader checkout and permits retry', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    await fixture.commitFile(worker.name, '.gitattributes', 'z-slow.bin filter=slow\n');
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    const sha = await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    const { pidFile } = installLeaderCheckoutStop('tracked-edited', [
+      '  grep -q "# worker edit" README.md || exit 1',
+    ]);
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(pidFile + '.started')).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# test repo\n');
+
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+    config.drainTimeoutMs = 10_000;
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# worker edit\n');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('preserves a user edit to a tracked file before the leader checkout', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    writeFileSync(join(repoRoot, 'README.md'), '# user edit before\n');
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'leader-blocked' }] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# user edit before\n');
+  });
+
+  it.skipIf(process.platform !== 'linux')('preserves a concurrent user edit and a partially written added file after an interrupted leader checkout', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    await fixture.commitFile(worker.name, '.gitattributes', 'z-slow.bin filter=slow\n');
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    await fixture.commitFile(worker.name, 'zz-partial.txt', 'complete\n');
+    await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    const { pidFile } = installLeaderCheckoutStop('concurrent-edit', [
+      '  grep -q "# worker edit" README.md || exit 1',
+      '  printf "# user edit during\\n" > README.md',
+      '  printf "partial" > zz-partial.txt',
+    ]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let outcome: Awaited<ReturnType<typeof drain>>;
+    let warnings = '';
+    try {
+      outcome = await drain(handle);
+    } finally {
+      warnings = warn.mock.calls.flat().join('\n');
+      warn.mockRestore();
+    }
+
+    expect(outcome).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(pidFile + '.started')).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# user edit during\n');
+    expect(readFileSync(join(repoRoot, 'zz-partial.txt'), 'utf8')).toBe('partial');
+    expect(warnings).toContain('README.md');
+    expect(warnings).toContain('zz-partial.txt');
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('recovers a CRLF-converted added file after an interrupted leader checkout and permits retry', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    await fixture.commitFile(worker.name, '.gitattributes', 'a-crlf.txt text eol=crlf\nz-slow.bin filter=slow\n');
+    await fixture.commitFile(worker.name, 'a-crlf.txt', 'line one\nline two\n');
+    const sha = await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    installLeaderCheckoutStop('crlf-added', [
+      '  test -f a-crlf.txt || exit 1',
+    ]);
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'a-crlf.txt'))).toBe(false);
+    const saved = readdirSync(dirname(repoRoot)).filter(name => name.startsWith(basename(repoRoot) + '-interrupted-'));
+    expect(saved).toHaveLength(1);
+    expect(readFileSync(join(dirname(repoRoot), saved[0], 'a-crlf.txt'), 'utf8')).toBe('line one\r\nline two\r\n');
+
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+    config.drainTimeoutMs = 10_000;
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'a-crlf.txt'), 'utf8')).toBe('line one\r\nline two\r\n');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('recovers a CRLF-converted tracked file after an interrupted leader checkout and permits retry', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '.gitattributes'), 'a-tracked.txt text eol=crlf\n');
+    writeFileSync(join(repoRoot, 'a-tracked.txt'), 'line one\nline two\n');
+    git(repoRoot, 'add', '.gitattributes', 'a-tracked.txt');
+    git(repoRoot, 'commit', '-m', 'Track CRLF file');
+    unlinkSync(join(repoRoot, 'a-tracked.txt'));
+    git(repoRoot, 'checkout', '--', 'a-tracked.txt');
+    expect(readFileSync(join(repoRoot, 'a-tracked.txt'), 'utf8')).toBe('line one\r\nline two\r\n');
+    const worker = fixture.workers[0];
+    git(worker.worktreePath, 'reset', '--hard', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile(worker.name, '.gitattributes', 'a-tracked.txt text eol=crlf\nz-slow.bin filter=slow\n');
+    await fixture.commitFile(worker.name, 'a-tracked.txt', 'changed one\nchanged two\n');
+    const sha = await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    installLeaderCheckoutStop('crlf-tracked', [
+      '  grep -q "changed one" a-tracked.txt || exit 1',
+    ]);
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, '.gitattributes'), 'utf8')).toBe('a-tracked.txt text eol=crlf\n');
+    expect(readFileSync(join(repoRoot, 'a-tracked.txt'), 'utf8')).toBe('line one\r\nline two\r\n');
+
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+    config.drainTimeoutMs = 10_000;
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'a-tracked.txt'), 'utf8')).toBe('changed one\r\nchanged two\r\n');
   }, 30000);
 });
