@@ -9,8 +9,8 @@ import {
 } from '../drain-platform.js';
 import { processTreePids } from '../drain-batch.js';
 
-const revisionQueries: Array<{ timeout?: number }> = [];
-const commonQueries: Array<{ timeout?: number }> = [];
+const revisionQueries: Array<{ timeout?: number; args?: readonly string[] }> = [];
+const commonQueries: Array<{ timeout?: number; args?: readonly string[] }> = [];
 let failingLookup: string | undefined;
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -32,8 +32,8 @@ vi.mock('node:child_process', async importOriginal => {
     ...actual,
     spawnSync: ((command: string, args?: readonly string[], options?: Record<string, unknown>) => {
       if (Array.isArray(args) && args.includes('rev-parse')) {
-        if (args.includes('--verify')) revisionQueries.push({ timeout: options?.timeout as number | undefined });
-        else if (args.includes('--git-common-dir')) commonQueries.push({ timeout: options?.timeout as number | undefined });
+        if (args.includes('--verify')) revisionQueries.push({ timeout: options?.timeout as number | undefined, args });
+        else if (args.includes('--git-common-dir')) commonQueries.push({ timeout: options?.timeout as number | undefined, args });
         if (failingLookup && args.includes(failingLookup)) return { status: null, stdout: '', stderr: '', signal: 'SIGTERM' };
       }
       return actual.spawnSync(command, args as string[], options as never);
@@ -308,6 +308,92 @@ describe('Team drain Darwin platform probes', () => {
       }
       expect(queries).toHaveLength(2);
       expect(existsSync(join(scratch, 'refs/heads/probe.lock'))).toBe(true);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('rotates a stale ref pin after a writer reacquires the same ref', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'rotate-hooks');
+    mkdirSync(hooks);
+    const ready = join(hooks, 'ready');
+    const go = join(hooks, 'go');
+    writeFileSync(join(hooks, 'reference-transaction'), `#!/bin/sh
+if [ "$1" = prepared ]; then
+  touch '${ready}'
+  while [ ! -e '${go}' ]; do sleep 0.05; done
+  rm -f '${go}' '${ready}'
+fi
+`, { mode: 0o755 });
+    const lock = join(common, 'refs/heads/target.lock');
+    const pin = join(scratch, 'refs/heads/target.lock');
+    const budget = { pins: 0, exhausted: false };
+    const first = start(['-C', repo, 'update-ref', 'refs/heads/target', sha], hooks);
+    let second: ReturnType<typeof start> | undefined;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(ready)).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+        expect(readFileSync(lock, 'utf8')).toBe(`${sha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      const firstInode = lstatSync(lock, { bigint: true }).ino;
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, first.child.pid);
+      expect(budget.pins).toBe(1);
+      expect(lstatSync(pin, { bigint: true }).ino).toBe(firstInode);
+
+      writeFileSync(go, '');
+      await first.closed;
+      expect(first.child.exitCode).toBe(0);
+      await vi.waitFor(() => expect(existsSync(lock)).toBe(false), { timeout: 5000, interval: 10 });
+      execFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'y'], { cwd: repo });
+      const nextSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      second = start(['-C', repo, 'update-ref', 'refs/heads/target', nextSha], hooks);
+      await vi.waitFor(() => {
+        expect(existsSync(ready)).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+        expect(readFileSync(lock, 'utf8')).toBe(`${nextSha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      const secondInode = lstatSync(lock, { bigint: true }).ino;
+      expect(secondInode).not.toBe(firstInode);
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, second.child.pid);
+      expect(budget.pins).toBe(2);
+      expect(lstatSync(pin, { bigint: true }).ino).toBe(secondInode);
+    } finally {
+      stopChild(first.child);
+      if (second) stopChild(second.child);
+      await first.closed;
+      if (second) await second.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('replays relative -C from the child already-resolved cwd', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    mkdirSync(join(repo, 'linked', 'worker'), { recursive: true });
+    const hooks = join(root!, 'relative-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then kill -STOP "$PPID"; sleep 60; fi\n', { mode: 0o755 });
+    const writer = start(['-C', 'linked/worker', 'update-ref', 'refs/heads/probe', 'HEAD'], hooks);
+    try {
+      const lock = join(common, 'refs/heads/probe.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(lock)).toBe(true);
+        expect(readFileSync(lock, 'utf8')).toBe(`${sha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      commonQueries.length = 0;
+      revisionQueries.length = 0;
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(commonQueries).toHaveLength(1);
+      expect(revisionQueries).toHaveLength(1);
+      expect(commonQueries[0]?.args).not.toContain('-C');
+      expect(revisionQueries[0]?.args).not.toContain('-C');
+      expect(budget.pins).toBe(1);
+      expect(lstatSync(join(scratch, 'refs/heads/probe.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(lock, { bigint: true }).ino);
     } finally {
       stopChild(writer.child);
       await writer.closed;

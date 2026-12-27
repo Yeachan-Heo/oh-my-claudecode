@@ -331,12 +331,29 @@ function childGitContext(pid: number): { executable: string; cwd: string; env: N
   return { executable, cwd, env };
 }
 
+// /proc/<pid>/cwd already reflects every -C option the child applied. Git
+// resolves other path options from that final cwd, so replaying -C from there
+// would apply the directory change twice.
+function replayGlobalArgs(globalArgs: string[]): string[] {
+  const replayed: string[] = [];
+  for (let index = 0; index < globalArgs.length; index++) {
+    const arg = globalArgs[index];
+    if (arg === '-C') {
+      index++;
+      continue;
+    }
+    if (arg.startsWith('-C') && !arg.startsWith('--')) continue;
+    replayed.push(arg);
+  }
+  return replayed;
+}
+
 function resolveChildCommonDir(pid: number, globalArgs: string[], deadline: number): string | undefined {
   const timeout = Math.min(500, Math.floor(deadline - Date.now()));
   if (timeout <= 0) return undefined;
   const context = childGitContext(pid);
   if (!context) return undefined;
-  const result = nodeSpawnSync(context.executable, [...globalArgs, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+  const result = nodeSpawnSync(context.executable, [...replayGlobalArgs(globalArgs), 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
     cwd: context.cwd, env: context.env, encoding: 'utf8', timeout, windowsHide: true,
   });
   const dir = result.status === 0 ? result.stdout.trim() : '';
@@ -348,7 +365,7 @@ function resolveRevision(pid: number, globalArgs: string[], revision: string, de
   if (timeout <= 0) return undefined;
   const context = childGitContext(pid);
   if (!context) return undefined;
-  const result = nodeSpawnSync(context.executable, [...globalArgs, 'rev-parse', '--verify', '--end-of-options', revision], {
+  const result = nodeSpawnSync(context.executable, [...replayGlobalArgs(globalArgs), 'rev-parse', '--verify', '--end-of-options', revision], {
     cwd: context.cwd, env: context.env, encoding: 'utf8', timeout, windowsHide: true,
   });
   const oid = result.status === 0 ? result.stdout.trim() : '';
@@ -442,14 +459,15 @@ export function captureActiveGitLocks(
     const lockStat = lstatSync(lock, { throwIfNoEntry: false });
     if (!lockStat?.isFile()) return;
     const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
-    if (existsSync(target)) {
-      if (!sameFile(lock, target)) return;
-      return;
-    }
+    if (sameFile(lock, target)) return;
     if (!ownsLock(pid, lock, expected)) return;
     try {
       mkdirSync(dirname(target), { recursive: true });
       if (sameFile(lock, target)) return;
+      // A pin from a completed transaction keeps the previous lock inode and
+      // would hide a later writer that reacquires the same ref. Ownership of
+      // the current lock is proven above, so retire the stale pin first.
+      if (existsSync(target)) unlinkSync(target);
       linkSync(lock, target);
       budget.pins++;
     } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
@@ -504,7 +522,7 @@ export function captureActiveGitLocks(
       const lock = checkoutFile(common, name + '.lock');
       if (!lock || !lstatSync(lock, { throwIfNoEntry: false })?.isFile()) continue;
       const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
-      if (existsSync(target)) continue;
+      if (sameFile(lock, target)) continue;
       const cacheKey = `${pid}:${stats.get(pid)?.start ?? ''}:${invocation.globalArgs.join('\0')}:${value}`;
       const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveRevision(pid, invocation.globalArgs, value, deadline));
       if (resolved) pin(pid, name, resolved);
