@@ -277,6 +277,19 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+// Detached HEAD skips the leader's onbranch includes. Replay signing settings
+// in Git's config order, including valueless booleans and multiline values.
+function leaderSigningConfig(repoRoot: string): string[] {
+  try {
+    return gitOutput(repoRoot, 'config', '--null', '--get-regexp',
+      '^(commit\\.gpgsign|merge\\.verifysignatures|user\\.signingkey|gpg\\..*)$')
+      .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return []; // No matching keys.
+    throw err;
+  }
+}
+
 function gitRevParseHead(repoRoot: string, branch: string): string {
   const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
   if (!sha) throw new Error(`Could not resolve branch ${branch}`);
@@ -732,7 +745,7 @@ export async function startMergeOrchestrator(
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           mergeOptions: gitOutput(config.repoRoot, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
-          verifySignatures: gitOutput(config.repoRoot, 'config', '--bool', '--default', 'false', '--get', 'merge.verifySignatures'),
+          signingConfig: leaderSigningConfig(config.repoRoot),
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),
@@ -777,7 +790,7 @@ export async function startMergeOrchestrator(
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
-        if (gitRevParseHead(config.repoRoot, leaderBranchName) !== candidate) return 'worker-base-unknown';
+        if (!isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName))) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
         entry.publicationBlocker = undefined;

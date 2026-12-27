@@ -55,14 +55,14 @@ describe('M6: restart recovery', () => {
     return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
   }
 
-  function configureSigning() {
+  function configureSigning(...scope: string[]) {
     const { repoRoot } = config;
     const key = join(repoRoot, '.git', 'fixture-key');
     execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key], { stdio: 'pipe' });
     writeFileSync(key + '.allowed', `test@example.com ${readFileSync(key + '.pub', 'utf8')}`);
-    git(repoRoot, 'config', 'gpg.format', 'ssh');
-    git(repoRoot, 'config', 'user.signingKey', key);
-    git(repoRoot, 'config', 'gpg.ssh.allowedSignersFile', key + '.allowed');
+    git(repoRoot, 'config', ...scope, 'gpg.format', 'ssh');
+    git(repoRoot, 'config', ...scope, 'user.signingKey', key);
+    git(repoRoot, 'config', ...scope, 'gpg.ssh.allowedSignersFile', key + '.allowed');
   }
 
   function commit(cwd: string, path: string, content: string): string {
@@ -657,6 +657,36 @@ describe('M6: restart recovery', () => {
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
     });
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+  });
+
+  it('signs detached candidates using the leader branch signing configuration', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const policy = join(repoRoot, '.git', 'leader-signing');
+    configureSigning('--file', policy);
+    git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
+    git(repoRoot, 'config', `includeIf.onbranch:${leaderBranch}.path`, policy);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'log', '-1', '--format=%G?')).toBe('G');
+  });
+
+  it('fans out the leader tip after a post-merge hook advances it', async () => {
+    const { repoRoot } = config;
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', 'git commit --allow-empty -m follow-up');
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('follow-up');
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   });
 
   it('rejects an unsigned worker under leader branch verification even when merge commits are signed', async () => {

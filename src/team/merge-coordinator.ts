@@ -178,7 +178,7 @@ interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
   mergeOptions?: string;
-  verifySignatures?: string;
+  signingConfig?: string[];
   canMerge: () => boolean;
 }
 
@@ -253,7 +253,7 @@ export function mergeWorkerBranch(
 
     const mergeConfig: string[] = [];
     if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
-    if (target?.verifySignatures) mergeConfig.push('-c', `merge.verifySignatures=${target.verifySignatures}`);
+    for (const setting of target?.signingConfig ?? []) mergeConfig.push('-c', setting);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
