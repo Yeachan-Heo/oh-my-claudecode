@@ -108,6 +108,29 @@ describe('voice call manager', () => {
     expect(manager.get('call-1').state).toBe('completed');
   });
 
+  it.each(['turn', 'stale'])('hangs up a failed call (%s) once and keeps it failed', async (failure) => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    if (failure === 'stale') clock = T0 + 600_001;
+    else manager.setState('call-1', 'failed', { failure });
+    const hangup = vi.spyOn(provider, 'hangup').mockRejectedValueOnce(new Error('busy'));
+    await expect(manager.end('call-1')).rejects.toThrow('busy');
+    expect(await manager.end('call-1')).toMatchObject({ state: 'failed', failure });
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
+    await manager.end('call-1');
+    expect(hangup).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hang up a failed call that the provider already ended', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    manager.setState('call-1', 'failed', { failure: 'turn' });
+    manager.setState('call-1', 'completed', { hungUp: true });
+    const hangup = vi.spyOn(provider, 'hangup');
+    expect(await manager.end('call-1')).toMatchObject({ state: 'failed', failure: 'turn' });
+    expect(hangup).not.toHaveBeenCalled();
+  });
+
   it('does not move a finished call to another state', async () => {
     const manager = build();
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });

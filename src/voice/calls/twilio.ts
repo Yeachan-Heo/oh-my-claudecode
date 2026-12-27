@@ -172,7 +172,7 @@ export async function handleTwilioWebhook(
     if (firstHit) deps.manager.setState(callId, 'answered');
     if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
   } catch (error) {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}`, hungUp: true });
     return xml(hangupTwiml());
   }
   return xml(gatherTwiml(action, deps.language, spoken));

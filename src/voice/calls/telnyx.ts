@@ -138,9 +138,11 @@ export async function handleTelnyxWebhook(
       if (spoken !== '') await deps.manager.sayOnCall(callId, spoken);
     } catch (error) {
       deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+      // Telnyx keeps the call connected until it is told to hang up. If this fails, end_call can try again.
+      await deps.manager.end(callId).catch(() => undefined);
     }
   } else if (event.eventType === 'call.hangup') {
-    deps.manager.setState(callId, 'completed');
+    deps.manager.setState(callId, 'completed', { hungUp: true });
   }
   return { status: 200 };
 }
