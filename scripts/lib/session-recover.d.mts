@@ -39,7 +39,7 @@ export function readRecoverRecord(omcRoot: string, sid: string): RecoverRecord |
 export function turnStatePath(omcRoot: string, sid: string): string;
 export function readTurnState(omcRoot: string, sid: string): 'started' | 'ended' | null;
 export function recordTurnStart(omcRoot: string, sid: string): void;
-export function recordTurnEnd(omcRoot: string, sid: string): void;
+export function recordTurnEnd(omcRoot: string, sid: string, endedAt?: number): void;
 export function sessionDir(omcRoot: string, sid: string): string;
 export function psEnvironment(env?: Record<string, string | undefined>): Record<string, string | undefined>;
 export function processInfo(pid: number): ProcessInfo | null;
