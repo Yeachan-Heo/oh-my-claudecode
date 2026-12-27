@@ -447,7 +447,7 @@ function isSetOf(sw: Switch, ctx: Ctx): boolean {
 }
 
 function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[]): SwitchView {
-  return { ...resolved, modes: modesOf(sw), whenUnset, effects };
+  return { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
 }
 
 function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['surface']): SettingView {
@@ -518,6 +518,7 @@ function buildPanel(deps: PanelDeps): Built {
       summary: feature.summary,
       group: feature.group,
       missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
+      requires: feature.needs.flatMap((need) => (need.kind === 'feature' ? [need.anyOf] : [])),
       appliesAfter: appliesAfterOf(feature),
       settings: settings.map((setting) => settingViewOf(setting, featureCtx, feature.surface)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],

@@ -197,6 +197,8 @@ export interface SwitchView {
   whenUnset: WhenUnset;
   effects: Effect[];
   canToggle: boolean;
+  /** False when the panel refuses a reset of this switch: a command switch has none. */
+  canReset: boolean;
   /** The instruction when the panel cannot switch the feature itself. */
   howTo?: string;
   /** A fingerprint of the previous value. It is kept in memory only, never in JSON or on the screen. */
@@ -220,6 +222,8 @@ export interface FeatureView extends SwitchView {
   group: GroupId;
   /** Ready sentences. A non-empty list with state `on` means the feature does not work yet. */
   missing: string[];
+  /** The `feature` needs as choices: each list names the features of one need, and one of them on is enough. */
+  requires: string[][];
   appliesAfter: 'restart' | 'next-command' | 'now';
   settings: SettingView[];
   /** Extra words that the search matches. */
