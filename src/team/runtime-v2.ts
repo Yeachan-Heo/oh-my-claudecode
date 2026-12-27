@@ -1406,7 +1406,7 @@ export async function reconcileCommittedTeamServices(
     for (const worker of config.workers) {
       const launch = validateWorkerLaunchDescriptor(worker.launch_descriptor);
       if (worker.worker_cli !== launch.provider || !worker.worktree_path ||
-          (startupBases && !matchesCheckout(worker)))
+          (startupBases && !matchesCheckout(worker, true)))
         return "repair_required";
     }
     const localService = orchestratorByTeam.get(config.name);

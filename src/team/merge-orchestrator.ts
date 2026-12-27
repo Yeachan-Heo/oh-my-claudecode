@@ -153,7 +153,7 @@ interface WorkerEntry {
   baseSha?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
-  rebase?: { originalSha: string; onto?: string };
+  rebase?: { originalSha: string; onto?: string; baseSha?: string };
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
   consecutiveFailures: number;
@@ -652,7 +652,7 @@ export async function startMergeOrchestrator(
     } catch {
       // Without Git's files the rebase still resolves; its base stays unknown.
     }
-    entry.rebase = { originalSha, onto };
+    entry.rebase = { originalSha, onto, ...(entry.baseSha ? { baseSha: entry.baseSha } : {}) };
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
@@ -805,7 +805,7 @@ export async function startMergeOrchestrator(
           }
           let onto: string | undefined;
           if (stateDir) {
-            other.rebase = { originalSha: tips.workerSha };
+            other.rebase = { originalSha: tips.workerSha, ...(baseBeforeRebase ? { baseSha: baseBeforeRebase } : {}) };
             try {
               onto = readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
               const originalSha = readFileSync(join(stateDir, 'orig-head'), 'utf-8').trim();
@@ -1090,18 +1090,37 @@ export async function startMergeOrchestrator(
     });
   }
 
+  /** Restore the base retired before a rebase only when the abort kept its original tip and the base still forks the leader. */
+  function restoreAbortedRebaseBase(entry: WorkerEntry, rebase: NonNullable<WorkerEntry['rebase']>, workerSha: string): void {
+    if (!rebase.baseSha) return;
+    try {
+      if (isAncestor(rebase.originalSha, workerSha)
+          && isAncestor(rebase.baseSha, workerSha)
+          && isAncestor(rebase.baseSha, gitRevParseHead(config.repoRoot, leaderBranchName))) {
+        entry.baseSha = rebase.baseSha;
+      }
+    } catch {
+      // Leave the base unknown when its ancestry cannot be verified.
+    }
+  }
+
   async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, deadline?: number): Promise<void> {
     const rebase = entry.rebase;
     if (rebase && workerSha !== rebase.originalSha) {
       entry.baseSha = undefined;
+      let restoredOnto = false;
       try {
         if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
           entry.baseSha = rebase.onto;
           entry.rebaseBaseSha = rebase.onto;
+          restoredOnto = true;
         }
       } catch {
         // An unverified tip can still resume cadence once Git leaves the rebase.
       }
+      if (!restoredOnto) restoreAbortedRebaseBase(entry, rebase, workerSha);
+    } else if (rebase) {
+      restoreAbortedRebaseBase(entry, rebase, workerSha);
     }
     entry.rebase = undefined;
     // Audit dirty files before cadence can include them in an auto-commit.

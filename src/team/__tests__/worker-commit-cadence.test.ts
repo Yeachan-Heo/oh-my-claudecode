@@ -320,6 +320,28 @@ describe('startFallbackPoller – debounce', () => {
     }
   });
 
+  it('keeps an initial sweep pending when git cannot resolve linked-worktree metadata', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-cadence-gitdir-'));
+    const wtPath = join(root, 'worktree');
+    const gitdir = join(root, 'actual-gitdir');
+    mkdirSync(wtPath, { recursive: true });
+    mkdirSync(gitdir, { recursive: true });
+    writeFileSync(join(wtPath, '.git'), `gitdir: ${gitdir}\n`);
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree').mockReturnValue(undefined);
+    const handle = startFallbackPoller(wtPath, 'writer', {
+      intervalMs: 100,
+      initialSweep: { repoRoot: wtPath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(100);
+      expect(commit).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('does not commit immediately on fs event — waits for debounce', async () => {
     const { exec } = await import('child_process');
     const execMock = vi.mocked(exec);

@@ -840,6 +840,40 @@ describe('runtime-v2 committed service reconciliation', () => {
     }
   });
 
+  it('allows a verified in-progress rebase during initial owner registration', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'service-rebase-startup-'));
+    const name = 'rebase-startup';
+    const base = config().workers;
+    const branches = base.map((worker) => worktrees.getBranchName(name, worker.name));
+    let registered: { mockRestore: () => void } | undefined;
+    try {
+      initRepo(cwd);
+      const paths = base.map((worker) => worktrees.getWorktreePath(cwd, name, worker.name));
+      registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch')
+        .mockImplementation((_root, wtPath) => (wtPath === paths[0] ? 'HEAD' : branches[1]));
+      detachedWorktree(cwd, paths[0]!, branches[0]);
+      const team = config({
+        name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
+        workers: base.map((worker, i) => ({
+          ...worker, worktree_created: true, worktree_branch: branches[i], worktree_path: paths[i],
+        })),
+      });
+      team.service_descriptor!.workspace_root = cwd;
+      writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
+
+      await expect(reconcileCommittedTeamServices(team, cwd, {
+        'worker-1': 'a'.repeat(40),
+        'worker-2': 'b'.repeat(40),
+      })).resolves.toBe('synced');
+      expect(mergeMocks.registerWorker.mock.calls.map(([worker]) => worker)).toEqual(['worker-1', 'worker-2']);
+      expect(cadenceMocks.installCommitCadence.mock.calls.map(([context]) => context!.workerName))
+        .toEqual(['worker-1', 'worker-2']);
+    } finally {
+      registered?.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('still refuses a detached worker worktree that is not rebasing its own branch', async () => {
     const name = 'detached-refusal';
     const branch = worktrees.getBranchName(name, 'worker-1');

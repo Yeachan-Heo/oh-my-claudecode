@@ -11,7 +11,7 @@
 // Both mechanisms respect a sentinel file (.hook-paused in the worktree root) that
 // suppresses commits during rebase conflict resolution.
 
-import { existsSync, watch as fsWatch } from 'fs';
+import { lstatSync, readFileSync, watch as fsWatch } from 'fs';
 import { readFile, writeFile, mkdir, unlink, lstat } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
@@ -126,9 +126,9 @@ function buildHookCommand(workerName: string): string {
   // under the worktree root, because the hook runs from the agent's cwd, which may be a
   // subdirectory, while the pause writes the sentinel to the root.
   return (
-    `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null || printf %s .); ` +
-    `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null || printf %s .git/rebase-merge); ` +
-    `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || printf %s .git/MERGE_HEAD); ` +
+    `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; ` +
+    `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null) || exit 0; ` +
+    `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) || exit 0; ` +
     `if [ -d "$rebase_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
     `git add -A && git reset -q -- ":(top)AGENTS.md" ":(top).claude/settings.local.json" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
@@ -347,33 +347,75 @@ export async function resumeHookViaSentinel(worktreePath: string): Promise<void>
  * Synchronous for use inside shell-hook preamble checks and tight loops.
  */
 export function isHookPaused(worktreePath: string): boolean {
-  return existsSync(join(worktreePath, SENTINEL_FILENAME));
+  return lstatSync(join(worktreePath, SENTINEL_FILENAME), { throwIfNoEntry: false }) !== undefined;
 }
 
 /**
  * Why a worker worktree must not be committed right now, undefined when it may be. It applies the preamble of the auto-commit hook:
- * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree.
+ * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree. An unreadable check
+ * blocks instead of reporting the worktree clear.
  */
 export function workerWorktreeCommitBlock(worktreePath: string): string | undefined {
-  if (isHookPaused(worktreePath)) return 'a paused auto-commit (.hook-paused)';
+  try {
+    if (isHookPaused(worktreePath)) return 'a paused auto-commit (.hook-paused)';
+  } catch {
+    return 'an unreadable auto-commit state (.hook-paused)';
+  }
   const gitDirEntries: Array<[string, string]> = [
     ['rebase-merge', 'a rebase in progress (rebase-merge)'],
     ['rebase-apply', 'a rebase in progress (rebase-apply)'],
     ['MERGE_HEAD', 'a merge in progress (MERGE_HEAD)'],
   ];
   for (const [name, reason] of gitDirEntries) {
-    if (existsSync(gitDirEntryPath(worktreePath, name))) return reason;
+    const state = gitDirEntryState(worktreePath, name);
+    if (state === 'present') return reason;
+    if (state === 'unreadable') return `an unreadable git metadata state (${name})`;
   }
   return undefined;
 }
 
-/** Path of a git-dir entry of a worktree as `git rev-parse --git-path` resolves it; the hook's fallback when git cannot say. */
-function gitDirEntryPath(worktreePath: string, name: string): string {
+/**
+ * Whether a git-dir entry of a worktree exists. `git rev-parse --git-path` resolves linked worktree metadata; when git cannot answer,
+ * only a plain `.git` directory or a worktree pointer to no repository is a confirmed absence. Anything else is unreadable.
+ */
+function gitDirEntryState(worktreePath: string, name: string): 'present' | 'absent' | 'unreadable' {
   try {
     const resolved = execFileSync('git', ['rev-parse', '--git-path', name], { cwd: worktreePath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
-    return resolve(worktreePath, resolved);
+    if (!resolved) return 'unreadable';
+    try {
+      return lstatSync(resolve(worktreePath, resolved), { throwIfNoEntry: false }) === undefined ? 'absent' : 'present';
+    } catch {
+      return 'unreadable';
+    }
   } catch {
-    return join(worktreePath, '.git', name);
+    // Git could not resolve the metadata path; inspect the plain layout below.
+  }
+  const dotGit = join(worktreePath, '.git');
+  let isDirectory = false;
+  let isFile = false;
+  try {
+    const entry = lstatSync(dotGit, { throwIfNoEntry: false });
+    if (entry === undefined) return 'absent';
+    isDirectory = entry.isDirectory();
+    isFile = entry.isFile();
+  } catch {
+    return 'unreadable';
+  }
+  if (isDirectory) {
+    try {
+      return lstatSync(join(dotGit, name), { throwIfNoEntry: false }) === undefined ? 'absent' : 'present';
+    } catch {
+      return 'unreadable';
+    }
+  }
+  if (!isFile) return 'unreadable';
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+    if (!pointer) return 'unreadable';
+    const gitdir = resolve(worktreePath, pointer[1]);
+    return lstatSync(gitdir, { throwIfNoEntry: false }) === undefined ? 'absent' : 'unreadable';
+  } catch {
+    return 'unreadable';
   }
 }
 
@@ -455,7 +497,15 @@ export function startFallbackPoller(
         return;
       }
     }
-    if (isHookPaused(worktreePath)) {
+    let paused: boolean;
+    try {
+      paused = isHookPaused(worktreePath);
+    } catch (error) {
+      process.stderr.write(`[worker-commit-cadence] cannot check auto-commit pause for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+      scheduleDebounce(retryMs);
+      return;
+    }
+    if (paused) {
       // A paused worktree produces no event when it resumes, so a pending sweep needs its own retry.
       if (initialSweep) scheduleDebounce(retryMs);
       return;
@@ -476,6 +526,12 @@ export function startFallbackPoller(
       // A launched worktree can contain leader-installed instructions. Only commit worker output.
       const { repoRoot: sweepRoot, teamName } = initialSweep;
       const overlay = isInstalledRootAgentsOverlay(sweepRoot, teamName, workerName, worktreePath);
+      if (overlay === undefined) {
+        // The overlay could not be verified: commit nothing and keep the sweep pending until it can be read.
+        process.stderr.write(`[worker-commit-cadence] initial sweep deferred for ${workerName}: root AGENTS overlay could not be read\n`);
+        scheduleDebounce(retryMs);
+        return;
+      }
       const error = autoCommitWorkerWorktree(
         worktreePath,
         [...(overlay ? ['AGENTS.md'] : []), CLAUDE_HOOK_SETTINGS_PATH],

@@ -383,6 +383,50 @@ describe('auto-merge service with real git', () => {
     expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
   });
 
+  it('restores the peer verified base after it aborts a conflicting fan-out rebase', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-ams-fanout-abort-'));
+    dirs.push(base);
+    const team = 'fanout-abort-team';
+    const { repo, worktree: worker1Worktree } = createTeamRepo(base, team, 'worker-1');
+    ensureWorkerWorktree(team, 'worker-2', repo, { mode: 'named', baseRef: 'lead' });
+    const worker2Worktree = getWorktreePath(repo, team, 'worker-2');
+    writeFileSync(join(worker1Worktree, 'conflict.txt'), 'worker-1\n');
+    git(worker1Worktree, 'add', 'conflict.txt');
+    git(worker1Worktree, 'commit', '-qm', 'worker-1 conflict');
+    writeFileSync(join(worker2Worktree, 'conflict.txt'), 'worker-2\n');
+    git(worker2Worktree, 'add', 'conflict.txt');
+    git(worker2Worktree, 'commit', '-qm', 'worker-2 conflict');
+
+    const handle = await startMergeOrchestrator({ teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo });
+    try {
+      await handle.registerWorker('worker-1', workerWorktreeBaseCommit(repo, team, 'worker-1'));
+      await handle.registerWorker('worker-2', workerWorktreeBaseCommit(repo, team, 'worker-2'));
+      // worker-1 merges and fans out a rebase of worker-2 onto lead, which stops on a conflict.
+      await handle.pollOnce();
+      expect(() => git(worker2Worktree, 'rebase', '--abort')).not.toThrow();
+      // The next poll observes the original tip and must restore the retired base.
+      await handle.pollOnce();
+
+      // The worker merges the leader, resolves the conflict, and makes a follow-up commit.
+      expect(() => git(worker2Worktree, 'merge', '--no-edit', 'lead')).toThrow();
+      writeFileSync(join(worker2Worktree, 'conflict.txt'), 'resolved\n');
+      git(worker2Worktree, 'add', 'conflict.txt');
+      git(worker2Worktree, 'commit', '-qm', 'resolve');
+      const resolved = git(worker2Worktree, 'rev-parse', 'HEAD');
+      writeFileSync(join(worker2Worktree, 'later.txt'), 'later\n');
+      git(worker2Worktree, 'add', 'later.txt');
+      git(worker2Worktree, 'commit', '-qm', 'later');
+      const later = git(worker2Worktree, 'rev-parse', 'HEAD');
+
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(isOnLeader(repo, resolved)).toBe(true);
+      expect(isOnLeader(repo, later)).toBe(true);
+    } finally {
+      await handle.drainAndStop();
+    }
+  });
+
   it('adopts a rebase paused across the registration, so its resolution and the commit after it merge', async () => {
     const base = mkdtempSync(join(tmpdir(), 'omc-ams-rebase-'));
     dirs.push(base);
