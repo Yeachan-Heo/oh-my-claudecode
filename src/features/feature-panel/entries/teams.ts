@@ -58,7 +58,7 @@ const features: FeatureEntry[] = [
     id: 'board',
     group: 'teams',
     title: 'Task board for named workers',
-    summary: 'Adds omc board: a task list that named workers claim, finish and hand back.',
+    summary: 'Adds omc board; omc board run starts paid headless Claude sessions that edit the project.',
     switch: { kind: 'env', env: 'OMC_BOARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -67,34 +67,64 @@ const features: FeatureEntry[] = [
         when: 'on',
         text: 'Keeps the board tasks and their claim locks under the project state folder, in state/board.',
       },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Copies the ralph skill to .claude/skills/ralph when it is missing.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'omc board run starts one headless claude session per task, then runs each verify command with your rights, without a sandbox.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'Each session is billed by Claude, up to the USD budget of the run.',
+      },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'The task text and the project files a session reads are sent to Claude.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Session edits in the project are accepted without a prompt (acceptEdits); Bash follows the project and local rules.',
+      },
     ],
     surface: 'cli',
-    needs: [],
+    needs: [{ kind: 'program', anyOf: ['claude'] }],
     docs: 'docs/REFERENCE.md',
   },
   {
     id: 'a2a',
     group: 'teams',
     title: 'Agent-to-agent messages',
-    summary: 'Let this agent exchange messages with peer agents you have added, over the network.',
+    summary: 'Send tasks to A2A agents you add; omc a2a serve answers peers with paid claude -p runs.',
     switch: { kind: 'env', env: 'OMC_A2A', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'sends-data',
         when: 'on',
-        text: 'Messages sent with a2a_send leave this machine for the peer you chose.',
+        text: 'Messages sent with a2a_send leave this machine for the agent or peer you choose.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'omc a2a serve runs one claude -p for each message of an accepted peer (OMC_A2A_PEERS=1), billed to your Claude usage.',
       },
     ],
     surface: 'both',
-    needs: [{ kind: 'env', anyOf: ['OMC_A2A_PEERS'] }],
+    needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'a2a' }],
     docs: 'docs/REFERENCE.md',
   },
   {
     id: 'acp',
     group: 'teams',
     title: 'Run other coding agents',
-    summary: 'Let this session hand a task to another coding agent with the acp_run tool.',
+    summary: 'Hand a task to another coding agent; it bills your provider and its transcript is saved in .omc.',
     switch: { kind: 'env', env: 'OMC_ACP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -107,6 +137,16 @@ const features: FeatureEntry[] = [
         kind: 'sends-data',
         when: 'on',
         text: 'The task text goes to the agent you name, which calls its own provider.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'Each run is billed by the provider of the agent you name.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each run writes its session/update events to .omc/state/acp/<id>.jsonl.',
       },
     ],
     surface: 'session',
@@ -135,14 +175,19 @@ const features: FeatureEntry[] = [
     id: 'agent-yield',
     group: 'teams',
     title: 'Structured agent results',
-    summary: 'Add the structured result an agent hands back to the main session, cut to 4 KB.',
+    summary: 'Plugin only: add each agent_yield result to the main context, cut to 4 KB when longer.',
     switch: { kind: 'env', env: 'OMC_AGENT_YIELD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'less-context',
         when: 'on',
-        text: 'Claude reads a structured agent result cut to 4 KB; a longer result is shortened.',
+        text: 'The structured result is added to the main context, and a result longer than 4 KB is cut to 4 KB first.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'With OMC_SUBAGENT_STOP_GATE=1, a subagent that declared a structured result and has not submitted it is held back from stopping.',
       },
     ],
     surface: 'session',
@@ -152,33 +197,38 @@ const features: FeatureEntry[] = [
   {
     id: 'delegate',
     group: 'teams',
-    title: 'Delegation guard',
-    summary: 'Refuse delegated agent calls that break the delegation rules of this session.',
+    title: 'Delegate account guard',
+    summary: 'Plugin only: limit MCP calls of a delegate service account by the levels in .omc/delegate.jsonc.',
     switch: { kind: 'env', env: 'OMC_DELEGATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Delegated calls are refused at level 1 and hard-blocked at every level.',
+        text: 'A send call is refused at level 1, a hard-blocked tool is refused at every level, and a write to .omc/delegate.jsonc is refused.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each send, draft, admin and hard-block call adds a row to delegate/audit.jsonl in the state directory, with a hash of its input, not the input (unless audit is false).',
       },
     ],
     surface: 'session',
-    needs: [],
+    needs: [{ kind: 'command', run: 'omc delegate init' }],
     docs: 'docs/DELEGATION-ENFORCER.md',
   },
   {
     id: 'fleet',
     group: 'teams',
     title: 'Pull request fleet',
-    summary: 'Track your open pull requests and rearm them when their checks change.',
+    summary: 'Record PR fix-loop rounds, label the PR on GitHub, and hand a stuck one to a person with a comment.',
     switch: { kind: 'env', env: 'OMC_FLEET', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Reads and updates pull requests on GitHub with the gh command.',
+        text: 'Reads PRs with gh and labels them omc:takeover or omc:needs-human; a stuck PR also gets one comment.',
       },
     ],
     surface: 'cli',
@@ -217,7 +267,7 @@ const features: FeatureEntry[] = [
     id: 'moa',
     group: 'teams',
     title: 'Mixture of agents model',
-    summary: 'Answer a request by asking several reference models and merging their replies.',
+    summary: 'Ask reference models first; they receive the chat text, tool calls and tool results (capped).',
     switch: { kind: 'env', env: 'OMC_MOA', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -229,7 +279,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'sends-data',
         when: 'on',
-        text: 'Each reference model receives the user and assistant text of the conversation.',
+        text: 'Each reference model receives the user and assistant text, with tool calls and tool results cut to 2000 characters each.',
       },
     ],
     surface: 'session',
@@ -243,30 +293,43 @@ const features: FeatureEntry[] = [
     id: 'batch',
     group: 'teams',
     title: 'Background batch tasks',
-    summary: 'Run queued tasks in the background and show their results at the next session start.',
+    summary: 'Send source files to a paid batch API and write the answers into new files in your project.',
     switch: { kind: 'env', env: 'OMC_BATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'costs-money',
         when: 'on',
-        text: 'Batch tasks call providers and use up the budget set for them.',
+        text: 'Batch tasks are billed by the provider, up to the cost bound of each plan. Needs batch.wireApi in the provider profile or OMC_BATCH_PROVIDER.',
+      },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Each source file is sent to the batch provider as the user message.',
       },
       {
         kind: 'writes-files',
         when: 'on',
         text: 'Every batch task and its state are kept in the batch ledger under the OMC state directory.',
       },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Answers are written to the target files in your project; an existing file is never overwritten.',
+      },
     ],
     surface: 'both',
-    needs: [],
+    needs: [
+      { kind: 'env', anyOf: ['OMC_BATCH_INPUT_PRICE_PER_1M_USD'] },
+      { kind: 'env', anyOf: ['OMC_BATCH_OUTPUT_PRICE_PER_1M_USD'] },
+    ],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
     id: 'team-report',
     group: 'teams',
     title: 'Team activity reports',
-    summary: 'Write periodic reports of team activity from GitHub, and post them to Discord when a channel is set.',
+    summary: 'Report GitHub activity, also counting a Discord channel you name. Nothing is posted to Discord.',
     switch: { kind: 'env', env: 'OMC_TEAM_REPORT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -278,17 +341,17 @@ const features: FeatureEntry[] = [
       {
         kind: 'sends-data',
         when: 'on',
-        text: 'A report is posted to the Discord channel you give, with the bot token.',
+        text: 'The bot token is sent to Discord to read the channel you name; nothing is posted there.',
       },
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Reports are stored in a database under the home folder (~/.omc/team-reports).',
+        text: 'Reports are stored in a database under ~/.omc/team-reports; schedule also writes a script under .omc/cron-scripts in the project.',
       },
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'Registering a schedule with omc cron runs the report from the host scheduler.',
+        text: 'omc team-report schedule adds a cron job that runs the report on the host scheduler.',
       },
     ],
     surface: 'cli',
@@ -299,14 +362,14 @@ const features: FeatureEntry[] = [
     id: 'team-pr-flow',
     group: 'teams',
     title: 'Team workers deliver by pull request',
-    summary: 'Team workers push only their own branch and may not merge pull requests.',
+    summary: 'Workers open PRs. Only Claude workers are blocked from gh pr merge; other CLIs can still run it.',
     switch: { kind: 'env', env: 'OMC_TEAM_PR_FLOW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Pushes of a team worker to other branches and gh pr merge are refused.',
+        text: 'Pushes to other branches are refused for every worker: Claude workers by the PreToolUse guard, other CLIs by a git push guard. Claude workers are also refused gh pr merge. A completion without a PR: line is refused.',
       },
       {
         kind: 'git-or-github',
@@ -315,7 +378,10 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'session',
-    needs: [{ kind: 'program', anyOf: ['git'] }],
+    needs: [
+      { kind: 'program', anyOf: ['git'] },
+      { kind: 'program', anyOf: ['gh'] },
+    ],
     docs: 'docs/TEAM-WORKTREE-MODE.md',
   },
   {
@@ -340,14 +406,17 @@ const features: FeatureEntry[] = [
     id: 'team-read-guard',
     group: 'teams',
     title: 'Read-only team roles',
-    summary: 'Hold read-only team workers to a read-only shell and to their own worker folder.',
-    switch: { kind: 'env', env: 'OMC_TEAM_READ_GUARD', on: '1', off: '0' },
+    summary: 'Plugin only: under omc team, guards shell and edits of Claude read-only workers; Codex workers can edit.',
+    switch: {
+      kind: 'manual',
+      howTo: 'Set OMC_TEAM_WORKER_PERMISSIONS to guarded or probe in your shell before omc team starts. The launcher then sets OMC_TEAM_READ_GUARD=1 for Claude read-only workers.',
+    },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Edit and Bash calls of a read-only worker outside its profile are refused.',
+        text: 'Shell and edit calls of a Claude read-only worker outside its profile are refused. Codex and other CLIs are not covered.',
       },
     ],
     surface: 'session',
@@ -357,8 +426,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-track-record',
     group: 'teams',
-    title: 'Team routing by past results',
-    summary: 'Pick each team task\'s worker from the results of earlier tasks, and record each result.',
+    title: 'Team task track record',
+    summary: 'Record the result of each team task per CLI and role. omc team still assigns tasks as you launch them.',
     switch: { kind: 'env', env: 'OMC_TEAM_TRACK_RECORD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -393,15 +462,15 @@ const features: FeatureEntry[] = [
   {
     id: 'teams-auto-merge',
     group: 'teams',
-    title: 'Merge team branches automatically',
-    summary: 'Merge the branches of finished team workers without asking again.',
+    title: 'Merge worker commits as they land',
+    summary: 'Merge every worker commit into your current branch while the team runs, and rebase other workers.',
     switch: { kind: 'env', env: 'OMC_TEAMS_AUTO_MERGE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Worker branches of a finished team are merged into the base branch.',
+        text: 'Claude workers have their edits committed with git add -A, and each commit is merged into the leader branch while the team runs. Other workers are rebased. main and master are refused.',
       },
     ],
     surface: 'cli',
@@ -411,15 +480,15 @@ const features: FeatureEntry[] = [
   {
     id: 'team-stack-base',
     group: 'teams',
-    title: 'Stacked task branches',
-    summary: 'Start each task branch from the branch of the task before it.',
+    title: 'Stacked task bases',
+    summary: 'Let a task name base_task_id, so its worker fast-forwards to the commit of that task before it starts.',
     switch: { kind: 'env', env: 'OMC_TEAM_STACK_BASE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Task branches are created from the branch of an earlier task, not from the base branch.',
+        text: 'A worker whose task names base_task_id fast-forwards its worktree to that task commit (--ff-only) before it starts. Needs OMC_TEAM_STACK_BASE, named worktrees, and base_task_id listed in depends_on.',
       },
     ],
     surface: 'cli',
@@ -523,7 +592,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'omc mission board --serve listens on a port. It binds 127.0.0.1 unless you pass --host, and another host needs --token.',
+        text: 'omc mission-board --serve listens on a port. It binds 127.0.0.1 unless you pass --host, and another host needs --token.',
       },
     ],
     surface: 'cli',
@@ -545,15 +614,20 @@ const features: FeatureEntry[] = [
   {
     id: 'handoff',
     group: 'teams',
-    title: 'Session handoff file',
-    summary: 'Carry a HANDOFF.md file written in one session into the next session after a clear.',
+    title: 'Session handoff and branch note',
+    summary: 'Plugin only: HANDOFF.md carries over after /clear. Set to 1, each turn is also saved as a branch note.',
     switch: { kind: 'env', env: 'OMC_HANDOFF', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'A written HANDOFF.md leaves a marker in the OMC state directory.',
+        text: 'A written HANDOFF.md leaves a marker in the OMC state directory; a clear that carries it over adds a TAKEN OVER line to the file.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'With OMC_HANDOFF=1, the last reply of each turn is saved, masked, as a branch note in the OMC state directory.',
       },
     ],
     surface: 'session',
@@ -571,7 +645,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'start_session and the delegate tools start Claude sessions on this machine.',
+        text: 'start_session and the delegate tools start Claude sessions on this machine, only in directories under OMC_COORDINATOR_MCP_ROOTS.',
       },
       {
         kind: 'blocks',
@@ -586,11 +660,14 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'on',
-        text: 'Sessions added with register_session have no approval gates, and decide_permission can allow a request.',
+        text: 'Sessions added with register_session have no approval gates, and decide_permission can allow a request. register_session also needs coordinator.enabled in .omc-config.json.',
       },
     ],
     surface: 'session',
-    needs: [{ kind: 'config', file: 'omc-config', path: 'coordinator.enabled' }],
+    needs: [
+      { kind: 'env', anyOf: ['OMC_COORDINATOR_MCP_ROOTS'] },
+      { kind: 'command', run: 'omc session-coordinator setup --client claude' },
+    ],
     docs: 'docs/COORDINATOR.md',
   },
   {
@@ -615,7 +692,7 @@ const features: FeatureEntry[] = [
     id: 'team-container',
     group: 'teams',
     title: 'Run team workers in containers',
-    summary: 'Start team workers in Docker or Podman containers instead of on this machine.',
+    summary: 'Run each team worker in a local Docker or Podman container; the git folder stays writable unless masked.',
     switch: {
       kind: 'env',
       env: 'OMC_TEAM_EXECUTION_BACKEND',
@@ -631,7 +708,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'Each team worker starts as a container run by docker or podman.',
+        text: 'Each team worker starts as a container run by docker or podman on this machine.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The workspace and state folder of a worker are mounted writable, and so is the shared git folder unless OMC_TEAM_CONTAINER_MASK_GIT=1; a hook written there can run on this machine.',
       },
     ],
     surface: 'cli',
@@ -813,13 +895,14 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_A2A_GUARD',
     feature: 'a2a',
-    title: 'Check messages before they leave',
-    summary: 'Check each message to a peer with a Claude call before it is sent.',
+    title: 'Guard peer messages both ways',
+    summary: 'Scan messages both ways, seal them, and block or hold those a secret scan or claude -p does not pass.',
     switch: { kind: 'env', env: 'OMC_A2A_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       { kind: 'costs-money', when: 'on', text: 'Each checked message costs one Claude call.' },
       { kind: 'sends-data', when: 'on', text: 'The text of each checked message is sent to that Claude call.' },
+      { kind: 'blocks', when: 'on', text: 'An outgoing message that does not pass is not sent, an incoming one is held, and registry sends are refused.' },
     ],
   },
   {
@@ -864,7 +947,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_ACP_AGENT',
     feature: 'acp',
     title: 'Run as an ACP agent for an editor',
-    summary: 'Let an editor drive this agent over ACP, and let omc serve accept requests.',
+    summary: 'Let an editor or omc serve run Claude sessions here; they use model tokens and can run tools.',
     switch: { kind: 'env', env: 'OMC_ACP_AGENT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -872,6 +955,11 @@ const settings: SettingEntry[] = [
         kind: 'runs-program',
         when: 'on',
         text: 'omc serve starts an HTTP server on 127.0.0.1, on the port you choose. It needs OMC_SERVE_TOKEN.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'Each prompt from the editor or omc serve runs a Claude Agent SDK session, which uses model tokens.',
       },
     ],
   },
@@ -924,14 +1012,14 @@ const settings: SettingEntry[] = [
     name: 'OMC_BATCH_AUTOCOLLECT',
     feature: 'batch',
     title: 'Collect batch results at start',
-    summary: 'Show the results of batch tasks that finished while no session was open.',
+    summary: 'At session start, write the answers of finished batches into project files; nothing new is submitted.',
     switch: { kind: 'env', env: 'OMC_BATCH_AUTOCOLLECT', on: '1', off: '0' },
     whenUnset: { state: 'depends', note: 'On while OMC_BATCH=1. Only 0 turns it off.' },
     effects: [
       {
-        kind: 'costs-money',
+        kind: 'writes-files',
         when: 'on',
-        text: 'At session start, open batch tasks can start and call providers, using up the batch budget.',
+        text: 'Answers of finished batch tasks are written to their target files; an existing file is never overwritten.',
       },
     ],
   },
@@ -1086,15 +1174,15 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_MIGRATE_LEGACY_STATE',
     feature: 'session-archive',
-    title: 'Migrate legacy state',
-    summary: 'Copy state files from the legacy location into the shared state directory.',
+    title: 'Migrate the mission board state',
+    summary: 'Copy only the old mission board file (mission-state.json) into the session folder; other state stays.',
     switch: { kind: 'env', env: 'OMC_MIGRATE_LEGACY_STATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Legacy state files are copied into the shared state directory.',
+        text: 'mission-state.json from the legacy location is copied into the session folder, only when that copy is missing.',
       },
     ],
   },
@@ -1171,6 +1259,11 @@ const settings: SettingEntry[] = [
         when: 'off',
         text: 'Container workers can write git hooks and config, which the leader then runs on the host.',
       },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'Container workers cannot commit: the shared git folder is replaced by an empty read-only mount.',
+      },
     ],
   },
   {
@@ -1204,8 +1297,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_AUTO_INTERRUPT_RETRY',
     feature: 'team-runtime',
-    title: 'Resend the prompt to a busy worker',
-    summary: 'When a worker stops mid-prompt, send its message again once, after clearing its input line.',
+    title: 'Resend a stuck prompt (cmux only)',
+    summary: 'In cmux only: resend once a message that stayed unsent after a busy pane became ready.',
     switch: { kind: 'env', env: 'OMC_TEAM_AUTO_INTERRUPT_RETRY', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [],
@@ -1238,22 +1331,6 @@ const settings: SettingEntry[] = [
   },
   {
     kind: 'option',
-    name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
-    feature: 'team-runtime',
-    title: 'Nudge the leader about dead workers',
-    summary: 'Also count workers that stopped responding when deciding whether to nudge the team leader.',
-    switch: { kind: 'env', env: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', on: '1', off: '0' },
-    whenUnset: { state: 'off' },
-    effects: [
-      {
-        kind: 'costs-money',
-        when: 'on',
-        text: 'More nudges are typed into the leader pane, and each one starts another leader turn with model calls.',
-      },
-    ],
-  },
-  {
-    kind: 'option',
     name: 'OMC_TEAM_NO_RC',
     feature: 'team-runtime',
     title: 'Skip the shell start file in panes',
@@ -1266,26 +1343,22 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_SERVER_DISABLE_AUTOSTART',
     feature: 'team-runtime',
-    title: 'Start the team server yourself',
-    summary: 'Do not start the team MCP server on its own. You start it when you need it.',
+    title: 'Disable the team MCP server',
+    summary: 'Stop a hand-registered team MCP server (deprecated) from connecting, so its tools are unavailable.',
     switch: { kind: 'env', env: 'OMC_TEAM_SERVER_DISABLE_AUTOSTART', on: '1', off: '0' },
     whenUnset: { state: 'off' },
-    effects: [],
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'With this set, the team MCP server does not start, so its tools are unavailable.',
+      },
+    ],
   },
   {
     kind: 'value',
     name: 'OMC_TEAM_SHELL_READY_TIMEOUT_MS',
     feature: 'team-runtime',
-  },
-  {
-    kind: 'option',
-    name: 'OMC_TEAM_SKIP_READY_WAIT',
-    feature: 'team-runtime',
-    title: 'Start workers without waiting',
-    summary: 'Give new workers their first message without waiting for them to report ready.',
-    switch: { kind: 'env', env: 'OMC_TEAM_SKIP_READY_WAIT', on: '1', off: '0' },
-    whenUnset: { state: 'off' },
-    effects: [],
   },
   {
     kind: 'value',
@@ -1327,16 +1400,16 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_WORKER_PERMISSIONS',
     feature: 'team-read-guard',
-    title: 'Permission profile of read-only workers',
-    summary: 'Hold read-only team workers to the read guard (guarded or probe), or run them unchecked (bypass, the default).',
+    title: 'Permission profile of team workers',
+    summary: 'Claude and Codex workers drop the approval bypass: guarded always, probe only with a policy. Default: keep.',
     switch: {
       kind: 'env',
       env: 'OMC_TEAM_WORKER_PERMISSIONS',
       on: 'guarded',
       off: 'bypass',
       modes: [
-        { value: 'guarded', label: 'guarded: the read guard judges shell and edit calls' },
-        { value: 'probe', label: 'Probe' },
+        { value: 'guarded', label: 'guarded: no bypass; calls the profile does not allow are refused' },
+        { value: 'probe', label: 'probe: keep the bypass only without a permission policy' },
       ],
     },
     whenUnset: { state: 'off' },
@@ -1344,7 +1417,13 @@ const settings: SettingEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Read-only team workers run unchecked: the guard does not judge their shell and edit calls.',
+        text: 'Claude and Codex workers keep the approval bypass, so no profile refuses their shell and edit calls; other CLIs always keep it.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: 'guarded',
+        text: 'Writers too are refused what the profile and host rules do not allow, instead of being asked; the read guard covers only Claude.',
       },
     ],
   },
@@ -1352,16 +1431,6 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_WORKTREE_MODE',
     feature: 'team-runtime',
-  },
-  {
-    kind: 'option',
-    name: 'OMC_TEAM_PHASE_STRICT_FAILURES',
-    feature: 'team-phase-guard',
-    title: 'Strict failure rules for team phases',
-    summary: 'Count a task that failed with no retries left as permanently failed when the team phase is worked out.',
-    switch: { kind: 'env', env: 'OMC_TEAM_PHASE_STRICT_FAILURES', on: '1', off: '0' },
-    whenUnset: { state: 'off' },
-    effects: [],
   },
   // omc-jsonc keys (config file values)
   {
@@ -1387,8 +1456,20 @@ const settings: SettingEntry[] = [
   ...roleRouting,
 ];
 
-// Names the code reads only to set them for a child process, or to switch a test seam; the user never sets them.
+// Names the code reads that the panel does not offer as switches: set for a child process, a test seam, or read by no production path.
 const internal: GroupFile['internal'] = [
+  {
+    name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
+    reason: 'Read only by checkLeaderStaleness, which only the deprecated maybeNudgeLeader calls; no production path calls them.',
+  },
+  {
+    name: 'OMC_TEAM_PHASE_STRICT_FAILURES',
+    reason: 'Read by inferPhase, whose only production caller passes no task metadata, so the strict rules change no phase.',
+  },
+  {
+    name: 'OMC_TEAM_SKIP_READY_WAIT',
+    reason: 'Read only by scaleUp, which no production path calls.',
+  },
   {
     name: 'OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD',
     reason: 'Retired setting: session-start only reads it to print a notice that it has no effect.',
@@ -1416,6 +1497,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_TEAM_ROLE',
     reason: 'Set by the team launch for each worker; the read guard reads it to pick the worker role.',
+  },
+  {
+    name: 'OMC_TEAM_READ_GUARD',
+    reason: 'Set to 1 by the team launch for Claude read-only workers when OMC_TEAM_WORKER_PERMISSIONS is guarded or probe; the PreToolUse guard reads it. The panel switch is OMC_TEAM_WORKER_PERMISSIONS.',
   },
   {
     name: 'OMC_TEAM_STATE_ROOT',
