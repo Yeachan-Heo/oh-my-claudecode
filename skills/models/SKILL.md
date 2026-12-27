@@ -148,8 +148,8 @@ out before the run starts.
   `team.roleRouting` changes apply to newly started teams only. In-session
   Agent calls use their own model/effort fields and host-supported values;
   this wizard does not rewrite them.
-- `delegationRouting` is partially deprecated: entries routing to the
-  external Codex/Gemini providers should migrate into `team.roleRouting`;
-  valid Claude Task routes (including `agentType` and fallback settings)
-  are a separate subsystem and must stay where they are — `team.roleRouting`
-  governs `/team` only, Task delegation is not moved by this skill.
+- `delegationRouting` is retired and has no effect (the retired-settings notice
+  names it). Codex/Gemini routes already fell back to Claude Task. Move Codex/Gemini
+  CLI workers to `team.roleRouting` (`/team` only). For a route to Claude, set
+  `agents.<name>.model` instead; only the plugin applies it. This skill does not
+  change Task delegation.

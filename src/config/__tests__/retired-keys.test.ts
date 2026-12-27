@@ -8,7 +8,9 @@ import { RETIRED_KEYS, retiredKeyNotice } from "../retired-keys.js";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SESSION_START = join(PROJECT_ROOT, "scripts", "session-start.mjs");
-const CLI_ENTRY = join(PROJECT_ROOT, "bridge", "cli.cjs");
+// The compiled CLI: the CI job builds dist/ with `npx tsc` first, as cli-hook-dispatch.test.ts does.
+// bridge/cli.cjs is a tracked bundle that CI does not rebuild, so it would test stale text.
+const CLI_ENTRY = join(PROJECT_ROOT, "dist", "cli", "index.js");
 // A made-up value: it must never appear in any notice.
 const PROBE_VALUE = "PROBE-VALUE-7f3a";
 
@@ -37,6 +39,7 @@ describe("retiredKeyNotice", () => {
 
   it("treats an empty value as not set", () => {
     expect(retiredKeyNotice({ user: { routing: { defaultTier: "" } }, env: {} })).toBeNull();
+    expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "" } })).toBeNull();
   });
 
   it("lists a key set in both files on one line, once, without its value", () => {
@@ -51,13 +54,19 @@ describe("retiredKeyNotice", () => {
     expect(notice).not.toContain(PROBE_VALUE);
   });
 
-  it("warns about parallelExecution only when it is false", () => {
+  it("warns about parallelExecution unless it is true", () => {
     expect(retiredKeyNotice({ user: { features: { parallelExecution: true } }, env: {} })).toBeNull();
     expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "true" } })).toBeNull();
     expect(retiredKeyNotice({ user: { features: { parallelExecution: false } }, env: {} })).toContain(
       "features.parallelExecution",
     );
     expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "false" } })).toContain("OMC_PARALLEL_EXECUTION");
+  });
+
+  it("warns about any environment value other than true, as the loader reads it", () => {
+    for (const value of ["0", "off", "TRUE", " true"]) {
+      expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: value } })).toContain("OMC_PARALLEL_EXECUTION");
+    }
   });
 
   it("names an environment variable by its own name", () => {
@@ -71,6 +80,23 @@ describe("retiredKeyNotice", () => {
     });
     expect(notice).toContain("delegationRouting.defaultProvider");
     expect(notice).toContain("Codex and Gemini routes already fell back to Claude Task");
+  });
+
+  it("points a Claude delegation route at agents.<name>.model", () => {
+    const notice = retiredKeyNotice({ project: { delegationRouting: { roles: { explore: { model: "haiku" } } } }, env: {} });
+    expect(notice).toContain("delegationRouting.roles");
+    expect(notice).toContain("agents.<name>.model");
+  });
+
+  it("names routing.forceInherit as the replacement for routing.enabled, not agents.<name>.model", () => {
+    const notice = retiredKeyNotice({ env: { OMC_ROUTING_ENABLED: "false" } });
+    expect(notice).toContain("OMC_ROUTING_ENABLED: use routing.forceInherit: true");
+    expect(notice).not.toContain("agents.<name>.model");
+  });
+
+  it("says in the entry when a replacement works only in the plugin", () => {
+    expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "false" } })).toContain("standalone installs do not");
+    expect(retiredKeyNotice({ user: { routing: { defaultTier: "HIGH" } }, env: {} })).toContain("standalone installs do not");
   });
 });
 
