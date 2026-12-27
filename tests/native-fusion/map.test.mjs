@@ -157,6 +157,14 @@ test('even backslash runs leave the following quote active', () => {
   }
 });
 
+test('literal backslashes inside single-quoted spans leave the closing quote active', () => {
+  const work = { intent: 'work' };
+  for (const backslashes of ['\\', '\\\\']) {
+    const args = `update 'path${backslashes}' --playbook feature`;
+    assert.deepEqual(invoke(args, work).dispatch, { skill: 'oh-my-claudecode:execute', args });
+  }
+});
+
 test('equals selectors preserve the exact raw arguments', () => {
   const args = '  --playbook=feature do this task  ';
   assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
