@@ -1183,7 +1183,10 @@ export async function startMergeOrchestrator(
     },
 
     async unregisterWorker(workerName: string): Promise<void> {
-      if (!ownsService()) return;
+      // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
+      const ownership = serviceOwnership();
+      if (ownership === 'lost') return;
+      if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
       bases.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },
@@ -1199,7 +1202,10 @@ export async function startMergeOrchestrator(
     async drainAndStop(options: { handOff?: boolean } = {}): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
       stopped = true;
       clearInterval(interval);
-      if (!ownsService()) return { unmerged: [] };
+      // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
+      const ownership = serviceOwnership();
+      if (ownership === 'lost') return { unmerged: [] };
+      if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];

@@ -3,7 +3,28 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsFault = vi.hoisted(() => {
+  const state = { armed: false, path: '', stackNeedle: '' };
+  const withReadFault = async (importOriginal: () => Promise<Record<string, unknown>>) => {
+    const actual = await importOriginal();
+    const realReadFileSync = actual.readFileSync as (...args: unknown[]) => unknown;
+    return {
+      ...actual,
+      readFileSync: (...args: unknown[]) => {
+        if (state.armed && String(args[0]) === state.path && new Error().stack?.includes(state.stackNeedle)) {
+          state.armed = false;
+          throw Object.assign(new Error('EIO: injected read failure'), { code: 'EIO' });
+        }
+        return realReadFileSync(...args);
+      },
+    };
+  };
+  return { state, withReadFault };
+});
+vi.mock('fs', fsFault.withReadFault);
+vi.mock('node:fs', fsFault.withReadFault);
 
 import type { TeamConfig } from '../types.js';
 import { ensureWorkerWorktree, getWorktreePath, workerWorktreeBaseCommit } from '../git-worktree.js';
@@ -221,6 +242,109 @@ describe('auto-merge service with real git', () => {
       await reconcileCommittedTeamServices({
         ...teamConfig,
         service_descriptor: { ...teamConfig.service_descriptor!, auto_merge_enabled: false, cadence_policy: 'disabled' },
+      }, repo).catch(() => undefined);
+    }
+  });
+
+  it('retains and retries a stale worker removal after one injected ownership read error', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-ams-unregister-fault-'));
+    dirs.push(base);
+    const team = 'unregister-fault-team';
+    const kept = 'worker-1';
+    const removed = 'worker-2';
+    const { repo } = createTeamRepo(base, team, kept);
+    ensureWorkerWorktree(team, removed, repo, { mode: 'named', baseRef: 'lead' });
+    const keptWorktree = getWorktreePath(repo, team, kept);
+    const removedWorktree = getWorktreePath(repo, team, removed);
+    const instanceId = randomUUID();
+    const owner = publishOwnerEpoch(repo, team, 1);
+    const workerConfig = (name: string, worktree: string, index: number) => ({
+      name,
+      index,
+      role: 'claude',
+      assigned_tasks: [],
+      worker_cli: 'claude',
+      worktree_path: worktree,
+      worktree_branch: `omc-team/${team}/${name}`,
+      worktree_repo_root: repo,
+      launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/true', args: [] },
+    });
+    const baseConfig = {
+      name: team,
+      task: 'git',
+      worker_count: 2,
+      max_workers: 20,
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      created_at: new Date().toISOString(),
+      tmux_session: `${team}:0`,
+      next_task_id: 1,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      state_revision: 1,
+      instance_id: instanceId,
+      runtime_owner_epoch: owner,
+      worktree_mode: 'named',
+      workspace_mode: 'worktree',
+      leader_cwd: repo,
+      lifecycle_state: 'active',
+      workers: [workerConfig(kept, keptWorktree, 1), workerConfig(removed, removedWorktree, 2)],
+      service_descriptor: {
+        schema_version: 1,
+        service_generation: 1,
+        service_attempt_id: 'a1',
+        auto_merge_enabled: true,
+        workspace_root: repo,
+        leader_branch: 'lead',
+        cadence_policy: 'worker-auto-commit-v1',
+      },
+    } as unknown as TeamConfig;
+    const configPath = absPath(repo, TeamPaths.config(team));
+    writeFileSync(configPath, JSON.stringify(baseConfig));
+    const scaled = {
+      ...baseConfig,
+      state_revision: 2,
+      worker_count: 1,
+      workers: [workerConfig(kept, keptWorktree, 1)],
+    } as unknown as TeamConfig;
+    try {
+      await expect(reconcileCommittedTeamServices(baseConfig, repo)).resolves.toBe('synced');
+
+      writeFileSync(configPath, JSON.stringify(scaled));
+      fsFault.state.armed = true;
+      fsFault.state.path = configPath;
+      fsFault.state.stackNeedle = 'unregisterWorker';
+      await expect(reconcileCommittedTeamServices(scaled, repo)).resolves.toBe('repair_required');
+      expect(fsFault.state.armed).toBe(false);
+
+      // Ownership is readable again: reconciliation retries the retained removal.
+      await expect(reconcileCommittedTeamServices(scaled, repo)).resolves.toBe('synced');
+
+      writeFileSync(join(removedWorktree, 'removed.txt'), 'late commit\n');
+      git(removedWorktree, 'add', 'removed.txt');
+      git(removedWorktree, 'commit', '-qm', 'late commit from removed worker');
+      const lateCommit = git(removedWorktree, 'rev-parse', 'HEAD');
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      expect(isOnLeader(repo, lateCommit)).toBe(false);
+
+      // Disabling the service must also retry when the drain cannot verify ownership.
+      fsFault.state.armed = true;
+      fsFault.state.path = configPath;
+      fsFault.state.stackNeedle = 'drainAndStop';
+      const disabled = {
+        ...scaled,
+        service_descriptor: { ...scaled.service_descriptor!, auto_merge_enabled: false, cadence_policy: 'disabled' as const },
+      };
+      await expect(reconcileCommittedTeamServices(disabled, repo)).resolves.toBe('repair_required');
+      expect(fsFault.state.armed).toBe(false);
+      await expect(reconcileCommittedTeamServices(disabled, repo)).resolves.toBe('synced');
+    } finally {
+      fsFault.state.armed = false;
+      await reconcileCommittedTeamServices({
+        ...scaled,
+        service_descriptor: { ...scaled.service_descriptor!, auto_merge_enabled: false, cadence_policy: 'disabled' as const },
       }, repo).catch(() => undefined);
     }
   });

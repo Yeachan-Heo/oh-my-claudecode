@@ -117,6 +117,7 @@ import {
   startMergeOrchestrator,
   recoverFromRestart,
   type OrchestratorConfig,
+  type ServiceOwnershipStatus,
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
 import { atomicWriteJson } from '../fs-utils.js';
@@ -1263,6 +1264,64 @@ describe('worker registration', () => {
       expect(handle.getState().workers).toEqual([]);
 
       await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails unregisterWorker on an inconclusive ownership read and stops cleanly on confirmed loss', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      let ownership: ServiceOwnershipStatus = 'owned';
+      cfg.checkServiceOwnership = () => ownership;
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      on(
+        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
+        () => `${leaderHeadSha}\n`,
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      ownership = 'unknown';
+      await expect(handle.unregisterWorker('alice')).rejects.toThrow('auto_merge_service_ownership_unknown');
+      expect(handle.getState().workers).toContain('alice');
+
+      ownership = 'owned';
+      await handle.unregisterWorker('alice');
+      expect(handle.getState().workers).toEqual([]);
+
+      await handle.registerWorker('bob');
+      ownership = 'lost';
+      await expect(handle.unregisterWorker('bob')).resolves.toBeUndefined();
+      await expect(handle.drainAndStop()).resolves.toEqual({ unmerged: [] });
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails drainAndStop on an inconclusive ownership read and drains after ownership returns', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      let ownership: ServiceOwnershipStatus = 'owned';
+      cfg.checkServiceOwnership = () => ownership;
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      on(
+        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
+        () => `${leaderHeadSha}\n`,
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      ownership = 'unknown';
+      await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+      ownership = 'owned';
+      await expect(handle.drainAndStop()).resolves.toEqual({ unmerged: [] });
+      ownership = 'lost';
+      await expect(handle.drainAndStop()).resolves.toEqual({ unmerged: [] });
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
