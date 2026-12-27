@@ -186,7 +186,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
+      // skills/pr/attachments.md runs scripts/pr-evidence-upload.mjs from the session, which supplies settings.json values.
+      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }],
       docs: 'skills/pr/attachments.md',
     },
     {

@@ -112,7 +112,8 @@ export interface Effect {
 
 export type Need =
   | { kind: 'program'; anyOf: string[]; minVersion?: string }
-  | { kind: 'env'; anyOf: string[] }
+  /** `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from settings.json, so the file counts for a command-line feature too. */
+  | { kind: 'env'; anyOf: string[]; readBy?: 'session' }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)
   | { kind: 'config'; file: ConfigFile; path: string }

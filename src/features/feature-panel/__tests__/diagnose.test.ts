@@ -510,6 +510,31 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('secret-value-both-9e4d');
   });
 
+  it('does not report a variable that the session reads from settings.json, for a command-line feature', async () => {
+    userSettings({ env: { OMC_TEST_SESSION_KEY: 'secret-value-session-8b21' } });
+    const cli = feature({
+      id: 'cli-session',
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_SESSION_KEY'], readBy: 'session' }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([cli]) }), 'cli-session', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(JSON.stringify(findings)).not.toContain('secret-value-session-8b21');
+  });
+
+  it('keeps the unknown-value diagnosis of a both feature, and does not show the plain-shell note in its place', async () => {
+    userSettings({ env: { OMC_TEST_BOTH_SWITCH: 'yes', OMC_TEST_BOTH_KEY: '1' } });
+    const both = feature({
+      id: 'both-custom',
+      surface: 'both',
+      switch: { kind: 'env', env: 'OMC_TEST_BOTH_SWITCH', on: '1', off: '0' },
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_BOTH_KEY'] }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([both]) }), 'both-custom', ctxWith());
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: expect.stringContaining('holds a value the registry does not know') })]);
+    expect(JSON.stringify(findings)).not.toContain('Commands in a plain shell');
+  });
+
   it('reports a settings file that is not valid JSON, without its text', async () => {
     mkdirSync(join(project, '.claude'), { recursive: true });
     writeFileSync(join(project, '.claude', 'settings.json'), '{"env": SECRET-BROKEN-9c1');

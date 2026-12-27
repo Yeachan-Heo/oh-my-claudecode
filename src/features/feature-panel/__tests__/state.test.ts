@@ -212,6 +212,35 @@ describe('panel state (loadPanel)', () => {
     expect(viewOf(model, 'cli-needs-other').missing).toEqual([]);
   });
 
+  it('a command-line feature counts a variable that only settings.json sets when the session reads it for a need', () => {
+    userSettings({ OMC_CLI_SESSION_KEY: 'secret-value-session-3c9e' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('cli-session', { kind: 'env', env: 'OMC_CLI_SESSION_SWITCH', on: '1', off: '0' }, {
+          surface: 'cli',
+          needs: [{ kind: 'env', anyOf: ['OMC_CLI_SESSION_KEY'], readBy: 'session' }],
+        }),
+      ]),
+    );
+    expect(viewOf(model, 'cli-session').missing).toEqual([]);
+    expect(JSON.stringify(model)).not.toContain('secret-value-session-3c9e');
+  });
+
+  it('a both feature with a value the registry does not know keeps its own diagnosis, without the plain-shell note', () => {
+    userSettings({ OMC_BOTH_SWITCH: 'yes', OMC_BOTH_KEY: '1' });
+    const model = loadPanelWith(
+      depsWith([
+        feature('both-custom', { kind: 'env', env: 'OMC_BOTH_SWITCH', on: '1', off: '0' }, {
+          surface: 'both',
+          needs: [{ kind: 'env', anyOf: ['OMC_BOTH_KEY'] }],
+        }),
+      ]),
+    );
+    const view = viewOf(model, 'both-custom');
+    expect(view.state).toBe('custom');
+    expect(view.note ?? '').not.toContain('Commands in a plain shell');
+  });
+
   it('a session feature counts a variable of settings.json', () => {
     userSettings({ OMC_SESSION_KEY: '1' });
     const model = loadPanelWith(
