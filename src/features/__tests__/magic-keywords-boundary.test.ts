@@ -40,3 +40,16 @@ describe('magic keyword triggers: a non-ASCII edge uses the Unicode boundary', (
     expect(detectMagicKeywords('reflecting on the bug', { ultrathink: ['reflect'] })).toEqual([]);
   });
 });
+
+describe('magic keyword triggers: ASCII punctuation at an edge uses the Unicode boundary', () => {
+  it('matches #deep after a space, and not after a letter', () => {
+    expect(detectMagicKeywords('say #deep now', { ultrathink: ['#deep'] })).toEqual(['#deep']);
+    expect(detectMagicKeywords('a#deep now', { ultrathink: ['#deep'] })).toEqual([]);
+  });
+
+  it('matches c++ before a space, not before a letter, and not after a letter at its start', () => {
+    expect(detectMagicKeywords('c++ is fast', { ultrathink: ['c++'] })).toEqual(['c++']);
+    expect(detectMagicKeywords('c++x is fast', { ultrathink: ['c++'] })).toEqual([]);
+    expect(detectMagicKeywords('mc++ is fast', { ultrathink: ['c++'] })).toEqual([]);
+  });
+});

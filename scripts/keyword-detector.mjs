@@ -24,7 +24,7 @@ import { readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
@@ -2547,8 +2547,8 @@ function loadCustomMagicKeywords(directory) {
 }
 
 /**
- * Whole-word pattern for custom words. Each side follows its own edge character: an ASCII edge keeps \b, so a word next to
- * Hangul, Chinese or Japanese text still matches as the built-in words do; a non-ASCII edge, such as the "ź" of "znajdź", uses
+ * Whole-word pattern for custom words. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; any other edge (a non-ASCII letter such as the "ź" of "znajdź", or ASCII punctuation such as the "#" of "#deep" or the "+" of "c++") uses
  * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
  * @param {string[]} words lowercased custom words
  * @returns {RegExp | null}
@@ -2556,8 +2556,8 @@ function loadCustomMagicKeywords(directory) {
 function customMagicKeywordPattern(words) {
   if (words.length === 0) return null;
   const alternatives = words.map((word) => {
-    const start = /^[\x00-\x7f]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
-    const end = /[\x00-\x7f]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    const start = /^[A-Za-z0-9_]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
     return `${start}${escapeRegExp(word)}${end}`;
   }).join('|');
   return new RegExp(`(?:${alternatives})`, 'iu');
@@ -2772,8 +2772,12 @@ const ALIAS_FLAG_ON = ['1', 'true', 'on', 'enabled'];
  * OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
  * turns it off. Only a slash command is resolved, by its first word. A name without the oh-my-claudecode: or omc: prefix that
  * the user defined as a command or skill is theirs and gets no warning. An off-record session writes nothing. The state goes
- * to the repository root, the root the rest of this hook uses. The warning joins the single JSON this hook prints, as
- * systemMessage, and is shown once per session. Any failure leaves the hook unchanged.
+ * to the repository root, the root the rest of this hook uses.
+ *
+ * No alias in the current table shows a warning: release (no `omc release` command) and psm (kept by the owner) are listed
+ * in UNWARNED_ALIASES in alias-resolver.ts. Today the only effect with the variable on is the alias-use counter in the state.
+ * The warning path stays for an alias that has a real replacement. A shown warning joins the single JSON this hook prints,
+ * as systemMessage, once per session. Any failure leaves the hook unchanged.
  */
 async function attachAliasWarning(prompt, sessionId, directory) {
   const flagOn = (name) => ALIAS_FLAG_ON.includes(String(process.env[name] ?? '').trim().toLowerCase());
@@ -2994,6 +2998,63 @@ async function askAnswerNotice(directory, sessionId) {
   } catch (error) {
     return `[OMC ANSWERS]\nOMC: the questions cannot be read or handed over (${error?.message ?? error}).\n\n`;
   }
+}
+
+// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/keyword-detector/index.ts. It applies only when a raw
+// config file sets taskSizeDetection.enabled to true: the project file decides first, then the user file. The classifier is the
+// built module, so without dist every prompt passes. Ralph-gated prompts, a prompt starting with `force:` or `!`, and a prompt starting
+// with `/` pass too; with OMC_SLASH_SEED_AFTER_FILTERS=1 an explicit ralph, autopilot or ultragoal slash is filtered as well.
+// quick:, simple: and tiny: classify as small through the module.
+const SLASH_SEED_WORKFLOW_PATTERN = /^\/(?:oh-my-claudecode:)?(ralph|autopilot|ultragoal)(?=\s|$|:)/i;
+
+function taskSizeSettings(directory) {
+  const sections = [
+    join(directory || process.cwd(), '.claude', 'omc.jsonc'),
+    join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc'),
+  ].map((path) => loadJsoncConfig(path)?.taskSizeDetection)
+    .filter((section) => section !== null && typeof section === 'object' && !Array.isArray(section));
+  const decisive = sections.find((section) => typeof section.enabled === 'boolean');
+  if (decisive?.enabled !== true) return null;
+  // The user section comes first, so the project section wins key by key.
+  return Object.assign({}, ...sections.reverse());
+}
+
+// A configured limit must be a finite number of zero or more; anything else keeps the default of DEFAULT_THRESHOLDS.
+const taskSizeLimit = (value, fallback) => (Number.isFinite(value) && value >= 0 ? value : fallback);
+
+async function loadTaskSizeDetector() {
+  try {
+    return await import(pathToFileURL(join(_omcRoot, 'dist', 'hooks', 'task-size-detector', 'index.js')).href);
+  } catch {
+    return null;
+  }
+}
+
+// The filter for this prompt: { reason, isHeavy } when a small classification applies, otherwise null. Fails open.
+async function taskSizeFilter(prompt, cleanPrompt, directory) {
+  try {
+    const settings = taskSizeSettings(directory);
+    if (!settings || settings.suppressHeavyModesForSmallTasks === false) return null;
+    const trimmed = prompt.trim();
+    if (RALPH_GATE_BYPASS_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return null;
+    const slashSeedsAfterFilters = process.env.OMC_SLASH_SEED_AFTER_FILTERS === '1' && SLASH_SEED_WORKFLOW_PATTERN.test(trimmed);
+    if (trimmed.startsWith('/') && !slashSeedsAfterFilters) return null;
+    const detector = await loadTaskSizeDetector();
+    if (!detector) return null;
+    const result = detector.classifyTaskSize(cleanPrompt, {
+      smallWordLimit: taskSizeLimit(settings.smallWordLimit, 50),
+      largeWordLimit: taskSizeLimit(settings.largeWordLimit, 200),
+    });
+    return result.size === 'small' ? { reason: result.reason, isHeavy: detector.isHeavyMode } : null;
+  } catch {
+    return null;
+  }
+}
+
+function taskSizeNote(names, reason) {
+  return `[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ${names.join(', ')}.\n` +
+    `Reason: ${reason}\n` +
+    `To run ${names.join(', ')} anyway, prefix the prompt with \`force:\` or \`!\`.`;
 }
 
 async function main() {
@@ -3371,10 +3432,12 @@ async function main() {
       }
     }
 
+    // The task-size filter goes first, so a heavy mode it drops starts no prerequisites either.
+    const sizeFilter = await taskSizeFilter(prompt, cleanPrompt, directory);
     // The prompt's prerequisites (promptPrerequisites.enabled: true) are saved for the PreToolUse hook. Without the key this writes nothing.
     try {
       const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
-      await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: uniqueMatches.map((m) => m.name) });
+      await activatePromptPrerequisites({ directory, sessionId, prompt, keywords: uniqueMatches.map((m) => m.name).filter((name) => !sizeFilter?.isHeavy(name)) });
     } catch { /* fail-open: a prerequisite never breaks the hook */ }
 
     // Resolve conflicts
@@ -3401,6 +3464,14 @@ async function main() {
     if (ralphGated) {
       resolved = ralphGated.matches;
       hookNotes.push(`${ralphGated.note}\n\n`);
+    }
+    // The task-size filter stands after the Ralph gate: a gated prompt keeps what the gate made of it.
+    if (!ralphGated && sizeFilter) {
+      const dropped = resolved.map((m) => m.name).filter((name) => sizeFilter.isHeavy(name));
+      if (dropped.length > 0) {
+        resolved = resolved.filter((m) => !dropped.includes(m.name));
+        hookNotes.push(`${taskSizeNote(dropped, sizeFilter.reason)}\n\n`);
+      }
     }
 
     // Import flow tracer once (best-effort)

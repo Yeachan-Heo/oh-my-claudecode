@@ -3,8 +3,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as esbuild from 'esbuild';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ALIAS_REGISTRY, readTelemetryTail, resolveWorkflowInputWithWarning } from '../workflow/alias-resolver.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ALIAS_REGISTRY, readTelemetryTail, resolveWorkflowInputWithWarning, type AliasRegistryLookup } from '../workflow/alias-resolver.js';
 import { registryAliasLookup } from '../workflow/registry.js';
 
 // The hook loads ../dist/... relative to its own file, so each package root is a temp copy of scripts/ with its own dist/.
@@ -114,22 +114,40 @@ afterAll(() => {
 });
 
 describe('alias warnings: the whole alias table', () => {
-  it('every alias that shows a warning names a replacement that exists', async () => {
+  it('shows no warning for any alias in the table, and a warning that does appear names a replacement that exists', async () => {
+    // Importing the CLI parses argv unless the skip flag is set at import time (see session-transcript-commands.test.ts).
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
     const { buildProgram } = await import('../cli/index.js');
+    vi.unstubAllEnvs();
     const cliCommands = buildProgram().commands.map((command) => command.name());
     const repo = makeRepo('alias-table-');
+    const shownWarnings: string[] = [];
+    const replacementExists = (canonical: string) => (canonical === 'omc-release'
+      ? cliCommands.includes('release')
+      : existsSync(join(PACKAGE_ROOT, 'skills', canonical, 'SKILL.md')));
+
     withEnv({ ...IN_PROCESS_CLEARED, OMC_ALIAS_RESOLVER_ENABLED: '1', OMC_WORKFLOW_REGISTRY: undefined }, () => {
       for (const entry of ALIAS_REGISTRY) {
         if (entry.alias.toLowerCase() === entry.canonical.toLowerCase()) continue;
-        const shown = resolveWorkflowInputWithWarning(entry.alias, undefined, repo).warningToEmit;
+        const shown = resolveWorkflowInputWithWarning(entry.alias, undefined, repo, registryAliasLookup).warningToEmit;
         if (shown === null) continue;
-        // omc-release is the `omc release` CLI command; the other targets are shipped skills.
-        const exists = entry.canonical === 'omc-release'
-          ? cliCommands.includes('release')
-          : existsSync(join(PACKAGE_ROOT, 'skills', entry.canonical, 'SKILL.md'));
-        expect(exists, `${entry.alias} -> ${entry.canonical}`).toBe(true);
+        shownWarnings.push(entry.alias);
+        expect(replacementExists(entry.canonical), `${entry.alias} -> ${entry.canonical}`).toBe(true);
       }
     });
+
+    // Today no alias in the table is shown (release and psm are unwarned).
+    expect(shownWarnings).toEqual([]);
+
+    // Probe: an alias that is not unwarned gets a warning, and that warning names a replacement that exists.
+    const probe: AliasRegistryLookup = (name) => (name === 'table-probe-alias'
+      ? { alias: name, canonical: 'verify', tier0: 'verify', owner: 'test', description: 'probe', removalMilestone: 'test', isWorkflowAlias: true }
+      : undefined);
+    const probeRepo = makeRepo('alias-table-probe-');
+    const probed = withEnv({ ...IN_PROCESS_CLEARED, OMC_ALIAS_RESOLVER_ENABLED: '1', OMC_WORKFLOW_REGISTRY: undefined }, () =>
+      resolveWorkflowInputWithWarning('table-probe-alias', undefined, probeRepo, probe).warningToEmit);
+    expect(probed).toContain('"verify"');
+    expect(replacementExists('verify')).toBe(true);
   }, SLOW);
 
   it('shows no warning for release or psm, with or without the registry lookup', () => {
