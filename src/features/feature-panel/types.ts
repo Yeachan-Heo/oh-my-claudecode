@@ -112,7 +112,7 @@ export interface Effect {
 
 export type Need =
   | { kind: 'program'; anyOf: string[]; minVersion?: string }
-  /** `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from settings.json, so the file counts for a command-line feature too. */
+  /** `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too. */
   | { kind: 'env'; anyOf: string[]; readBy?: 'session' }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)

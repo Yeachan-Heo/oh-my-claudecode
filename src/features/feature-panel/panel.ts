@@ -13,7 +13,7 @@ import { ADAPTERS } from './adapters/index.js';
 import { readConfigKey, removeConfigKey, setConfigKey, type ConfigRead, type ConfigValue } from './config-store.js';
 import { GROUPS } from './groups.js';
 import { missingNeeds, type NeedContext } from './needs.js';
-import { loadedBySettings, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
+import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
 import type {
@@ -500,7 +500,8 @@ function buildPanel(deps: PanelDeps): Built {
   const needsOf = (feature: FeatureEntry, featureCtx: Ctx): NeedContext => ({
     cwd: deps.cwd,
     valueOf(name) {
-      const found = featureCtx.layers.lookup(name);
+      // A need that the session reads sees the project files too; any other need sees what the command sees.
+      const found = (readsSessionLayers(feature, name) ? ctx : featureCtx).layers.lookup(name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
       if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name)) return undefined;
