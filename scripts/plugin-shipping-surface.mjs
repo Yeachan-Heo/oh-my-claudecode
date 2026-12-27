@@ -244,6 +244,33 @@ function pluginRootPaths(value, label) {
   return paths;
 }
 
+// Scripts that skills, commands and agents run as ${CLAUDE_PLUGIN_ROOT}/scripts/<file>. Hooks and the manifest do not name
+// them, so the closure would skip them and the imports they make. A reference to a missing file fails verify.
+const SKILL_SCRIPT_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*\/scripts\/([A-Za-z0-9_./-]+)/g;
+const SKILL_SCRIPT_DIRECTORIES = Object.freeze(['skills', 'commands', 'agents']);
+
+function markdownFiles(root, dir) {
+  if (!existsSync(join(root, dir))) return [];
+  return readdirSync(join(root, dir), { withFileTypes: true }).flatMap(entry => {
+    const repoPath = `${dir}/${entry.name}`;
+    if (entry.isSymbolicLink()) fail(`skill directory must not contain a symbolic link: ${repoPath}`);
+    if (entry.isDirectory()) return markdownFiles(root, repoPath);
+    return entry.isFile() && entry.name.endsWith('.md') ? [repoPath] : [];
+  });
+}
+
+export function collectSkillScriptPaths(root) {
+  const paths = new Set();
+  for (const dir of SKILL_SCRIPT_DIRECTORIES) {
+    for (const repoPath of markdownFiles(root, dir)) {
+      for (const match of readFileSync(join(root, repoPath), 'utf8').matchAll(SKILL_SCRIPT_REFERENCE)) {
+        paths.add(normalizeRepoPath(`scripts/${match[1].replace(/\.+$/, '')}`, `${repoPath} script reference`));
+      }
+    }
+  }
+  return paths;
+}
+
 function collectManifestEntrypoints(root) {
   const paths = new Set(['.claude-plugin/plugin.json']);
   const pluginJson = readJson(root, '.claude-plugin/plugin.json');
@@ -278,7 +305,7 @@ function collectManifestEntrypoints(root) {
     }
   }
 
-  if (existsSync(join(root, 'scripts', 'setup-claude-md.sh'))) paths.add('scripts/setup-claude-md.sh');
+  for (const repoPath of collectSkillScriptPaths(root)) paths.add(repoPath);
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
   if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
