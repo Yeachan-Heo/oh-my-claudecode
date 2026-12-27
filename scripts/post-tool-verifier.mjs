@@ -222,14 +222,14 @@ function getPreemptiveCriticalThreshold() {
 // Get the directory of this script to resolve the dist module
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const distDir = join(__dirname, '..', 'dist', 'hooks', 'notepad');
 
 // Try to import notepad functions (may fail if not built)
 let addWorkingMemoryEntry = null;
 let addPriorityNote = null;
 if (!HOOK_DISABLED) {
   try {
-    const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
+    // Literal dist path, checked by scripts/plugin-shipping-surface.mjs.
+    const notepadModule = await import(pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'notepad', 'index.js')).href);
     addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
     addPriorityNote = notepadModule.addPriorityNote;
   } catch {

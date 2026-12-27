@@ -336,7 +336,7 @@ async function releaseBackgroundLimitReservation(payload) {
   const toolInput = payload.tool_input || payload.toolInput || {};
   if (!isBackgroundCall(toolName, toolInput, payload) || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
   try {
-    const lib = await import(new URL('./lib/background-limit.mjs', import.meta.url).href);
+    const lib = await import('./lib/background-limit.mjs');
     lib.releaseBackgroundReservation({
       omcRoot: await resolveOmcStateRoot(payload.cwd || payload.directory || process.cwd()),
       sessionId: payload.session_id,

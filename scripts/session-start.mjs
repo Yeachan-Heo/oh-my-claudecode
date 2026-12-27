@@ -3605,10 +3605,10 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .finally(() => process.exit(0));
 } else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
   // The detached semantic index build stops at the deadline of build-lock.ts. The files it finished are kept, so the next session goes on.
-  const semanticIndexDir = join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index');
+  // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
   Promise.all([
-    import(pathToFileURL(join(semanticIndexDir, 'build-lock.js')).href),
-    import(pathToFileURL(join(semanticIndexDir, 'background.js')).href),
+    import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index', 'build-lock.js')).href),
+    import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index', 'background.js')).href),
   ])
     .then(([{ SEMANTIC_INDEX_BUILD_DEADLINE_MS }, { runBackgroundBuild }]) => {
       const deadline = setTimeout(() => process.exit(0), SEMANTIC_INDEX_BUILD_DEADLINE_MS);
