@@ -1263,6 +1263,8 @@ Tools:
 - `external_memory_get` (`memoryId`): only with `delete.enabled`. Reads one record in full.
 - `external_memory_forget` (`memoryId`, `expectedContent`): only with `delete.enabled`. Reads the record, sends one DELETE only when the id, the scope and the content equal `expectedContent` exactly, then reads once more. Returns `deleted`, `not_deleted` or `unknown`. Deletion is irreversible at the service. The tool carries `anthropic/requiresUserInteraction`, so the host asks the user before each call, and `createOmcSession` does not pre-approve it.
 
+Under `security.disableExternalLLM` (user config, the project file of the working directory or of `CLAUDE_PROJECT_DIR`, or `OMC_SECURITY=strict`) no `external_memory_*` tool is registered unless the service is at a literal `127.0.0.1` or `[::1]`; `localhost` counts as remote. A call made after the switch was written returns an error and sends no request.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
