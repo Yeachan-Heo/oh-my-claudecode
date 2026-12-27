@@ -2625,6 +2625,7 @@ Keys added for the modes:
 - Each turn of the callee is one turn of that process. Its reply is a JSON object whose `spoken` value is one line of at most 400 characters. The text goes to Twilio as the model writes it, in pieces that end at word ends, so the line is spoken while it is being written.
 - The callee can interrupt the agent. The record keeps what the callee heard of the cut line.
 - A silent period is 10 s with no reply in progress and the agent not speaking. Three silent periods in a row end the call: it is hung up through the provider's REST API.
+- A reply with `"hangup":true` after `spoken` ends the call once that farewell has been spoken, unless the callee or the owner speaks first; the greeting cannot end it.
 - If the fast session cannot go on, the call continues as `classic`, starting from the callee's last words that got no reply. The causes are: the `claude` process fails or exits; a reply that is not the JSON object; no first text 10 s after a turn is written; no result 10 s after the last text, unless the whole reply has already been spoken; or an error from Twilio. If Twilio does not call back about the end within 15 s, the call fails with the reason `fast: <reason>` and is hung up.
 - With the policy `none` no `claude` process starts. The agent stays silent, the callee's words are recorded, and `speak_to_user` still speaks the owner's line.
 - `continue_call` is refused on a fast call. Use `speak_to_user` for an owner line, or `steer_call` for a note.

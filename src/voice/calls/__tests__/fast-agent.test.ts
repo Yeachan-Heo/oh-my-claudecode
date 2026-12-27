@@ -262,6 +262,65 @@ describe('fast claude agent', () => {
     await expect(turn.done).resolves.toMatchObject({ spoken: 'a'.repeat(400), truncated: false });
   });
 
+  it('reads hangup true after the spoken field, and speaks the farewell', async () => {
+    file('out-1', delta('{"spoken":"Do widzenia.","hangup":true}') + result());
+    const agent = await start();
+
+    const heard: string[] = [];
+    const turn = agent.turn(turnInput('Dziękuję, to wszystko.'), (chunk) => heard.push(chunk));
+    await expect(turn.done).resolves.toMatchObject({ spoken: 'Do widzenia.', truncated: false, hangup: true });
+    expect(heard.join('')).toBe('Do widzenia.');
+  });
+
+  it('reads hangup false as no hang-up, so the reply has no hangup field', async () => {
+    file('out-1', delta('{"spoken":"Słucham.","hangup":false}') + result());
+    const agent = await start();
+
+    const turn = agent.turn(turnInput('Halo', true), () => undefined);
+    const reply = await turn.done;
+    expect(reply).toMatchObject({ spoken: 'Słucham.' });
+    expect(reply).not.toHaveProperty('hangup');
+  });
+
+  it('reads the hangup field when its pieces arrive split between chunks, with white space', async () => {
+    const chunks = ['{"spoken":"Do widzenia.",', ' "hang', 'up" : t', 'rue }'];
+    file('out-1', chunks.map(delta).join('') + result());
+    const agent = await start();
+
+    const heard: string[] = [];
+    const turn = agent.turn(turnInput('Dziękuję.'), (chunk) => heard.push(chunk));
+    await expect(turn.done).resolves.toMatchObject({ spoken: 'Do widzenia.', hangup: true });
+    expect(heard.join('')).toBe('Do widzenia.');
+  });
+
+  it('refuses a second field other than hangup, and speaks nothing', async () => {
+    file('out-1', delta('{"spoken":"Do widzenia.","volume":3}') + result());
+    const agent = await start();
+
+    const heard: string[] = [];
+    const turn = agent.turn(turnInput('Dziękuję.'), (chunk) => heard.push(chunk));
+    await expect(turn.done).rejects.toThrow(/other than spoken and hangup/);
+    expect(heard).toEqual([]);
+  });
+
+  it('refuses a hangup value that is not a boolean, and speaks nothing', async () => {
+    file('out-1', delta('{"spoken":"Do widzenia.","hangup":"tak"}') + result());
+    const agent = await start();
+
+    const heard: string[] = [];
+    const turn = agent.turn(turnInput('Dziękuję.'), (chunk) => heard.push(chunk));
+    await expect(turn.done).rejects.toThrow(/not true or false/);
+    expect(heard).toEqual([]);
+  });
+
+  it('refuses a second hangup field', async () => {
+    file('out-1', delta('{"spoken":"Do widzenia.","hangup":true,"hangup":true}') + result());
+    const agent = await start();
+
+    const turn = agent.turn(turnInput('Dziękuję.'), () => undefined);
+    await expect(turn.done).rejects.toThrow(/more than the spoken and hangup fields/);
+  });
+
   it('a cancelled turn says nothing more, and the next turn waits for its result', async () => {
     file('out-1', delta('{"spoken":"Ala ma '));
     file('hold-1', '');

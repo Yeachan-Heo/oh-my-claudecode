@@ -141,6 +141,11 @@ class FastSession implements LiveCall {
   private silenceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private silentPeriods = 0;
   private handoverTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  /**
+   * Set when the agent's reply ended the call. The call ends once that reply's speech is over, unless the callee or the owner
+   * speaks first.
+   */
+  private hangupPending = false;
 
   constructor(
     private readonly manager: LiveCallWriter,
@@ -181,6 +186,7 @@ class FastSession implements LiveCall {
     if (this.failure !== undefined) throw new Error('the call is switching to classic: say the line again in a moment');
     if (!this.ready) throw new Error('the call is not connected yet');
     if (text.trim() === '') throw new Error('the line is empty');
+    this.hangupPending = false;
     const current = this.turn;
     if (current !== undefined) this.stop(current, true);
     this.flushUnrecorded();
@@ -196,6 +202,7 @@ class FastSession implements LiveCall {
   close(): LiveRest {
     if (this.closed) return { lines: [], unanswered: null, opening: false };
     this.closed = true;
+    this.hangupPending = false;
     const current = this.turn;
     if (current !== undefined) this.stop(current, false);
     this.clearTimers();
@@ -263,6 +270,8 @@ class FastSession implements LiveCall {
 
   private onPrompt(voicePrompt: string, last: boolean): void {
     const text = voicePrompt.trim();
+    // Any words of the callee keep the call open: a farewell that the callee answers is not the end.
+    if (text !== '') this.hangupPending = false;
     if (!last || text === '' || this.closed || this.failure !== undefined) return;
     this.silentPeriods = 0;
     const agent = this.agent;
@@ -282,6 +291,7 @@ class FastSession implements LiveCall {
 
   private onInterrupt(heard: string): void {
     if (this.closed || this.failure !== undefined) return;
+    this.hangupPending = false;
     const current = this.turn;
     if (current !== undefined) this.stop(current, false);
     this.stopSpeech();
@@ -310,6 +320,7 @@ class FastSession implements LiveCall {
       this.speaking = false;
       this.stopSpeech();
       if (this.turn === undefined) this.flushUnrecorded();
+      this.endAfterFarewell();
     }
     this.refresh();
   }
@@ -373,6 +384,9 @@ class FastSession implements LiveCall {
     if (reply.opening) this.greetingOpen = false;
     if (reply.sent === '') this.recordReply(reply, false);
     else this.unrecorded = reply;
+    // The greeting cannot end the call: a hang-up is read only from a reply to the callee.
+    if (reply.result?.hangup === true && !reply.opening) this.hangupPending = true;
+    this.endAfterFarewell();
     this.refresh();
   }
 
@@ -417,6 +431,17 @@ class FastSession implements LiveCall {
     this.recordReply(reply, false);
   }
 
+  /**
+   * Ends the call once the farewell has been spoken: the agent is no longer speaking, by Twilio's off event or by the end of the
+   * estimate. The farewell is recorded first. A failed hang-up leaves the call open, and the silence counter tries again.
+   */
+  private endAfterFarewell(): void {
+    if (!this.hangupPending || this.speaking || this.speechTimer !== undefined) return;
+    this.hangupPending = false;
+    this.flushUnrecorded();
+    void this.manager.end(this.callId).catch(() => undefined);
+  }
+
   /** The greeting is recorded without timing: the time spent dialling before the callee answers is not a turn. */
   private recordReply(reply: Reply, interrupted: boolean): void {
     if (reply.opening) {
@@ -438,6 +463,7 @@ class FastSession implements LiveCall {
   private fail(failure: string): void {
     if (this.closed || this.failure !== undefined) return;
     this.failure = failure;
+    this.hangupPending = false;
     const turn = this.turn;
     if (turn !== undefined) this.stop(turn, false);
     this.stopSpeech();
@@ -503,6 +529,7 @@ class FastSession implements LiveCall {
       // The estimate has run out, so the agent is taken as done speaking even if Twilio never says so. The unrecorded lines
       // wait for the off event, a new turn or the close, because the callee may still cut in until then.
       this.speaking = false;
+      this.endAfterFarewell();
       this.refresh();
     }, this.speechDeadline - now);
   }
