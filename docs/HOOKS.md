@@ -1998,6 +1998,7 @@ So a 150-word prompt that mentions a typo is small, and a 5-word prompt that say
 
 - A mode whose own state for this session is active and was updated within the last 2 hours. A state with a `workflow` field is always kept.
 - A prompt that starts with `force:` or `!`.
+- A short `ralph` prompt: 15 words or fewer, with no file path, symbol or issue number. It is not muted but sent to `ralplan` for planning first, with or without this filter, and the slash form `/ralph` is included. `force: ralph …` runs `ralph` directly.
 - A prompt that starts with `/`, unless `OMC_SLASH_SEED_AFTER_FILTERS=1` is set and the slash is `/ralph` or `/autopilot` (see REFERENCE.md).
 - `team`: the hook does not start it from a word, so the filter has nothing to mute.
 

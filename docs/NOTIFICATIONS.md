@@ -343,34 +343,68 @@ Inbound is a long-poll loop.
 
 ## Relay
 
-**What it does:** sends notifications through a relay connector, so the platform token stays with the connector and not on this machine.
-
-**How to enable:**
-
-1. Start the connector, and copy its one-time token. Then run once: `omc relay enroll --url <connector-url> --token <one-time-token>`. The secret is stored in a file that only you can read.
-2. In `.omc-config.json`, under `notifications`, add the connector's address:
-
-```json
-{
-  "notifications": {
-    "adapters": {
-      "relay": { "url": "<connector-url>" }
-    }
-  }
-}
-```
-
-3. Set `OMC_RELAY=1` in the environment.
-
-**Default:** off. The relay needs the address in step 2 and `OMC_RELAY=1`.
-
-**Limits:**
-
-- Without enrollment, every send fails with "relay is not enrolled".
-- A failed send is queued only when `OMC_NOTIFY_OUTBOX=1` is set. Send the queue with `omc relay flush`.
-- Replies come back through the same connector when `OMC_RELAY=1` and the address are both set.
+**What it does:** sends notifications, and reads replies, through a relay connector. The connector runs on the machine that holds the platform tokens (Telegram, Discord, Slack), so this machine never sees them.
 
 **Where it works:** the plugin. The standalone install was not checked for relay.
+
+### Set up the connector (on the machine that holds the tokens)
+
+1. Write the platform settings in a JSON file, for example `~/relay-connector.json`, with the blocks `telegram`, `discord-bot` and `slack-bot`. Each block has the fields that platform's notifier needs (for Telegram: `botToken`, `chatId`). Set `enabled: true` as well: the connector reports a platform as supported only when its block says so. Use only the platforms you need.
+2. Make the file readable by you alone: `chmod 600 ~/relay-connector.json`. On Linux and macOS the connector refuses to start if anyone else can read it. Windows does not check this.
+3. Choose a one-time enrollment token, for example with `openssl rand -hex 24`. Put it in an environment variable, and keep the variable name:
+
+   ```bash
+   export RELAY_ENROLL_TOKEN="<the one-time token>"
+   ```
+
+   The token is needed only until the first enrollment. A connector that has already stored its secret starts without it.
+4. Start the connector:
+
+   ```bash
+   omc relay connector serve --config ~/relay-connector.json --enroll-token-env RELAY_ENROLL_TOKEN
+   ```
+
+   It listens on `127.0.0.1:25295` by default. Use `--host` and `--port` to change that. The connector keeps its secret and its buffer in `<OMC state>/relay-connector/` unless `--state-dir` names another folder. The command refuses to start if no secret is stored and `--enroll-token-env` is missing or the variable is empty.
+
+### Enroll this machine (the agent side)
+
+5. The connector's address must be `https://…`, or `http://127.0.0.1:…` or `http://[::1]:…`. Plain `http://localhost` is refused. If this machine is not the connector's machine, put the connector behind https.
+6. Run once on this machine, with the same token:
+
+   ```bash
+   omc relay enroll --url https://relay.example.com --token "$RELAY_ENROLL_TOKEN"
+   ```
+
+   The connector hands back its secret, which is stored in a file that only you can read. A second enrollment is refused while a secret exists. You can run the enroll command from an environment where `RELAY_ENROLL_TOKEN` is already set, or pass the token inline.
+
+### Turn it on (the agent side)
+
+7. Put this block in `.omc-config.json` (in the Claude Code config directory: `~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set). `enabled` must be a boolean; without it the whole `notifications` section is ignored:
+
+   ```json
+   {
+     "notifications": {
+       "enabled": true,
+       "adapters": {
+         "relay": { "url": "https://relay.example.com" }
+       }
+     }
+   }
+   ```
+
+   Add an `events` block to choose which events are sent, as in the Setup section above.
+8. Set `OMC_RELAY=1` in the environment of the Claude Code session. The relay adapter is used only when this variable is `1`.
+
+### Check that it works
+
+9. `omc relay status` prints the outbox counts (queued, corrupt, expired). Without `OMC_NOTIFY_OUTBOX=1` nothing is queued, so a failed send is only reported.
+10. To test a send, start a session with `OMC_RELAY=1` and a notification event that is enabled. If the send fails, the error names the cause: "relay is not enrolled" (step 6 missing), "adapters.relay.url is not set" (step 7 missing or `notifications.enabled` not `true`), or a connector refusal.
+
+### Limits
+
+- A failed send is queued only when `OMC_NOTIFY_OUTBOX=1` is set. Send the queue with `omc relay flush`.
+- Replies arrive through the connector's buffer. A reply is read only when `OMC_RELAY=1`, the address is set, and the notifications section is enabled.
+- The connector sends to its own chat only. A `target` that is not the connector's configured chat is refused.
 
 ## Other adapters
 
@@ -381,8 +415,8 @@ Each of these is off unless its switch is `1`. "Needed to send" and "needed to l
 | `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `_HOST`, `_PORT`, `_ROOM`, `_SECRET` | `_BASE_URL`, `_ROOM`, `_SECRET` | `_SECRET` | 8647 |
 | `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `_PORT`, `_TOKEN`, `_WEBHOOK_URL` | `_WEBHOOK_URL` (must be https) | `_TOKEN` | 8648 |
 | `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `_HOST`, `_PORT`, `_SECRET`, `_TOKEN` | `_TOKEN`, `_HOME_CHANNEL` | `_SECRET` | 8649 |
-| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `_HOME_CHANNEL`, `_HOME_TYPE` | `_HOME_CHANNEL`, and a paired account | Pairs with a QR code on the first run, if there are no stored credentials | — |
-| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `_APP_PASSWORD`, `_HOME_CHANNEL`, `_HOST`, `_PORT`, `_TENANT_ID` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, `_HOME_CHANNEL` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID` | 8650 |
+| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `_HOME_CHANNEL`, `_HOME_TYPE` | `_HOME_CHANNEL`, and a paired account (start the listener once to pair with the QR code; an unpaired account fails with "not paired") | Pairs with a QR code on the first run, if there are no stored credentials | — |
+| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `_APP_PASSWORD`, `_HOME_CHANNEL`, `_HOST`, `_PORT`, `_TENANT_ID` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, `_HOME_CHANNEL` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, and one message from the home conversation received by the listener first (the listener accepts activities POSTed to `/teams-webhook` on `OMC_TEAMS_HOST:OMC_TEAMS_PORT`, so Bot Framework must be able to reach it; until then a send fails with "a message from the conversation is needed first") | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID` | 8650 |
 | `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `_HOME_CHANNEL`, `_TOKEN`, `_URL`, `_WORKSPACE` | `_URL`, `_TOKEN`, `_HOME_CHANNEL` | `_URL`, `_TOKEN`, `_WORKSPACE` | — |
 | `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `_HOST`, `_NICK`, `_PORT`, `_TOKEN` | `_TOKEN`, `_NICK`, `_CHANNEL` | `_TOKEN`, `_NICK`, `_CHANNEL` | — |
 | `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL`, `_TOKEN_URL` | `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL` | `_APP_ID`, `_CLIENT_SECRET` | — |
