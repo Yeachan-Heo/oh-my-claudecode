@@ -10,7 +10,7 @@ code reads; the adapters without a section are listed under Other adapters.
 
 ## Setup
 
-1. Set the adapter's switch and its settings. The adapter is configured by these variables alone.
+1. Set the adapter's switch and its settings. Except for `relay` (see below), the adapter is configured by these variables alone.
 2. Choose the events in `.omc-config.json`. A `notifications` block sets the events; its `enabled` must be a boolean:
 
 ```json
@@ -341,23 +341,53 @@ Switch: `OMC_WEIXIN=1`.
 
 Inbound is a long-poll loop.
 
+## Relay
+
+**What it does:** sends notifications through a relay connector, so the platform token stays with the connector and not on this machine.
+
+**How to enable:**
+
+1. Start the connector, and copy its one-time token. Then run once: `omc relay enroll --url <connector-url> --token <one-time-token>`. The secret is stored in a file that only you can read.
+2. In `.omc-config.json`, under `notifications`, add the connector's address:
+
+```json
+{
+  "notifications": {
+    "adapters": {
+      "relay": { "url": "<connector-url>" }
+    }
+  }
+}
+```
+
+3. Set `OMC_RELAY=1` in the environment.
+
+**Default:** off. The relay needs the address in step 2 and `OMC_RELAY=1`.
+
+**Limits:**
+
+- Without enrollment, every send fails with "relay is not enrolled".
+- A failed send is queued only when `OMC_NOTIFY_OUTBOX=1` is set. Send the queue with `omc relay flush`.
+- Replies come back through the same connector when `OMC_RELAY=1` and the address are both set.
+
+**Where it works:** the plugin. The standalone install was not checked for relay.
+
 ## Other adapters
 
-Each one is off unless its switch is `1`. The table lists the variables the source file of each one reads; it does not describe their effects.
+Each of these is off unless its switch is `1`. "Needed to send" and "needed to listen" list the settings that must be present for each direction. "Default port" is the port of the local HTTP listener, which starts on `127.0.0.1` unless a host variable says otherwise.
 
-| Adapter | Switch | Variables |
-|---------|--------|-----------|
-| `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `OMC_NEXTCLOUD_TALK_HOST`, `OMC_NEXTCLOUD_TALK_PORT`, `OMC_NEXTCLOUD_TALK_ROOM`, `OMC_NEXTCLOUD_TALK_SECRET` |
-| `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `OMC_SYNOLOGY_CHAT_PORT`, `OMC_SYNOLOGY_CHAT_TOKEN`, `OMC_SYNOLOGY_CHAT_WEBHOOK_URL` |
-| `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `OMC_ZALO_BOT_HOST`, `OMC_ZALO_BOT_PORT`, `OMC_ZALO_BOT_SECRET`, `OMC_ZALO_BOT_TOKEN` |
-| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `OMC_ZALO_PERSONAL_HOME_CHANNEL`, `OMC_ZALO_PERSONAL_HOME_TYPE` |
-| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `OMC_TEAMS_APP_PASSWORD`, `OMC_TEAMS_HOME_CHANNEL`, `OMC_TEAMS_HOST`, `OMC_TEAMS_PORT`, `OMC_TEAMS_TENANT_ID` |
-| `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `OMC_CLICKCLACK_HOME_CHANNEL`, `OMC_CLICKCLACK_TOKEN`, `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_WORKSPACE` |
-| `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `OMC_TWITCH_HOST`, `OMC_TWITCH_NICK`, `OMC_TWITCH_PORT`, `OMC_TWITCH_TOKEN` |
-| `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `OMC_QQBOT_APP_ID`, `OMC_QQBOT_CLIENT_SECRET`, `OMC_QQBOT_HOME_CHANNEL`, `OMC_QQBOT_TOKEN_URL` |
-| `relay` | `OMC_RELAY` | Settings in the `adapters.relay` config block (`src/notifications/platforms/relay.ts`). `OMC_NOTIFY_OUTBOX=1` (not an adapter variable) queues a failed send. |
-| `nostr` | `OMC_NOSTR` | `OMC_NOSTR_PRIVATE_KEY`, `OMC_NOSTR_RELAYS`, `OMC_NOSTR_HOME_CHANNEL` |
-| `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `OMC_TLON_SHIP`, `OMC_TLON_TARGET`, `OMC_TLON_URL` |
+| Adapter | Switch | Variables | Needed to send | Needed to listen | Default port |
+|---------|--------|-----------|----------------|------------------|--------------|
+| `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `_HOST`, `_PORT`, `_ROOM`, `_SECRET` | `_BASE_URL`, `_ROOM`, `_SECRET` | `_SECRET` | 8647 |
+| `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `_PORT`, `_TOKEN`, `_WEBHOOK_URL` | `_WEBHOOK_URL` (must be https) | `_TOKEN` | 8648 |
+| `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `_HOST`, `_PORT`, `_SECRET`, `_TOKEN` | `_TOKEN`, `_HOME_CHANNEL` | `_SECRET` | 8649 |
+| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `_HOME_CHANNEL`, `_HOME_TYPE` | `_HOME_CHANNEL`, and a paired account | Pairs with a QR code on the first run, if there are no stored credentials | — |
+| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `_APP_PASSWORD`, `_HOME_CHANNEL`, `_HOST`, `_PORT`, `_TENANT_ID` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, `_HOME_CHANNEL` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID` | 8650 |
+| `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `_HOME_CHANNEL`, `_TOKEN`, `_URL`, `_WORKSPACE` | `_URL`, `_TOKEN`, `_HOME_CHANNEL` | `_URL`, `_TOKEN`, `_WORKSPACE` | — |
+| `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `_HOST`, `_NICK`, `_PORT`, `_TOKEN` | `_TOKEN`, `_NICK`, `_CHANNEL` | `_TOKEN`, `_NICK`, `_CHANNEL` | — |
+| `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL`, `_TOKEN_URL` | `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL` | `_APP_ID`, `_CLIENT_SECRET` | — |
+| `nostr` | `OMC_NOSTR` | `OMC_NOSTR_PRIVATE_KEY`, `_RELAYS`, `_HOME_CHANNEL` | all three | `_PRIVATE_KEY`, `_RELAYS` | — |
+| `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `_SHIP`, `_TARGET`, `_URL` | `_URL`, `_SHIP`, `_CODE`, `_TARGET` | `_URL`, `_SHIP`, `_CODE` | — |
 
 ## Limits
 

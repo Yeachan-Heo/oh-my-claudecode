@@ -122,7 +122,7 @@ export interface AutopilotState {
 }
 
 export interface AutopilotConfig {
-  maxIterations?: number;              // no default: no user cap; the built-in Stop cap of 20 resumptions applies (scripts/persistent-mode.mjs, reinforcement_count >= 20). The Stop hook reads 1 to 19 only (autopilotIterationCap); 20 or more sets no user cap
+  maxIterations?: number;              // no default: the built-in limit of 20 resumptions applies; 1-19 lower it; named --workflow runs ignore it
   maxExpansionIterations?: number;     // default: 2
   maxArchitectIterations?: number;     // default: 5
   maxQaCycles?: number;                // default: 5

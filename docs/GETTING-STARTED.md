@@ -414,7 +414,7 @@ You can customize the supported search, analysis, and deep-reasoning categories 
 }
 ```
 
-In the hook, the words you list are added to the defaults; a word that is already a default of its category, such as `find` or `investigate`, adds nothing. The SDK (`createOmcSession().detectKeywords`) uses your list instead of the defaults, so with the example above `investigate` no longer triggers analysis there. To keep the defaults in the SDK too, list them: `"analyze": ["debug", "analyze", "investigate", "examine"]`.
+In the hook, a word you list starts its mode only where the hook's own trigger for that mode would. The hook drops a word that is a default of its category, such as `find` or `investigate`, and it has no built-in trigger for `ultrathink`, so the words you list there are its only triggers. The SDK (`createOmcSession().detectKeywords`) uses your list instead of the defaults, so with the example above `investigate` no longer triggers analysis there. To keep the defaults in the SDK too, list them: `"analyze": ["debug", "analyze", "investigate", "examine"]`.
 
 > ℹ️ **Note:** Parallel work is not configured as a magic keyword. Use `/oh-my-claudecode:team` for coordinated agents, or `/oh-my-claudecode:execute` to carry an approved task through verified implementation. Keywords such as `autopilot` and `ralph` are hardcoded in the keyword-detector hook and cannot be changed via config files.
 
