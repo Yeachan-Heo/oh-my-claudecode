@@ -9,7 +9,7 @@
 
 Hooks intercept Claude Code events to enable:
 - **Execution modes**: autopilot, ralph, ultrapilot, swarm, pipeline (mode-registry)
-- **Validation**: thinking blocks, empty messages, comments
+- **Validation**: comments
 - **Recovery**: edit errors, session recovery, context window
 - **Enhancement**: rules injection, directory READMEs, notepad
 - **Detection**: keywords, think mode, slash commands
@@ -38,8 +38,6 @@ Hooks intercept Claude Code events to enable:
 
 | Directory | Purpose |
 |-----------|---------|
-| `thinking-block-validator/` | Validates thinking blocks in responses |
-| `empty-message-sanitizer/` | Handles empty/whitespace messages |
 | `comment-checker/` | Checks code comment quality |
 | `permission-handler/` | Handles permission requests and validation |
 
@@ -79,7 +77,6 @@ Hooks intercept Claude Code events to enable:
 | `omc-orchestrator/` | Orchestrator behavior |
 | `subagent-tracker/` | Tracks spawned sub-agents |
 | `session-end/` | Session termination handling |
-| `background-notification/` | Background task notifications |
 
 ### Registry Infrastructure
 
