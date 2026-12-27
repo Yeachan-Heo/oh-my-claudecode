@@ -3000,12 +3000,18 @@ async function askAnswerNotice(directory, sessionId) {
   }
 }
 
-// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/keyword-detector/index.ts. It applies only when a raw
-// config file sets taskSizeDetection.enabled to true: the project file decides first, then the user file. The classifier is the
-// built module, so without dist every prompt passes. Ralph-gated prompts, a prompt starting with `force:` or `!`, and a prompt starting
-// with `/` pass too; with OMC_SLASH_SEED_AFTER_FILTERS=1 an explicit ralph, autopilot or ultragoal slash is filtered as well.
-// quick:, simple: and tiny: classify as small through the module.
-const SLASH_SEED_WORKFLOW_PATTERN = /^\/(?:oh-my-claudecode:)?(ralph|autopilot|ultragoal)(?=\s|$|:)/i;
+// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/bridge.ts. It applies only when a raw config file sets
+// taskSizeDetection.enabled to true: the project file decides first, then the user file. The classifier is the built module, so
+// without dist every prompt passes. A prompt starting with `force:` or `!` passes. A prompt starting with `/` passes too, unless
+// OMC_SLASH_SEED_AFTER_FILTERS=1 and the slash is an explicit ralph or autopilot (omc: and oh-my-claudecode: prefixes count).
+// quick:, simple: and tiny: classify as small through the module. The text classified has code blocks and inline code removed,
+// as the bridge does. A prompt that the Ralph gate redirects is not filtered (see main).
+const SLASH_SEED_WORKFLOW_PATTERN = /^\/(?:omc:|oh-my-claudecode:)?(ralph|autopilot)(?=\s|$|:)/i;
+
+// Mirrors removeCodeBlocks in src/hooks/keyword-detector/index.ts: fenced blocks and inline code are dropped before the size count.
+function removeCodeBlocksForSize(text) {
+  return text.replace(/```[\s\S]*?```/g, '').replace(/~~~[\s\S]*?~~~/g, '').replace(/`[^`]+`/g, '');
+}
 
 function taskSizeSettings(directory) {
   const sections = [
@@ -3030,28 +3036,53 @@ async function loadTaskSizeDetector() {
   }
 }
 
-// The filter for this prompt: { reason, isHeavy } when a small classification applies, otherwise null. Fails open.
-async function taskSizeFilter(prompt, cleanPrompt, directory) {
+// True while this session's own state of the mode is active: the filter never mutes a run that is already going on.
+async function modeStateActive(directory, sessionId, name) {
+  try {
+    if (!sessionId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) return false;
+    const { readPath } = await resolveSessionStatePathsForHook(directory, name, sessionId);
+    const state = JSON.parse(readFileSync(readPath, 'utf8'));
+    return state?.active === true && state.session_id === sessionId;
+  } catch {
+    return false;
+  }
+}
+
+// The filter for this prompt: { reason, slashName, muted } when a small classification mutes some of the matched modes, otherwise
+// null. `muted` holds the matched heavy modes with no active state of this session; slashName is set when the prompt is an explicit
+// slash the filter applies to. Fails open.
+async function taskSizeFilter(prompt, directory, sessionId, names) {
   try {
     const settings = taskSizeSettings(directory);
     if (!settings || settings.suppressHeavyModesForSmallTasks === false) return null;
     const trimmed = prompt.trim();
     if (RALPH_GATE_BYPASS_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return null;
-    const slashSeedsAfterFilters = process.env.OMC_SLASH_SEED_AFTER_FILTERS === '1' && SLASH_SEED_WORKFLOW_PATTERN.test(trimmed);
-    if (trimmed.startsWith('/') && !slashSeedsAfterFilters) return null;
+    const slash = process.env.OMC_SLASH_SEED_AFTER_FILTERS === '1' ? SLASH_SEED_WORKFLOW_PATTERN.exec(trimmed) : null;
+    if (trimmed.startsWith('/') && !slash) return null;
     const detector = await loadTaskSizeDetector();
     if (!detector) return null;
-    const result = detector.classifyTaskSize(cleanPrompt, {
+    const result = detector.classifyTaskSize(removeCodeBlocksForSize(prompt), {
       smallWordLimit: taskSizeLimit(settings.smallWordLimit, 50),
       largeWordLimit: taskSizeLimit(settings.largeWordLimit, 200),
     });
-    return result.size === 'small' ? { reason: result.reason, isHeavy: detector.isHeavyMode } : null;
+    if (result.size !== 'small') return null;
+    const muted = new Set();
+    for (const name of names) {
+      if (detector.isHeavyMode(name) && !(await modeStateActive(directory, sessionId, name))) muted.add(name);
+    }
+    if (muted.size === 0) return null;
+    return { reason: result.reason, slashName: slash ? slash[1].toLowerCase() : null, muted };
   } catch {
     return null;
   }
 }
 
-function taskSizeNote(names, reason) {
+// The note for the model. A muted slash still runs as a skill, so its note says that and how to start the mode with its state.
+function taskSizeNote(names, reason, slashName) {
+  if (slashName) {
+    return `[TASK-SIZE: SMALL] /${slashName} runs as a skill, but the hooks did not start the state of ${names.join(', ')}: the prompt is small (${reason}).\n` +
+      `The Stop hook does not hold this run. To start it with its state, send the task without the slash, prefixed with \`force:\`, for example \`force: ${slashName} <task>\`.`;
+  }
   return `[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ${names.join(', ')}.\n` +
     `Reason: ${reason}\n` +
     `To run ${names.join(', ')} anyway, prefix the prompt with \`force:\` or \`!\`.`;
@@ -3437,8 +3468,8 @@ async function main() {
       }
     }
 
-    // The task-size filter goes first, so a heavy mode it drops starts no prerequisites either.
-    const sizeFilter = await taskSizeFilter(prompt, cleanPrompt, directory);
+    // The task-size filter decides on the matched keywords; a muted mode starts nothing, and that includes its prerequisites (below).
+    const sizeFilter = await taskSizeFilter(prompt, directory, sessionId, uniqueMatches.map((m) => m.name));
     // Resolve conflicts
     let resolved = resolveConflicts(uniqueMatches);
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
@@ -3466,10 +3497,13 @@ async function main() {
     }
     // The task-size filter stands after the Ralph gate: a gated prompt keeps what the gate made of it.
     if (!ralphGated && sizeFilter) {
-      const dropped = resolved.map((m) => m.name).filter((name) => sizeFilter.isHeavy(name));
+      const dropped = resolved.map((m) => m.name).filter((name) => sizeFilter.muted.has(name));
       if (dropped.length > 0) {
-        resolved = resolved.filter((m) => !dropped.includes(m.name));
-        hookNotes.push(`${taskSizeNote(dropped, sizeFilter.reason)}\n\n`);
+        resolved = resolved.filter((m) => !sizeFilter.muted.has(m.name));
+        const note = taskSizeNote(dropped, sizeFilter.reason, sizeFilter.slashName);
+        hookNotes.push(`${note}\n\n`);
+        // A muted slash still runs as a skill, so the user is told here too; the note above tells the model the same.
+        if (sizeFilter.slashName) attachSystemMessage(note);
       }
     }
 
