@@ -100,7 +100,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Plugin only: the computer-guard hook denies launch_app of listed terminals and password managers, and typing text that holds a credential; key presses are not checked.',
+          text: 'Plugin only: the computer-guard hook denies launch_app of listed terminals and password managers, and typing secrets of a known format such as API tokens; plain passwords and key presses are not caught.',
         },
         {
           kind: 'removes-protection',
