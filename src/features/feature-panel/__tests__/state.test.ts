@@ -758,6 +758,52 @@ describe('second sources, and the variable of a command', () => {
     expect(result.message).toContain('OMC_CMD_WRITTEN was already written to settings.json.');
     expect(JSON.parse(settingsText())).toEqual({ env: { OMC_CMD_WRITTEN: '1' } });
   });
+
+  it('skips a command that a stop reaches before it starts, and names the variable it already wrote', async () => {
+    let stop = false;
+    const calls: string[] = [];
+    const adapter: FeatureAdapter = {
+      read: () => ({ state: 'off' }),
+      apply: async (_to, opts) => {
+        calls.push(opts.item ?? '');
+        // A signal that arrives while the command runs; it is seen once the command has returned.
+        setImmediate(() => {
+          stop = true;
+        });
+        return { ok: true, message: `${opts.item} done` };
+      },
+    };
+    const deps = depsOf(
+      [
+        feature('command-first', {
+          kind: 'command',
+          adapter: 'telemetry',
+          item: 'first',
+          env: { env: 'OMC_STOP_FIRST', on: '1', off: '0' },
+        }),
+        feature('command-second', {
+          kind: 'command',
+          adapter: 'telemetry',
+          item: 'second',
+          env: { env: 'OMC_STOP_SECOND', on: '1', off: '0' },
+        }),
+      ],
+      adapter,
+    );
+    const results = await applyChangesWith(
+      deps,
+      [
+        { target: { feature: 'command-first' }, to: 'on', expected: viewIn(deps, 'command-first').revision },
+        { target: { feature: 'command-second' }, to: 'on', expected: viewIn(deps, 'command-second').revision },
+      ],
+      undefined,
+      () => stop,
+    );
+    expect(results.map((result) => result.status)).toEqual(['changed', 'skipped']);
+    expect(results[1].message).toContain('OMC_STOP_SECOND was already written to settings.json.');
+    expect(calls).toEqual(['first']);
+    expect(JSON.parse(settingsText())).toEqual({ env: { OMC_STOP_FIRST: '1', OMC_STOP_SECOND: '1' } });
+  });
 });
 
 describe('missingNeeds', () => {

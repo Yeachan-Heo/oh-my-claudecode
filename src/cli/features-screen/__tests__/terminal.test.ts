@@ -161,9 +161,19 @@ function steps(): { apply: ScreenDeps['apply']; started: string[]; finishStep():
   let release: () => void = () => {};
   return {
     started,
-    async apply(changes, onResult) {
+    async apply(changes, onResult, shouldStop) {
       const results: ChangeResult[] = [];
       for (const change of changes) {
+        if (shouldStop?.()) {
+          const skipped: ChangeResult = {
+            target: change.target,
+            status: 'skipped',
+            message: 'The save was stopped before this change was made.',
+          };
+          results.push(skipped);
+          onResult(skipped);
+          continue;
+        }
         started.push('feature' in change.target ? change.target.feature : change.target.option);
         await new Promise<void>((resolve) => {
           release = resolve;
@@ -271,7 +281,7 @@ describe('runFeaturesScreen when a save is stopped or fails', () => {
     const summary = afterScreen(session);
     expect(summary).toContain('2 saved, 1 skipped');
     expect(summary).toContain('First feature → on');
-    expect(summary).toContain('omc features show third');
+    expect(summary).toContain('The save was stopped before this change was made.');
   });
 
   it('does the same on a signal, and exits with the code of the signal', async () => {

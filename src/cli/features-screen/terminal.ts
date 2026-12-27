@@ -28,9 +28,6 @@ const LEAVE_SCREEN = `${ESC}[?2004l${ESC}[?25h${ESC}[?1049l`;
 const ESCAPE_WAIT_MS = 50;
 const SIGNAL_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
 
-/** Thrown into a running save to stop it between two changes: the changes that did not start are never started. */
-class SaveStopped extends Error {}
-
 type Ending = { code: number } | { error: unknown };
 
 function processIo(): ScreenIo {
@@ -108,8 +105,8 @@ function quietly(action: () => void): void {
  * number of a signal. However it ends, the terminal gets its mode, cursor and content back first; then the saved changes are
  * printed. Without a usable terminal it prints the list as text.
  *
- * Ctrl+C or a signal during a save lets the running step finish. `apply` calls `onResult` between two changes, and an error
- * thrown there keeps it from starting the next one.
+ * Ctrl+C or a signal during a save lets the running step finish. `apply` asks `shouldStop` before each command: a command it skips
+ * gets a result that names the variable already saved.
  */
 export function runFeaturesScreen(deps: ScreenDeps, io: ScreenIo = processIo()): Promise<number> {
   const { input, output } = io;
@@ -196,13 +193,16 @@ export function runFeaturesScreen(deps: ScreenDeps, io: ScreenIo = processIo()):
       const seen: ChangeResult[] = [];
       let results: ChangeResult[] = seen;
       try {
-        results = await deps.apply(changes, (result) => {
-          seen.push(result);
-          dispatch({ type: 'result', result });
-          if (stopping && seen.length < changes.length) throw new SaveStopped();
-        });
+        results = await deps.apply(
+          changes,
+          (result) => {
+            seen.push(result);
+            dispatch({ type: 'result', result });
+          },
+          () => stopping,
+        );
       } catch {
-        // Stopped, or failed on the way. `seen` holds every change that was finished; the screen reports the others as skipped.
+        // Failed on the way. `seen` holds every change that was finished; the screen reports the others as skipped.
         // The error itself is not shown: it may quote a settings file.
       }
       let model: PanelModel | undefined;

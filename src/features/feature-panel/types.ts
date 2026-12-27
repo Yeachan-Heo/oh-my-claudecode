@@ -274,7 +274,8 @@ export interface FeatureAdapter {
 export interface ScreenDeps {
   model: PanelModel;
   reload(): PanelModel;
-  apply(changes: Change[], onResult: (result: ChangeResult) => void): Promise<ChangeResult[]>;
+  /** `shouldStop` is asked before each command; once it says yes, the commands that did not start are skipped. */
+  apply(changes: Change[], onResult: (result: ChangeResult) => void, shouldStop?: () => boolean): Promise<ChangeResult[]>;
   diagnose(id: string): Promise<Finding[]>;
 }
 
@@ -285,6 +286,7 @@ export type LoadPanel = () => PanelModel;
 export type ApplyChanges = (
   changes: Change[],
   onResult?: (result: ChangeResult) => void,
+  shouldStop?: () => boolean,
 ) => Promise<ChangeResult[]>;
 
 /** Diagnoses one feature. `loadedFromSettings` maps each variable that `omc` loaded from settings.json to its value. */

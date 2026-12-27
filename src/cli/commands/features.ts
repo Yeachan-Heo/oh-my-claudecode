@@ -651,8 +651,8 @@ function screenDeps(): ScreenDeps {
   return {
     model: loadPanelWith(commandDeps()),
     reload: () => loadPanelWith(commandDeps()),
-    // `onResult` is passed on as it is: an error that it throws ends the batch, so the screen can stop between two changes.
-    apply: (changes, onResult) => applyChangesWith(commandDeps(), changes, onResult),
+    // `shouldStop` is asked by the panel before each command, so a stop of the screen keeps the commands that did not start.
+    apply: (changes, onResult, shouldStop) => applyChangesWith(commandDeps(), changes, onResult, shouldStop),
     diagnose: (id) => diagnoseFeature(id, { loadedFromSettings }),
   };
 }

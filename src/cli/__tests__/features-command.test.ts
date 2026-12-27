@@ -8,7 +8,7 @@ import { applyChangesWith } from '../../features/feature-panel/panel.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import { featuresCommand } from '../commands/features.js';
 import { loadedFromSettings } from '../settings-env.js';
-import type { ScreenDeps } from '../../features/feature-panel/types.js';
+import type { ChangeResult, ScreenDeps } from '../../features/feature-panel/types.js';
 import { canShowScreen, runFeaturesScreen } from '../features-screen/terminal.js';
 
 vi.mock('../settings-env.js', () => ({ loadedFromSettings: new Map<string, string>() }));
@@ -1039,24 +1039,25 @@ describe('omc features', () => {
       expect(stderr.join('\n')).toContain('the terminal could not be drawn');
     });
 
-    it('an error thrown in onResult reaches the screen, so the batch stops and the error is not swallowed', async () => {
-      const stop = new Error('stop between two changes');
-      let caught: unknown;
+    it('the stop of the screen reaches the panel as shouldStop, and a stop is not an error', async () => {
+      const stopAsked = (): boolean => true;
+      let results: ChangeResult[] | undefined;
       vi.mocked(canShowScreen).mockReturnValue(true);
       vi.mocked(runFeaturesScreen).mockImplementation(async (deps: ScreenDeps) => {
         const view = deps.model.features.find((candidate) => candidate.id === first.id);
         if (view === undefined) throw new Error('the registry has no view for the sample');
-        try {
-          await deps.apply([{ target: { feature: first.id }, to: 'on', expected: view.revision, force: false }], () => {
-            throw stop;
-          });
-        } catch (error) {
-          caught = error;
-        }
+        const change = { target: { feature: first.id }, to: 'on' as const, expected: view.revision, force: false };
+        results = await deps.apply([change], () => {}, stopAsked);
         return 0;
       });
       await run();
-      expect(caught).toBe(stop);
+      expect(vi.mocked(applyChangesWith)).toHaveBeenLastCalledWith(
+        expect.anything(),
+        [expect.objectContaining({ target: { feature: first.id }, to: 'on', force: false })],
+        expect.any(Function),
+        stopAsked,
+      );
+      expect(results).toHaveLength(1);
     });
 
     it('the diagnosis of the screen is the diagnosis of doctor', async () => {
