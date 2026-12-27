@@ -174,7 +174,8 @@ function assertCleanLeaderWorktree(repoRoot: string): void {
 
 function canonicalPathForComparison(path: string): string {
   try {
-    return realpathSync(path);
+    // On Windows only the native call expands 8.3 short names (RUNNER~1), which Git's own paths do not use.
+    return realpathSync.native(path);
   } catch {
     return resolve(path);
   }
