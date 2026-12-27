@@ -12,14 +12,14 @@ const file: GroupFile = {
       id: 'psm-pr-consent',
       group: 'git',
       title: 'Consent for a foreign pull request',
-      summary: 'Reviewing a foreign pull request needs a recorded consent for its exact commit.',
+      summary: 'A foreign or flagged pull request is reviewed read-only until you approve its exact commit and author.',
       switch: { kind: 'env', env: 'OMC_PSM_PR_CONSENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The skill inline review steps stop; the review runs through psm.sh review, and a pull request that is not from a collaborator or that the precheck flagged needs psm.sh approve for its exact commit.',
+          text: 'The inline review steps of the skill stop. Without psm.sh approve, psm.sh review still reads a foreign or flagged pull request, with Claude limited to Read, Grep and Glob.',
         },
       ],
       surface: 'session',
@@ -95,20 +95,25 @@ const file: GroupFile = {
     {
       id: 'enable-verify-pr',
       group: 'git',
-      title: 'Verify a pull request in a container',
-      summary: 'Run a pull request check in a container and publish the checked verdict.',
+      title: 'Verify a pull request',
+      summary: 'Check a PR in a container, or in vm or host mode on this machine; only --publish posts the report.',
       switch: { kind: 'env', env: 'OMC_ENABLE_VERIFY_PR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Publishes the verified verdict on the pull request.',
+          text: 'With --publish, posts the report as a comment on the pull request.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'With --publish, each PNG in evidence/ is uploaded to the assets repository, when one is set.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Starts a Docker or Podman container that runs the pull request code.',
+          text: 'Runs the pull request code in a container (container mode, which needs Docker or Podman; the container has open network access), or on this machine (vm and host modes).',
         },
         {
           kind: 'writes-files',
@@ -117,7 +122,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'program', anyOf: ['docker', 'podman'] }],
+      needs: [{ kind: 'program', anyOf: ['gh'] }],
       docs: 'skills/verify-pr/SKILL.md',
     },
     {
@@ -142,14 +147,14 @@ const file: GroupFile = {
       id: 'pr-authority-gate',
       group: 'safety',
       title: 'Check PRs that change settings',
-      summary: 'Refuse gh pr create when the branch widens Claude settings: allow rules, hooks, env or MCP servers.',
+      summary: 'Plugin only: refuses gh pr create when a branch widens Claude settings; OMC_PR_AUTHORITY_ACK=1 passes it.',
       switch: { kind: 'env', env: 'OMC_PR_AUTHORITY_GATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'gh pr create is refused while the branch changes an allow rule or a hook in a settings file.',
+          text: 'gh pr create is refused while the branch adds an allow rule or a hook, adds or changes a key that runs code or widens access (env, mcpServers and others), or removes a deny or ask rule. A command with OMC_PR_AUTHORITY_ACK=1 in front of it is not checked.',
         },
         {
           kind: 'removes-protection',
@@ -255,20 +260,21 @@ const file: GroupFile = {
       id: 'publish',
       group: 'git',
       title: 'Publish a session as a web page',
-      summary: 'Publish a session as a static Cloudflare Pages site; --yes makes it public.',
+      summary: "Publish a session to Cloudflare Pages; --yes makes it public and replaces the project's whole site.",
       switch: { kind: 'env', env: 'OMC_PUBLISH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The session is uploaded to Cloudflare, and the page is public once --yes confirms it.',
+          text: 'The session is uploaded to Cloudflare; once --yes confirms it, the page is public and replaces the whole site of the Pages project.',
         },
       ],
       surface: 'cli',
       needs: [
         { kind: 'env', anyOf: ['CLOUDFLARE_ACCOUNT_ID', 'CF_ACCOUNT_ID'] },
         { kind: 'env', anyOf: ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN'] },
+        { kind: 'env', anyOf: ['CLOUDFLARE_PAGES_PROJECT_NAME'] },
       ],
       docs: 'docs/REFERENCE.md#publish-a-session-opt-in',
     },
@@ -307,7 +313,7 @@ const file: GroupFile = {
       id: 'review-rounds',
       group: 'git',
       title: 'Review rounds and their commands',
-      summary: 'Review rounds for report_findings: headSha is required, and each finding gets direction and baseline.',
+      summary: 'Numbers review rounds: headSha is required; a critical floor holds some findings back from GitHub.',
       switch: { kind: 'env', env: 'OMC_REVIEW_ROUNDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -315,6 +321,11 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'Keeps the round records of each pull request in the OMC state folder.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Under the critical floor (from round 6, on a flat streak, or with --severity-floor critical) MEDIUM and LOW findings, and blocking findings that are fails-closed and new-surface, are not published; a round that defers findings posts as COMMENT unless a blocking finding is published.',
         },
       ],
       surface: 'both',
@@ -408,15 +419,20 @@ const file: GroupFile = {
     {
       id: 'trust-project-tools',
       group: 'teams',
-      title: 'Run ACP agents from the project',
-      summary: 'Let project ACP agent aliases and project custom tools run; off, they are refused.',
+      title: 'Run programs named by the project',
+      summary: 'Lets project ACP aliases, custom tools and skill MCP servers run code or connect out; off: refused.',
       switch: { kind: 'env', env: 'OMC_TRUST_PROJECT_TOOLS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'A program the repository names runs as an ACP agent, and project custom tool modules load code from the repository.',
+          text: 'Only with OMC_ACP=1, the custom group in OMC_ENABLE_TOOLS, or OMC_SKILL_MCP=1 does this switch change anything. A program the repository names runs as an ACP agent, a project custom tool module loads code from the repository, and a project skill MCP server starts or connects out.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'A remote MCP server of a project skill receives the arguments of the calls made to it.',
         },
       ],
       surface: 'session',
@@ -463,11 +479,11 @@ const file: GroupFile = {
       id: 'video-provider',
       group: 'models',
       title: 'Video generation provider',
-      summary: 'Use the Letta cloud provider for the video_generate tool; each job is paid and sends the prompt.',
+      summary: 'Use Letta Cloud for video_generate (needs the media tool group); each job is paid and sends the prompt.',
       switch: {
         kind: 'manual',
         env: 'OMC_VIDEO_PROVIDER',
-        howTo: 'Set OMC_VIDEO_PROVIDER=letta and the Letta credentials.',
+        howTo: 'Set OMC_VIDEO_PROVIDER=letta, the Letta credentials, and media in OMC_ENABLE_TOOLS.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -486,6 +502,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'env', anyOf: ['LETTA_BASE_URL'] },
         { kind: 'env', anyOf: ['LETTA_API_KEY'] },
+        { kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'media' },
       ],
       docs: 'docs/TOOLS.md',
     },
