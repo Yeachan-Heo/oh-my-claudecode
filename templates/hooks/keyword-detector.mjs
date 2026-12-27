@@ -1424,7 +1424,7 @@ function hasExplicitWorkflowInvocationContext(text, position, keywordLength, key
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  return hasActivationIntentNearKeyword(context, keywordText);
+  return hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText);
 }
 
 function hasExplicitActionableKeyword(text, pattern) {
