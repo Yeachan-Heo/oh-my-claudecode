@@ -10,7 +10,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ADAPTERS } from './adapters/index.js';
-import { readConfigKey, removeConfigKey, setConfigKey, type ConfigRead, type ConfigValue } from './config-store.js';
+import {
+  configFileExists,
+  readConfigKey,
+  removeConfigKey,
+  setConfigKey,
+  type ConfigRead,
+  type ConfigValue,
+} from './config-store.js';
 import { GROUPS } from './groups.js';
 import { missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
@@ -606,6 +613,8 @@ interface ConfigWrite {
   index: number;
   sw: ConfigSwitch;
   expected: string;
+  /** The switch shows off before the change. A missing voice calls file then needs no write to show off. */
+  shownOff: boolean;
 }
 
 interface CommandRun {
@@ -817,7 +826,7 @@ async function applyWith(
         });
         break;
       case 'config':
-        configWrites.push({ index, sw, expected: change.expected });
+        configWrites.push({ index, sw, expected: change.expected, shownOff: view.state === 'off' });
         break;
       case 'command':
         if (sw.env !== undefined) {
@@ -870,6 +879,11 @@ async function applyWith(
     }
     if (revisionOf(current.present ? current.value : undefined) !== write.expected) {
       finish(write.index, 'refused', `${label} was changed after it was read; it was not changed.`);
+      continue;
+    }
+    // The voice calls file is created only by a turn on: without it, a switch that shows off already reads off.
+    if (change.to === 'off' && write.sw.file === 'voice-calls' && write.shownOff && !configFileExists(write.sw.file)) {
+      finish(write.index, 'unchanged', `${label}: already off; the voice calls file was not created.`);
       continue;
     }
     const expected: ConfigValue = current.present ? { present: true, value: current.value } : { present: false };

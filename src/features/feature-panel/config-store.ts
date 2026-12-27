@@ -18,6 +18,7 @@ import {
   type UserFileSnapshot,
 } from '../../lib/atomic-write.js';
 import { getConfigPaths } from '../../config/loader.js';
+import { callsConfigPath } from '../../voice/calls/config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { parseJsonc } from '../../utils/jsonc.js';
@@ -70,10 +71,20 @@ export function removeConfigKey(file: ConfigFile, keyPath: string, expected: Con
   return update(file, keyPath, expected, { present: false });
 }
 
+/** True when the user file a ConfigFile names exists. A path that cannot be resolved counts as existing, so no caller creates it. */
+export function configFileExists(file: ConfigFile): boolean {
+  try {
+    return existsSync(userFileWriteTarget(configFilePath(file)));
+  } catch {
+    return true;
+  }
+}
+
 /** The user file a ConfigFile names. `global` is the first existing candidate, or the first candidate when none exists. */
 function configFilePath(file: ConfigFile): string {
   if (file === 'omc-config') return join(getClaudeConfigDir(), '.omc-config.json');
   if (file === 'omc-jsonc') return getConfigPaths().user;
+  if (file === 'voice-calls') return callsConfigPath();
   const candidates = getGlobalOmcConfigCandidates('config.json');
   return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
 }

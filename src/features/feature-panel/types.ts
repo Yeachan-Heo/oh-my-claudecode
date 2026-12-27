@@ -54,8 +54,8 @@ export type ListItem = {
   unsetItems?: string[];
 };
 
-/** The settings.json file of the config that holds a key. */
-export type ConfigFile = 'omc-config' | 'omc-jsonc' | 'global';
+/** The user file of the config that holds a key: settings.json-like config files, and the voice calls file. */
+export type ConfigFile = 'omc-config' | 'omc-jsonc' | 'global' | 'voice-calls';
 
 export type AdapterName = 'browser' | 'guard-set' | 'policy' | 'mobile' | 'gui' | 'telemetry' | 'hud' | 'wait';
 
@@ -67,9 +67,9 @@ export type Switch =
       kind: 'config';
       file: ConfigFile;
       path: string;
-      /** The JSON value of each state. */
-      on: boolean;
-      off: boolean;
+      /** The JSON value of each state: a boolean, or a text such as `fast`. */
+      on: boolean | string;
+      off: boolean | string;
       /** A variable that wins over the file. */
       env?: string;
     }

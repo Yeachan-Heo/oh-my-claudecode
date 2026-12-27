@@ -19,7 +19,8 @@ import { getConfigPaths } from '../../../config/loader.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { getGlobalOmcConfigCandidates } from '../../../utils/paths.js';
 import { readConfigKey, removeConfigKey, setConfigKey } from '../config-store.js';
-import type { ConfigFile } from '../types.js';
+import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
+import type { ConfigFile, FeatureAdapter, FeatureEntry, Registry, SettingEntry } from '../types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
@@ -55,6 +56,7 @@ afterEach(() => {
 function fileOf(file: ConfigFile): string {
   if (file === 'omc-config') return join(claudeDir, '.omc-config.json');
   if (file === 'omc-jsonc') return getConfigPaths().user;
+  if (file === 'voice-calls') return join(claudeDir, '.omc', 'voice', 'calls.json');
   return getGlobalOmcConfigCandidates('config.json')[0];
 }
 
@@ -202,4 +204,154 @@ describe('config-store', () => {
     expect(Object.keys(doc.left)).toHaveLength(25);
     expect(Object.keys(doc.right)).toHaveLength(25);
   }, 60_000);
+});
+
+describe('panel options on config files', () => {
+  const OPTION = 'voice-calls:defaultMode';
+  const idle: FeatureAdapter = { read: () => ({ state: 'off' }), apply: async () => ({ ok: false, message: 'not used' }) };
+
+  /** One option of the voice calls file, with `classic` when it is off and `fast` when it is on. */
+  function callsOption(): SettingEntry {
+    return {
+      kind: 'option',
+      name: OPTION,
+      feature: 'fast-calls',
+      title: 'Fast phone calls',
+      summary: 'Default mode of phone calls.',
+      switch: { kind: 'config', file: 'voice-calls', path: 'defaultMode', on: 'fast', off: 'classic' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    };
+  }
+
+  function depsFor(setting: SettingEntry): PanelDeps {
+    const owner: FeatureEntry = {
+      id: 'fast-calls',
+      group: 'planning',
+      title: 'Fast phone calls',
+      summary: 'Fast phone calls.',
+      switch: { kind: 'env', env: 'OMC_TEST_FAST_CALLS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/TOOLS.md',
+    };
+    const registry: Registry = { features: [owner], settings: [setting], internal: [] };
+    return {
+      registry,
+      env: {},
+      cwd: root,
+      home: root,
+      adapters: { browser: idle, 'guard-set': idle, policy: idle, mobile: idle, gui: idle, telemetry: idle, hud: idle, wait: idle },
+    };
+  }
+
+  function revisionOf(deps: PanelDeps): string {
+    const control = loadPanelWith(deps)
+      .features.flatMap((feature) => feature.settings)
+      .find((setting) => setting.name === OPTION)?.control;
+    if (control === undefined) throw new Error(`no option ${OPTION}`);
+    return control.revision;
+  }
+
+  function stateOf(deps: PanelDeps): string | undefined {
+    return loadPanelWith(deps)
+      .features.flatMap((feature) => feature.settings)
+      .find((setting) => setting.name === OPTION)?.control?.state;
+  }
+
+  function writeCalls(text: string): string {
+    mkdirSync(join(claudeDir, '.omc', 'voice'), { recursive: true });
+    const file = fileOf('voice-calls');
+    writeFileSync(file, text);
+    return file;
+  }
+
+  it('writes a text value and keeps the other keys of calls.json', async () => {
+    const file = writeCalls(JSON.stringify({ provider: 'twilio', from: '+48500000000', defaultMode: 'classic' }, null, 2));
+    const deps = depsFor(callsOption());
+
+    const [result] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'on', expected: revisionOf(deps) }]);
+
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ provider: 'twilio', from: '+48500000000', defaultMode: 'fast' });
+  });
+
+  it('turning off writes the off value and keeps the other keys', async () => {
+    const file = writeCalls(JSON.stringify({ provider: 'twilio', defaultMode: 'fast' }));
+    const deps = depsFor(callsOption());
+    expect(stateOf(deps)).toBe('on');
+
+    const [result] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'off', expected: revisionOf(deps) }]);
+
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ provider: 'twilio', defaultMode: 'classic' });
+  });
+
+  it('a turn off does not create a missing calls file, and a turn on creates it private', async () => {
+    const file = fileOf('voice-calls');
+    const deps = depsFor(callsOption());
+    expect(stateOf(deps)).toBe('off');
+
+    const [off] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'off', expected: revisionOf(deps) }]);
+    expect(off.status).toBe('unchanged');
+    expect(existsSync(file)).toBe(false);
+
+    const [on] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'on', expected: revisionOf(deps) }]);
+    expect(on.status).toBe('changed');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ defaultMode: 'fast' });
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('reports a custom text value and does not overwrite it without force', async () => {
+    const original = JSON.stringify({ defaultMode: 'realtime', provider: 'mock' });
+    const file = writeCalls(original);
+    const deps = depsFor(callsOption());
+    expect(stateOf(deps)).toBe('custom');
+
+    const [refused] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'on', expected: revisionOf(deps) }]);
+    expect(refused.status).toBe('refused');
+    expect(readFileSync(file, 'utf8')).toBe(original);
+
+    const [forced] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'on', expected: revisionOf(deps), force: true }]);
+    expect(forced.status).toBe('changed');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ defaultMode: 'fast', provider: 'mock' });
+  });
+
+  it('refuses a broken calls file as the other files are, without quoting it', async () => {
+    const broken = '{"defaultMode": "SECRET-TEXT",';
+    const file = writeCalls(broken);
+    const deps = depsFor(callsOption());
+
+    const [result] = await applyChangesWith(deps, [{ target: { option: OPTION }, to: 'on', expected: revisionOf(deps), force: true }]);
+
+    expect(result.status).toBe('refused');
+    expect(JSON.stringify(result)).not.toContain('SECRET-TEXT');
+    expect(readFileSync(file, 'utf8')).toBe(broken);
+    expect(setConfigKey('voice-calls', 'defaultMode', 'fast', { present: false }).status).toBe('failed');
+  });
+
+  it('a boolean option of a config file still creates its file when it is turned off', async () => {
+    const file = fileOf('omc-jsonc');
+    const deps = depsFor({
+      kind: 'option',
+      name: 'omc-jsonc:voiceTest.enabled',
+      feature: 'fast-calls',
+      title: 'Voice test',
+      summary: 'A boolean option.',
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'voiceTest.enabled', on: true, off: false },
+      whenUnset: { state: 'on' },
+      effects: [],
+    });
+    const name = 'omc-jsonc:voiceTest.enabled';
+    const revision = loadPanelWith(deps)
+      .features.flatMap((feature) => feature.settings)
+      .find((setting) => setting.name === name)?.control?.revision;
+
+    const [result] = await applyChangesWith(deps, [{ target: { option: name }, to: 'off', expected: revision ?? '' }]);
+
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ voiceTest: { enabled: false } });
+  });
 });

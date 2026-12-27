@@ -52,7 +52,7 @@ const LOCAL_SETTINGS = '.claude/settings.local.json';
 const SHARED_SETTINGS = '.claude/settings.json';
 const USER_SETTINGS = 'settings.json';
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
-const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global'];
+const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global', 'voice-calls'];
 /** Hooks that keep running under DISABLE_OMC (scripts/run.cjs, disableOmcPreCheck). */
 const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
 /** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */

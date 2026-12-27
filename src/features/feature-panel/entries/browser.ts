@@ -348,7 +348,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime mode also bills the model. The mock provider places no call.',
+          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime and fast mode also bill the model, and fast mode on Twilio also bills Conversation Relay per minute. The mock provider places no call.',
         },
         {
           kind: 'sends-data',
@@ -648,6 +648,53 @@ const file: GroupFile = {
     },
   ],
   settings: [
+    {
+      kind: 'option',
+      name: 'voice-calls:defaultMode',
+      feature: 'voice-call',
+      title: 'Fast phone calls',
+      summary: 'Calls use Twilio Conversation Relay; works only with Twilio, other providers keep the classic mode.',
+      // The voice_call tool uses defaultMode from the voice calls file when a call gives no mode.
+      switch: { kind: 'config', file: 'voice-calls', path: 'defaultMode', on: 'fast', off: 'classic' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Twilio Conversation Relay costs 0.07 USD per minute on top of the call price (price seen on the Twilio page on 2026-12-27).',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'A model turn is used even when nobody answers the call.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: "The callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude.",
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The Predictive and Generative AI/ML Features Addendum must be accepted in the Twilio console.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs one claude process for each call; with the call policy none the agent stays silent.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'The report of each call gives the reason when the fast mode cannot go on; the call then continues in classic mode when Twilio allows it.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Setting it writes defaultMode in the voice calls file; the change takes effect after the MCP server is restarted.',
+        },
+      ],
+    },
     {
       kind: 'option',
       name: 'OMC_MEDIA_ASK_REMOTE',
