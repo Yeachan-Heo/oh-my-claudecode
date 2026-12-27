@@ -13,6 +13,8 @@ import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 const STATE_MODE = 'prompt-prerequisites';
 const REFUSAL_LIMIT = 3;
+// The runs whose prerequisites this module keeps. Only their state is written by the hook; the other modes are not part of it.
+const EXECUTION_MODES = ['ralph', 'autopilot'];
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const SECTION_KINDS = ['memory', 'skills', 'verifyFirst', 'context'];
 const EXIT_PROMPT_PATTERN = /\b(?:cancelomc|stopomc)\b|^\s*\/(?:oh-my-claudecode:)?cancel\b/i;
@@ -44,14 +46,23 @@ function rootOf(directory) {
   return projectRootOf(cwd) ?? cwd;
 }
 
+// The project's promptPrerequisites section: the first of the session directory and the project root (the order the rest of the hook uses,
+// and loader.ts for its own directory) that has one.
+function projectSection(directory) {
+  for (const dir of new Set([directory || process.cwd(), rootOf(directory)])) {
+    const section = readRawConfig(join(dir, '.claude', 'omc.jsonc'))?.promptPrerequisites;
+    if (isPlainObject(section)) return section;
+  }
+  return null;
+}
+
 /**
- * The promptPrerequisites section of the raw config files, or null unless one of them sets enabled: true. The project file is the one of
- * the project root (rootOf), so a subdirectory finds it too. The project file wins key by key, as the user file is merged under it.
- * sectionNames is joined field by field, so a project list does not drop the user's list of another field.
+ * The promptPrerequisites section of the raw config files, or null unless one of them sets enabled: true. The project section wins key by key,
+ * as the user file is merged under it. sectionNames is joined field by field, so a project list does not drop the user's list of another field.
  */
 function explicitSettings(directory) {
   const sections = [
-    readRawConfig(join(rootOf(directory), '.claude', 'omc.jsonc'))?.promptPrerequisites,
+    projectSection(directory),
     readRawConfig(join(configDir(), 'claude-omc', 'config.jsonc'))?.promptPrerequisites,
   ].filter(isPlainObject);
   const decisive = sections.find((section) => typeof section.enabled === 'boolean');
@@ -134,23 +145,22 @@ export async function endPromptPrerequisitesOnExit({ omcRoot, directory, session
 }
 
 /**
- * Saves the prerequisites of a prompt when a run starts. `keywords` are the keywords that start now, not the ones the prompt mentions: the
- * caller passes what the hook resolved. Only the execution keywords of the config start a run. A run that starts without requirements drops
- * the session's earlier state; a prompt that starts no run changes nothing. Does nothing unless the raw config enables the feature.
+ * Saves the prerequisites of a prompt for the runs that have just started. `keywords` are the modes whose state the hook has just written
+ * (see stateModes in keyword-detector.mjs). A prompt with none of the execution modes reads nothing: no config and no git. A run without
+ * requirements drops the session's earlier state, if there is one. Does nothing unless the raw config enables the feature.
  */
 export async function activatePromptPrerequisites({ directory, sessionId, prompt, keywords }) {
-  const settings = sessionId ? explicitSettings(directory) : null;
+  if (!sessionId || !keywords.some((keyword) => EXECUTION_MODES.includes(keyword))) return;
+  const settings = explicitSettings(directory);
   if (!settings) return;
   const dist = await loadPrerequisites();
   if (!dist) return;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
-  const started = keywords.filter((keyword) => config.executionKeywords.includes(keyword));
+  const started = keywords.filter((keyword) => EXECUTION_MODES.includes(keyword) && config.executionKeywords.includes(keyword));
   if (started.length === 0) return;
   const parsed = dist.parsePromptPrerequisiteSections(typeof prompt === 'string' ? prompt : '', config);
-  // Saved as absolute paths against the project root, so a later change of directory does not move them. A file that is gone or unreadable
-  // drops out now.
-  const requiredFilePaths = [...new Set(parsed.requiredFilePaths.map((path) => resolve(rootOf(directory), path)))]
-    .filter((path) => isReadableFile(path));
+  // Saved as absolute paths. A file that neither the session directory nor the project root has is dropped now.
+  const requiredFilePaths = [...new Set(parsed.requiredFilePaths.map((path) => requiredFileOf(directory, path)).filter(Boolean))];
   const parseResult = { ...parsed, requiredFilePaths };
   if (!dist.shouldEnforcePromptPrerequisites(started, parseResult, config)) {
     // Only an existing state is cleared: a clear of nothing would still take a lock and create the directories of the session.
@@ -165,7 +175,16 @@ function adviceText(toolName, remaining) {
     ...remaining.remainingToolCalls.map((tool) => `call ${tool}`),
     ...remaining.remainingFilePaths.map((path) => `read ${path}`),
   ];
-  return `[PROMPT PREREQUISITES] Advice only: ${toolName} runs before the prompt prerequisites are done. Still open: ${open.join(', ')}.`;
+  return `[PROMPT PREREQUISITES] Advice only: ${toolName} runs before the prompt prerequisites are done. Still open: ${open.join(', ')}. ${EXIT_HINT}`;
+}
+
+// A required file, as an absolute path: the session directory first, then the project root. Null when neither has a readable file there.
+function requiredFileOf(directory, path) {
+  for (const base of new Set([directory || process.cwd(), rootOf(directory)])) {
+    const candidate = resolve(base, path);
+    if (isReadableFile(candidate)) return candidate;
+  }
+  return null;
 }
 
 // Drops the required files that are gone or unreadable now and saves that change. A state with nothing left to require is removed.
@@ -173,7 +192,7 @@ function adviceText(toolName, remaining) {
 function withoutMissingFiles({ dist, modeState, directory, sessionId, state }) {
   const required = state.required_file_paths ?? [];
   const completed = state.completed_file_paths ?? [];
-  const kept = required.filter((path) => completed.includes(path) || isReadableFile(resolve(rootOf(directory), path)));
+  const kept = required.filter((path) => completed.includes(path) || isReadableFile(path));
   if (kept.length === required.length) return state;
   const next = { ...state, required_file_paths: kept, updated_at: new Date().toISOString() };
   const left = dist.getRemainingPromptPrerequisites(next);
@@ -198,6 +217,13 @@ function absoluteReadInput(toolInput, directory) {
 function decideAndRecord({ dist, modeState, config, directory, sessionId, toolName, toolInput, loosen }) {
   let state = dist.readPromptPrerequisiteState(directory, sessionId);
   if (!state?.active) return null;
+  // The requirements belong to the run that set them. When none of its modes is active in this session any more, the run is over, and so are
+  // they. The hook writes the run's state before it saves the requirements, so the first call after the start already sees the run.
+  const modes = Array.isArray(state.execution_keywords) ? state.execution_keywords : [];
+  if (!modes.some((mode) => modeState.readModeState(mode, directory, sessionId)?.active === true)) {
+    dist.clearPromptPrerequisiteState(directory, sessionId);
+    return null;
+  }
   state = withoutMissingFiles({ dist, modeState, directory, sessionId, state });
   if (!state) return null;
   const remaining = dist.getRemainingPromptPrerequisites(state);

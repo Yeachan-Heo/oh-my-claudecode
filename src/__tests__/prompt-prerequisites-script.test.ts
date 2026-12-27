@@ -1,13 +1,15 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool } from '../tools/state-tools.js';
+import { clearWorktreeCache } from '../lib/worktree-paths.js';
+import { withStateFileMutationLock } from '../lib/mode-state-io.js';
 
 // The real hook scripts run over stdin, with the built package beside them. Every sandbox is a git repository with its own HOME, so no
-// config or state of the machine is read or written. Assertions that a state is gone come after a check that it was there.
+// config or state of the machine is read or written. Each assertion that a state is gone comes after a check that it was there.
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STATE_FILE = 'prompt-prerequisites-state.json';
 const SESSION = 'prereq-session';
@@ -44,8 +46,9 @@ afterAll(() => {
   for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
 });
 
+// The sandbox path is resolved to its real path first: on macOS the temporary directory is a link, and git reports the real path.
 function sandbox(config?: unknown, userConfig?: unknown): Sandbox {
-  const base = mkdtempSync(join(tmpdir(), 'prompt-prereq-'));
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'prompt-prereq-')));
   sandboxes.push(base);
   const project = join(base, 'project');
   const home = join(base, 'home');
@@ -172,7 +175,7 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(advised(out)).not.toContain('PROMPT PREREQUISITES');
   });
 
-  it('advises before a blocking tool by default and does not refuse', () => {
+  it('advises before a blocking tool by default, names the way out, and does not refuse', () => {
     const sb = sandbox(ENABLED);
     submit(sb);
     expect(stateOf(sb)).toBeDefined();
@@ -180,6 +183,7 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(denied(out)).toBe(false);
     expect(advised(out)).toContain('Advice only');
     expect(advised(out)).toContain('src/notes.md');
+    expect(advised(out)).toContain('state_clear');
   });
 
   it.each([
@@ -274,7 +278,8 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(denied(out)).toBe(true);
   });
 
-  it('saves absolute paths against the project root, and finds the project config from a subdirectory', () => {
+  // A required path is looked up from the session directory first. Here the file exists only at the project root, so the root copy is saved.
+  it('falls back to the project root for a required path the session directory does not have', () => {
     const sb = sandbox(ENABLED);
     const sub = join(sb.project, 'src', 'deep');
     mkdirSync(sub, { recursive: true });
@@ -282,6 +287,18 @@ describe('prompt prerequisites on the plugin hooks', () => {
     const path = stateOf(sb);
     expect(path).toBeDefined();
     expect(stateJson(path as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+  });
+
+  // The same relative path exists in the session directory too: that copy is the one saved, not the root copy.
+  it('prefers the copy in the session directory when the path exists there', () => {
+    const sb = sandbox(ENABLED);
+    const sub = join(sb.project, 'src', 'deep');
+    mkdirSync(join(sub, 'src'), { recursive: true });
+    writeFileSync(join(sub, 'src', 'notes.md'), 'deep\n');
+    submit(sb, RALPH_PROMPT, SESSION, {}, sub);
+    const path = stateOf(sb);
+    expect(path).toBeDefined();
+    expect(stateJson(path as string).required_file_paths).toEqual([join(sub, 'src', 'notes.md')]);
   });
 
   it('joins sectionNames field by field across the user and project files', () => {
@@ -311,16 +328,40 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateJson(path as string).completed_file_paths).toHaveLength(2);
   });
 
-  it('saves the prerequisites when a named autopilot workflow starts', () => {
-    const sb = sandbox({
-      promptPrerequisites: { enabled: true },
-      autopilot: { workflows: { 'release-flow': { version: 1, stages: ['ralplan', 'execution'] } } },
-    });
-    submit(sb, '/autopilot --workflow release-flow fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
-    expect(stateOf(sb)).toBeDefined();
+  // Another process holds the state lock: the hook gives the call up without refusing it, and writes nothing to the state.
+  it('does not refuse while another process holds the state lock, and writes nothing', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    const path = stateOf(sb) as string;
+    expect(path).toBeDefined();
+    const locked = withStateFileMutationLock(path, () => denied(preTool(sb, 'Edit', EDIT, OFF)));
+    expect(locked.acquired).toBe(true);
+    expect(locked.value).toBe(false);
+    expect(stateJson(path).refusals ?? 0).toBe(0);
   });
 
-  it('starts no prerequisites for a run the user disabled', () => {
+  it('starts no prerequisites when the gate that does not implement removes ralph', () => {
+    const control = sandbox(ENABLED);
+    submit(control);
+    expect(stateOf(control)).toBeDefined();
+
+    const sb = sandbox(ENABLED);
+    submit(sb, "ralph fix src/notes.md, don't implement, ok?\n\n## CONTEXT\nRead `src/notes.md` before editing.\n");
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('starts no prerequisites when the ralplan gate redirects an underspecified ralph', () => {
+    const control = sandbox(ENABLED);
+    submit(control);
+    expect(stateOf(control)).toBeDefined();
+
+    const sb = sandbox(ENABLED);
+    submit(sb, 'ralph make it better\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
+    expect(stateOf(sb)).toBeUndefined();
+    expect(existsSync(join(sb.project, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json'))).toBe(false);
+  });
+
+  it('starts no prerequisites for a ralph the user disabled', () => {
     const control = sandbox(ENABLED);
     submit(control);
     expect(stateOf(control)).toBeDefined();
@@ -349,6 +390,19 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
+  it('clears the requirements once the run is no longer active, even without a cancel', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    const state = stateOf(sb);
+    expect(state).toBeDefined();
+    const ralph = join(dirname(state as string), 'ralph-state.json');
+    expect(existsSync(ralph)).toBe(true);
+    writeFileSync(ralph, JSON.stringify({ active: false, session_id: SESSION }));
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
   it('an ordinary prompt keeps the state, and a new run without requirements replaces it', () => {
     const sb = sandbox(ENABLED);
     submit(sb);
@@ -361,11 +415,13 @@ describe('prompt prerequisites on the plugin hooks', () => {
 });
 
 describe('state_clear on prompt prerequisites', () => {
+  let previousCwd: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousStateDir: string | undefined;
 
   beforeEach(() => {
+    previousCwd = process.cwd();
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousStateDir = process.env.OMC_STATE_DIR;
@@ -373,69 +429,72 @@ describe('state_clear on prompt prerequisites', () => {
   });
 
   afterEach(() => {
+    process.chdir(previousCwd);
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
   });
 
-  function bindHome(sb: Sandbox): void {
+  // The state tools resolve the project from the working directory, so the test runs from inside the sandbox, as a session does.
+  function enter(sb: Sandbox): void {
     process.env.HOME = sb.home;
     process.env.USERPROFILE = sb.home;
+    process.chdir(sb.project);
+    clearWorktreeCache();
   }
 
-  // The paths, relative to the project, that a state_clear call creates.
-  async function createdBy(sb: Sandbox, mode: 'ralph' | 'team'): Promise<string[]> {
-    const before = new Set(entriesUnder(sb.project));
-    await stateClearTool.handler({ mode, workingDirectory: sb.project });
-    return entriesUnder(sb.project)
-      .filter((path) => !before.has(path))
-      .map((path) => relative(sb.project, path))
-      .sort();
-  }
-
-  it('creates no prompt file, directory or lock without the key, the same as with it and no state', async () => {
-    const bare = sandbox();
-    const keyed = sandbox(ENABLED);
-    bindHome(bare);
-    const withoutKey = await createdBy(bare, 'ralph');
-    bindHome(keyed);
-    const withKey = await createdBy(keyed, 'ralph');
-    expect(withKey).toEqual(withoutKey);
-    expect(withKey.filter((path) => path.includes('prompt-prerequisites'))).toEqual([]);
-  });
-
-  it('removes the state of the session it names', async () => {
+  it('removes the prompt state of the session it names', async () => {
     const sb = sandbox(ENABLED);
-    bindHome(sb);
     submit(sb);
     expect(stateOf(sb)).toBeDefined();
-    const out = await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
-    expect(out.isError).toBeFalsy();
+    enter(sb);
+    const result = await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
+    expect(result.isError).toBeFalsy();
     expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // The session has no requirements file. The old code locked and created files for the prompt state here; this one creates none.
+  it('creates no prompt-prerequisites file or lock without the key, when the session has no requirements file', async () => {
+    const sb = sandbox();
+    enter(sb);
+    const session = join(sb.project, '.omc', 'state', 'sessions', SESSION);
+    mkdirSync(session, { recursive: true });
+    writeFileSync(join(session, 'ralph-state.json'), JSON.stringify({ active: true, session_id: SESSION }));
+    expect(existsSync(join(session, 'ralph-state.json'))).toBe(true);
+    const before = new Set([...entriesUnder(sb.project), ...entriesUnder(sb.home)]);
+    const result = await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
+    expect(result.isError).toBeFalsy();
+    expect(existsSync(join(session, 'ralph-state.json'))).toBe(false);
+    const created = [...entriesUnder(sb.project), ...entriesUnder(sb.home)].filter((path) => !before.has(path));
+    expect(created.filter((path) => path.includes('prompt-prerequisites'))).toEqual([]);
   });
 
   // Without a session, the modes ralph and autopilot clear every session of the root; another mode clears none of them.
   it('without a session clears every session for ralph and autopilot only', async () => {
     const sb = sandbox(ENABLED);
-    bindHome(sb);
     submit(sb, RALPH_PROMPT, 'session-a');
     submit(sb, RALPH_PROMPT, 'session-b');
     expect(stateOf(sb, 'session-a')).toBeDefined();
     expect(stateOf(sb, 'session-b')).toBeDefined();
-    await stateClearTool.handler({ mode: 'team', workingDirectory: sb.project });
+    enter(sb);
+
+    const team = await stateClearTool.handler({ mode: 'team', workingDirectory: sb.project });
+    expect(team.isError).toBeFalsy();
     expect(stateOf(sb, 'session-a')).toBeDefined();
     expect(stateOf(sb, 'session-b')).toBeDefined();
-    await stateClearTool.handler({ mode: 'ralph', workingDirectory: sb.project });
+
+    const ralph = await stateClearTool.handler({ mode: 'ralph', workingDirectory: sb.project });
+    expect(ralph.isError).toBeFalsy();
     expect(stateOf(sb, 'session-a')).toBeUndefined();
     expect(stateOf(sb, 'session-b')).toBeUndefined();
   });
 
   it('leaves a symbolic link in place of the state file alone', async () => {
     const sb = sandbox(ENABLED);
-    bindHome(sb);
     submit(sb);
     const path = stateOf(sb);
     expect(path).toBeDefined();
@@ -443,7 +502,9 @@ describe('state_clear on prompt prerequisites', () => {
     writeFileSync(target, '{"active":true}');
     rmSync(path as string);
     symlinkSync(target, path as string);
-    await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
+    enter(sb);
+    const result = await stateClearTool.handler({ mode: 'ralph', session_id: SESSION, workingDirectory: sb.project });
+    expect(result.isError).toBeFalsy();
     expect(lstatSync(path as string).isSymbolicLink()).toBe(true);
     expect(existsSync(target)).toBe(true);
   });

@@ -3507,10 +3507,6 @@ async function main() {
       }
     }
 
-    // A run that starts now saves the prompt's prerequisites. Only the resolved keywords count: a ralph that the gate redirected or the size
-    // filter dropped starts nothing here.
-    await startPromptPrerequisites(directory, sessionId, prompt, resolved.map((m) => m.name));
-
     // Import flow tracer once (best-effort)
     let tracer = null;
     try { tracer = await import('../dist/hooks/subagent-tracker/flow-tracer.js'); } catch { /* silent */ }
@@ -3564,7 +3560,6 @@ async function main() {
           return;
         }
         if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
-          await startPromptPrerequisites(directory, sessionId, prompt, ['ralph']);
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
@@ -3668,6 +3663,10 @@ async function main() {
         return;
       }
     }
+
+    // The prompt's prerequisites are saved only after the run's state is written, so the state of the run exists when the first tool call
+    // is checked. A ralph the gate redirected or the size filter dropped is not in stateModes and starts nothing.
+    await startPromptPrerequisites(directory, sessionId, prompt, stateModes.map((m) => m.name));
 
     // Record mode changes to flow trace
     if (tracer) {
