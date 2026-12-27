@@ -645,6 +645,28 @@ describe('Team drain Git helper writers', () => {
     expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   }, 10000);
 
+  it.skipIf(process.platform !== 'linux')('preserves capture for a same-store local push in a preserved hook', async () => {
+    config.drainTimeoutMs = 2000;
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    installGitHook('pre-merge-commit', 'git push . HEAD:refs/heads/bookkeeping || exit 1');
+    const validator = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+      '',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(validator + '.ready')).toBe(true);
+    expect(existsSync(join(repoRoot, '.git/refs/heads/bookkeeping.lock'))).toBe(false);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux')('pins prepared locks for an absolute hook-path override in a preserved hook', async () => {
     config.drainTimeoutMs = 2000;
     const { repoRoot } = config;

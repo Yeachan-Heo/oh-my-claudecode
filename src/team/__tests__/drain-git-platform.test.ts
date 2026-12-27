@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -13,6 +13,9 @@ const revisionQueries: Array<{ timeout?: number; args?: readonly string[] }> = [
 const commonQueries: Array<{ timeout?: number; args?: readonly string[] }> = [];
 let failingLookup: string | undefined;
 let reportedCwd: { pid: number; cwd: string } | undefined;
+let fdinfoPath: string | undefined;
+let betweenFdinfoAndPin: (() => void) | undefined;
+let beforeLinkSync: (() => void) | undefined;
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -26,8 +29,22 @@ vi.mock('node:fs', async importOriginal => {
         error.code = 'ENOENT';
         throw error;
       }
-      return (actual.readFileSync as (p: typeof path, ...r: unknown[]) => unknown)(path, ...rest);
+      const data = (actual.readFileSync as (p: typeof path, ...r: unknown[]) => unknown)(path, ...rest);
+      if (betweenFdinfoAndPin && typeof path === 'string' && path === fdinfoPath) {
+        const action = betweenFdinfoAndPin;
+        betweenFdinfoAndPin = undefined;
+        action();
+      }
+      return data;
     }) as typeof actual.readFileSync,
+    linkSync: ((source: Parameters<typeof actual.linkSync>[0], target: Parameters<typeof actual.linkSync>[1]) => {
+      if (beforeLinkSync) {
+        const action = beforeLinkSync;
+        beforeLinkSync = undefined;
+        action();
+      }
+      return actual.linkSync(source, target);
+    }) as typeof actual.linkSync,
   };
 });
 vi.mock('node:child_process', async importOriginal => {
@@ -50,6 +67,9 @@ describe('Team drain Darwin platform probes', () => {
   afterEach(() => {
     if (root) rmSync(root, { recursive: true, force: true });
     root = undefined;
+    fdinfoPath = undefined;
+    betweenFdinfoAndPin = undefined;
+    beforeLinkSync = undefined;
   });
 
   function scratchFixture(): { scratch: string; common: string } {
@@ -106,6 +126,30 @@ describe('Team drain Darwin platform probes', () => {
     captureOpenLocks(scratch, 10, { platform: 'darwin', spawnSync: fakeSpawn, now: () => 1000 });
 
     expect(lstatSync(join(scratch, 'open/refs/heads/probe.lock'), { bigint: true }).ino).toBe(inode);
+  });
+
+  it.skipIf(process.platform !== 'linux')('does not pin an open lock after its path is replaced', () => {
+    const { scratch, common } = scratchFixture();
+    const real = realpathSync(common);
+    const lock = join(real, 'refs/heads/probe.lock');
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, 'owned');
+    const fd = openSync(lock, 'w');
+    try {
+      const stat = readFileSync('/proc/self/stat', 'utf8');
+      const pgid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      const replacement = join(root!, 'replacement');
+      writeFileSync(replacement, 'replacement');
+      fdinfoPath = `/proc/${process.pid}/fdinfo/${fd}`;
+      betweenFdinfoAndPin = () => {
+        renameSync(replacement, lock);
+      };
+      captureOpenLocks(scratch, pgid);
+      expect(existsSync(join(scratch, 'open/refs/heads/probe.lock'))).toBe(false);
+      expect(readFileSync(lock, 'utf8')).toBe('replacement');
+    } finally {
+      closeSync(fd);
+    }
   });
 
   it('tracks reservation-marked Darwin writers in separate process groups', () => {
@@ -370,6 +414,37 @@ fi
       if (second) stopChild(second.child);
       await first.closed;
       if (second) await second.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('does not accept a replacement inode when pinning an active writer lock', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const hooks = join(root!, 'replace-hooks');
+    mkdirSync(hooks);
+    const ready = join(hooks, 'reference-transaction.ready');
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n', { mode: 0o755 });
+    const lock = join(common, 'refs/heads/target.lock');
+    const pin = join(scratch, 'refs/heads/target.lock');
+    const budget = { pins: 0, exhausted: false };
+    const writer = start(['update-ref', 'refs/heads/target', sha], hooks);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(ready)).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const replacement = join(root!, 'replacement');
+      writeFileSync(replacement, 'replacement');
+      beforeLinkSync = () => {
+        renameSync(replacement, lock);
+      };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(pin)).toBe(false);
+      expect(readFileSync(lock, 'utf8')).toBe('replacement');
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
     }
   });
 

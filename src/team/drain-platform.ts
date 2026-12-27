@@ -139,16 +139,21 @@ function openLockPin(scratch: string, path: string): string {
   return join(scratch, 'open', path);
 }
 
-function pinOpenLock(scratch: string, lock: string, path: string): void {
+interface LockIdentity { dev: bigint; ino: bigint }
+
+function pinOpenLock(scratch: string, lock: string, path: string, expected: LockIdentity): void {
+  if (!expected.ino) return;
   const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-  if (!target?.isFile() || !target.ino) return;
+  if (!target?.isFile() || target.ino !== expected.ino || target.dev !== expected.dev) return;
   const pin = openLockPin(scratch, path);
   mkdirSync(dirname(pin), { recursive: true });
   if (sameFile(pin, lock)) return;
   if (existsSync(pin)) unlinkSync(pin);
   linkSync(lock, pin);
-  const pinned = lstatSync(pin, { bigint: true });
-  if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+  const pinned = lstatSync(pin, { bigint: true, throwIfNoEntry: false });
+  if (!pinned?.isFile() || pinned.ino !== expected.ino || pinned.dev !== expected.dev) {
+    try { unlinkSync(pin); } catch { /* The pin may already be gone. */ }
+  }
 }
 
 function captureDarwinOpenLocks(scratch: string, group: number, probes: PlatformProbeOptions): void {
@@ -182,7 +187,7 @@ function captureDarwinOpenLocks(scratch: string, group: number, probes: Platform
             try {
               const target = lstatSync(name, { bigint: true, throwIfNoEntry: false });
               if (target?.isFile() && target.ino && (!inode || BigInt(inode) === target.ino)) {
-                pinOpenLock(scratch, name, path);
+                pinOpenLock(scratch, name, path, { dev: target.dev, ino: target.ino });
               }
             } catch { /* One descriptor can close while others still need pinning. */ }
           }
@@ -237,7 +242,7 @@ export function captureOpenLocks(scratch: string, group: number, probes: Platfor
             if (open?.ino !== target.ino || open.dev !== target.dev) continue;
             const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
             if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
-            pinOpenLock(scratch, lock, path);
+            pinOpenLock(scratch, lock, path, { dev: open.dev, ino: open.ino });
           } catch {
             // One descriptor can close while others still need pinning.
           }
@@ -435,32 +440,32 @@ export function captureActiveGitLocks(
     hasChild.add(stat.ppid);
   }
   let openLocks: Set<string> | undefined;
-  const ownsOpen = (lock: string): boolean => {
-    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-    if (!stat?.isFile()) return false;
+  const ownsOpen = (identity: LockIdentity): boolean => {
     openLocks ??= openLockIdentities(pids);
-    return openLocks.has(`${stat.dev}:${stat.ino}`);
+    return openLocks.has(`${identity.dev}:${identity.ino}`);
   };
-  const ownsLock = (pid: number, lock: string, expected: string): boolean => {
-    if (ownsOpen(lock)) return true;
-    if (!lockMatches(lock, expected)) return false;
+  const ownsLock = (pid: number, lock: string, expected: string): LockIdentity | undefined => {
+    const stat = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.ino) return undefined;
+    const identity = { dev: stat.dev, ino: stat.ino };
+    if (ownsOpen(identity)) return identity;
+    if (!lockMatches(lock, expected)) return undefined;
     // A writer that reached a hook or was stopped after opening its lock is
     // no longer waiting for a foreign mutex. Do not infer ownership from
     // matching contents alone: a foreign writer can hold the same OID.
-    const stat = stats.get(pid);
-    if (!stat) return false;
-    return stat.state === 'T' || stat.state === 't' || hasChild.has(pid);
+    const proc = stats.get(pid);
+    if (!proc) return undefined;
+    return proc.state === 'T' || proc.state === 't' || hasChild.has(pid) ? identity : undefined;
   };
   const pin = (pid: number, name: string, expected: string) => {
     if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
     if (Date.now() >= deadline) return;
     const lock = checkoutFile(common, name + '.lock');
     if (!lock) return;
-    const lockStat = lstatSync(lock, { throwIfNoEntry: false });
-    if (!lockStat?.isFile()) return;
+    const identity = ownsLock(pid, lock, expected);
+    if (!identity) return;
     const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
     if (sameFile(lock, target)) return;
-    if (!ownsLock(pid, lock, expected)) return;
     try {
       mkdirSync(dirname(target), { recursive: true });
       if (sameFile(lock, target)) return;
@@ -468,7 +473,14 @@ export function captureActiveGitLocks(
       // would hide a later writer that reacquires the same ref. Ownership of
       // the current lock is proven above, so retire the stale pin first.
       if (existsSync(target)) unlinkSync(target);
+      const current = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+      if (!current?.isFile() || current.ino !== identity.ino || current.dev !== identity.dev) return;
       linkSync(lock, target);
+      const pinned = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+      if (!pinned?.isFile() || pinned.ino !== identity.ino || pinned.dev !== identity.dev) {
+        unlinkSync(target);
+        return;
+      }
       budget.pins++;
     } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
   };

@@ -288,7 +288,21 @@ track_writer() {
             ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=${trace2Fallback} ;;
           esac
         fi
-${captureIntent}        exec git "$@" ;;
+${captureIntent}        if [ "$command_name" = push ]; then
+          # Local transport clears GIT_CONFIG_PARAMETERS for receive-pack. Keep
+          # the shim on the exec path so a same-store receiver re-applies the
+          # scoped include before running its transaction hooks. Transport
+          # helpers remain reachable from the real exec path on PATH.
+          export OMC_DRAIN_RECEIVE_EXEC="$GIT_EXEC_PATH"
+          if [ -n "$OMC_DRAIN_RECEIVE_EXEC" ]; then
+            case ":$PATH:" in
+              *":$OMC_DRAIN_RECEIVE_EXEC:"*) ;;
+              *) PATH="$OMC_DRAIN_RECEIVE_EXEC:$PATH" ;;
+            esac
+          fi
+          export GIT_EXEC_PATH="$shim"
+        fi
+        exec git "$@" ;;
     esac
   done
 }
@@ -309,6 +323,34 @@ if [ "$shell_alias" != 0 ]; then
   exec git --exec-path=${pathArg(bin)} "$@"
 fi
 exec git "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'git-receive-pack'), `#!/bin/sh
+# Local push transport drops GIT_CONFIG_PARAMETERS before exec'ing the
+# receiver. Restore the real exec path and reapply the drain's scoped include
+# so hooks in the same ref store still run through the capture proxy.
+${stripScope}
+shim=$(cd ${pathArg(bin)} && pwd) || exit 1
+search=":$PATH:"
+while :; do
+  case "$search" in
+    *:"$shim":*) search=\${search%%:"$shim":*}:\${search#*:"$shim":} ;;
+    *) break ;;
+  esac
+done
+PATH=\${search#:}
+PATH=\${PATH%:}
+if [ -n "$OMC_DRAIN_RECEIVE_EXEC" ]; then
+  export GIT_EXEC_PATH="$OMC_DRAIN_RECEIVE_EXEC"
+  unset OMC_DRAIN_RECEIVE_EXEC
+elif [ -n "$OMC_DRAIN_EXEC_PATH" ]; then
+  export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
+  unset OMC_DRAIN_EXEC_PATH
+else
+  unset GIT_EXEC_PATH
+fi
+export OMC_DRAIN_NESTED=1
+export OMC_DRAIN_WRITER=push
+exec git -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true receive-pack "$@"
 `, { mode: 0o700 });
   // Keep closed commit pins separate for each checkout, without redirecting
   // shared ref pins or treating the merger's own reservation as a nested lock.
