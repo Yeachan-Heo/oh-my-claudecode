@@ -504,6 +504,10 @@ export async function runPersistentRecoveryOwnerLoop(
   const execute = options.execute ?? handleRecoverDeadWorkerV2Owner;
   const expectedInstanceId = normalizeRuntimeInstanceId(input.instanceId);
   if (!expectedInstanceId) return;
+  // A service owner launches in the leader's working directory, but recovery requests identify the instance root.
+  const recoveryCwd = input.requestId === undefined
+    ? runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId).cwd
+    : input.cwd;
   const processIntents = options.processIntents
     ?? ((teamName: string, cwd: string, instanceId: string) =>
       processPendingRecoveryIntents(teamName, cwd, undefined, instanceId));
@@ -600,8 +604,8 @@ export async function runPersistentRecoveryOwnerLoop(
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
     }
     try {
-      if (!await assertRuntimeInstance(input.teamName, input.cwd, expectedInstanceId)) return;
-      await processIntents(input.teamName, input.cwd, expectedInstanceId);
+      if (!await assertRuntimeInstance(input.teamName, recoveryCwd, expectedInstanceId)) return;
+      await processIntents(input.teamName, recoveryCwd, expectedInstanceId);
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner intent maintenance failed: ${error}\n`);
     }
@@ -669,9 +673,9 @@ export async function runPersistentRecoveryOwnerLoop(
           });
           if (target.kind === 'absent') evidence = 'all_dead';
         }
-        const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
+        const grace = await updateAllDeadRecoveryGrace(input.teamName, recoveryCwd, evidence, Date.now(), expectedInstanceId);
         if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null) {
-          await fenceAllDeadRecoveryExpiry(input.teamName, input.cwd, grace.deadlineAt, expectedInstanceId,
+          await fenceAllDeadRecoveryExpiry(input.teamName, recoveryCwd, grace.deadlineAt, expectedInstanceId,
             outstanding ? undefined : afterIntents.stateRevision);
         }
       } catch (error) {

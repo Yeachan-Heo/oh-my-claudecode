@@ -255,9 +255,12 @@ describe('startFallbackPoller – debounce', () => {
       .mockReturnValue(undefined);
     const handle = startFallbackPoller(worktreePath, 'writer', {
       intervalMs: 100,
+      ownsService: vi.fn(() => true).mockReturnValueOnce(false),
       initialSweep: { repoRoot: worktreePath, teamName: 'team' },
     });
     try {
+      vi.advanceTimersByTime(100);
+      expect(list).not.toHaveBeenCalled();
       vi.advanceTimersByTime(300);
       expect(commit).toHaveBeenCalledTimes(2);
       expect(commit.mock.calls[1][2]).toEqual(['.claude/settings.json']);

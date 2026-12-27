@@ -337,12 +337,18 @@ export function startFallbackPoller(
   assertSafeWorkerName(workerName);
 
   const debounceMs = opts?.intervalMs ?? DEFAULT_POLL_DEBOUNCE_MS;
+  const retryMs = debounceMs > 0 ? debounceMs : DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   let initialSweep = opts?.initialSweep && { ...opts.initialSweep, claudeNewFiles: new Set<string>() };
 
   const runAutoCommit = (): void => {
-    if (stopped || (opts?.ownsService && !opts.ownsService())) return;
+    if (stopped) return;
+    if (opts?.ownsService && !opts.ownsService()) {
+      // A transient config read can fail the ownership check before the first sweep.
+      if (initialSweep) scheduleDebounce(retryMs);
+      return;
+    }
     if (isHookPaused(worktreePath)) return;
 
     if (initialSweep) {
@@ -363,7 +369,7 @@ export function startFallbackPoller(
       }
       if (error) {
         process.stderr.write(`[worker-commit-cadence] initial sweep failed for ${workerName}: ${error}\n`);
-        scheduleDebounce(debounceMs > 0 ? debounceMs : DEFAULT_POLL_DEBOUNCE_MS);
+        scheduleDebounce(retryMs);
       } else {
         initialSweep = undefined;
       }

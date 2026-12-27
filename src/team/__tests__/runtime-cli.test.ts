@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, r
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import {
   buildCliOutput,
   buildTerminalCliResult,
@@ -716,6 +717,33 @@ describe('runtime-cli recovery intent cleanup', () => {
     writeFileSync(path, bytes);
     return { path, bytes };
   }
+
+  it('dispatches a root recovery intent when the service owner launched in a subdirectory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'runtime-cli-owner-cwd-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      const cwd = join(root, 'pkg');
+      mkdirSync(cwd);
+      const teamName = 'intent-team';
+      await seedIntent(root, 'request-root', 'recovery-root');
+      writeFileSync(absPath(root, TeamPaths.config(teamName)), JSON.stringify({
+        name: teamName, instance_id: INSTANCE_ID, leader_cwd: cwd, lifecycle_state: 'active', state_revision: 1,
+        worker_count: 0, workers: [], agent_type: 'claude', created_at: new Date().toISOString(), tmux_session: 'team:0',
+        runtime_owner_epoch: { epoch: 1, nonce: 'owner', pid: process.pid, process_started_at: 'linux:1', created_at: new Date().toISOString() },
+      }));
+      const execute = vi.fn();
+      const services = vi.fn(async () => 'synced' as const);
+      await runPersistentRecoveryOwnerLoop({ teamName, cwd, instanceId: INSTANCE_ID }, {
+        expectedEpoch: 1, verifyFence: () => true, reconcileServices: services,
+        processIntents: (team, dir, id) => processPendingRecoveryIntents(team, dir, execute, id),
+        monitor: async () => null, shouldContinue: iteration => iteration === 0,
+      });
+      expect(services).toHaveBeenCalledWith(expect.anything(), cwd);
+      expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: root, requestId: 'request-root' }));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('removes an intent only after a matching final recovery id exists', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-recovery-intent-match-'));
