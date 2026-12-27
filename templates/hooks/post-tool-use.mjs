@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // OMC Post-Tool-Use Hook (Node.js)
-// Processes <remember> tags from Task agent output
+// Processes <remember> tags from Task/Agent subagent output
 // Saves to .omc/notepad.md for compaction-resilient memory
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -416,10 +416,12 @@ async function main() {
       return;
     }
 
-    // Only process Task tool output
+    // Only process the output of a subagent call (Task is the older name of the Agent tool)
     if (
       toolName !== 'Task' &&
       toolName !== 'task' &&
+      toolName !== 'Agent' &&
+      toolName !== 'agent' &&
       toolName !== 'TaskCreate' &&
       toolName !== 'TaskUpdate'
     ) {
