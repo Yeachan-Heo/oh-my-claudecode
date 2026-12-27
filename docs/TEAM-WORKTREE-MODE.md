@@ -50,6 +50,18 @@ Config, manifest, worker identity, and status surfaces should expose the same lo
 
 `omc team shutdown --force` skips the task-status gate and graceful waits. It does not bypass instance ownership checks or worker/provider cleanup verification. If cleanup cannot be verified, shutdown returns a non-cleaned result and preserves the worktrees and team state. CLI errors include the outcome and reason/detail; preserved outcomes include affected worker names. Some failures also emit details on stderr. Resolve the worker/provider state and retry shutdown, or have an operator or janitor inspect and clean up the retained paths.
 
+## Migrating branch-aware merge hooks
+
+Team auto-merge creates the merge commit on a detached HEAD. A hook that checks only `git branch --show-current` sees an empty branch and can skip leader validation. The later fast-forward does not rerun `pre-merge-commit`.
+
+OMC sets `OMC_TEAM_MERGE_TARGET_BRANCH` to the leader branch name only for the detached candidate's `git merge`. This example protects `main` and falls back to the current branch for ordinary merges.
+
+```sh
+target=${OMC_TEAM_MERGE_TARGET_BRANCH:-$(git branch --show-current)}
+[ "$target" = main ] || exit 0
+# Run the existing validation here.
+```
+
 ## CLI and status expectations
 
 `omc team status <team-name> --json` should make the workspace contract observable. JSON consumers should be able to find `workspace_mode`, `worktree_mode`, `team_state_root`, and each worker's worktree metadata without reading private files directly.

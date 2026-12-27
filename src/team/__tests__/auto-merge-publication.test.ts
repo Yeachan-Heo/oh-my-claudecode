@@ -1,0 +1,222 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+
+describe('auto-merge publication', () => {
+  const context = useMergeFixture();
+  const { start, drain, ancestryStatus, events, commit, leaderPolicy, installGitHook } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+  });
+
+  function configureSigning(...scope: string[]) {
+    const { repoRoot } = config;
+    const key = join(repoRoot, '.git', 'fixture-key');
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key], { stdio: 'pipe' });
+    writeFileSync(key + '.allowed', `test@example.com ${readFileSync(key + '.pub', 'utf8')}`);
+    git(repoRoot, 'config', ...scope, 'gpg.format', 'ssh');
+    git(repoRoot, 'config', ...scope, 'user.signingKey', key);
+    git(repoRoot, 'config', ...scope, 'gpg.ssh.allowedSignersFile', key + '.allowed');
+  }
+
+  it('honors a rejecting leader branch pre-merge hook', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    installGitHook('pre-merge-commit', [
+      'target=${OMC_TEAM_MERGE_TARGET_BRANCH:-$(git branch --show-current)}',
+      `[ "$target" = "${config.leaderBranch}" ] && exit 1`,
+    ].join('\n'), '--file', leaderPolicy());
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('signs detached candidates using the leader branch signing configuration', async () => {
+    const { repoRoot } = config;
+    const policy = leaderPolicy();
+    configureSigning('--file', policy);
+    git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'log', '-1', '--format=%G?')).toBe('G');
+  });
+
+  it.each(['--allow-empty', '--amend'])('fans out the leader tip after a post-merge hook runs commit %s', async flag => {
+    const { repoRoot } = config;
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', `git symbolic-ref -q HEAD && git commit ${flag} -m follow-up`);
+
+    await handle.pollOnce();
+    expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('follow-up');
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  });
+
+  it('resumes fan-out when the leader checkout is restored', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const base = fixture.getBranchSha(receiver.branch);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    expect(fixture.getBranchSha(receiver.branch)).toBe(base);
+    git(repoRoot, 'checkout', leaderBranch);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(receiver.branch)).toBe(fixture.getBranchSha(leaderBranch));
+    expect(events().filter(event => event.type === 'rebase_triggered')).toHaveLength(1);
+  });
+
+  it('rejects a post-merge reset that keeps only the worker history', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const leader = commit(config.repoRoot, 'leader.txt', 'leader');
+    installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${sha}`);
+
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(sha);
+    expect(ancestryStatus(leader)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('rejects an unsigned worker under leader branch verification even when merge commits are signed', async () => {
+    const { repoRoot, leaderBranch } = config;
+    configureSigning();
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--verify-signatures');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    git(repoRoot, 'config', 'commit.gpgSign', 'true');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('publishes a manually signed worker without requiring a signed merge commit', async () => {
+    const { repoRoot } = config;
+    configureSigning();
+    git(repoRoot, 'config', 'merge.verifySignatures', 'true');
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'result.txt'), 'utf8')).toBe('worker');
+  });
+
+  it('skips candidate hooks and notifies the leader once per blocker until recovery', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', 'echo merged >> "$0.calls"');
+    const inbox = () => readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
+    writeFileSync(join(repoRoot, 'README.md'), 'local');
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect.soft(existsSync(hook + '.calls')).toBe(false);
+    expect.soft(events().filter(event => event.type === 'publication_blocked')).toHaveLength(1);
+    expect.soft(inbox().match(/commit.*tracked changes/gi)).toHaveLength(1);
+
+    git(repoRoot, 'restore', 'README.md');
+    const marker = join(repoRoot, '.git', 'CHERRY_PICK_HEAD');
+    writeFileSync(marker, sha + '\n');
+    await handle.pollOnce();
+    expect.soft(inbox()).toContain('CHERRY_PICK_HEAD');
+    rmSync(marker);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it.each(['staged', 'untracked'])(
+    'preserves %s leader work and retries the same commit', async blocker => {
+      const { repoRoot } = config;
+      const handle = await start();
+      await handle.registerWorker('worker-1');
+      const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      const base = git(repoRoot, 'rev-parse', 'HEAD');
+      const path = blocker === 'untracked' ? 'result.txt' : 'README.md';
+      writeFileSync(join(repoRoot, path), 'local');
+      if (blocker === 'staged') git(repoRoot, 'add', path);
+      const index = git(repoRoot, 'write-tree');
+
+      await handle.pollOnce();
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+      expect(git(repoRoot, 'write-tree')).toBe(index);
+      expect(readFileSync(join(repoRoot, path), 'utf8')).toBe('local');
+      if (blocker === 'untracked') rmSync(join(repoRoot, path));
+      else git(repoRoot, 'restore', '--source=HEAD', '--staged', '--worktree', path);
+
+      await handle.pollOnce();
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(join(repoRoot, 'result.txt'), 'utf8')).toBe('worker');
+    },
+  );
+
+  it.each(['switch', 'advance', 'worker'])('refuses a stale candidate after a %s during merge', async change => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    vi.stubEnv('OMC_TEST_LEADER', repoRoot);
+    const hook = installGitHook('post-merge', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      'cd "$OMC_TEST_LEADER"',
+      change === 'switch' ? 'git checkout -b other' :
+        change === 'advance' ? 'git commit --allow-empty -m concurrent' :
+          'git update-ref refs/heads/' + worker.branch + ' ' + base,
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    const inbox = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md');
+    expect(readFileSync(inbox, 'utf8').includes('Auto-merge blocked')).toBe(change === 'switch');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked' }));
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe(change === 'switch' ? 'other' : leaderBranch);
+    const current = git(repoRoot, 'rev-parse', 'HEAD');
+    if (change === 'advance') expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('concurrent');
+    else expect(current).toBe(base);
+    rmSync(hook);
+    if (change === 'switch') git(repoRoot, 'checkout', leaderBranch);
+    if (change === 'worker') {
+      expect(fixture.getBranchSha(worker.branch)).toBe(base);
+      git(repoRoot, 'update-ref', 'refs/heads/' + worker.branch, sha);
+    }
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'rev-parse', 'HEAD^')).toBe(current);
+  });
+});

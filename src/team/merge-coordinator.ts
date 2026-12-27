@@ -260,7 +260,8 @@ export function mergeWorkerBranch(
     if (target?.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
     mergeStarted = true;
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      cwd: repoRoot, stdio: 'pipe', windowsHide: true,
+      env: target ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch } : process.env,
     });
 
     // Get merge commit hash

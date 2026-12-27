@@ -141,6 +141,7 @@ interface WorkerEntry {
   rebase?: { originalSha: string; onto?: string };
   consecutiveFailures: number;
   publicationBlocker?: string;
+  pendingFanOut?: WorkerTips & { candidate: string };
 }
 
 interface WorkerTips {
@@ -656,6 +657,39 @@ export async function startMergeOrchestrator(
     return 'publication-blocked';
   }
 
+  async function finishPublication(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+    candidate: string,
+    deadline?: number,
+  ): Promise<PendingReason | undefined> {
+    // A hook may amend the merge, replacing its SHA while retaining both histories.
+    const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+    const integrated = published === candidate
+      || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
+    entry.pendingFanOut = undefined;
+    if (!integrated) return 'worker-base-unknown';
+    entry.baseSha = tips.workerSha;
+    entry.consecutiveFailures = 0;
+    entry.publicationBlocker = undefined;
+    await logEvent({
+      type: 'merge_succeeded',
+      worker: entry.workerName,
+      data: { mergeCommit: candidate, targetSha: tips.workerSha },
+    });
+
+    if (!canProcess(entry, deadline)) return 'drain-timeout';
+    if (deadline !== undefined) {
+      const current = readTips(entry);
+      observeTip(entry, current.workerSha);
+      if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
+      entry.baseSha = current.workerSha;
+    } else {
+      await fanOutRebase(entry.workerName);
+    }
+    return undefined;
+  }
+
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
@@ -676,8 +710,14 @@ export async function startMergeOrchestrator(
 
       const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
-      if (idle && workerSha === entry.baseSha) return;
       try {
+        // Resume before idle/integrated checks can skip the already published worker.
+        const pending = entry.pendingFanOut;
+        if (pending && !draining) {
+          if (gitOutput(config.repoRoot, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
+          return await finishPublication(entry, pending, pending.candidate);
+        }
+        if (idle && workerSha === entry.baseSha) return;
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
@@ -789,34 +829,12 @@ export async function startMergeOrchestrator(
         entry.baseSha = undefined;
         const branch = gitOutput(config.repoRoot, 'branch', '--show-current');
         if (branch !== leaderBranchName) {
+          if (!draining) entry.pendingFanOut = { ...tips, candidate };
           const head = gitOutput(config.repoRoot, 'rev-parse', 'HEAD');
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
-        // A hook may amend the merge, replacing its SHA while retaining both histories.
-        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
-        if (published !== candidate && (!isAncestor(tips.leaderSha, published) || !isAncestor(workerSha, published))) {
-          return 'worker-base-unknown';
-        }
-        entry.baseSha = workerSha;
-        entry.consecutiveFailures = 0;
-        entry.publicationBlocker = undefined;
-        await logEvent({
-          type: 'merge_succeeded',
-          worker: entry.workerName,
-          data: { mergeCommit: result.mergeCommit, targetSha: workerSha },
-        });
-
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
-        if (draining) {
-          const current = readTips(entry);
-          observeTip(entry, current.workerSha);
-          if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
-          entry.baseSha = current.workerSha;
-        } else {
-          await fanOutRebase(entry.workerName);
-        }
-        return undefined;
+        return await finishPublication(entry, tips, candidate, deadline);
       } catch (err) {
         entry.consecutiveFailures += 1;
         await logEvent({
