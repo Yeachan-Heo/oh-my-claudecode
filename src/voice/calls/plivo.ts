@@ -11,8 +11,9 @@ import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, 
 import { xmlEscape } from './twilio.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
-/** How long the answer XML keeps the call open. The owner's later lines reach the live call over the REST API. */
-const KEEP_ALIVE_SECONDS = 3600;
+/** How long the answer XML keeps the call open. The owner's later lines reach the live call over the REST API.
+ *  Without silence="true", which makes Plivo end the wait as soon as the line is quiet. */
+const KEEP_ALIVE_SECONDS = 14400;
 /** Seconds the call waits while its turn runs. A redirect then asks the answer URL again. Plivo's default wait is 1 s. */
 const POLL_WAIT_SECONDS = 1;
 
@@ -69,11 +70,14 @@ export class PlivoProvider implements CallProvider {
 
   /** The request UUID stands for the call until the answer webhook reports the call UUID. */
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
+    const webhook = `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`;
     const body = await this.request('POST', '/Call/', {
       from: request.from ?? this.settings.from,
       to: request.to,
-      answer_url: `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`,
+      answer_url: webhook,
       answer_method: 'POST',
+      hangup_url: webhook,
+      hangup_method: 'POST',
     });
     const uuid = typeof body.request_uuid === 'string' ? body.request_uuid : undefined;
     if (uuid === undefined) throw new Error('plivo returned no request_uuid');
@@ -117,7 +121,9 @@ export interface PlivoWebhookDeps {
 /**
  * The answer webhook. A bad signature is refused with 403. The first answer binds the call UUID and starts the opening turn.
  * The answer XML waits for the turn for the webhook wait: a finished line is spoken in it, and a turn still running holds the
- * call with a wait and a redirect back to this address. A later hit keeps the call open. A hangup callback marks the call completed.
+ * call with a wait and a redirect back to this address. A repeated request starts no second turn and speaks a finished line at
+ * most once. The hangup callback ends the record: a call that Plivo reports as anything but completed, such as busy or
+ * timeout, has failed.
  */
 export async function handlePlivoWebhook(
   deps: PlivoWebhookDeps,
@@ -139,7 +145,10 @@ export async function handlePlivoWebhook(
   }
   if (record.provider !== 'plivo') return { status: 404 };
   if (params.Event === 'Hangup') {
-    deps.manager.setState(callId, 'completed', { hungUp: true });
+    const ended = { providerCallId: params.CallUUID, hungUp: true };
+    const status = params.CallStatus ?? 'completed';
+    if (status === 'completed') deps.manager.setState(callId, 'completed', ended);
+    else deps.manager.setState(callId, 'failed', { ...ended, failure: status });
     return { status: 200 };
   }
   if (record.state === 'completed' || record.state === 'failed') return xml('<Response><Hangup/></Response>');

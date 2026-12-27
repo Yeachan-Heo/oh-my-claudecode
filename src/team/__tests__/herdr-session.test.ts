@@ -7,6 +7,11 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateTeamConfig } from "../../config/loader.js";
+import * as core from "../herdr-core.js";
 import {
   HerdrError,
   HERDR_TEAM_WORKSPACE_LABEL_PREFIX,
@@ -14,24 +19,29 @@ import {
   buildTabCreateArgs,
   buildWorkspaceCreateArgs,
   captureHerdrWorkerPane,
+  destroyHerdrTeam,
   herdrCreateTeamWorkspace,
   herdrCreateWorkerTab,
+  herdrPaneWorkspaceMembership,
   herdrRunPaneCommand,
   herdrSendKey,
   herdrSendPrompt,
   herdrWorkspaceIdFromPaneId,
   herdrWorkspaceIdFromSessionTarget,
   isHerdrWorkerAlive,
+  listHerdrCoreAgents,
   listHerdrTeams,
   parseHerdrEnvelope,
   resolveHerdrBinary,
   teardownHerdrWorker,
 } from "../herdr-session.js";
 import {
+  createTeamSession,
   isHerdrPaneId,
   isHerdrSessionTarget,
   providerForTeamTarget,
   resolveTeamMultiplexer,
+  sendTeamPaneKey,
 } from "../tmux-session.js";
 
 const { spawnCalls } = vi.hoisted(() => ({ spawnCalls: [] as unknown[][] }));
@@ -67,6 +77,319 @@ function fakeExec(
   };
   return { fn: fn as never, calls };
 }
+
+describe("herdr-core team transport", () => {
+  const workspace = `hc${"a".repeat(32)}`;
+  const pane = `${workspace}:t1b`;
+
+  it("keeps the core target inside tmux even with a window request", async () => {
+    const create = vi.spyOn(core, "createCoreWorkspace").mockResolvedValue(workspace);
+    vi.stubEnv("TMUX", "/tmp/unused,1,0");
+    vi.stubEnv("TMUX_PANE", "%3");
+    try {
+      const session = await createTeamSession("alpha", 0, process.cwd(), {
+        multiplexer: "herdr-core", newWindow: true,
+      });
+      expect(session.sessionName).toBe(`herdr:${workspace}`);
+      expect(session.leaderPaneId).toBe("");
+      expect(session.tmuxServerIdentity).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      create.mockRestore();
+    }
+  });
+
+  it("reads finished terminals only within the team without treating them as live", async () => {
+    const { fn, calls } = fakeExec(([cmd, ...args]) => {
+      if (cmd === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (cmd === "read") return { stdout: "startup failed" };
+      const terminals = args.includes("--all") && args.includes(`omc.team=${workspace}`)
+        ? [{ address: "t1b", state: "finished" }] : [];
+      return { stdout: JSON.stringify({ terminals }) };
+    });
+    const opts = { execFn: fn };
+    expect(await captureHerdrWorkerPane(pane, 10, opts)).toBe("startup failed");
+    expect(await isHerdrWorkerAlive(pane, opts)).toBe(false);
+    await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
+    await teardownHerdrWorker(pane, opts);
+    expect(calls.filter(([cmd]) => cmd !== "ls" && cmd !== "server")).toEqual([
+      ["read", "core-a/t1b", "--lines", "10"],
+    ]);
+  });
+
+  it("lists only live labelled team worker terminals for the rate-limit detector", async () => {
+    const terminals = [
+      { address: "t1b", state: "live", name: "worker-1-abcd1234", labels: { "omc.team": workspace, "omc.worker": "worker-1" } },
+      { address: "t2c", state: "finished", labels: { "omc.team": workspace, "omc.worker": "worker-2" } },
+      { address: "t3d", state: "live", labels: { other: "value" } },
+      { address: "box/t4e", state: "live", labels: { "omc.team": workspace, "omc.worker": "worker-3" } },
+      { address: "t5f", state: "live", labels: { "omc.team": "not-a-workspace", "omc.worker": "worker-4" } },
+    ];
+    const { fn, calls } = fakeExec(() => ({ stdout: JSON.stringify({ terminals }) }));
+    await expect(listHerdrCoreAgents({ execFn: fn })).resolves.toEqual([
+      { pane_id: pane, name: "worker-1-abcd1234" },
+    ]);
+    expect(calls).toEqual([["ls", "--json"]]);
+  });
+
+  it("binds core commands to the observed core identity", async () => {
+    let currentCore = "core-a";
+    const terminals = [{ address: "t1b", state: "live" }];
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "server" && args[1] === "status") {
+        return { stdout: JSON.stringify({ core: { id: currentCore } }) };
+      }
+      if (args[0] === "ls") return { stdout: JSON.stringify({ terminals }) };
+      if (args[0] === "read") {
+        if (!args[1].startsWith(`${currentCore}/`)) {
+          return { fail: Object.assign(new Error("machine_unknown")) };
+        }
+        return { stdout: "screen" };
+      }
+      return { fail: new Error(`unexpected hc call: ${args.join(" ")}`) };
+    });
+    const opts = { execFn: fn };
+    expect(await captureHerdrWorkerPane(pane, 10, opts)).toBe("screen");
+    expect(calls.find(([cmd]) => cmd === "read")).toEqual([
+      "read",
+      "core-a/t1b",
+      "--lines",
+      "10",
+    ]);
+
+    // If the core switches after the identity lookup, the bound address is rejected.
+    const switched = fakeExec((args) => {
+      if (args[0] === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (args[0] === "ls") {
+        currentCore = "core-b";
+        return { stdout: JSON.stringify({ terminals }) };
+      }
+      if (args[0] === "read") {
+        return args[1].startsWith(`${currentCore}/`)
+          ? { stdout: "screen" }
+          : { fail: Object.assign(new Error("machine_unknown")) };
+      }
+      return { fail: new Error(`unexpected hc call: ${args.join(" ")}`) };
+    });
+    await expect(captureHerdrWorkerPane(pane, 10, { execFn: switched.fn })).rejects.toThrow(/machine_unknown/);
+  });
+
+  it.skipIf(process.platform === "win32")("routes core navigation keys through the core transport", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-hc-"));
+    const log = join(dir, "calls.log");
+    const script = join(dir, "hc");
+    writeFileSync(script, [
+      "#!/bin/sh",
+      `printf '%s\\n' "$*" >> "${log}"`,
+      'if [ "$1" = "server" ]; then printf \'{"core":{"id":"core-a"}}\';',
+      'elif [ "$1" = "ls" ]; then printf \'{"terminals":[{"address":"t1b","state":"live"}]}\';',
+      "fi",
+      "",
+    ].join("\n"));
+    chmodSync(script, 0o755);
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${dir}:${originalPath ?? ""}`;
+    try {
+      await sendTeamPaneKey(pane, "Down");
+      await sendTeamPaneKey(pane, "Enter");
+      await expect(sendTeamPaneKey(pane, "C-u")).rejects.toThrow(/core_unsupported_send_key/);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+        "server status --json",
+        `ls --label omc.team=${workspace} --json`,
+        "keys core-a/t1b down",
+        "server status --json",
+        `ls --label omc.team=${workspace} --json`,
+        "keys core-a/t1b enter",
+      ]);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("destroys every terminal scoped to the core team workspace", async () => {
+    const otherWorkspace = `hc${"b".repeat(32)}`;
+    let live = [
+      { workspace, address: "t1b", state: "live" },
+      { workspace, address: "t2c", state: "live" },
+      { workspace: otherWorkspace, address: "t3d", state: "live" },
+    ];
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (args[0] === "ls") {
+        const label = args[args.indexOf("--label") + 1];
+        return {
+          stdout: JSON.stringify({
+            terminals: live
+              .filter((terminal) => label === `omc.team=${terminal.workspace}`)
+              .map(({ address, state }) => ({ address, state })),
+          }),
+        };
+      }
+      if (args[0] === "kill") {
+        const address = String(args[1]).split("/").at(-1);
+        live = live.filter((terminal) => terminal.address !== address);
+        return { stdout: "" };
+      }
+      return {
+        fail: Object.assign(new Error(`unexpected hc call: ${args.join(" ")}`)),
+      };
+    });
+
+    await destroyHerdrTeam(workspace, { execFn: fn });
+
+    expect(calls.filter(([cmd]) => cmd === "kill")).toEqual([
+      ["kill", "core-a/t1b"],
+      ["kill", "core-a/t2c"],
+    ]);
+    expect(live).toEqual([
+      { workspace: otherWorkspace, address: "t3d", state: "live" },
+    ]);
+    expect(calls.every(([cmd]) => cmd === "server" || cmd === "ls" || cmd === "kill")).toBe(true);
+    for (const call of calls.filter(([cmd]) => cmd === "ls")) {
+      expect(call).toEqual([
+        "ls",
+        "--label",
+        `omc.team=${workspace}`,
+        "--json",
+      ]);
+    }
+  });
+
+  it("propagates core teardown inventory and kill failures", async () => {
+    const inventoryFailure = Object.assign(new Error("inventory failed"));
+    const failingInventory = fakeExec(() => ({ fail: inventoryFailure }));
+    await expect(
+      destroyHerdrTeam(workspace, { execFn: failingInventory.fn }),
+    ).rejects.toThrow(/inventory failed/);
+    expect(failingInventory.calls.some(([cmd]) => cmd === "kill")).toBe(false);
+
+    const killFailure = Object.assign(new Error("kill failed"));
+    let listed = 0;
+    const failingKill = fakeExec((args) => {
+      if (args[0] === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (args[0] === "ls") {
+        listed += 1;
+        return {
+          stdout: JSON.stringify({
+            terminals: [
+              { address: "t1b", state: "live" },
+              { address: "t2c", state: "live" },
+            ],
+          }),
+        };
+      }
+      if (args[0] === "kill") return { fail: killFailure };
+      return { stdout: "" };
+    });
+
+    await expect(
+      destroyHerdrTeam(workspace, { execFn: failingKill.fn }),
+    ).rejects.toThrow(/kill failed/);
+    expect(listed).toBe(2);
+    expect(failingKill.calls.filter(([cmd]) => cmd === "kill")).toEqual([
+      ["kill", "core-a/t1b"],
+    ]);
+  });
+
+  it("aborts core teardown when the ownership inventory fails before a kill", async () => {
+    const inventoryFailure = Object.assign(new Error("inventory failed"));
+    let lsCalls = 0;
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (args[0] === "ls") {
+        lsCalls += 1;
+        if (lsCalls === 1) {
+          return {
+            stdout: JSON.stringify({
+              terminals: [
+                { address: "t1b", state: "live" },
+                { address: "t2c", state: "live" },
+              ],
+            }),
+          };
+        }
+        return { fail: inventoryFailure };
+      }
+      if (args[0] === "kill") {
+        return { fail: new Error("kill must not run without ownership proof") };
+      }
+      return { fail: new Error(`unexpected hc call: ${args.join(" ")}`) };
+    });
+
+    await expect(destroyHerdrTeam(workspace, { execFn: fn })).rejects.toThrow(
+      /inventory failed/,
+    );
+    expect(lsCalls).toBe(2);
+    expect(calls.filter(([cmd]) => cmd === "kill")).toEqual([]);
+    expect(
+      calls.filter(([cmd]) => cmd === "ls").every((call) =>
+        call.includes(`omc.team=${workspace}`),
+      ),
+    ).toBe(true);
+  });
+
+  it("accepts herdr-core in team config without accepting the hc executable name", () => {
+    expect(() => validateTeamConfig({ team: { ops: { multiplexer: "herdr-core" } } })).not.toThrow();
+    const invalid = JSON.parse('{"team":{"ops":{"multiplexer":"hc"}}}');
+    expect(() => validateTeamConfig(invalid)).toThrow(/team\.ops\.multiplexer/);
+  });
+
+  it("elects hc independently and preserves the transport after reload", () => {
+    expect(resolveTeamMultiplexer(undefined, { OMC_TEAM_MULTIPLEXER: "herdr-core" })).toBe("herdr-core");
+    expect(resolveTeamMultiplexer("herdr-core", { OMC_TEAM_MULTIPLEXER: "herdr" })).toBe("herdr-core");
+    expect(herdrWorkspaceIdFromSessionTarget(`herdr:${workspace}`)).toBe(workspace);
+    expect(isHerdrPaneId(pane)).toBe(true);
+    expect(isHerdrPaneId(`${workspace}:worker`)).toBe(false);
+    expect(providerForTeamTarget(`herdr:${workspace}`, pane)).toBe("herdr");
+  });
+
+  it("allocates a labelled terminal and uses its core-bound address for worker operations", async () => {
+    const { fn, calls } = fakeExec(([cmd]) => {
+      const terminal = { address: "t1b", state: "live" };
+      if (cmd === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      if (cmd === "run") return { stdout: JSON.stringify(terminal) };
+      if (cmd === "ls") return { stdout: JSON.stringify({ terminals: [terminal] }) };
+      return { stdout: "screen" };
+    });
+    const opts = { execFn: fn };
+    expect((await herdrCreateWorkerTab(workspace, "/repo", "worker-1", opts)).paneId).toBe(pane);
+    expect(calls[0]).toEqual(expect.arrayContaining(["--bg", "--no-parent", "/repo", `omc.team=${workspace}`, "omc.worker=worker-1"]));
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, opts)).toBe("member");
+    await herdrRunPaneCommand(pane, "exec cat", opts);
+    await herdrSendPrompt(pane, "--help", opts);
+    await herdrSendKey(pane, "ctrl+c", opts);
+    expect(await captureHerdrWorkerPane(pane, 10, opts)).toBe("screen");
+    expect(await isHerdrWorkerAlive(pane, opts)).toBe(true);
+    await teardownHerdrWorker(pane, opts);
+    expect(calls.slice(1).filter(([cmd]) => cmd !== "ls" && cmd !== "server")).toEqual([
+      ["send", "core-a/t1b", "--", "exec bash -c 'exec cat'"],
+      ["send", "core-a/t1b", "--", "--help"],
+      ["keys", "core-a/t1b", "ctrl+c"],
+      ["read", "core-a/t1b", "--lines", "10"],
+      ["kill", "core-a/t1b"],
+    ]);
+  });
+
+  it("never sends or kills outside the labelled inventory; malformed data is not death", async () => {
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "server") return { stdout: JSON.stringify({ core: { id: "core-a" } }) };
+      return { stdout: '{"terminals":[]}' };
+    });
+    const opts = { execFn: fn };
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, opts)).toBe("foreign");
+    await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
+    await teardownHerdrWorker(pane, opts);
+    for (const call of calls) {
+      if (call[0] === "server") expect(call).toEqual(["server", "status", "--json"]);
+      else expect(call).toEqual(["ls", "--label", `omc.team=${workspace}`, "--json"]);
+    }
+    expect(calls.some(([cmd]) => cmd === "send" || cmd === "kill")).toBe(false);
+    const invalid = { execFn: fakeExec(() => ({ stdout: "{}" })).fn };
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, invalid)).toBe("unavailable");
+    await expect(isHerdrWorkerAlive(pane, invalid)).rejects.toThrow(/Invalid/);
+  });
+});
 
 describe("herdr argv builders", () => {
   it("workspace create pins cwd, label, and focus", () => {

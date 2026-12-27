@@ -28,6 +28,9 @@ const SNAPSHOT_NAME = /^(pre-restore-)?(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3
 /** A restore batch takes files up to this many bytes in total; a larger file is written on its own. */
 const CHUNK_BYTES = 512 * 1024;
 const CHUNK_WRITES = 60;
+const EVENTS_DB = 'observations/events.db';
+const EVENTS_DB_WAL = `${EVENTS_DB}-wal`;
+const RAW_COPY_ATTEMPTS = 5;
 
 export interface MemoryBackupSettings {
   /** Snapshots kept of each kind (regular and pre-restore). */
@@ -127,24 +130,53 @@ export function collectMemorySet(directory: string): BackupFile[] {
   for (const name of markdownNames(skillsDirOf(projectRoot))) add(`skills/${name}`, join(skillsDirOf(projectRoot), name));
 
   const db = eventsDbPath(omcRoot);
-  if (existsSync(db)) files.push({ path: 'observations/events.db', mode: 0o600, data: eventsDbBytes(db) });
+  if (existsSync(db)) files.push(...eventsDbFiles(db));
   return files;
 }
 
 /**
  * The events database as a snapshot keeps it: a consistent copy from VACUUM INTO. A database that VACUUM INTO refuses (damaged, or
- * no SQLite engine to read it) is kept as its file bytes, so the snapshot still holds it and restore puts it back.
+ * no SQLite engine to read it) is kept as its file bytes, with its write-ahead log: committed rows can exist only there.
  */
-function eventsDbBytes(db: string): Buffer {
+function eventsDbFiles(db: string): BackupFile[] {
   const copy = join(tmpdir(), `omc-memory-${randomUUID()}.db`);
   try {
     vacuumEventsInto(db, copy);
-    return readFileSync(copy);
+    return [{ path: EVENTS_DB, mode: 0o600, data: readFileSync(copy) }];
   } catch {
-    return readFileSync(db);
+    return rawEventsDbFiles(db);
   } finally {
     rmSync(copy, { force: true });
   }
+}
+
+/** The bytes of a file, or none when it does not exist: a checkpoint can remove the log at any moment. */
+function readIfPresent(file: string): Buffer {
+  try {
+    return readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return Buffer.alloc(0);
+    throw error;
+  }
+}
+
+/** The bytes of the database and its write-ahead log from one moment: read again while a writer or a checkpoint changes them. */
+function rawEventsDbFiles(db: string): BackupFile[] {
+  const wal = `${db}-wal`;
+  const stamp = () => [db, wal].map((file) => {
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.size}:${stat.mtimeNs}` : 'none';
+  }).join('|');
+  for (let attempt = 0; attempt < RAW_COPY_ATTEMPTS; attempt++) {
+    const before = stamp();
+    const data = readFileSync(db);
+    const log = readIfPresent(wal);
+    if (stamp() !== before) continue;
+    const files: BackupFile[] = [{ path: EVENTS_DB, mode: 0o600, data }];
+    if (log.length > 0) files.push({ path: EVENTS_DB_WAL, mode: 0o600, data: log });
+    return files;
+  }
+  throw new Error(`the events database ${db} kept changing while it was copied; no snapshot was taken`);
 }
 
 function markdownNames(dir: string): string[] {
@@ -279,7 +311,8 @@ export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = p
 function targetOf(projectRoot: string, omcRoot: string, path: string): string | null {
   if (path === 'project-memory.json') return getMemoryPath(projectRoot);
   if (path === 'notepad.md') return getWorktreeNotepadPath(projectRoot);
-  if (path === 'observations/events.db') return eventsDbPath(omcRoot);
+  if (path === EVENTS_DB) return eventsDbPath(omcRoot);
+  if (path === EVENTS_DB_WAL) return `${eventsDbPath(omcRoot)}-wal`;
   const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
   if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
   const skill = /^skills\/([^/]+\.md)$/.exec(path);
@@ -384,11 +417,13 @@ export async function restoreMemoryBackup(options: {
     }
 
     const writes: AtomicBatchWrite[] = [];
-    for (const file of parsed.files) {
+    // The database goes before its log: restoring it removes the log of the database it replaces.
+    const ordered = [...parsed.files].sort((a, b) => Number(a.path === EVENTS_DB_WAL) - Number(b.path === EVENTS_DB_WAL));
+    for (const file of ordered) {
       const target = targets.get(file.path) as string;
       mkdirSync(dirname(target), { recursive: true });
-      if (file.path === 'observations/events.db') {
-        for (const sidecar of ['-wal', '-shm']) rmSync(`${target}${sidecar}`, { force: true });
+      if (file.path === EVENTS_DB || file.path === EVENTS_DB_WAL) {
+        if (file.path === EVENTS_DB) for (const sidecar of ['-wal', '-shm']) rmSync(`${target}${sidecar}`, { force: true });
         const staging = `${target}.restore-${randomUUID()}`;
         writeFileSync(staging, file.data, { mode: 0o600 });
         renameSync(staging, target);

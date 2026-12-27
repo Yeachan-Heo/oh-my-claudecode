@@ -2655,7 +2655,7 @@ Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_ca
 
 Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
 
-Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`, and `continue_call` and `speak_to_user` are refused. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
 
 The result of every action is untrusted data.
 

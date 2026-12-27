@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from './_helpers.mjs';
@@ -37,11 +38,12 @@ function nextEvent(dir, name) {
   });
 }
 
-// Polls until the condition holds (a wait on an event, not a delay); fails after 10 s.
+// Polls until the condition holds (a wait on an event, not a delay); fails after 10 s. The deadline is monotonic, so a wall-clock
+// adjustment cannot end the wait early.
 async function waitUntil(condition) {
-  const deadline = Date.now() + 10_000;
+  const deadline = performance.now() + 10_000;
   while (!condition()) {
-    if (Date.now() > deadline) throw new Error('the awaited event did not happen within 10 s');
+    if (performance.now() > deadline) throw new Error('the awaited event did not happen within 10 s');
     await new Promise((done) => setTimeout(done, 20));
   }
 }
@@ -259,7 +261,14 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const f = await fixture({ wrapper: true, idleStopMs: 1000 });
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
-    expect(await waitProcessGone(serverPid(f), 4000)).toBe(true);
+    // Wait for the supervisor's idle-stop decision instead of a fixed bound from the launch: on a slow runner its tick and health probe
+    // can be delayed. The decision is recorded in the service log before the server is signalled; the server must then end, and the
+    // supervisor allows TERM_WAIT_MS before it escalates to SIGKILL.
+    await waitUntil(() => {
+      const log = findFile(f.dir, 'service.log');
+      return log !== null && readFileSync(log, 'utf8').includes('stopping the server: idle for 1000 ms without leases');
+    });
+    expect(await waitProcessGone(serverPid(f), 10000)).toBe(true);
     expect(JSON.parse(cli(f, 'status').stdout)).toMatchObject({ healthy: false, server: 'stopped' });
   });
 
@@ -299,10 +308,10 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
 
   it('(11) a server that ends at once: the launcher exits 6 with the masked tail well before readyTimeoutMs, and only one server is started', async () => {
     const f = await fixture({ mode: 'exit', readyTimeoutMs: 60000 });
-    const began = Date.now();
+    const began = performance.now();
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(6);
-    expect(Date.now() - began).toBeLessThan(15000);
+    expect(performance.now() - began).toBeLessThan(15000);
     expect(r.called).toBe(false);
     expect(r.stderr).toContain('stub: bad argument');
     expect(r.stderr).not.toContain('sk-test123456');
@@ -330,7 +339,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   // saved record says ready before they make a ready service fail, so the failure hits a service that is ready. A fixed sleep is not enough
   // on a loaded machine: the wait polls the record and fails after 10 s.
   const waitReady = async (f) => {
-    const deadline = Date.now() + 10_000;
+    const deadline = performance.now() + 10_000;
     for (;;) {
       const pidFile = findFile(f.dir, 'service.pid');
       if (pidFile !== null) {
@@ -340,7 +349,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
           // the record is being written: read it again
         }
       }
-      if (Date.now() > deadline) throw new Error('the service record never became ready');
+      if (performance.now() > deadline) throw new Error('the service record never became ready');
       await new Promise((done) => setTimeout(done, 100));
     }
   };

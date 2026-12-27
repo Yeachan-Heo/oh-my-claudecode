@@ -13,6 +13,8 @@ import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-chann
 
 export const ZALO_BOT_PATH = "/zalo-bot-webhook";
 const API_BASE = "https://bot-api.zaloplatforms.com";
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 const TEXT_EVENT = "message.text.received";
 const DEFAULT_PORT = 8649;
 const DEFAULT_HOST = "127.0.0.1";
@@ -92,6 +94,7 @@ export async function sendZaloBot(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: homeChannel, text: payload.message }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!response.ok) {
       return { platform: "zalo-bot", success: false, error: `Zalo Bot send failed: HTTP ${response.status}` };

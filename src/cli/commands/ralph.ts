@@ -840,7 +840,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       // A command that could not run proves nothing, so the state is released only when at least one command ran.
       const ranAny = Object.values(current).some((entry) => !entry.unrunnable);
       if (sessionId && closeout.required && closeout.satisfied && ranAny) {
-        deactivateRalphStateForCloseout(closeoutPath(stateRoot, sessionId), sessionId, now);
+        deactivateRalphStateForCloseout(stateRoot, sessionId, now);
       }
     };
     // When no feedback commands exist, still emit JSON with closeout judgment.

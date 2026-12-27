@@ -224,6 +224,31 @@ describe('ast tool pattern validation', () => {
     expect(first).not.toContain('Patterns must be valid AST nodes');
   });
 
+  it('accepts a two-child Go parse with an empty trailing node and rejects a substantive second child', async () => {
+    // Go parses `a = 1` into [assignment_statement, empty node]. That two-child
+    // exception must reach the native matcher; a second real statement must not.
+    const directory = createProject({ 'sample.go': 'package main\n\nfunc main() {\n\ta = 1\n}\n' });
+
+    const accepted = await astGrepSearchTool.handler({
+      pattern: 'a = 1',
+      language: 'go',
+      path: directory,
+    });
+    const acceptedText = accepted.content[0]?.text ?? '';
+    expect(acceptedText).not.toContain('Patterns must be valid AST nodes for the language');
+    expect(acceptedText).toContain('Found 1 match');
+    expect(acceptedText).toContain('sample.go');
+
+    const rejected = await astGrepSearchTool.handler({
+      pattern: 'a = 1\nb = 2',
+      language: 'go',
+      path: directory,
+    });
+    const rejectedText = rejected.content[0]?.text ?? '';
+    expect(rejectedText).toContain('Patterns must be valid AST nodes for the language');
+    expect(rejectedText).not.toContain('No matches found');
+  });
+
   it('rejects an invalid replace pattern without modifying the file', async () => {
     const directory = createProject({ 'sample.ts': 'run();\n' });
     const file = join(directory, 'sample.ts');
