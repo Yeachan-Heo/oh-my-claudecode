@@ -122,7 +122,7 @@ export interface AutopilotState {
 }
 
 export interface AutopilotConfig {
-  maxIterations?: number;              // no default: no user cap; the built-in Stop cap of 20 applies
+  maxIterations?: number;              // no default: no cap. The Stop hook reads 1 to 19 only (scripts/persistent-mode.mjs, autopilotIterationCap); 20 or more sets no cap
   maxExpansionIterations?: number;     // default: 2
   maxArchitectIterations?: number;     // default: 5
   maxQaCycles?: number;                // default: 5
