@@ -728,60 +728,6 @@ const file: GroupFile = {
       needs: [],
       docs: 'docs/TOOLS.md',
     },
-    {
-      id: 'allow-bash',
-      group: 'safety',
-      title: 'Bash without approval',
-      summary: 'Pre-approves Bash in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowBash', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'on',
-          text: 'In a createOmcSession() session, Bash runs without a permission prompt.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
-    {
-      id: 'allow-edit',
-      group: 'safety',
-      title: 'Edit without approval',
-      summary: 'Pre-approves Edit in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowEdit', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'on',
-          text: 'In a createOmcSession() session, Edit runs without a permission prompt.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
-    {
-      id: 'allow-write',
-      group: 'safety',
-      title: 'Write without approval',
-      summary: 'Pre-approves Write in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
-      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowWrite', on: true, off: false },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'removes-protection',
-          when: 'on',
-          text: 'In a createOmcSession() session, Write creates or overwrites files without a permission prompt.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
 
     // ----- code and skills -----
     {
@@ -1057,30 +1003,6 @@ const file: GroupFile = {
 
     // ----- long-running work -----
     {
-      id: 'continuation-enforcement',
-      group: 'long-running',
-      title: 'Keep working until the task is done',
-      summary: 'Adds continuation rules to the system prompt in createOmcSession() SDK sessions only; Claude Code ignores it.',
-      switch: {
-        kind: 'config',
-        file: 'omc-jsonc',
-        path: 'features.continuationEnforcement',
-        on: true,
-        off: false,
-      },
-      whenUnset: { state: 'on' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'off',
-          text: 'In a createOmcSession() session, the system prompt loses the continuation rules, so the agent gets less guidance to finish open tasks.',
-        },
-      ],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/REFERENCE.md',
-    },
-    {
       id: 'magic-keywords',
       group: 'planning',
       title: 'Mode trigger words',
@@ -1088,7 +1010,7 @@ const file: GroupFile = {
       switch: {
         kind: 'manual',
         howTo:
-          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc). Each of search, analyze and ultrathink takes a list of words. A list in the project file replaces the user list for that mode. A word equal to a built-in word of its mode adds nothing.',
+          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc), e.g. {"magicKeywords": {"search": ["find"]}}. Each of search, analyze and ultrathink takes a list of words, matched as whole words. A list in the project file replaces the user list for that mode. A word equal to a built-in word of its mode adds nothing.',
       },
       whenUnset: { state: 'on' },
       effects: [],
@@ -1224,23 +1146,9 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_X_API_KEY', feature: 'tools-x' },
     { kind: 'value', name: 'OMC_X_BASE_URL', feature: 'tools-x' },
     { kind: 'value', name: 'OMC_X_MODEL', feature: 'tools-x' },
-    { kind: 'value', name: 'omc-jsonc:magicKeywords.analyze', feature: 'magic-keywords' },
-    { kind: 'value', name: 'omc-jsonc:magicKeywords.search', feature: 'magic-keywords' },
-    { kind: 'value', name: 'omc-jsonc:magicKeywords.ultrathink', feature: 'magic-keywords' },
-    { kind: 'value', name: 'omc-jsonc:permissions.maxBackgroundTasks', feature: 'bg-jobs-gate' },
-    { kind: 'value', name: 'omc-jsonc:qualityGates.deep-interview', feature: 'quality-gates' },
-    { kind: 'value', name: 'omc-jsonc:qualityGates.omc-review', feature: 'quality-gates' },
-    { kind: 'value', name: 'omc-jsonc:qualityGates.ralplan', feature: 'quality-gates' },
-    { kind: 'value', name: 'omc-jsonc:verifyPr.assetsBranch', feature: 'enable-verify-pr' },
-    { kind: 'value', name: 'omc-jsonc:features.lspTools', feature: 'lsp-tools' },
   ],
 
   internal: [
-    {
-      name: 'omc-jsonc:features.parallelExecution',
-      reason:
-        'The env loader sets it from OMC_PARALLEL_EXECUTION, and omc config prints it. Nothing reads it to change behavior; the user switch is parallel-execution in teams.ts.',
-    },
   ],
 };
 

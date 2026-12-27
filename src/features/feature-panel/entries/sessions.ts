@@ -3,8 +3,21 @@
  */
 
 import type { FeatureEntry, GroupFile, SettingEntry } from '../types.js';
+import { retiredReason } from '../retired-reason.js';
 
 const features: FeatureEntry[] = [
+  {
+    id: 'native-first',
+    group: 'sessions',
+    title: 'Prefer native commands',
+    summary: 'Adds one reminder to a top-level session to use the native commands for plain requests.',
+    switch: { kind: 'env', env: 'OMC_NATIVE_FIRST', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
   {
     id: 'auto-checkpoint',
     group: 'sessions',
@@ -344,11 +357,11 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'omc-jsonc:externalModels.rolePreferences',
-    reason: 'No code reads externalModels.rolePreferences; the setting changes nothing.',
+    reason: retiredReason('externalModels.rolePreferences'),
   },
   {
     name: 'omc-jsonc:externalModels.taskPreferences',
-    reason: 'No code reads externalModels.taskPreferences; the setting changes nothing.',
+    reason: retiredReason('externalModels.taskPreferences'),
   },
 ];
 

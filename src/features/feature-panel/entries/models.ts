@@ -138,15 +138,10 @@ const features: FeatureEntry[] = [
     id: 'model-overlay',
     group: 'models',
     title: 'Model overlay (deprecated)',
-    summary: 'Adds model-specific instructions at session start, once you register its hook yourself. Deprecated.',
-    switch: {
-      kind: 'manual',
-      env: 'OMC_MODEL_OVERLAY',
-      off: '0',
-      howTo: 'Register scripts/model-overlay.mjs as a PostModelSwitch hook (docs/HOOKS.md), then set OMC_MODEL_OVERLAY=1. The variable is deprecated.',
-    },
+    summary: 'Model-specific instructions at session start and for subagents. Deprecated.',
+    switch: flag('OMC_MODEL_OVERLAY'),
     whenUnset: OFF,
-    effects: [less('on', 'A model-specific block of up to 1000 characters is added to the session start context, so Claude reads text that is not there otherwise.')],
+    effects: [less('on', 'A model-specific block of up to 1000 characters is added to the session start context and to the start context of subagents, so Claude reads text that is not there otherwise.')],
     surface: 'session',
     needs: [],
     docs: 'docs/MIGRATION.md',
@@ -415,11 +410,57 @@ const features: FeatureEntry[] = [
 ];
 
 const settings: SettingEntry[] = [
+  {
+    kind: 'option',
+    name: 'OMC_ADVISOR_STOP',
+    feature: 'advisor',
+    title: 'Show advisor blocker at next Stop',
+    summary: 'With note, an advisor blocker is shown in the next allowed Stop and holds nothing.',
+    switch: { kind: 'env', env: 'OMC_ADVISOR_STOP', on: 'note', off: 'block' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'off',
+        text: 'Without note, an advisor blocker holds one Stop of the session.',
+      },
+    ],
+  },
+  {
+    kind: 'option',
+    name: 'OMC_PROVIDER_DENIAL_NOTICE',
+    feature: 'provider-workers',
+    title: 'Name refused tools in provider results',
+    summary: 'Names the tools a provider worker was refused in its result warnings and task header.',
+    switch: { kind: 'env', env: 'OMC_PROVIDER_DENIAL_NOTICE', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+  },
   // Advisor (feature advisor).
   val('OMC_ADVISOR_EVERY_MIN', 'advisor'),
   val('OMC_ADVISOR_EVERY_TOOLS', 'advisor'),
   val('OMC_ADVISOR_MODEL', 'advisor'),
   val('OMC_ADVISOR_MAX_USD', 'advisor'),
+  {
+    kind: 'option',
+    name: 'OMC_ADVISOR_SESSION_MAX_USD',
+    feature: 'advisor',
+    title: 'Spending cap for advisor reviews',
+    summary: 'Caps what the advisor may spend in one session, in USD.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_ADVISOR_SESSION_MAX_USD',
+      howTo: 'Set it to a positive number of USD in the environment. Unset, the advisor has no session cap.',
+    },
+    whenUnset: { state: 'depends', note: 'No session cap unless set.' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'An advisor review is refused once the session has reached this spend.',
+      },
+    ],
+  },
   val('OMC_ADVISOR_CLAUDE_BIN', 'advisor'),
 
   // GitHub Copilot gateway (feature copilot-gateway).

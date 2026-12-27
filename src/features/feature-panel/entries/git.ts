@@ -9,6 +9,36 @@ import type { GroupFile } from '../types.js';
 const file: GroupFile = {
   features: [
     {
+      id: 'psm-pr-consent',
+      group: 'git',
+      title: 'Consent for a foreign pull request',
+      summary: 'Reviewing a foreign pull request needs a recorded consent for its exact commit.',
+      switch: { kind: 'env', env: 'OMC_PSM_PR_CONSENT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'The skill inline review steps stop; the review runs through psm.sh review, and a pull request that is not from a collaborator or that the precheck flagged needs psm.sh approve for its exact commit.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'review-suggest-units',
+      group: 'git',
+      title: 'Suggest review units in the review plan',
+      summary: 'Adds suggested review units and extra passes to the omc review plan.',
+      switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'auto-commit',
       group: 'git',
       title: "Commit each turn's changes",
@@ -594,11 +624,6 @@ const file: GroupFile = {
       kind: 'value',
       name: 'OMC_USER_TIMEZONE',
       feature: 'time-envelope',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_WEIXIN_TOKEN',
-      feature: 'notify',
     },
   ],
   internal: [

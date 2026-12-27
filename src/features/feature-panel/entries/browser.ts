@@ -633,6 +633,54 @@ const file: GroupFile = {
   settings: [
     {
       kind: 'option',
+      name: 'OMC_MEDIA_ASK_REMOTE',
+      feature: 'media-understanding',
+      title: 'Hold back a remote speech URL',
+      summary: 'A remote OMC_VOICE_STT_URL gets no audio unless OMC_MEDIA_REMOTE=1 is also set.',
+      switch: { kind: 'env', env: 'OMC_MEDIA_ASK_REMOTE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'With no OMC_VOICE_STT_CMD, a speech URL that is not on loopback is removed from the speech step, so no audio is sent, unless OMC_MEDIA_REMOTE=1 is set.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_MEDIA_REMOTE',
+      feature: 'media-understanding',
+      title: 'Allow audio to a remote speech URL',
+      summary: 'With OMC_MEDIA_ASK_REMOTE=1, lets audio go to a remote OMC_VOICE_STT_URL.',
+      switch: { kind: 'env', env: 'OMC_MEDIA_REMOTE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'With OMC_MEDIA_ASK_REMOTE=1 and no OMC_VOICE_STT_CMD, the audio of a media file goes to the remote OMC_VOICE_STT_URL.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_MEDIA_VIDEO_SPEECH',
+      feature: 'media-understanding',
+      title: 'Transcribe the audio of videos',
+      summary: 'Adds the transcript of a video audio track below its frame contact sheet.',
+      switch: { kind: 'env', env: 'OMC_MEDIA_VIDEO_SPEECH', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Runs the speech recognizer on the audio of each video; media_read also needs OMC_MEDIA_UNDERSTANDING=1.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_DISCORD_VOICE_AUTOJOIN',
       feature: 'discord-voice',
       title: 'Join channels by itself',
@@ -731,22 +779,6 @@ const file: GroupFile = {
     {
       name: 'OMC_ENABLE_TOOLS',
       reason: 'Written through the tool-group list entries in tool-groups.ts, which hold the switch of each group.',
-    },
-    {
-      name: 'OMC_HOST_LOAD_GATE',
-      reason: 'Read by hostLoadGateMode in src/lib/host-load-gate.ts. warn writes one line to stderr when a team start finds the host saturated; enforce refuses the start with its reason. Unset, the gate is off unless a threshold is set, and then it warns. Checked first in startTeamV2 (src/team/runtime-v2.ts).',
-    },
-    {
-      name: 'OMC_HOST_LOAD_GATE_DISABLED',
-      reason: 'Read by hostLoadGateMode in src/lib/host-load-gate.ts: any non-empty value turns the gate off, whatever OMC_HOST_LOAD_GATE and the thresholds say.',
-    },
-    {
-      name: 'OMC_HOST_LOAD_THRESHOLD',
-      reason: 'Read by hostLoadGateMode and checkHostLoadGate in src/lib/host-load-gate.ts. Setting it alone selects warn; with OMC_HOST_LOAD_GATE=enforce a saturated start is refused.',
-    },
-    {
-      name: 'OMC_FREE_MEMORY_THRESHOLD',
-      reason: 'Read by hostLoadGateMode and checkHostLoadGate in src/lib/host-load-gate.ts. Setting it alone selects warn; with OMC_HOST_LOAD_GATE=enforce a saturated start is refused.',
     },
   ],
 };

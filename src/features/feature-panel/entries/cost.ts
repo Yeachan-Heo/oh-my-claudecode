@@ -760,7 +760,7 @@ const file: GroupFile = {
     {
       name: 'OMC_WORKFLOW_REGISTRY',
       reason:
-        'Read only by isRegistryEnabled, whose caller registryAliasLookup has no caller outside the tests, so the variable changes nothing at run time.',
+        'Read by isRegistryEnabled (src/workflow/registry.ts), which registryAliasLookup calls for the alias warning of scripts/keyword-detector.mjs. That hook loads the alias modules only when this or OMC_ALIAS_RESOLVER_ENABLED is 1, true, on or enabled, so with both unset it shows no warning; 0 or off turns the lookup off.',
     },
   ],
 };

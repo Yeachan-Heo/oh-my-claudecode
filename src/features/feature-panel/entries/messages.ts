@@ -1053,6 +1053,26 @@ const group: GroupFile = {
   ],
   settings: [
     {
+      kind: 'option',
+      name: 'OMC_WEIXIN_TOKEN',
+      feature: 'weixin',
+      title: 'Weixin bot token',
+      summary: 'The bot token the weixin platform adapter uses to sign in.',
+      switch: {
+        kind: 'manual',
+        env: 'OMC_WEIXIN_TOKEN',
+        howTo: 'Set OMC_WEIXIN_TOKEN in the environment to the bot token. The adapter does not start without it.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Messages to and from the weixin service are sent with this token.',
+        },
+      ],
+    },
+    {
       kind: 'value',
       name: 'OMC_CHANNEL_ALLOWED_SENDERS',
       feature: 'channel',

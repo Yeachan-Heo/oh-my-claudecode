@@ -4,6 +4,78 @@ import type { GroupFile } from '../types.js';
 const group: GroupFile = {
   features: [
     {
+      id: 'allow-bash',
+      group: 'safety',
+      title: 'Bash without approval',
+      summary: 'Pre-approves Bash in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowBash', on: true, off: false },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Bash runs without a permission prompt.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'allow-edit',
+      group: 'safety',
+      title: 'Edit without approval',
+      summary: 'Pre-approves Edit in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowEdit', on: true, off: false },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Edit runs without a permission prompt.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'allow-write',
+      group: 'safety',
+      title: 'Write without approval',
+      summary: 'Pre-approves Write in createOmcSession() SDK sessions only; Claude Code and omc acp sessions ignore it.',
+      switch: { kind: 'config', file: 'omc-jsonc', path: 'permissions.allowWrite', on: true, off: false },
+      whenUnset: { state: 'on' },
+      effects: [
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'In a createOmcSession() session, Write creates or overwrites files without a permission prompt.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'skill-scan',
+      group: 'safety',
+      title: 'Scan a downloaded skill before import',
+      summary: 'Runs omc skills scan on a skill downloaded from a URL before the import decision.',
+      switch: { kind: 'env', env: 'OMC_SKILL_SCAN', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'The model downloads the skill with curl and runs omc skills scan on it; the import waits for your decision.',
+        },
+      ],
+      surface: 'session',
+      needs: [{ kind: 'program', anyOf: ['curl'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'git-guardrails',
       group: 'safety',
       title: 'Block destructive git commands',
@@ -119,14 +191,14 @@ const group: GroupFile = {
       id: 'security',
       group: 'safety',
       title: 'Strict security mode',
-      summary: 'Strict mode sets the security limits. disableAutoUpdate does nothing in plugin mode.',
+      summary: 'Strict mode turns on the security switches and caps persistent loops at 200 iterations.',
       switch: { kind: 'env', env: 'OMC_SECURITY', on: 'strict', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'restrictToolPaths keeps AST tool paths and tool-output files inside the project. disableExternalLLM refuses non-Claude workers, omc ask and aside, council seats other than claude, media, vision, TTS, X read, voice calls, external memory and ACP aliases other than claude; remote Jev, embedding and background-model addresses are refused too. hardMaxIterations 200 stops persistent loops at 200. disableRemoteMcp refuses omc mcp add and remote calls, leaves Exa and Context7 out of omc serve and ACP sessions, and refuses http or sse skill servers. disableAutoUpdate gates silent auto-update only, which plugin mode never starts. pythonSandbox makes research_exec refuse to run; python_repl is not affected. disableProjectSkills stops project skills from being loaded: the skill injector loads user skills only, and project skill MCP servers are refused.',
+          text: 'Strict mode turns on restrictToolPaths, pythonSandbox, disableProjectSkills, disableAutoUpdate, disableRemoteMcp and disableExternalLLM, and caps hardMaxIterations at 200. Each of those switches has its own feature in the panel.',
         },
         {
           kind: 'removes-protection',
@@ -893,10 +965,6 @@ const group: GroupFile = {
     {
       name: 'OMC_SESSION_ROLE',
       reason: 'Written into a team worker session by its launcher settings (scripts/lib/jev-delegation.mjs); not a setting the user chooses.',
-    },
-    {
-      name: 'OMC_SLASH_SEED_AFTER_FILTERS',
-      reason: 'Read only by src/hooks/bridge.ts, which no installed hook imports; the keyword-detector hook that runs does not read it.',
     },
   ],
 };

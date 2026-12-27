@@ -607,8 +607,28 @@ const file: GroupFile = {
       needs: [],
       docs: 'docs/settings-schema.md#keyworddetectordisabled',
     },
+    {
+      id: 'plan-copy',
+      group: 'planning',
+      title: 'Copy saved plans to a folder',
+      summary: 'When the plan skill saves a plan, it also copies the file to planOutput.directory.',
+      switch: { kind: 'manual', howTo: 'Set planOutput.directory to a folder in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"planOutput": {"directory": "docs/plans"}}. Unset, no copy is made.' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'A copy of each saved plan is written to planOutput.directory, in the repository when it is a relative path.',
+        },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
   ],
   settings: [
+    { kind: 'value', name: 'omc-jsonc:planOutput.directory', feature: 'plan-copy' },
+    { kind: 'value', name: 'omc-jsonc:planOutput.filenameTemplate', feature: 'plan-copy' },
     {
       kind: 'value',
       name: 'OMC_PLAN_REMINDER_CLEAR_HOURS',
@@ -707,14 +727,6 @@ const file: GroupFile = {
     },
   ],
   internal: [
-    {
-      name: 'omc-jsonc:planOutput.directory',
-      reason: 'Read only by the plan path helpers when a config object is passed; the autopilot and ralplan callers pass none, so the value never reaches a plan path. Listed as to be connected.',
-    },
-    {
-      name: 'omc-jsonc:planOutput.filenameTemplate',
-      reason: 'Read only by the plan path helpers when a config object is passed; the autopilot and ralplan callers pass none, so the value never reaches a plan path. Listed as to be connected.',
-    },
     {
       name: 'OMC_PROXY_TRANSPARENT',
       reason: 'Set by omc --headroom for its loopback proxy; a provider process must not inherit it, so the user does not set it.',
