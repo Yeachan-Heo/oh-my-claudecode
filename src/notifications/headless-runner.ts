@@ -60,6 +60,8 @@ interface SessionRecord {
  * Runs one event of a route. A new session gets a random uuid and is recorded once its run succeeds, so a failed
  * first run leaves no record and the next event starts over with a new uuid. A resumed session whose run fails is
  * forgotten too: the next event starts a new session instead of retrying one that may no longer exist.
+ * If the record of a failed session cannot be removed, the promise rejects with both errors. A finished run whose session
+ * cannot be recorded still gives its answer, with a warning.
  *
  * Throws before any run for an unreadable sessions file or a tool entry that is not a plain tool name: a pattern such as
  * Bash(git log:*) is refused, because `--tools` takes names only.
@@ -96,7 +98,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     "--",
     options.prompt,
   ];
-  return new Promise((resolveRun) => {
+  return new Promise((resolveRun, rejectRun) => {
     if (options.signal?.aborted) {
       resolveRun({ ok: false, aborted: true });
       return;
@@ -116,7 +118,13 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
         if (!error) {
           if (resumed === undefined) {
             sessions[options.routeKey] = { sessionId, cwd };
-            writeSessions(options.sessionsFile, sessions);
+            // An exception thrown in this callback would not reject the promise: it would end the whole channel process.
+            try {
+              writeSessions(options.sessionsFile, sessions);
+            } catch (writeError) {
+              // The answer is kept: a rejection would drop it and pay for the run again. The next event starts a new session.
+              console.warn(`headless run finished; the session of ${options.routeKey} could not be recorded: ${messageOf(writeError)}`);
+            }
           }
           resolveRun({ ok: true, exitCode: 0, stdout: stdout.trim() });
           return;
@@ -125,11 +133,16 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           resolveRun({ ok: false, aborted: true });
           return;
         }
+        const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
         if (resumed !== undefined) {
           delete sessions[options.routeKey];
-          writeSessions(options.sessionsFile, sessions);
+          try {
+            writeSessions(options.sessionsFile, sessions);
+          } catch (cleanupError) {
+            rejectRun(new Error(`headless run failed: ${detail}; the session record of ${options.routeKey} could not be removed: ${messageOf(cleanupError)}`));
+            return;
+          }
         }
-        const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
         resolveRun({
           ok: false,
           aborted: false,
@@ -139,6 +152,10 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
       },
     );
   });
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** A missing file holds no sessions. A file that cannot be parsed is an error: no session is started on its basis. */

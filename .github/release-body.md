@@ -2,7 +2,7 @@
 
 ## Release Notes
 
-Release with **15 new features**, **1 security improvement**, **17 bug fixes**, **7 other changes** across **56 merged PRs**.
+Release with **15 new features**, **1 security improvement**, **18 bug fixes**, **7 other changes** across **57 merged PRs**.
 
 ### Highlights
 
@@ -53,6 +53,7 @@ Release with **15 new features**, **1 security improvement**, **17 bug fixes**, 
 - **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
 - **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
 - **fix: make Teams transcripts, WhatsApp pairing and phone calls work with the real services** (#6245)
+- **fix: keep phone calls connected, watch reopened PRs and survive session-file errors** (#6246)
 - **fix(team): start detached teams on tmux servers without a current target** (#6044)
 
 ### Documentation
@@ -76,7 +77,7 @@ Release with **15 new features**, **1 security improvement**, **17 bug fixes**, 
 
 ### Stats
 
-- **56 PRs merged** | **15 new features** | **17 bug fixes** | **1 security/hardening improvement** | **7 other changes**
+- **57 PRs merged** | **15 new features** | **18 bug fixes** | **1 security/hardening improvement** | **7 other changes**
 
 ### Install / Update
 

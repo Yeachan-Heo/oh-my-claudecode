@@ -21,6 +21,7 @@ interface Script {
   /** A host whose rate_limit endpoint answers with an error (a GitHub Enterprise host with the endpoint disabled). */
   rateDisabledHost?: string;
   head: string;
+  state?: string;
 }
 
 function stamp(seconds: number): string {
@@ -46,7 +47,7 @@ function scriptedGh(script: Script) {
     if (joined.startsWith('pr view ')) {
       return {
         code: 0,
-        stdout: JSON.stringify({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }),
+        stdout: JSON.stringify({ state: script.state ?? 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }),
         stderr: '',
       };
     }
@@ -225,6 +226,22 @@ describe('runPrWatchCycle', () => {
     expect(events[0].summary).toContain('frank');
     expect(events[0].summary).not.toContain('dave');
     expect(events[0].summary).not.toContain('erin');
+  });
+
+  it('reads a closed PR again once it is reopened and added again', async () => {
+    const script: Script = { checks: '[]', comments: [], rate: RATE_OK, head: 'abc123', state: 'CLOSED' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    await runPrWatchCycle(context(gh.run), state);
+    expect(readRecord(GITHUB_12, root)?.lastState).toBe('CLOSED');
+
+    script.state = 'OPEN';
+    script.checks = JSON.stringify([{ name: 'build', bucket: 'fail' }]);
+    expect((await runPrWatchCycle(context(gh.run), state)).polled).toBe(0);
+    addWatch({ ...GITHUB_12, url: URL_12, cwd: '/w/app', nowMs: 2 }, root);
+    expect((await runPrWatchCycle(context(gh.run), state)).polled).toBe(1);
+    expect(readRecord(GITHUB_12, root)?.lastState).toBe('OPEN');
+    expect(claimPending('/w/app', 's1', root).map((event) => event.kind)).toEqual(['state_change', 'ci_failure']);
   });
 
   it('polls a rotating window when more PRs are watched than the limit', async () => {

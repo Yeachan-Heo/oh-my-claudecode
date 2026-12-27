@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -166,6 +166,36 @@ describe("headless runner", () => {
 
     expect(next).toEqual({ ok: true, exitCode: 0, stdout: "stub answer" });
     expect(calls()[2]).toContain("--session-id");
+  });
+
+  it("rejects with both errors when the record of a session that failed to resume cannot be removed", async () => {
+    const state = join(dir, "state");
+    const sessionsFile = join(state, "sessions.json");
+    mkdirSync(state);
+    await runHeadlessTurn({ ...options, sessionsFile });
+    const breaking = join(dir, "claude-breaking");
+    // The run replaces the directory of the sessions file with a plain file, so the rewrite after it fails.
+    writeFileSync(breaking, `#!/bin/sh\nrm -r '${state}'\n: > '${state}'\necho boom >&2\nexit 1\n`);
+    chmodSync(breaking, 0o755);
+
+    await expect(runHeadlessTurn({ ...options, claudeCommand: breaking, sessionsFile }))
+      .rejects.toThrow(/^headless run failed: boom; the session record of owner\/repo#issue:12 could not be removed: /);
+  });
+
+  it("still gives the answer of a finished first run whose session cannot be recorded, with a warning", async () => {
+    const state = join(dir, "state");
+    const breaking = join(dir, "claude-breaking");
+    writeFileSync(breaking, `#!/bin/sh\n: > '${state}'\necho done\n`);
+    chmodSync(breaking, 0o755);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await runHeadlessTurn({ ...options, claudeCommand: breaking, sessionsFile: join(state, "sessions.json") }))
+        .toEqual({ ok: true, exitCode: 0, stdout: "done" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("the session of owner/repo#issue:12 could not be recorded: "));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("does not resume a session that was started in another directory", async () => {

@@ -232,8 +232,7 @@ export class CallManager {
 
   /** The callee's words go to the agent, which writes the line. Writes no agent line: the caller decides when it is written. */
   private async draft(callId: string, heard: string | null, opening: boolean): Promise<string> {
-    let record = this.get(callId);
-    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    let record = this.speakable(callId);
     // The prompt adds the callee's words after the transcript, so the transcript passed on is the one before them.
     const before = record.transcript;
     if (heard !== null) record = this.append(record, 'callee', heard);
@@ -324,8 +323,7 @@ export class CallManager {
 
   /** Speaks a line on the call through the provider, without writing it to the transcript. */
   async sayOnCall(callId: string, text: string): Promise<void> {
-    const record = this.get(callId);
-    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    const record = this.speakable(callId);
     if (record.providerCallId === undefined) throw new Error(`call ${callId} is not connected yet`);
     await this.options.provider.say({ callId, providerCallId: record.providerCallId }, text);
     // The line replaced the call's TwiML: a turn still in flight is dropped with its line, and the silent rounds start again.
@@ -337,6 +335,14 @@ export class CallManager {
   async speakAgentLine(callId: string, text: string): Promise<void> {
     await this.sayOnCall(callId, text);
     this.writeAgentLine(callId, text);
+  }
+
+  /** An open call that takes single lines. On a realtime call a line would replace the media stream and so end the call. */
+  private speakable(callId: string): CallRecord {
+    const record = this.get(callId);
+    if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+    if (record.mode === 'realtime') throw new Error(`call ${callId} is realtime: its live session does the talking, so no line can be spoken on it`);
+    return record;
   }
 
   /** Says the owner's own line on the call, verbatim, and records it as the owner's. */

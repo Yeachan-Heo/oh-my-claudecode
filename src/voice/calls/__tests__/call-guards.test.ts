@@ -299,7 +299,7 @@ describe('turn longer than the webhook wait', () => {
     await settle();
     const spoken = await ask();
     expect(spoken.body).toContain('<Speak language="pl-PL">Witam</Speak>');
-    expect(spoken.body).toContain('<Wait length="3600"/>');
+    expect(spoken.body).toContain('<Wait length="14400"/>');
     expect(spoken.body).not.toContain('<Hangup');
     expect(gate.consult).toHaveBeenCalledTimes(1);
     expect(manager.get(call.callId).state).toBe('answered');

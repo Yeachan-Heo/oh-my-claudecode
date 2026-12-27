@@ -433,9 +433,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('activates a mode from a polite Russian request phrased with a question mark', () => {
     expect(detectedModes('можешь запустить autopilot и собрать приложение?', script)).toEqual(['AUTOPILOT']);
     expect(detectedModes('Можешь включить autopilot?', script)).toEqual(['AUTOPILOT']);
-    // The script keeps the English-equivalent RALPLAN gate (#997); the template maps this request to RALPH.
-    const expectedMode = script === SCRIPT_PATH ? 'RALPLAN' : 'RALPH';
-    expect(detectedModes('можешь запустить ralph и починить тесты?', script)).toEqual([expectedMode]);
+    // Both detectors apply the same RALPLAN gate (#997) to an underspecified ralph request.
+    expect(detectedModes('можешь запустить ralph и починить тесты?', script)).toEqual(['RALPLAN']);
   });
 
   it('finds a final cancellation after repeated informational mentions', () => {
@@ -576,15 +575,15 @@ describe('keyword detector: Russian activation verbs', () => {
 const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   // Quotes: a whole-line quotation masks its content; a stray mark or an apostrophe before a digit does not.
   ['The “ key is broken.\ncancelomc\nAlso the ” key.', ['CANCEL'], ['CANCEL']],
-  ['запусти $ralph', ['RALPLAN'], ['RALPH']],
-  ['запусти $ralph и почини тесты', ['RALPLAN'], ['RALPH']],
+  ['запусти $ralph', ['RALPLAN'], ['RALPLAN']],
+  ['запусти $ralph и почини тесты', ['RALPLAN'], ['RALPLAN']],
   ['не надо запускать $ralph', [], []],
   ['не запускай $ralph', [], []],
   ['как запустить $ralph?', [], []],
   ['что делает $ralph?', [], []],
   ['Stray “ here\nstopomc\nand ” there', ['CANCEL'], ['CANCEL']],
   ['Font has ‘ glyph issues.\ncancelomc\nCheck ’ too.', ['CANCEL'], ['CANCEL']],
-  ['Font has “ glyph issues.\nralph fix it\nCheck ” too.', ['RALPLAN'], ['RALPH']],
+  ['Font has “ glyph issues.\nralph fix it\nCheck ” too.', ['RALPLAN'], ['RALPLAN']],
   ['Port the ‘90s theme.\nautopilot fix the CSS\nKeep the users’ settings.', ['AUTOPILOT'], ['AUTOPILOT']],
   ["'90s theme first.\nautopilot fix the CSS\nAlso keep the styles of the users'", ['AUTOPILOT'], ['AUTOPILOT']],
   ['The stray char is: "\nautopilot fix the parser\nand it also appears as ".', ['AUTOPILOT'], ['AUTOPILOT']],
@@ -614,10 +613,10 @@ const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   ['Почини то, что сказал ревьюер, и включи autopilot', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Клиент говорит, что всё сломано: запусти autopilot и почини', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Как я написал выше, autopilot: почини тесты', ['AUTOPILOT'], ['AUTOPILOT']],
-  ['Почини логгер, который пишет в файл, и запусти ralph', ['RALPLAN'], ['RALPH']],
-  ['Как я уже сказал, запусти ralph', ['RALPLAN'], ['RALPH']],
+  ['Почини логгер, который пишет в файл, и запусти ralph', ['RALPLAN'], ['RALPLAN']],
+  ['Как я уже сказал, запусти ralph', ['RALPLAN'], ['RALPLAN']],
   // Polite requests: a negated can-form or a question clause («почему», «зачем») is not a request.
-  ['можешь запустить ralph и починить тесты?', ['RALPLAN'], ['RALPH']],
+  ['можешь запустить ralph и починить тесты?', ['RALPLAN'], ['RALPLAN']],
   ['Почему ты не можешь запустить autopilot?', [], []],
   ['не можешь запустить autopilot?', [], []],
   ['ты не можешь запустить autopilot, пока идут тесты, верно?', [], []],
@@ -625,11 +624,11 @@ const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   ['Зачем ты можешь включить autopilot?', [], []],
   // Reported speech gates only a command on the same clause; a report with a line break or a question stays open.
   ['Тестировщик написал:\n«кнопка не работает»\nautopilot почини кнопку', ['AUTOPILOT'], ['AUTOPILOT']],
-  ['Ревьюер сказал: слишком сложно. ralph: упрости модуль', ['RALPLAN'], ['RALPH']],
+  ['Ревьюер сказал: слишком сложно. ralph: упрости модуль', ['RALPLAN'], ['RALPLAN']],
   ['Компилятор пишет: undefined symbol. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
-  ['Клиент пишет: всё падает.\nralph fix the crash', ['RALPLAN'], ['RALPH']],
+  ['Клиент пишет: всё падает.\nralph fix the crash', ['RALPLAN'], ['RALPLAN']],
   ['Пользователи пишут: запуск падает с ошибкой. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
-  ['Лог пишет: подключение разорвано. ralph: почини переподключение', ['RALPLAN'], ['RALPH']],
+  ['Лог пишет: подключение разорвано. ralph: почини переподключение', ['RALPLAN'], ['RALPLAN']],
   ['Саппорт пишет: включил тёмную тему, и всё пропало. autopilot: исправь стили', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Клиент пишет: включается белый экран. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Тестировщик написал: начинает тормозить через час. autopilot найди причину', ['AUTOPILOT'], ['AUTOPILOT']],
