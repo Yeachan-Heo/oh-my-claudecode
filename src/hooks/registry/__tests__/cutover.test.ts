@@ -47,6 +47,26 @@ describe('hook dispatcher cutover flags (#3708)', () => {
     expect(isDispatcherEnabled()).toBe(false);
   });
 
+  it('empty OMC_HOOK_DISPATCHER does not hide the OMC_HOOK_CUTOVER alias', () => {
+    process.env.OMC_HOOK_DISPATCHER = '';
+    process.env.OMC_HOOK_CUTOVER = 'off';
+    expect(isDispatcherEnabled()).toBe(false);
+    expect(isFamilyCutoverEnabled('PostToolUse')).toBe(false);
+  });
+
+  it('whitespace-only OMC_HOOK_DISPATCHER counts as unset', () => {
+    process.env.OMC_HOOK_DISPATCHER = '   ';
+    process.env.OMC_HOOK_CUTOVER = 'false';
+    expect(isDispatcherEnabled()).toBe(false);
+  });
+
+  it('empty OMC_HOOK_ROLLBACK does not hide OMC_HOOK_DISPATCHER_ROLLBACK', () => {
+    process.env.OMC_HOOK_ROLLBACK = '';
+    process.env.OMC_HOOK_DISPATCHER_ROLLBACK = 'Stop';
+    expect(isFamilyCutoverEnabled('Stop')).toBe(false);
+    expect(isFamilyCutoverEnabled('SessionStart')).toBe(true);
+  });
+
   it('per-family rollback keeps other families cut over', () => {
     process.env.OMC_HOOK_ROLLBACK = 'PreToolUse,PostToolUse';
     expect(isFamilyCutoverEnabled('PreToolUse')).toBe(false);

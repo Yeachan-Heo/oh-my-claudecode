@@ -327,6 +327,21 @@ describe('workflow profile activation hook fixtures (#3487)', () => {
     }
   });
 
+  it('keeps the text inside private tags out of the workflow state of a named profile invocation', () => {
+    // scripts/keyword-detector.mjs is the hook of the plugin; the standalone template copy has no private-tag support.
+    const script = join(ROOT, 'scripts', 'keyword-detector.mjs');
+    const { cwd, configHome } = createFixture();
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship the release <private>hunter2</private>', cwd, configHome, undefined, { OMC_PRIVATE_TAGS: '1' });
+      const state = stateBytes(cwd);
+      expect(state).not.toBeNull();
+      expect(state!.toString()).toContain('ship the release');
+      expect(state!.toString()).not.toContain('hunter2');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(HOOKS)('ignores profile config above the git root and falls back to the user profile through %s', (script) => {
     const { cwd, configHome, nested, parent } = createNestedGitFixture();
     try {
@@ -482,6 +497,60 @@ describe('workflow profile activation hook fixtures (#3487)', () => {
       expect(resumed.workflowRunId).toBe(paused.workflowRunId);
       expect(resumed.pipelineTracking).toEqual(paused.pipelineTracking);
       expect(resumed.prompt).toBe(paused.prompt);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives the knowledge note on a named workflow start through %s with OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    try {
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '1' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives no knowledge note on a named workflow start through %s without OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    try {
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('[OMC WORK CONTEXT');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives the knowledge note when a paused named run resumes through %s with OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    const statePath = statePathFor(cwd);
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship it', cwd, configHome);
+      const paused = JSON.parse(readFileSync(statePath, 'utf8'));
+      paused.active = false;
+      writeFileSync(statePath, JSON.stringify(paused, null, 2));
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '1' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives no knowledge note when a paused named run resumes through %s without OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    const statePath = statePathFor(cwd);
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship it', cwd, configHome);
+      const paused = JSON.parse(readFileSync(statePath, 'utf8'));
+      paused.active = false;
+      writeFileSync(statePath, JSON.stringify(paused, null, 2));
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('[OMC WORK CONTEXT');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

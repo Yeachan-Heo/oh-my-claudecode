@@ -22,7 +22,7 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import type { CompactCheckpoint } from './index.js';
 
 /** @deprecated no replacement; removal in the next major */
@@ -32,6 +32,8 @@ export const CHECKPOINT_MAX_BYTES = 256 * 1024;
 export const RESTORE_CONTEXT_MAX_CHARS = 1200;
 
 const RESTORE_MARKER_MAX_BYTES = 16 * 1024;
+const RESTORE_STORY_CHARS = 80;
+const RESTORE_ARTIFACT_CHARS = 240;
 const RESTORE_LOCK_RETRY_ATTEMPTS = 100;
 const RESTORE_LOCK_RETRY_MS = 10;
 const CHECKPOINT_FILE_PATTERN = /^checkpoint-.+\.json$/;
@@ -354,7 +356,7 @@ function checkpointOrderForSession(
   sessionId: string,
 ): CheckpointOrder | null {
   try {
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     const context = getCanonicalCheckpointContext(omcRoot);
     if (!context) return null;
     const resolved = resolveContainedRegularPath(context, omcRoot, checkpointPath);
@@ -501,7 +503,7 @@ function newestSessionMarkerClaim(
 function isCheckpointRestored(directory: string, sessionId: string, checkpointPath: string): boolean {
   try {
     if (!isValidSessionId(sessionId)) return false;
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     const target = getRestoreMarkerTarget(omcRoot, sessionId);
     if (!target) return false;
     const newest = newestSessionMarkerClaim(directory, target, sessionId);
@@ -524,7 +526,7 @@ export function markCheckpointRestored(
 ): RestoreMarkerStatus {
   if (!isValidSessionId(sessionId)) return 'invalid_session_id';
   try {
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     if (!ensureRestoreMarkerTarget(omcRoot, sessionId)) return 'unsupported';
     const target = getRestoreMarkerTarget(omcRoot, sessionId);
     if (!target) return 'failed';
@@ -628,7 +630,7 @@ function sortNewestFirst(candidates: ScoredCandidate[]): ScoredCandidate[] {
 /** @deprecated no replacement; removal in the next major */
 export function findLatestCheckpointForRestore(directory: string, sessionId: string): RestoreCandidate {
   if (!isValidSessionId(sessionId)) return { ok: false, reason: 'invalid_session_id' };
-  const omcRoot = getOmcRoot(directory);
+  const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
   const checkpointDir = join(omcRoot, 'state', 'checkpoints');
   const context = getCanonicalCheckpointContext(omcRoot);
   if (!context) return { ok: false, reason: 'missing' };
@@ -640,21 +642,26 @@ export function findLatestCheckpointForRestore(directory: string, sessionId: str
     const checkpoint = parseCheckpoint(omcRoot, candidate, context);
     if (checkpoint?.session_id === sessionId) {
       const raw = readBoundedCheckpoint(candidate.verified.path, candidate.verified);
-      if (raw !== null) {
-        try {
-          if (JSON.stringify(JSON.parse(raw)) !== JSON.stringify(checkpoint)) continue;
-        } catch {
-          continue;
-        }
-        scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
+      let stable = false;
+      try {
+        stable = raw !== null && JSON.stringify(JSON.parse(raw)) === JSON.stringify(checkpoint);
+      } catch {
+        stable = false;
       }
-    } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+      if (raw !== null && stable) {
+        scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
+      } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+        // requested session, but the re-read or the compare failed: report it as unparseable
+        newestUnparseable = candidate;
+      }
+    } else if (checkpoint === null && (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs)) {
       newestUnparseable = candidate;
     }
   }
   if (scored.length === 0) {
     const candidate = newestUnparseable;
-    return { ok: false, reason: 'malformed', path: candidate?.path, detail: candidate ? `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` : undefined };
+    if (!candidate) return { ok: false, reason: 'no_checkpoints' };
+    return { ok: false, reason: 'malformed', path: candidate.path, detail: `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` };
   }
   sortNewestFirst(scored);
   const newestOverall = scored[0];
@@ -696,10 +703,17 @@ export function formatCheckpointRestoreContext(checkpoint: CompactCheckpoint, pa
     lines.push('', 'Active modes at compaction time:');
     for (const [name, mode] of entries) {
       if (mode === null || typeof mode !== 'object' || Array.isArray(mode)) continue;
-      if ('iteration' in mode && typeof mode.iteration === 'number') lines.push(`- ${name} (iteration ${mode.iteration})`);
-      else if ('cycle' in mode && typeof mode.cycle === 'number') lines.push(`- ${name} (cycle ${mode.cycle})`);
-      else if ('phase' in mode && typeof mode.phase === 'string') lines.push(`- ${name} (phase ${mode.phase})`);
-      else lines.push(`- ${name}`);
+      let line: string;
+      if ('iteration' in mode && typeof mode.iteration === 'number') line = `- ${name} (iteration ${mode.iteration})`;
+      else if ('cycle' in mode && typeof mode.cycle === 'number') line = `- ${name} (cycle ${mode.cycle})`;
+      else if ('phase' in mode && typeof mode.phase === 'string') line = `- ${name} (phase ${mode.phase})`;
+      else line = `- ${name}`;
+      // The active story of an ultragoal plan and the plan artifact path, each bounded (the block stays within 400 bytes).
+      const story = 'story' in mode && typeof mode.story === 'string' ? mode.story : '';
+      const artifact = 'artifact' in mode && typeof mode.artifact === 'string' ? mode.artifact : '';
+      if (story) line += ` story ${story.slice(0, RESTORE_STORY_CHARS)}`;
+      if (artifact) line += ` artifact ${artifact.slice(0, RESTORE_ARTIFACT_CHARS)}`;
+      lines.push(line);
     }
   }
   const todos = checkpoint.todo_summary;

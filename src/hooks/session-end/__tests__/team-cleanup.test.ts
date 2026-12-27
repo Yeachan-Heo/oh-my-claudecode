@@ -57,7 +57,13 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
   };
 });
 
-import { cleanupSessionOwnedTeams } from '../index.js';
+vi.mock('../worker.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../worker.js')>()),
+  spawnSessionEndWorker: vi.fn(() => true),
+}));
+
+import { cleanupSessionOwnedTeams, processSessionEnd } from '../index.js';
+import { readSessionEndJob } from '../cleanup-manifest.js';
 
 describe('processSessionEnd team cleanup (#1632)', () => {
   const INSTANCE_A = '11111111-1111-4111-8111-111111111111';
@@ -65,6 +71,10 @@ describe('processSessionEnd team cleanup (#1632)', () => {
   let tmpDir: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  // Production writes the team's state under its team directory when it reserves the team; discovery counts a state-named team only when that directory exists.
+  const makeTeamDir = (teamName: string): void => {
+    fs.mkdirSync(path.join(tmpDir, '.omc', 'state', 'team', teamName), { recursive: true });
+  };
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-team-cleanup-'));
     previousHome = process.env.HOME;
@@ -90,6 +100,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('records missing team config as preserved instead of deleting ownership evidence', async () => {
     const sessionId = 'pid-1632-missing-config';
+    makeTeamDir('missing-config-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -106,6 +117,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('force-shuts down a session-owned runtime-v2 team from session team state', async () => {
     const sessionId = 'pid-1632-v2';
+    makeTeamDir('delivery-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -135,6 +147,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('records a preserved runtime-v2 shutdown as incomplete cleanup', async () => {
     const sessionId = 'pid-1632-v2-preserved';
+    makeTeamDir('preserved-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'),
@@ -160,6 +173,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a current foreign replacement when an ending-session name hint is stale', async () => {
     const sessionId = 'pid-1632-session-a';
+    makeTeamDir('shared-team');
     const foreignSessionId = 'pid-1632-session-b';
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
@@ -186,6 +200,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves session-owned V2 state when its immutable instance identity is missing', async () => {
     const sessionId = 'pid-1632-missing-instance';
+    makeTeamDir('missing-instance-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -211,12 +226,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
   it('forwards the captured instance identity when the canonical name is replaced during shutdown', async () => {
     const sessionId = 'pid-1632-captured-instance';
     const teamName = 'replacement-team';
-    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     const configPath = path.join(tmpDir, '.omc', 'state', 'team', teamName, 'config.json');
-    fs.mkdirSync(teamSessionDir, { recursive: true });
-    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
-      active: true, session_id: sessionId, team_name: teamName, current_phase: 'team-exec',
-    }), 'utf-8');
     teamCleanupMocks.teamReadConfig.mockResolvedValue({
       instance_id: INSTANCE_A,
       leader_session_id: sessionId,
@@ -240,7 +250,8 @@ describe('processSessionEnd team cleanup (#1632)', () => {
       return { outcome: 'cleaned' };
     });
 
-    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId)).resolves.toEqual({
+    // The name arrives as the captured initial team name (worker.ts passes it), so discovery does not read the config first.
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, [teamName])).resolves.toEqual({
       attempted: [teamName],
       cleaned: [teamName],
       failed: [],
@@ -263,6 +274,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a legacy runtime team referenced by the ending session', async () => {
     const sessionId = 'pid-1632-legacy';
+    makeTeamDir('legacy-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -288,6 +300,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a legacy runtime team even when the old shutdown path would report success', async () => {
     const sessionId = 'pid-1632-legacy-failed';
+    makeTeamDir('legacy-failed-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -375,6 +388,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('authorizes cleanup from config.leader_session_id even when the manifest still stores a tmux target', async () => {
     const sessionId = 'pid-1632-claude-owner';
+    makeTeamDir('tmux-projected-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -407,8 +421,59 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     );
   });
 
+  it.each(['clear', 'resume'])('keeps the leader team running when the session ends with %s', async (reason) => {
+    const sessionId = `pid-5708-${reason}-leader`;
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(teamSessionDir, 'team-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, team_name: 'running-team', current_phase: 'team-exec' }),
+      'utf-8',
+    );
+    teamCleanupMocks.shutdownTeamV2.mockClear();
+    teamCleanupMocks.teamReadConfig.mockResolvedValue({
+      instance_id: INSTANCE_A,
+      leader_session_id: sessionId,
+      workers: [{ name: 'worker-1' }],
+    } as never);
+    teamCleanupMocks.teamReadManifest.mockResolvedValue({ instance_id: INSTANCE_A, leader: { session_id: sessionId } } as never);
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, ['running-team'], reason)).resolves.toEqual({
+      attempted: [],
+      cleaned: [],
+      failed: [],
+    });
+    expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('still shuts down the leader team when the session ends with another reason', async () => {
+    const sessionId = 'pid-5708-exit-leader';
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(teamSessionDir, 'team-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, team_name: 'running-team', current_phase: 'team-exec' }),
+      'utf-8',
+    );
+    teamCleanupMocks.shutdownTeamV2.mockClear();
+    teamCleanupMocks.teamReadConfig.mockResolvedValue({
+      instance_id: INSTANCE_A,
+      leader_session_id: sessionId,
+      workers: [{ name: 'worker-1' }],
+    } as never);
+    teamCleanupMocks.teamReadManifest.mockResolvedValue({ instance_id: INSTANCE_A, leader: { session_id: sessionId } } as never);
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, ['running-team'], 'prompt_input_exit')).resolves.toEqual({
+      attempted: ['running-team'],
+      cleaned: ['running-team'],
+      failed: [],
+    });
+    expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith('running-team', tmpDir, { instanceId: INSTANCE_A, force: true, timeoutMs: 0 });
+  });
+
   it('does not treat a tmux session name as Claude-session ownership', async () => {
     const sessionId = 'pid-1632-tmux-is-not-owner';
+    makeTeamDir('tmux-named-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -434,5 +499,62 @@ describe('processSessionEnd team cleanup (#1632)', () => {
       failed: [{ teamName: 'tmux-named-team', error: 'team-shutdown-preserved:session_owner_missing' }],
     });
     expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('a team named in session state without its team directory yields no cleanup result', async () => {
+    const sessionId = 'pid-1632-named-without-dir';
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
+      active: true, session_id: sessionId, team_name: 'ghost-team', current_phase: 'team-exec',
+    }), 'utf-8');
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId)).resolves.toEqual({
+      attempted: [], cleaned: [], failed: [],
+    });
+    expect(teamCleanupMocks.teamReadConfig).not.toHaveBeenCalled();
+    expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  const writeStateTeam = (sessionId: string, teamName: string): void => {
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
+      active: true, session_id: sessionId, team_name: teamName, current_phase: 'team-exec',
+    }), 'utf-8');
+  };
+  const runSessionEnd = async (sessionId: string): Promise<void> => {
+    await processSessionEnd({
+      session_id: sessionId, transcript_path: path.join(tmpDir, 'missing.jsonl'), cwd: tmpDir, reason: 'other',
+    } as Parameters<typeof processSessionEnd>[0]);
+  };
+
+  it('a state team named without a directory is left out of the durable session-end payload', async () => {
+    const sessionId = 'pid-1632-durable-ghost';
+    writeStateTeam(sessionId, 'ghost-team');
+
+    await runSessionEnd(sessionId);
+
+    // The worker runs team-cleanup with these names and throws team-cleanup-incomplete on any failed entry.
+    const names = readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].payload.initialTeamNames as string[];
+    expect(names).toEqual([]);
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, names)).resolves.toEqual({
+      attempted: [], cleaned: [], failed: [],
+    });
+  });
+
+  it('a state team with a directory but no config is still reported incomplete through session end', async () => {
+    const sessionId = 'pid-1632-durable-dir';
+    makeTeamDir('dir-only-team');
+    writeStateTeam(sessionId, 'dir-only-team');
+
+    await runSessionEnd(sessionId);
+
+    const names = readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].payload.initialTeamNames as string[];
+    expect(names).toEqual(['dir-only-team']);
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, names)).resolves.toEqual({
+      attempted: ['dir-only-team'], cleaned: [],
+      failed: [{ teamName: 'dir-only-team', error: 'team-shutdown-preserved:config_missing_cleanup_evidence' }],
+    });
   });
 });

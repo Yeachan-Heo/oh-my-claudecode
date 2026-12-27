@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { readFile, readdir } from 'fs/promises';
 import { constants as osConstants } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
@@ -7,22 +7,26 @@ import { fileURLToPath } from 'url';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 
 export const ASK_USAGE = [
-  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> <question or task>',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> -p "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --print "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> <question or task>',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> -p "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --print "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --prompt "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt <role> "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt=<role> --prompt "<prompt>"',
   'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
 
-const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'] as const;
+const ASK_PROVIDERS = [
+  'claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse', 'copilot', 'opencode', 'blackbox', 'openhands',
+] as const;
 export type AskProvider = (typeof ASK_PROVIDERS)[number];
 const ASK_PROVIDER_SET = new Set<string>(ASK_PROVIDERS);
 
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
 const ASK_READ_ONLY_FLAG = '--read-only';
 const ASK_ALLOW_WRITE_FLAG = '--allow-write';
+// The whole prompt comes on stdin, not as an argument: a Windows command line holds 32 767 characters.
+const ASK_PROMPT_STDIN_FLAG = '--prompt-stdin';
 // Roles whose advisor runs read-only unless the caller passes --allow-write. Same seven roles as the
 // `readonly` profile. verifier and scientist are not listed: verifier runs tests itself.
 export const ASK_READ_ONLY_ROLES: ReadonlySet<string> = new Set([
@@ -38,12 +42,14 @@ const SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 const ASK_ADVISOR_SCRIPT_ENV = 'OMC_ASK_ADVISOR_SCRIPT';
 const ASK_ADVISOR_SCRIPT_ENV_ALIAS = 'OMX_ASK_ADVISOR_SCRIPT';
 const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
+const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
 
 export interface ParsedAskArgs {
   provider: AskProvider;
   prompt: string;
   agentPromptRole?: string;
   readOnly?: boolean;
+  promptFromStdin?: boolean;
 }
 
 function askUsageError(reason: string): Error {
@@ -54,7 +60,7 @@ function warnDeprecatedAlias(alias: string, canonical: string): void {
   process.stderr.write(`[ask] DEPRECATED: ${alias} is deprecated; use ${canonical} instead.\n`);
 }
 
-function getPackageRoot(): string {
+export function getPackageRoot(): string {
   if (typeof __dirname !== 'undefined' && __dirname) {
     const currentDirName = basename(__dirname);
     const parentDirName = basename(dirname(__dirname));
@@ -77,28 +83,14 @@ function getPackageRoot(): string {
   }
 }
 
-function resolveAskPromptsDir(
-  cwd: string,
-  packageRoot: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const codexHomeOverride = env.CODEX_HOME?.trim();
-  if (codexHomeOverride) {
-    return join(codexHomeOverride, 'prompts');
+/** The directory of a role prompt: $CODEX_HOME/prompts when it holds the role's file, else the package agents. */
+function resolveAskPromptsDir(role: string | undefined, packageRoot: string, env: NodeJS.ProcessEnv): string {
+  const codexHome = env.CODEX_HOME?.trim();
+  const normalizedRole = role?.trim().toLowerCase();
+  if (codexHome && normalizedRole && SAFE_ROLE_PATTERN.test(normalizedRole)
+    && existsSync(join(codexHome, 'prompts', `${normalizedRole}.md`))) {
+    return join(codexHome, 'prompts');
   }
-
-  try {
-    const scopePath = join(cwd, '.omx', 'setup-scope.json');
-    if (existsSync(scopePath)) {
-      const parsed = JSON.parse(readFileSync(scopePath, 'utf-8')) as Partial<{ scope: string }>;
-      if (parsed.scope === 'project' || parsed.scope === 'project-local') {
-        return join(cwd, '.codex', 'prompts');
-      }
-    }
-  } catch {
-    // Ignore malformed persisted scope and fall back to package agents.
-  }
-
   return join(packageRoot, 'agents');
 }
 
@@ -148,6 +140,7 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   let agentPromptRole: string | undefined;
   let explicitReadOnly = false;
   let allowWrite = false;
+  let promptFromStdin = false;
   let prompt = '';
 
   for (let i = 0; i < rest.length; i += 1) {
@@ -159,6 +152,11 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
 
     if (token === ASK_ALLOW_WRITE_FLAG) {
       allowWrite = true;
+      continue;
+    }
+
+    if (token === ASK_PROMPT_STDIN_FLAG) {
+      promptFromStdin = true;
       continue;
     }
 
@@ -196,7 +194,11 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     prompt = [prompt, token].filter(Boolean).join(' ').trim();
   }
 
-  if (!prompt) {
+  if (promptFromStdin) {
+    if (prompt || agentPromptRole) {
+      throw askUsageError(`${ASK_PROMPT_STDIN_FLAG} takes the whole prompt from stdin; give no prompt text or --agent-prompt with it.`);
+    }
+  } else if (!prompt) {
     throw askUsageError('Missing prompt text.');
   }
 
@@ -209,6 +211,7 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     prompt,
     ...(agentPromptRole ? { agentPromptRole } : {}),
     ...(readOnly ? { readOnly } : {}),
+    ...(promptFromStdin ? { promptFromStdin } : {}),
   };
 }
 
@@ -241,6 +244,17 @@ function resolveSignalExitCode(signal: NodeJS.Signals | null): number {
   return 1;
 }
 
+// The whole prompt of `--prompt-stdin`: all of stdin, trimmed. Empty stdin is an error, not an empty prompt.
+async function readPromptFromStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin as AsyncIterable<Buffer>) chunks.push(chunk);
+  const prompt = Buffer.concat(chunks).toString('utf8').trim();
+  if (!prompt) {
+    throw new Error(`[ask] ${ASK_PROMPT_STDIN_FLAG}: stdin holds no prompt text.`);
+  }
+  return prompt;
+}
+
 export async function askCommand(args: string[]): Promise<void> {
   const parsed = parseAskArgs(args);
 
@@ -251,33 +265,51 @@ export async function askCommand(args: string[]): Promise<void> {
     );
   }
 
+  if (parsed.provider === 'copilot' && process.env.OMC_COPILOT_CLI !== '1') {
+    throw new Error(
+      '[ask] provider "copilot" is off. Set OMC_COPILOT_CLI=1 to enable it; it needs the copilot CLI on PATH and a login.',
+    );
+  }
+
   const packageRoot = getPackageRoot();
   const advisorScriptPath = resolveAskAdvisorScriptPath(packageRoot);
-  const promptsDir = resolveAskPromptsDir(process.cwd(), packageRoot, process.env);
+  const promptsDir = resolveAskPromptsDir(parsed.agentPromptRole, packageRoot, process.env);
 
   if (!existsSync(advisorScriptPath)) {
     throw new Error(`[ask] advisor script not found: ${advisorScriptPath}`);
   }
 
-  let finalPrompt = parsed.prompt;
+  const prompt = parsed.promptFromStdin ? await readPromptFromStdin() : parsed.prompt;
+  let finalPrompt = prompt;
   if (parsed.agentPromptRole) {
     const agentPromptContent = await resolveAgentPromptContent(parsed.agentPromptRole, promptsDir);
     finalPrompt = `${agentPromptContent}\n\n${parsed.prompt}`;
   }
 
-  const child = spawnSync(
-    process.execPath,
-    [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider, finalPrompt],
-    {
+  // A stdin prompt is kept out of the argument list and the environment: Windows caps both. The advisor then takes the prompt it
+  // receives as the original task, so the variables that carry the task are removed from its environment.
+  const advisorArgs = [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider];
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (parsed.promptFromStdin) {
+    delete env[ASK_ORIGINAL_TASK_ENV];
+    delete env[ASK_ORIGINAL_TASK_ENV_ALIAS];
+  } else {
+    env[ASK_ORIGINAL_TASK_ENV] = parsed.prompt;
+  }
+  const child = parsed.promptFromStdin
+    ? spawnSync(process.execPath, [...advisorArgs, ASK_PROMPT_STDIN_FLAG], {
       cwd: process.cwd(),
-      env: {
-        ...process.env,
-        [ASK_ORIGINAL_TASK_ENV]: parsed.prompt,
-      },
+      env,
+      input: finalPrompt,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    : spawnSync(process.execPath, [...advisorArgs, finalPrompt], {
+      cwd: process.cwd(),
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-    },
-  );
+    });
 
   if (child.stdout && child.stdout.length > 0) {
     process.stdout.write(child.stdout);

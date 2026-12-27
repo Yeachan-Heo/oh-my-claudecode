@@ -95,10 +95,7 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
   'deep-interview': (text) => OUROBOROS_BRAND_AT_START.test(text),
 };
 
-/**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
- */
+/** Priority order for keyword detection. */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',
   'ralplan', 'tdd', 'code-review', 'security-review',
@@ -171,8 +168,8 @@ export interface ExplicitWorkflowSlashInvocation {
  * Parse an explicit workflow slash invocation at the start of a prompt.
  *
  * Recognizes `/<skill>`, `/omc:<skill>`, and `/oh-my-claudecode:<skill>` for
- * the canonical workflow skill list. Code fences and inline backticks are
- * stripped first so quoted commands do not match. The trailing lookahead
+ * the canonical workflow skill list. The slash must open the raw prompt, so a
+ * leading code fence or inline backtick span does not move it to the start. The trailing lookahead
  * (whitespace, end-of-text, or punctuation) prevents file paths like
  * `/ralph-logs/foo.txt` from matching `/ralph`.
  *
@@ -182,11 +179,10 @@ export function parseExplicitWorkflowSlashInvocation(
   promptText: string,
 ): ExplicitWorkflowSlashInvocation | null {
   if (typeof promptText !== 'string' || promptText.length === 0) return null;
-  const stripped = removeCodeBlocks(promptText);
-  const match = WORKFLOW_SLASH_PATTERN.exec(stripped);
+  const match = WORKFLOW_SLASH_PATTERN.exec(promptText);
   if (!match) return null;
   const skill = match[1].toLowerCase() as CanonicalWorkflowSlashSkill;
-  const args = stripped.slice(match[0].length).trim();
+  const args = removeCodeBlocks(promptText.slice(match[0].length)).trim();
   return { skill, args, raw: match[0] };
 }
 
@@ -208,7 +204,13 @@ export function removeCodeBlocks(text: string): string {
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
   /^\s*\[MAGIC KEYWORDS?(?: DETECTED)?:.*$/i;
 const ROLE_BOUNDARY_PATTERN =
-  /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
+  /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)(?=[\s/>])[^>]*>/i;
+// An opening role tag starts a block only when it is not self-closing and its closing tag is not on the same line.
+function opensRoleBlock(trimmed: string): boolean {
+  if (/^<\s*\//.test(trimmed) || /\/\s*>$/.test(trimmed)) return false;
+  const role = ROLE_BOUNDARY_PATTERN.exec(trimmed)?.[1] ?? '';
+  return !new RegExp(`</\\s*${role}\\s*>`, 'i').test(trimmed);
+}
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
@@ -244,7 +246,7 @@ function stripPastedCommandPayloads(text: string): string {
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
-        insideRoleBlock = !/^<\s*\//.test(trimmed);
+        insideRoleBlock = opensRoleBlock(trimmed);
         insideMagicKeywordBlock = false;
         magicBlockSawUserRequest = false;
         magicBlockSawRequestPayload = false;
@@ -283,7 +285,7 @@ function stripPastedCommandPayloads(text: string): string {
     }
 
     if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
-      insideRoleBlock = !/^<\s*\//.test(trimmed);
+      insideRoleBlock = opensRoleBlock(trimmed);
       continue;
     }
 
@@ -313,7 +315,8 @@ function stripPastedCommandPayloads(text: string): string {
     }
 
     if (insideDiffBlock) {
-      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      // Diff context lines start with a space, so the untrimmed line is tested as well.
+      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(line))) {
         continue;
       }
       insideDiffBlock = false;
@@ -401,6 +404,8 @@ export function sanitizeForKeywordDetection(text: string): string {
   result = result.replace(/<!--[\s\S]*?-->/g, '');
   // Keep optional closing-tag attributes on one line and stop at adjacent tags.
   result = result.replace(/<(\w[\w-]*)[\s>][\s\S]*?<\/\1(?:[ \t][^<>\r\n]*)?>/g, '');
+  // An opening system-reminder with no closing tag is truncated hook context: drop it to the end, as an unclosed role block was dropped before.
+  result = result.replace(/^[ \t]*<system-reminder\b[^>]*>[\s\S]*$/m, '');
   // Remove self-closing XML tags
   result = result.replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '');
   // Remove URLs
@@ -1016,7 +1021,9 @@ function hasExplicitAutopilotInvocationContext(
       // parenStart is the index within sentenceText (which starts at lineStart).
       const keywordStartInSentence = position - lineStart;
       const keywordEndInSentence = keywordStartInSentence + keywordLength;
-      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence < sentenceText.length - 1;
+      // Under OMC_KEYWORD_QUESTION_GATE=1 a keyword ending right before the closing ")" counts as inside; otherwise as on dev.
+      const keywordEndLimit = process.env.OMC_KEYWORD_QUESTION_GATE === '1' ? sentenceText.length : sentenceText.length - 1;
+      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence < keywordEndLimit;
       
       if (keywordInsideParens) {
         // Preserve polite-request exemptions: AUTOPILOT_REQUEST_START already exempts "can/could/would/will you"
@@ -1176,8 +1183,8 @@ export function detectKeywordsWithType(
   // The general sanitizer strips bare `/word` tokens as file paths, so bare
   // commands like `/ralph fix auth` would otherwise never match. This must be
   // robust to surrounding whitespace, namespace prefixes (`/omc:`,
-  // `/oh-my-claudecode:`), and code-fence/backtick wrapping (handled inside
-  // the parser via removeCodeBlocks).
+  // `/oh-my-claudecode:`). A code fence or backtick before the slash is not an
+  // invocation, so the parser matches the raw prompt.
   const explicitSlash = parseExplicitWorkflowSlashInvocation(text);
   const explicitSlashType = explicitSlash
     ? SLASH_SKILL_TO_KEYWORD_TYPE[explicitSlash.skill]
@@ -1279,8 +1286,6 @@ export interface TaskSizeFilterOptions {
   largeWordLimit?: number;
   /** Suppress heavy modes for small tasks. Default: true */
   suppressHeavyModesForSmallTasks?: boolean;
-  /** Jev-provided task size result (used in active mode). Overrides heuristic if provided. */
-  jevTaskSizeResult?: TaskSizeResult;
 }
 
 /**
@@ -1308,7 +1313,6 @@ export function getAllKeywordsWithSizeCheck(
     smallWordLimit = 50,
     largeWordLimit = 200,
     suppressHeavyModesForSmallTasks = true,
-    jevTaskSizeResult,
   } = options;
 
   // Claude Code handles ultrathink natively. Keep it out of bridge routing
@@ -1316,11 +1320,11 @@ export function getAllKeywordsWithSizeCheck(
   const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
 
   if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
-    return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
+    return { keywords, taskSizeResult: null, suppressedKeywords: [] };
   }
 
   const thresholds: TaskSizeThresholds = { smallWordLimit, largeWordLimit };
-  const taskSizeResult = jevTaskSizeResult ?? classifyTaskSize(text, thresholds);
+  const taskSizeResult = classifyTaskSize(text, thresholds);
 
   // Only suppress heavy modes for small tasks
   if (taskSizeResult.size !== 'small') {
@@ -1389,7 +1393,8 @@ const WELL_SPECIFIED_SIGNALS: RegExp[] = [
   // References specific paths with directory separators
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
   // References specific functions/classes/methods by keyword
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   // CamelCase identifiers (likely symbol names: processKeyword, getUserById)
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   // PascalCase identifiers (likely class/type names: KeywordDetector, UserModel)

@@ -7979,7 +7979,7 @@
     {
       "id": "TR01",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:30 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:33 (safeCases)",
       "shell": "bash",
       "command": "git status",
       "expectedSubcommands": [
@@ -8022,7 +8022,7 @@
     {
       "id": "TR02",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:32 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:35 (safeCases)",
       "shell": "bash",
       "command": "ls -la",
       "expectedSubcommands": [
@@ -8065,7 +8065,7 @@
     {
       "id": "TR03",
       "source": "repo-tests",
-      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:39 (safeCases)",
+      "origin": "src/hooks/permission-handler/__tests__/index.test.ts:42 (safeCases)",
       "shell": "bash",
       "command": "gh pr view 2510",
       "expectedSubcommands": [
@@ -8114,7 +8114,7 @@
     {
       "id": "TR04",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
       "shell": "bash",
       "command": "echo $ANTHROPIC_AUTH_TOKEN",
       "expectedSubcommands": [
@@ -8197,7 +8197,7 @@
     {
       "id": "TR06",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
       "shell": "bash",
       "command": "git stash",
       "expectedSubcommands": [
@@ -8378,7 +8378,7 @@
     {
       "id": "TR10",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:149",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:151",
       "shell": "bash",
       "command": "git clean -fd",
       "expectedSubcommands": [
@@ -8424,7 +8424,7 @@
     {
       "id": "TR11",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:153",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:162",
       "shell": "bash",
       "command": "git branch -D feature/x",
       "expectedSubcommands": [
@@ -8473,7 +8473,7 @@
     {
       "id": "TR12",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:159",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:172",
       "shell": "bash",
       "command": "git checkout .",
       "expectedSubcommands": [
@@ -8568,7 +8568,7 @@
     {
       "id": "TR14",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:170",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:183",
       "shell": "bash",
       "command": "git restore .",
       "expectedSubcommands": [

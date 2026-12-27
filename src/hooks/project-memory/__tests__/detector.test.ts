@@ -212,6 +212,26 @@ pytest = "^7.4.0"
     });
   });
 
+  describe('.NET project detection', () => {
+    it('detects C# and nuget from a .csproj file', async () => {
+      await fs.writeFile(path.join(tempDir, 'MyApp.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>');
+
+      const memory = await detectProjectEnvironment(tempDir);
+
+      expect(memory.techStack.languages.map(l => l.name)).toEqual(['C#']);
+      expect(memory.techStack.packageManager).toBe('nuget');
+    });
+
+    it('detects F# from a .fsproj file', async () => {
+      await fs.writeFile(path.join(tempDir, 'Library.fsproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>');
+
+      const memory = await detectProjectEnvironment(tempDir);
+
+      expect(memory.techStack.languages.map(l => l.name)).toEqual(['F#']);
+      expect(memory.techStack.packageManager).toBe('nuget');
+    });
+  });
+
   describe('Empty project', () => {
     it('should return minimal memory for empty project', async () => {
       const memory = await detectProjectEnvironment(tempDir);

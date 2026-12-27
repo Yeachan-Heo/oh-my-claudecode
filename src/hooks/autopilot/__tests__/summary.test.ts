@@ -142,6 +142,21 @@ describe('AutopilotSummary', () => {
       expect(formatted).toMatch(/╰─+╯/m);
     });
 
+    it('should not throw when testsStatus is longer than the box column', () => {
+      const summary = {
+        originalIdea: 'Build app',
+        filesCreated: [],
+        filesModified: [],
+        testsStatus: '37 passed, 0 failed, 2 skipped (all green)',
+        duration: 1000,
+        agentsSpawned: 1,
+        phasesCompleted: [] as any[]
+      };
+
+      expect(() => formatSummary(summary)).not.toThrow();
+      expect(formatSummary(summary)).toContain('37 passed, 0 failed, 2 skipped (all green)');
+    });
+
     it('should truncate long ideas', () => {
       const summary = {
         originalIdea: 'This is a very long idea that exceeds the maximum display length and should be truncated',

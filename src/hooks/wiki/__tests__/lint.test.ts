@@ -12,6 +12,7 @@ import { deletePage, ensureWikiDir, getWikiDir, titleToSlug, writePage } from '.
 import { ingestKnowledge } from '../ingest.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import type { WikiPage } from '../types.js';
+import { recordFeedback } from '../../memory-utility/record.js';
 
 function makePage(filename: string, opts: {
   title?: string;
@@ -286,6 +287,53 @@ describe('Wiki Lint', () => {
         i.type === 'structural-contradiction' && i.message.includes('database')
       );
       expect(tagContra).toBeDefined();
+    });
+
+    it('groups a 2-word page with its 3-word sibling by slug prefix', () => {
+      // "auth-flow.md" and "auth-flow-oauth.md" both have the prefix "auth-flow"
+      writePage(tempDir, makePage('auth-flow.md', {
+        title: 'Auth Flow',
+        tags: ['auth'],
+        category: 'architecture',
+        confidence: 'high',
+      }));
+      writePage(tempDir, makePage('auth-flow-oauth.md', {
+        title: 'Auth Flow OAuth',
+        tags: ['auth'],
+        category: 'debugging',
+        confidence: 'low',
+      }));
+
+      const report = lintWiki(tempDir);
+      const confidenceContra = report.issues.find(i =>
+        i.type === 'structural-contradiction' && i.message.includes('Conflicting confidence levels')
+      );
+      expect(confidenceContra).toBeDefined();
+    });
+  });
+
+  describe('low-utility', () => {
+    let previousSwitch: string | undefined;
+
+    beforeEach(() => {
+      previousSwitch = process.env.OMC_MEMORY_UTILITY;
+      process.env.OMC_MEMORY_UTILITY = '1';
+    });
+
+    afterEach(() => {
+      if (previousSwitch === undefined) delete process.env.OMC_MEMORY_UTILITY;
+      else process.env.OMC_MEMORY_UTILITY = previousSwitch;
+    });
+
+    it('reports a page the owner marked outdated, and not a page that was deleted after the verdict', () => {
+      writePage(tempDir, makePage('kept.md', { title: 'Kept' }));
+      writePage(tempDir, makePage('gone.md', { title: 'Gone' }));
+      recordFeedback(tempDir, { id: 'wiki:kept', verdict: 'outdated' });
+      recordFeedback(tempDir, { id: 'wiki:gone', verdict: 'outdated' });
+      deletePage(tempDir, 'gone.md');
+
+      const issues = lintWiki(tempDir).issues.filter(issue => issue.type === 'low-utility');
+      expect(issues.map(issue => issue.page)).toEqual(['kept.md']);
     });
   });
 

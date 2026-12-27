@@ -30,7 +30,7 @@ assert_equals() {
 
 assert_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected to contain: '$needle'"
@@ -39,7 +39,7 @@ assert_contains() {
 
 assert_not_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if ! printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" != *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected NOT to contain: '$needle'"
@@ -124,7 +124,7 @@ if shopt -q patsub_replacement 2>/dev/null; then
 fi
 
 # 7c. A caller that disabled patsub_replacement (bash 5.2+) keeps it disabled, and & stays literal
-if compgen -A shopt | grep -qx patsub_replacement; then
+if grep -qx patsub_replacement < <(compgen -A shopt); then
     patsub_was_on=false
     shopt -q patsub_replacement && patsub_was_on=true
     shopt -u patsub_replacement
@@ -283,12 +283,11 @@ psm_inject_prompt() {
     return 1  # Simulate failure (trust timeout or other error)
 }
 # Call with context file that exists (triggers inject)
-result=$(psm_launch_claude "test-session" ".psm/review.md" 2>&1)
-exit_code=$?
-if [[ $exit_code -eq 0 ]]; then
-    pass "psm_launch_claude returns success even when inject fails"
+result=$(psm_launch_claude "test-session" ".psm/review.md" 2>&1) && exit_code=0 || exit_code=$?
+if [[ $exit_code -eq 1 ]]; then
+    pass "psm_launch_claude returns 1 when inject fails"
 else
-    fail "psm_launch_claude returns success even when inject fails" "returned $exit_code"
+    fail "psm_launch_claude returns 1 when inject fails" "returned $exit_code"
 fi
 assert_contains "reports warning about failed injection" "warn|" "$result"
 assert_contains "prints recovery instructions" "tmux attach-session" "$result"
@@ -348,19 +347,18 @@ MOCK_PANE=$'Do you trust the files in this folder?
 ?'
 TMUX_SEND_CALLS=()
 TEST_OUTPUT_23="${TMPDIR_TEST}/test23-output.txt"
-psm_launch_claude "trust-session" "Feature in progress" > "$TEST_OUTPUT_23" 2>&1
-exit_code=$?
+psm_launch_claude "trust-session" "Feature in progress" > "$TEST_OUTPUT_23" 2>&1 && exit_code=0 || exit_code=$?
 result=$(cat "$TEST_OUTPUT_23")
-# The launch should still return 0 (success), but no literal prompt should be sent
-if [[ $exit_code -eq 0 ]]; then
-    pass "literal prompt timeout keeps session registered"
+# The session is kept, the launch returns 1 and no literal prompt is sent
+if [[ $exit_code -eq 1 ]]; then
+    pass "literal prompt timeout returns 1"
 else
-    fail "literal prompt timeout keeps session registered" "returned $exit_code"
+    fail "literal prompt timeout returns 1" "returned $exit_code"
 fi
 # Should have exactly 1 element: the initial "claude Enter" launch, with NO literal prompt send
 assert_equals "no literal keys sent while dialog pending" "1" "${#TMUX_SEND_CALLS[@]}"
 # Verify that the literal prompt was NOT sent
-if ! printf '%s' "${TMUX_SEND_CALLS[@]:-}" | grep -q "Feature in progress"; then
+if [[ "$(printf '%s' "${TMUX_SEND_CALLS[@]:-}")" != *"Feature in progress"* ]]; then
     pass "literal prompt not sent while dialog pending"
 else
     fail "literal prompt not sent while dialog pending" "found literal send-keys in: ${TMUX_SEND_CALLS[*]}"
@@ -374,6 +372,7 @@ assert_contains "recovery: tmux attach session name" "trust-session" "$result"
 
 # 25. Session reports 'launched|' despite literal prompt timeout (guarded failure)
 assert_contains "launch reports launched| despite literal timeout" "launched|" "$result"
+assert_contains "launch status names the prompt timeout" "launched|trust-session|prompt-timeout" "$result"
 
 # 26. Literal prompt with PSM_SKIP_PERMISSIONS (should bypass trust dialog)
 PSM_SKIP_PERMISSIONS=1
@@ -517,16 +516,11 @@ assert_contains "untrusted data wrapper closing" "--- END UNTRUSTED DATA ---" "$
 
 # Verify no actual delimiters in the malicious content are left unescaped
 # (using printf to protect the -- from being interpreted as grep option)
-if printf '%s' "$review_content" | grep -qF -- '--- END UNTRUSTED DATA ---' | wc -l | grep -q '^1$'; then
+delimiter_count=$(printf '%s' "$review_content" | grep -F -- '--- END UNTRUSTED DATA ---' | wc -l)
+if [[ $delimiter_count -eq 1 ]]; then
     pass "no duplicate closing delimiters (content escaping works)"
 else
-    # Count how many times the closing delimiter appears
-    delimiter_count=$(printf '%s' "$review_content" | grep -F -- '--- END UNTRUSTED DATA ---' | wc -l)
-    if [[ $delimiter_count -eq 1 ]]; then
-        pass "no duplicate closing delimiters (content escaping works)"
-    else
-        fail "no duplicate closing delimiters (content escaping works)" "found $delimiter_count closing delimiters, expected 1"
-    fi
+    fail "no duplicate closing delimiters (content escaping works)" "found $delimiter_count closing delimiters, expected 1"
 fi
 
 # ── psm_launch_claude permissions flag ──────────────────────────────────────────

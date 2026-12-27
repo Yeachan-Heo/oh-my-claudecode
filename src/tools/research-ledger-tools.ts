@@ -194,6 +194,14 @@ async function ledgerStatus(file: string): Promise<ToolResult> {
   return text(`claims: ${state.claims.length}, evidence: ${state.evidence.length}, ${countLine(verdicts)}`);
 }
 
+/** The ids of the claims whose verdict is uncertain. A run without a ledger has none. */
+export async function uncertainClaimIds(researchSessionID: string): Promise<string[]> {
+  const state = await readState(researchLedgerPath(researchSessionID));
+  return state.claims
+    .filter((claim) => evaluateResearchLedger(claim, evidenceOf(state, claim.id)).finalVerdict === 'uncertain')
+    .map((claim) => claim.id);
+}
+
 async function runOp(input: LedgerInput): Promise<ToolResult> {
   const file = researchLedgerPath(input.researchSessionID);
   switch (input.op) {

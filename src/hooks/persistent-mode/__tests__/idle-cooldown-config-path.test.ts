@@ -29,13 +29,13 @@ function writeCooldown(dir: string, seconds: number): void {
   );
 }
 
-function runStop(script: string, env: Record<string, string> = {}): void {
+function runStop(script: string, env: Record<string, string> = {}, input: Record<string, unknown> = {}): void {
   const baseEnv = { ...process.env };
   for (const key of ['OMC_HOME', 'XDG_CONFIG_HOME', 'OMC_NOTIFY', 'OMC_JEV']) {
     delete baseEnv[key];
   }
   execFileSync(process.execPath, [script], {
-    input: JSON.stringify({ cwd: join(root, 'project'), session_id: 'idle-config-path' }),
+    input: JSON.stringify({ cwd: join(root, 'project'), session_id: 'idle-config-path', ...input }),
     encoding: 'utf-8',
     timeout: 10000,
     env: {
@@ -91,6 +91,26 @@ afterEach(() => {
 });
 
 describe.each(SCRIPTS)('%s session-idle cooldown config lookup', (_label, script) => {
+  it('passes the last reply through stdin instead of the detached child argv', async () => {
+    const token = `ghp_${'A'.repeat(36)}`;
+    writeFileSync(
+      join(root, 'plugin', 'dist', 'notifications', 'index.js'),
+      `export async function notify(event, data) {\n` +
+        `  const { appendFileSync } = await import('node:fs');\n` +
+        `  appendFileSync(process.env.IDLE_MARKER_PATH, JSON.stringify({ event, data, argv: process.argv }) + '\\n');\n` +
+        `}\n`,
+    );
+    runStop(script, { OMC_NOTIFY_LAST_REPLY: '1' }, { last_assistant_message: `token ${token} end` });
+    const deadline = Date.now() + 3000;
+    while (!existsSync(markerPath) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(existsSync(markerPath), 'the notification child ran').toBe(true);
+    const payload = JSON.parse(readFileSync(markerPath, 'utf-8').trim());
+    expect(payload.argv.join(' ')).not.toContain(token);
+    expect(payload.data.lastAssistantMessage).toBe(`token ${token} end`);
+  });
+
   it('keeps the 60s default cooldown when no config exists', async () => {
     expect(await notificationsAfterTwoStops(script)).toBe(1);
   });

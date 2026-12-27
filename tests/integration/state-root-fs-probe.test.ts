@@ -71,6 +71,31 @@ describe('state-root resolver git probe', () => {
     expect(resolved).toBe(join(homedir(), '.omc'));
   });
 
+  it('lets the built resolver answer when git runs but refuses the directory', async () => {
+    const { projectOmcRoot } = await import('../../scripts/lib/state-root.mjs');
+    // An empty .git directory is not a repository: git spawns and exits non-zero, so the walk finds the root and the
+    // probe gets no top level. Only a missing git (ENOENT) may switch to the inline copy; this must use the built resolver.
+    const dir = mkdtempSync(join(longTmp, 'omc-state-root-refused-'));
+    fixtures.push(dir);
+    mkdirSync(join(dir, '.git'));
+    const plugin = mkdtempSync(join(longTmp, 'omc-state-root-plugin-'));
+    fixtures.push(plugin);
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(
+      join(plugin, 'dist', 'lib', 'worktree-paths.js'),
+      'export function getOmcRoot() { return "built-resolver"; }\n',
+    );
+    const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = plugin;
+    try {
+      expect(await (projectOmcRoot as (d: string) => Promise<string>)(dir)).toBe('built-resolver');
+    } finally {
+      if (savedPluginRoot !== undefined) process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
+      else delete process.env.CLAUDE_PLUGIN_ROOT;
+    }
+  });
+
   it('keeps both mirrors behaviorally identical on a git repo', async () => {
     const script = await import('../../scripts/lib/state-root.mjs');
     const mirror = await import('../../scripts/lib/state-root.mjs');

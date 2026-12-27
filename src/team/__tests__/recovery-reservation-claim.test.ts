@@ -97,7 +97,7 @@ describe('recovery reservation claim protocol', () => {
       '1': { ...liveTask(), id: '1', status: 'pending', owner: undefined, claim: undefined, version: 4, recovery_reservation: reservation() },
       '2': { ...liveTask(), id: '2', status: 'pending', owner: undefined, claim: undefined, version: 4, recovery_reservation: reservation() },
     };
-    const d = deps(tasks);
+    const d = deps(tasks, { 'recovery:1': { adoption_token_hash: 'adoption-hash' }, 'recovery:2': { adoption_token_hash: 'adoption-hash' } });
     expect((await adoptRecoveryReservations(['2', '1'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 3, adoptionToken: 'adoption-token' }, d))[0]).toEqual({ ok: false, error: 'claim_conflict' });
     expect((await adoptRecoveryReservations(['2', '1'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'wrong' }, d))[0]).toEqual({ ok: false, error: 'claim_conflict' });
     const adopted = await adoptRecoveryReservations(['2', '1'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'adoption-token' }, d);
@@ -200,7 +200,7 @@ describe('recovery reservation claim protocol', () => {
     const tasks = { '1': task };
     const adopted = await adoptRecoveryReservations(['1'], 'replacement', {
       recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'adoption-token',
-    }, { ...deps(tasks), launchAttemptId: 'active-attempt' });
+    }, { ...deps(tasks, { 'recovery:1': { adoption_token_hash: 'adoption-hash' } }), launchAttemptId: 'active-attempt' });
 
     expect(adopted[0]).toMatchObject({ ok: true, replayed: true, task: { claim: { launch_attempt_id: 'active-attempt' } } });
   });
@@ -213,5 +213,31 @@ describe('recovery reservation claim protocol', () => {
     expect(fenced).toEqual({ ok: false, error: 'claim_conflict' });
     expect(writes).toEqual([]);
     expect(tasks['1']).toMatchObject({ status: 'pending', version: 4 });
+  });
+
+  it('does not replay an adoption with a token that differs from the sidecar hash, and keeps the active claim unchanged', async () => {
+    const tasks = { '1': liveTask() }; const sidecars: Record<string, any> = {}; const d = deps(tasks, sidecars);
+    await requeueRecoveredTask(recoveryInput, d);
+    expect(await adoptRecoveryReservations(['1'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'adoption-token' }, d)).toMatchObject([{ ok: true, replayed: false }]);
+    const activeToken = tasks['1'].claim!.token;
+    expect(await adoptRecoveryReservations(['1'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'wrong-token' }, { ...d, launchAttemptId: 'attacker-attempt' })).toEqual([{ ok: false, error: 'claim_conflict' }]);
+    expect(tasks['1'].claim).toMatchObject({ owner: 'replacement', token: activeToken });
+    expect(tasks['1'].claim?.launch_attempt_id).toBeUndefined();
+  });
+
+  it('does not replay an adoption whose checkpoint hash or sequence differs from the adopted record', async () => {
+    const tasks = { '1': liveTask() }; const sidecars: Record<string, any> = {}; const d = deps(tasks, sidecars);
+    await requeueRecoveredTask(recoveryInput, d);
+    const proof = { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'adoption-token' };
+    expect(await adoptRecoveryReservations(['1'], 'replacement', proof, d)).toMatchObject([{ ok: true, replayed: false }]);
+    const withCheckpoint = (overrides: Partial<typeof checkpoint>): RecoveryTaskTransitionDeps => ({ ...d, readRecoveryCheckpoint: async () => ({ ok: true as const, checkpoint: { ...checkpoint, ...overrides }, path: '/checkpoint' }) });
+    expect(await adoptRecoveryReservations(['1'], 'replacement', proof, withCheckpoint({ resume_payload_hash: 'other-hash' }))).toEqual([{ ok: false, error: 'checkpoint_stale' }]);
+    expect(await adoptRecoveryReservations(['1'], 'replacement', proof, withCheckpoint({ sequence: 5 }))).toEqual([{ ok: false, error: 'checkpoint_stale' }]);
+  });
+
+  it('does not release a claim for a worker other than the claim owner', async () => {
+    const tasks = { '1': liveTask() }; const d = deps(tasks);
+    expect(await releaseTaskClaim('1', token, 'replacement', d)).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(tasks['1']).toMatchObject({ status: 'in_progress', owner: 'dead-worker', claim: { owner: 'dead-worker', token } });
   });
 });

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console, process */
 /**
  * Build script for standalone MCP server bundle
  * Bundles the MCP server into a standalone JS file for plugin distribution
@@ -58,6 +59,10 @@ const buildConfig = {
     // Native modules that can't be bundled
     '@ast-grep/napi',
     'better-sqlite3',
+    // Discord voice libraries are not part of the default install: resolved from node_modules when the voice channel starts.
+    '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript',
+    // Built into Node 22.13 and later; the SQLite task loads it at run time.
+    'node:sqlite',
   ],
 };
 

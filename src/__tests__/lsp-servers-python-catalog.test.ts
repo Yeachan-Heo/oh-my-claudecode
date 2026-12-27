@@ -4,10 +4,14 @@ const inheritedPythonLsp = process.env.OMC_PYTHON_LSP;
 
 async function renderServerStatus(installedCommand?: string): Promise<string> {
   vi.resetModules();
+  const installed = (args: string[]) => args[0] === installedCommand;
   vi.doMock('child_process', () => ({
     spawnSync: vi.fn((_command: string, args: string[]) => ({
-      status: args[0] === installedCommand ? 0 : 1
-    }))
+      status: installed(args) ? 0 : 1
+    })),
+    execFile: vi.fn((_command: string, args: string[], _options: unknown, callback: (error: Error | null) => void) => {
+      callback(installed(args) ? null : new Error('not found'));
+    })
   }));
 
   const { lspServersTool } = await import('../tools/lsp-tools.js');

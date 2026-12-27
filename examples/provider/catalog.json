@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "providers": {
+    "ollama": {
+      "wireApi": "chat-completions",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "models": []
+    },
+    "llama-cpp": {
+      "wireApi": "chat-completions",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "models": []
+    },
+    "lm-studio": {
+      "wireApi": "chat-completions",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "models": []
+    },
+    "anthropic": {
+      "wireApi": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "models": [
+        { "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+      ]
+    }
+  }
+}

@@ -8,12 +8,16 @@ type ExecCallback = (error: Error | null, stdout: string, stderr: string) => voi
 const mocked = vi.hoisted(() => ({
   execCalls: [] as string[][],
   currentSession: 'leader-session',
+  callerSession: 'leader-session',
   listedSessions: '$1\tleader-session\n$2\tworker-detached-session\n$3\tworker-detached-session-other\n',
   listedPanes: '%10\n%11\n',
   listedWindows: '@3\t$1\tleader-session\t3\n@4\t$1\tleader-session\t4\n',
   killWindowThrows: false,
   killSessionThrows: false,
   listWindowsThrows: false,
+  callerQueryThrows: false,
+  // Pane id to window id; when set, a window-targeted list-panes returns only that window's panes.
+  paneWindows: null as Record<string, string> | null,
 }));
 
 const strictProcessStartedAt = currentStrictProcessStartIdentity();
@@ -60,8 +64,13 @@ vi.mock('child_process', async (importOriginal) => {
       }
       return { stdout: `${marker}\n`, stderr: '' };
     }
+    if (command === 'display-message' && tmuxArgs.includes('#S') && tmuxArgs.includes('-t') && mocked.callerQueryThrows) {
+      return { stdout: '', stderr: '', error: new Error('display-message failed') };
+    }
     if (command === 'display-message' && tmuxArgs.includes('#S')) {
-      return { stdout: `${mocked.currentSession}\n`, stderr: '' };
+      // A targeted query answers for the caller's pane; an untargeted one
+      // answers with the server's most recently used session.
+      return { stdout: `${tmuxArgs.includes('-t') ? mocked.callerSession : mocked.currentSession}\n`, stderr: '' };
     }
     if (command === 'display-message' && tmuxArgs.some(arg => arg.includes('#{socket_path}'))) {
       return { stdout: `${socket ?? tmuxServerIdentity?.socket_path ?? ''}\t${process.pid}\n`, stderr: '' };
@@ -70,6 +79,14 @@ vi.mock('child_process', async (importOriginal) => {
       return { stdout: `${process.pid}\n`, stderr: '' };
     }
     if (command === 'list-panes') {
+      if (mocked.paneWindows && !tmuxArgs.includes('-s')) {
+        const paneWindows = mocked.paneWindows;
+        const target = tmuxArgs[tmuxArgs.indexOf('-t') + 1] ?? '';
+        const windowPart = target.slice(target.indexOf(':') + 1);
+        const windowId = /^@\d+$/.test(windowPart) ? windowPart : `@${windowPart}`;
+        const panes = mocked.listedPanes.split('\n').filter(pane => pane && paneWindows[pane] === windowId);
+        return { stdout: panes.map(pane => `${pane}\n`).join(''), stderr: '' };
+      }
       if (tmuxArgs.some(arg => arg.includes('#{pane_dead}'))) {
         return {
           stdout: mocked.listedPanes.split('\n').filter(Boolean).map(pane => `${pane} 0\n`).join(''),
@@ -141,23 +158,36 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-import { killTeamSession, observeTeamSessionTargetPresence } from '../tmux-session.js';
+import {
+  captureOwnedTeamPane,
+  getOwnedWorkerLiveness,
+  killTeamSession,
+  observeTeamSessionTargetPresence,
+  sendTeamPaneKey,
+  waitForPaneReady,
+  type WorkerPaneOwnership,
+} from '../tmux-session.js';
 
 describe('killTeamSession safeguards', () => {
   afterEach(() => {
     mocked.execCalls = [];
     mocked.currentSession = 'leader-session';
+    mocked.callerSession = 'leader-session';
     mocked.listedSessions = '$1\tleader-session\n$2\tworker-detached-session\n$3\tworker-detached-session-other\n';
     mocked.listedPanes = '%10\n%11\n';
     mocked.listedWindows = '@3\t$1\tleader-session\t3\n@4\t$1\tleader-session\t4\n';
     mocked.killWindowThrows = false;
     mocked.killSessionThrows = false;
     mocked.listWindowsThrows = false;
+    mocked.callerQueryThrows = false;
+    mocked.paneWindows = null;
     vi.unstubAllEnvs();
   });
 
   it.skipIf(!supportsStrictTmuxFixture)('does not kill the current attached session by default', async () => {
-    vi.stubEnv('TMUX', '/tmp/tmux-1000/default,1,1');
+    // The caller is attached to the same server as the team session.
+    vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+    vi.stubEnv('TMUX_PANE', '%10');
     mocked.currentSession = 'leader-session';
 
     await expect(killTeamSession('leader-session', undefined, undefined, {
@@ -217,6 +247,179 @@ describe('killTeamSession safeguards', () => {
     expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-pane')))).toBe(false);
   });
 
+  it.skipIf(!supportsStrictTmuxFixture)('does not treat the most recent session on a shared server as the caller session', async () => {
+    vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+    vi.stubEnv('TMUX_PANE', '%10');
+    mocked.currentSession = 'worker-detached-session';
+    mocked.callerSession = 'leader-session';
+
+    await expect(killTeamSession('worker-detached-session', undefined, undefined, {
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(true);
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-session')))).toBe(true);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture).each(['', 'abc'])(
+    'fails closed on a shared server when TMUX_PANE is %s',
+    async (callerPane) => {
+      vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+      vi.stubEnv('TMUX_PANE', callerPane);
+      mocked.callerSession = 'worker-detached-session';
+
+      await expect(killTeamSession('worker-detached-session', undefined, undefined, {
+        tmuxServerIdentity: strictTmuxIdentity(),
+      })).resolves.toBe(false);
+      expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-session')))).toBe(false);
+    },
+  );
+
+  it.skipIf(!supportsStrictTmuxFixture)('fails closed on a shared server when the caller pane query fails', async () => {
+    vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+    vi.stubEnv('TMUX_PANE', '%10');
+    mocked.callerQueryThrows = true;
+    mocked.callerSession = 'worker-detached-session';
+
+    await expect(killTeamSession('worker-detached-session', undefined, undefined, {
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(false);
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-session')))).toBe(false);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('fails closed on a shared server when the caller query returns several lines', async () => {
+    vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+    vi.stubEnv('TMUX_PANE', '%10');
+    mocked.callerSession = 'leader-session\nworker-detached-session';
+
+    await expect(killTeamSession('worker-detached-session', undefined, undefined, {
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(false);
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-session')))).toBe(false);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('kills the session the caller is attached to when the override is set', async () => {
+    vi.stubEnv('TMUX', `${strictTmuxIdentity().socket_path},1,1`);
+    vi.stubEnv('TMUX_PANE', '%10');
+    vi.stubEnv('OMC_TEAM_ALLOW_KILL_CURRENT_SESSION', '1');
+    mocked.callerSession = 'worker-detached-session';
+
+    await expect(killTeamSession('worker-detached-session', undefined, undefined, {
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(true);
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-session')))).toBe(true);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not kill a window that only matches the session and index', async () => {
+    await expect(killTeamSession('leader-session:4', ['%98'], '%99', {
+      sessionMode: 'dedicated-window',
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(false);
+
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-window')))).toBe(false);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not kill a window with a matching index when the recorded pane sits in another window', async () => {
+    // %10 lives in window @3; window index 4 is @4, which holds only %11.
+    mocked.paneWindows = { '%10': '@3', '%11': '@4' };
+    await expect(killTeamSession('leader-session:4', [], '%10', {
+      sessionMode: 'dedicated-window',
+      tmuxServerIdentity: strictTmuxIdentity(),
+    })).resolves.toBe(false);
+
+    expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-window')))).toBe(false);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not double a hash character in a guarded native command', async () => {
+    await expect(sendTeamPaneKey('%10', '#1', strictTmuxIdentity())).resolves.toBeUndefined();
+
+    const sendCommands = mocked.execCalls
+      .map((args) => args.join(' '))
+      .filter((text) => text.includes('send-keys'));
+    expect(sendCommands.some((text) => text.includes("'#1'"))).toBe(true);
+    expect(sendCommands.some((text) => text.includes('##1'))).toBe(false);
+  });
+
+  it('does not capture a cmux ownership with a tmux pane id through the ambient tmux server', async () => {
+    const ownership: WorkerPaneOwnership = {
+      provider: 'cmux',
+      providerTarget: 'cmux:ws-1',
+      paneId: '%0',
+      splitTarget: 'surf-1',
+      leaderPaneId: 'surf-1',
+      reservedPaneIds: [],
+      source: 'split',
+    };
+    await expect(captureOwnedTeamPane(ownership)).resolves.toBe('');
+    expect(mocked.execCalls.some((args) => args.includes('capture-pane'))).toBe(false);
+  });
+
+  it('does not query tmux for a cmux ownership with a tmux pane id', async () => {
+    const ownership: WorkerPaneOwnership = {
+      provider: 'cmux',
+      providerTarget: 'cmux:ws-1',
+      paneId: '%0',
+      splitTarget: 'surf-1',
+      leaderPaneId: 'surf-1',
+      reservedPaneIds: [],
+      source: 'split',
+    };
+    await expect(getOwnedWorkerLiveness(ownership)).resolves.toBe('unknown');
+    expect(mocked.execCalls.some((args) => args.includes('display-message') || args.includes('list-panes'))).toBe(false);
+  });
+
+  it('does not capture or query a herdr ownership with a tmux pane id', async () => {
+    const ownership: WorkerPaneOwnership = {
+      provider: 'herdr',
+      providerTarget: 'herdr:w1',
+      paneId: '%0',
+      splitTarget: 'w1:p1',
+      leaderPaneId: 'w1:p1',
+      reservedPaneIds: [],
+      source: 'split',
+    };
+    await expect(captureOwnedTeamPane(ownership)).resolves.toBe('');
+    await expect(getOwnedWorkerLiveness(ownership)).resolves.toBe('unknown');
+    expect(mocked.execCalls).toEqual([]);
+  });
+
+  it('reads a herdr ownership through herdr and never through the ambient tmux server', async () => {
+    const ownership: WorkerPaneOwnership = {
+      provider: 'herdr',
+      providerTarget: 'herdr:w1',
+      paneId: 'w1:p2',
+      splitTarget: 'w1:p1',
+      leaderPaneId: 'w1:p1',
+      reservedPaneIds: [],
+      source: 'split',
+    };
+    await captureOwnedTeamPane(ownership);
+    await getOwnedWorkerLiveness(ownership);
+    expect(mocked.execCalls.some((args) => args[0] === 'pane' && args[1] === 'read' && args.includes('w1:p2'))).toBe(true);
+    expect(mocked.execCalls.some((args) => args[0] === 'agent' && args[1] === 'list')).toBe(true);
+    expect(mocked.execCalls.some((args) => args.includes('display-message') || args.includes('list-panes') || args.includes('capture-pane'))).toBe(false);
+  });
+
+  it('polls a herdr pane instead of giving up before any capture', async () => {
+    vi.stubEnv('HERDR_BIN_PATH', '/nonexistent/herdr-under-test');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(waitForPaneReady('w1:p2', { timeoutMs: 50, pollIntervalMs: 1 })).resolves.toBe(false);
+      const reads = mocked.execCalls.filter((args) => args[0] === 'pane' && args[1] === 'read' && args.includes('w1:p2'));
+      expect(reads.length).toBeGreaterThan(1);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('translates tmux key names before sending them to a herdr pane', async () => {
+    vi.stubEnv('HERDR_BIN_PATH', process.execPath);
+    await sendTeamPaneKey('w1:p2', 'Enter').catch(() => undefined);
+    await expect(sendTeamPaneKey('w1:p2', 'Down')).rejects.toThrow();
+
+    expect(mocked.execCalls.some((args) => args.includes('Enter') || args.includes('Down'))).toBe(false);
+    expect(mocked.execCalls.some((args) => args.includes('enter'))).toBe(true);
+  });
+
   it('preserves a recorded worker pane when target membership cannot be proven', async () => {
     mocked.listedPanes = '%10\n';
 
@@ -228,7 +431,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('treats an exactly absent dedicated window as cleanup success', async () => {
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@6\t$1\tleader-session\t1\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -272,7 +475,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects dedicated window cleanup when window is still present after kill fails', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@3\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -284,7 +487,7 @@ describe('killTeamSession safeguards', () => {
   ] as const)('handles a dedicated window guard %s without name fallback', async (_label, guardFails) => {
     mocked.killWindowThrows = true;
     mocked.killWindowThrows = guardFails;
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(!guardFails);
@@ -314,7 +517,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects dedicated window cleanup when list-windows command fails', async () => {
     mocked.killWindowThrows = true;
     mocked.listWindowsThrows = true;
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -323,7 +526,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('treats empty list-windows output as unknown, not confirmed absence', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = '';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -331,7 +534,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('resolves the exact window before destroying a similarly indexed window', async () => {
     mocked.listedWindows = '@30\t$1\tleader-session\t30\n@13\t$1\tleader-session\t13\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -339,7 +542,7 @@ describe('killTeamSession safeguards', () => {
 
     mocked.execCalls = [];
     mocked.listedWindows = '@30\t$1\tleader-session\t30\n@13\t$1\tleader-session\t13\n@3\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -349,7 +552,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('does not use a similarly named session as the exact window target', async () => {
     mocked.listedWindows = '@3\t$1\tleader-session-other\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -359,7 +562,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects malformed/ambiguous list-windows output', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = 'garbage\nnot-a-window\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -375,7 +578,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('rejects duplicate exact window evidence instead of choosing one', async () => {
     mocked.listedWindows = '@3\t$1\tleader-session\t3\n@4\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);

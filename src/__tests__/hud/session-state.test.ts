@@ -8,6 +8,7 @@ let rootDir = '';
 vi.mock('../../lib/worktree-paths.js', () => ({
   validateWorkingDirectory: (workingDirectory?: string) => workingDirectory ?? rootDir,
   getOmcRoot: (worktreeRoot?: string) => join(worktreeRoot ?? rootDir, '.omc'),
+  resolveSessionStateAnchor: (directory: string) => directory,
   ensureSessionStateDir: (sessionId: string, worktreeRoot?: string) => {
     const sessionDir = join(worktreeRoot ?? rootDir, '.omc', 'state', 'sessions', sessionId);
     mkdirSync(sessionDir, { recursive: true });

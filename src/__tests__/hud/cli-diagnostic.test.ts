@@ -92,6 +92,7 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp'),
       resolveTranscriptPath: vi.fn((tp?: string) => tp),
       getOmcRoot: vi.fn(() => '/tmp/.omc'),
+      resolveSessionStateAnchor: (directory: string) => directory,
       withWorktreePathRenderScope: vi.fn((callback: () => unknown) => callback()),
     }));
     vi.doMock('../../utils/config-dir.js', () => ({

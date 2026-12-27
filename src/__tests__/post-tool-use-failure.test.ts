@@ -1,10 +1,12 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { copyHookLibDir } from './helpers/hook-lib.js';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+import { errorSeriesKey } from '../../scripts/lib/jev-failure-signature.mjs';
 
 const NODE = process.execPath;
 const REPO_ROOT = resolve(join(__dirname, '..', '..'));
@@ -120,7 +122,7 @@ describe('post-tool-use-failure.mjs', () => {
   it.each([
     ['plugin script', SCRIPT_PATH],
     ['installer template', TEMPLATE_SCRIPT_PATH],
-  ])('does not persist tool input or error text that may contain secrets (%s)', (_surface, scriptPath) => {
+  ])('does not persist tool input or error text that may contain secrets (%s)', (surface, scriptPath) => {
     const cwd = makeRepoLocalTempDir();
     const inputSecret = 'issue-4278-input-password';
     const errorSecret = 'issue-4278-error-bearer-token';
@@ -142,11 +144,26 @@ describe('post-tool-use-failure.mjs', () => {
 
     expect(serializedState).not.toContain(inputSecret);
     expect(serializedState).not.toContain(errorSecret);
+    // The series state (plugin script) adds hashes and flags only; the secrets above stay out of it.
+    const seriesFields = surface === 'plugin script'
+      ? {
+        version: 2,
+        signature_hash: expect.any(String),
+        path_hash: null,
+        error_key: expect.any(String),
+        call_key: expect.any(String),
+        package_key: null,
+        package_ts: expect.any(Number),
+        nudge_sent: 0,
+        end_sent: 0,
+      }
+      : {};
     expect(state).toEqual({
       tool_name: 'Bash',
       error: 'Tool execution failed (details omitted for privacy).',
       timestamp: expect.any(String),
       retry_count: 1,
+      ...seriesFields,
     });
     expect(JSON.stringify(result)).not.toContain(inputSecret);
     expect(JSON.stringify(result)).not.toContain(errorSecret);
@@ -155,16 +172,19 @@ describe('post-tool-use-failure.mjs', () => {
   it.each([
     ['plugin script', SCRIPT_PATH],
     ['installer template', TEMPLATE_SCRIPT_PATH],
-  ])('continues retry tracking without retaining failure text (%s)', (_surface, scriptPath) => {
+  ])('continues retry tracking without retaining failure text (%s)', async (_surface, scriptPath) => {
     const cwd = makeRepoLocalTempDir();
     const errorPath = join(cwd, '.omc', 'state', 'last-tool-error.json');
 
-    for (const error of ['first failure', 'second failure']) {
+    // The same error twice, more than the 2 s package gap apart: one series of two for the plugin
+    // script, one tool-name count of two for the installer template.
+    for (let i = 0; i < 2; i++) {
+      if (i > 0) await new Promise((resolve) => globalThis.setTimeout(resolve, 2100));
       const result = runHook(
         {
           tool_name: 'Bash',
           tool_input: { command: 'npm test' },
-          error,
+          error: 'same failure',
           cwd,
         },
         undefined,
@@ -185,12 +205,10 @@ describe('post-tool-use-failure.mjs', () => {
     expect(state.retry_count).toBe(2);
   });
 
-  it.each([
-    ['plugin script', SCRIPT_PATH],
-    ['installer template', TEMPLATE_SCRIPT_PATH],
-  ])('reclaims a stale fallback lock and advances retry guidance (%s)', (surface, scriptPath) => {
+  it('reclaims a stale fallback lock and advances retry guidance (installer template)', () => {
+    const scriptPath = TEMPLATE_SCRIPT_PATH;
     const cwd = makeRepoLocalTempDir();
-    const sessionId = `stale-fallback-${surface.replaceAll(' ', '-')}`;
+    const sessionId = 'stale-fallback-installer-template';
     const sessionStateDir = join(cwd, '.omc', 'state', 'sessions', sessionId);
     const statePath = join(sessionStateDir, 'last-tool-error-state.json');
     const lockPath = `${statePath}.lock`;
@@ -226,6 +244,45 @@ describe('post-tool-use-failure.mjs', () => {
       timestamp: expect.any(String),
       retry_count: 5,
     });
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('reclaims a stale fallback lock and advances the failure series (plugin script)', () => {
+    const cwd = makeRepoLocalTempDir();
+    const sessionId = 'stale-fallback-plugin-script';
+    const sessionStateDir = join(cwd, '.omc', 'state', 'sessions', sessionId);
+    const statePath = join(sessionStateDir, 'last-tool-error-state.json');
+    const lockPath = `${statePath}.lock`;
+    const command = 'false';
+    const error = 'exit code 1';
+    mkdirSync(sessionStateDir, { recursive: true });
+    writeFileSync(statePath, JSON.stringify({
+      version: 2,
+      tool_name: 'Bash',
+      error: 'Tool execution failed (details omitted for privacy).',
+      timestamp: new Date().toISOString(),
+      retry_count: 4,
+      error_key: errorSeriesKey('Bash', { command }, error).key,
+      nudge_sent: 1,
+      end_sent: 1,
+    }));
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+
+    const result = runHook({
+      tool_name: 'Bash',
+      tool_input: { command },
+      error,
+      cwd,
+      session_id: sessionId,
+    }, {
+      OMC_STATE_DIR: '',
+      OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE: '1',
+    }, SCRIPT_PATH);
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+
+    // The series already sent its nudge and final state, so the fifth failure gets the base text.
+    expect(result.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" failed.');
+    expect(state).toMatchObject({ version: 2, tool_name: 'Bash', retry_count: 5, end_sent: 1 });
     expect(existsSync(lockPath)).toBe(false);
   });
 
@@ -675,6 +732,62 @@ fi
       );
 
       expect(result.hookSpecificOutput?.hookEventName).toBe('PostToolUseFailure');
+    });
+  });
+
+  describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
+    it('adds the recovery hint for a blocked WebFetch error with the switch on', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook(
+        {
+          tool_name: 'WebFetch',
+          tool_input: { url: 'https://example.com/a' },
+          error: 'Request failed with status code 429',
+          cwd,
+        },
+        { OMC_PAGE_RECOVERY: '1' },
+      );
+
+      const context = result.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('blocked-page-recovery/SKILL.md');
+      expect(context).toContain('example.com');
+      expect(context).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+      const skill = /Read (\S+SKILL\.md)/.exec(context)?.[1];
+      const recover = /node "([^"]+recover-page\.mjs)"/.exec(context)?.[1];
+      expect(skill && isAbsolute(skill) && existsSync(skill)).toBe(true);
+      expect(recover && isAbsolute(recover) && existsSync(recover)).toBe(true);
+    });
+
+    it('keeps only the generic guidance for a DNS failure', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook(
+        {
+          tool_name: 'WebFetch',
+          tool_input: { url: 'https://example.com/a' },
+          error: 'getaddrinfo ENOTFOUND example.com',
+          cwd,
+        },
+        { OMC_PAGE_RECOVERY: '1' },
+      );
+
+      const context = result.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('Tool "WebFetch" failed.');
+      expect(context).not.toContain('blocked-page-recovery');
+    });
+
+    it('adds no hint without the switch', () => {
+      const cwd = makeRepoLocalTempDir();
+
+      const result = runHook({
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        error: 'Request failed with status code 429',
+        cwd,
+      });
+
+      expect(result.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
     });
   });
 });

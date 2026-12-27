@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../../utils/config-dir.js";
 import { getHardMaxIterations } from "../../lib/security-config.js";
+import { validateSessionId } from "../../lib/worktree-paths.js";
 import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
@@ -92,12 +93,39 @@ const SIGNAL_PATTERNS: Record<AutopilotSignal, RegExp> = {
 };
 
 /**
+ * Session ids are joined into transcript paths, so reject anything that
+ * could leave the sessions/transcripts directories.
+ */
+function isSafeSessionId(sessionId: string): boolean {
+  try {
+    validateSessionId(sessionId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the prompt blocks this hook injects. They name every completion
+ * signal, so a transcript that contains them would match a signal that was
+ * never emitted.
+ */
+function stripInjectedPromptBlocks(content: string): string {
+  return content.replace(
+    /<autopilot-(?:pipeline-)?(continuation|transition)>[\s\S]*?<\/autopilot-(?:pipeline-)?\1>/g,
+    "",
+  );
+}
+
+/**
  * Detect a specific signal in the session transcript
  */
 export function detectSignal(
   sessionId: string,
   signal: AutopilotSignal,
 ): boolean {
+  if (!isSafeSessionId(sessionId)) return false;
+
   const claudeDir = getClaudeConfigDir();
   const possiblePaths = [
     join(claudeDir, "sessions", sessionId, "transcript.md"),
@@ -111,7 +139,9 @@ export function detectSignal(
   for (const transcriptPath of possiblePaths) {
     if (existsSync(transcriptPath)) {
       try {
-        const content = readFileSync(transcriptPath, "utf-8");
+        const content = stripInjectedPromptBlocks(
+          readFileSync(transcriptPath, "utf-8"),
+        );
         if (pattern.test(content)) {
           return true;
         }
@@ -497,8 +527,8 @@ function generateContinuationPrompt(
 
   const phasePrompt = getPhasePrompt(state.phase, {
     idea: state.originalIdea || state.prompt || "",
-    specPath: state.expansion.spec_path || `.omc/autopilot/spec.md`,
-    planPath: state.planning.plan_path || resolveAutopilotPlanPath(),
+    specPath: state.expansion?.spec_path || `.omc/autopilot/spec.md`,
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
     openQuestionsPath: resolveOpenQuestionsPlanPath(),
   });
 
@@ -531,8 +561,8 @@ IMPORTANT: When the phase is complete, output the appropriate signal:
     metadata: {
       iteration: state.iteration,
       maxIterations: state.max_iterations,
-      tasksCompleted: state.execution.tasks_completed,
-      tasksTotal: state.execution.tasks_total,
+      tasksCompleted: state.execution?.tasks_completed,
+      tasksTotal: state.execution?.tasks_total,
       toolError: toolError || undefined,
     },
   };
@@ -561,6 +591,15 @@ function checkPipelineAutopilot(
   const tracking = readPipelineTracking(state);
   if (!tracking) return null;
 
+  // A failed stage is neither complete nor active: report it, never as complete.
+  if (tracking.stages[tracking.currentStageIndex]?.status === "failed") {
+    return {
+      shouldBlock: false,
+      message: "[AUTOPILOT FAILED] Pipeline stage failed.",
+      phase: "failed",
+    };
+  }
+
   const currentAdapter = getCurrentStageAdapter(tracking);
   if (!currentAdapter) {
     // No more stages — pipeline is complete
@@ -586,6 +625,15 @@ function checkPipelineAutopilot(
       sessionId,
     );
 
+    // Check "failed" first: a failed stage returns no adapter, and must not read as complete.
+    if (nextPhase === "failed") {
+      return {
+        shouldBlock: false,
+        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
+        phase: "failed",
+      };
+    }
+
     if (!nextAdapter || nextPhase === "complete") {
       // Pipeline complete
       transitionPhase(directory, "complete", sessionId);
@@ -594,14 +642,6 @@ function checkPipelineAutopilot(
         message:
           "[AUTOPILOT COMPLETE] All pipeline stages finished successfully!",
         phase: "complete",
-      };
-    }
-
-    if (nextPhase === "failed") {
-      return {
-        shouldBlock: false,
-        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
-        phase: "failed",
       };
     }
 
@@ -622,8 +662,8 @@ function checkPipelineAutopilot(
       idea: state.originalIdea || state.prompt || "",
       directory: state.project_path || directory,
       sessionId,
-      specPath: state.expansion.spec_path || ".omc/autopilot/spec.md",
-      planPath: state.planning.plan_path || resolveAutopilotPlanPath(),
+      specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
+      planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
       openQuestionsPath: resolveOpenQuestionsPlanPath(),
       config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
     };
@@ -654,25 +694,30 @@ ${stagePrompt}
   // No signal detected — continue current stage
   incrementStageIteration(directory, sessionId);
 
+  // incrementStageIteration has just written the stage counter. Re-read the
+  // file so the overall iteration write below cannot restore the
+  // pre-increment pipeline tracking that `state` still holds.
+  const current = readAutopilotState(directory, sessionId);
+  if (!current) return null;
+
   const toolError = readLastToolError(directory, sessionId);
   const errorGuidance = getToolErrorRetryGuidance(toolError);
   const runtimeInsight = formatAutopilotRuntimeInsight(directory, sessionId);
 
   // Increment overall iteration
-  state.iteration += 1;
-  writeAutopilotState(directory, state, sessionId);
+  current.iteration += 1;
+  writeAutopilotState(directory, current, sessionId);
+  state.iteration = current.iteration;
 
-  const updatedTracking = readPipelineTracking(
-    readAutopilotState(directory, sessionId)!,
-  );
+  const updatedTracking = readPipelineTracking(current);
   const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
   const context = {
     idea: state.originalIdea || state.prompt || "",
     directory: state.project_path || directory,
     sessionId,
-    specPath: state.expansion.spec_path || ".omc/autopilot/spec.md",
-    planPath: state.planning.plan_path || resolveAutopilotPlanPath(),
+    specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
     openQuestionsPath: resolveOpenQuestionsPlanPath(),
     config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
   };
@@ -705,8 +750,8 @@ IMPORTANT: When this stage is complete, output the signal: ${currentAdapter.comp
     metadata: {
       iteration: state.iteration,
       maxIterations: state.max_iterations,
-      tasksCompleted: state.execution.tasks_completed,
-      tasksTotal: state.execution.tasks_total,
+      tasksCompleted: state.execution?.tasks_completed,
+      tasksTotal: state.execution?.tasks_total,
       toolError: toolError || undefined,
     },
   };
@@ -716,6 +761,8 @@ IMPORTANT: When this stage is complete, output the signal: ${currentAdapter.comp
  * Detect a pipeline-specific signal in the session transcript.
  */
 function detectPipelineSignal(sessionId: string, signal: string): boolean {
+  if (!isSafeSessionId(sessionId)) return false;
+
   const claudeDir = getClaudeConfigDir();
   const possiblePaths = [
     join(claudeDir, "sessions", sessionId, "transcript.md"),
@@ -729,7 +776,9 @@ function detectPipelineSignal(sessionId: string, signal: string): boolean {
   for (const transcriptPath of possiblePaths) {
     if (existsSync(transcriptPath)) {
       try {
-        const content = readFileSync(transcriptPath, "utf-8");
+        const content = stripInjectedPromptBlocks(
+          readFileSync(transcriptPath, "utf-8"),
+        );
         if (pattern.test(content)) {
           return true;
         }

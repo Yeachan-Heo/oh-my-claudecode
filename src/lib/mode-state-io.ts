@@ -204,7 +204,8 @@ function reclaimDeadLockOwner(
   path: string,
   observedOwner: MutationLockOwner,
   observedIdentity: LockArtifactIdentity,
-): 'removed' | 'changed' | 'failed' {
+): 'removed' | 'changed' | 'failed' | 'unsupported' {
+  if (!hardLinksSupported(dirname(path))) return 'unsupported';
   const quarantinePath = `${path}.reclaim.${process.pid}.${randomUUID()}`;
   // The liveness verdict can be seconds old (the win32 probe spawns PowerShell),
   // and the identity alone cannot tell a replacement apart when its inode reuses
@@ -267,11 +268,85 @@ function reclaimDeadLockOwner(
   return 'changed';
 }
 
+/** Refusal text for a lock file with no valid owner record that is not a fresh empty publication. */
+function invalidLockRefusal(path: string): string {
+  return `lock file ${path} has no valid owner record and is not a fresh empty publication. Remove this file by hand to unblock the state write.`;
+}
+
+/** Refusal text for a dead owner on a filesystem without hard links, where takeover cannot be made atomic. */
+function deadLockRefusal(path: string): string {
+  return `lock file ${path} belongs to a process that is no longer running, but this filesystem has no hard links, so the lock cannot be taken over safely. Remove this file by hand to unblock the state write.`;
+}
+
+/**
+ * True when the directory accepts hard links. Taking over a dead owner renames the
+ * observed artifact aside and restores it with linkSync; without links that restore
+ * cannot be made atomic, so the takeover is refused on such a filesystem.
+ */
+function hardLinksSupported(directory: string): boolean {
+  const probe = resolve(directory, `.omc-link-probe.${process.pid}.${randomUUID()}`);
+  try {
+    closeSync(openSync(probe, 'wx', 0o600));
+  } catch {
+    return false;
+  }
+  try {
+    linkSync(probe, `${probe}.link`);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { unlinkSync(`${probe}.link`); } catch { /* absent */ }
+    try { unlinkSync(probe); } catch { /* absent */ }
+  }
+}
+
 function ownerLive(owner: MutationLockOwner): boolean | null {
   if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID === String(owner.pid)) return null;
   const current = processStartIdentity(owner.pid);
   if (current === null) return null;
   return current === 'absent' ? false : current === owner.processStart;
+}
+
+// Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares).
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+
+// An empty lock artifact younger than this is still being written by its publisher.
+const EMPTY_LOCK_GRACE_MS = 5000;
+
+/**
+ * Publish the owner record at `path`, which must not exist. The fully written temp
+ * file is hard-linked into place when the filesystem supports links. Where it refuses
+ * them, the same bytes are written under an exclusive create on `path`. EEXIST always
+ * means another owner holds the lock.
+ */
+function publishLockArtifact(tempPath: string, path: string, content: string): void {
+  try {
+    linkSync(tempPath, path);
+    return;
+  } catch (error) {
+    if (!LINK_UNSUPPORTED_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    writeAllSync(fd, content, 'lock owner publication');
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    try { unlinkSync(path); } catch { /* best effort */ }
+    throw error;
+  }
+  closeSync(fd);
+}
+
+/** True for an empty lock artifact created moments ago: its publisher has not written the owner record yet, so it is not abandoned. */
+function isFreshEmptyLockArtifact(path: string): boolean {
+  try {
+    const stats = statSync(path);
+    return stats.isFile() && stats.size === 0 && Date.now() - stats.mtimeMs < EMPTY_LOCK_GRACE_MS;
+  } catch {
+    return false;
+  }
 }
 
 function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
@@ -283,7 +358,7 @@ function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    linkSync(tempPath, path);
+    publishLockArtifact(tempPath, path, JSON.stringify(owner));
     try {
       unlinkSync(tempPath);
     } catch (error) {
@@ -298,9 +373,9 @@ function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
   }
 }
 
-function openMutationDb(lockPath: string): BetterSqlite3 | null {
+function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'transient' | 'busy' {
   const Database = sqliteConstructor();
-  if (!Database) return null;
+  if (!Database) return 'unavailable';
   let db: BetterSqlite3 | null = null;
   try {
     const dbPath = mutationDbPath(lockPath);
@@ -309,32 +384,50 @@ function openMutationDb(lockPath: string): BetterSqlite3 | null {
         const stat = statSync(sidecar);
         if (!stat.isFile() || stat.nlink !== 1) {
           if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] openMutationDb sidecar-reject ${sidecar} isFile=${stat.isFile()} nlink=${stat.nlink}`);
-          return null;
+          // A refused sidecar is a per-path rejection: retry, never the file-lock fallback.
+          return 'transient';
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
           if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] openMutationDb sidecar-stat-error ${sidecar} ${(error as NodeJS.ErrnoException).code}`);
-          return null;
+          return 'transient';
         }
       }
     }
+    const injectedBusy = process.env.NODE_ENV === 'test' ? process.env.OMC_TEST_SQLITE_OPEN_BUSY : undefined;
+    if (injectedBusy) {
+      throw Object.assign(new Error('database is locked'), { code: injectedBusy === '1' ? 'SQLITE_BUSY' : injectedBusy });
+    }
     db = new Database(dbPath);
+    // Short wait for the open and schema steps only. The 2 s wait is restored for
+    // the BEGIN IMMEDIATE transaction below, so one transaction attempt can still
+    // wait up to 2 s; the caller retries within its budget.
+    db.pragma('busy_timeout = 50');
     db.pragma('journal_mode = WAL');
-    db.pragma('busy_timeout = 2000');
     db.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
+    db.pragma('busy_timeout = 2000');
     return db;
   } catch (error) {
     if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] openMutationDb open/exec failed for ${lockPath}: ${(error as Error)?.message}`);
     // A constructor failure is just as unusable as a missing native module;
     // fail over to the owner-file backend rather than silently returning no
     // lock.  Keep the original detail for the remediation message.
+    try { db?.close(); } catch { /* best effort */ }
+    // SQLITE_BUSY/SQLITE_LOCKED is contention from a concurrent owner, not a
+    // missing backend: retry without recording a process-wide failure.
+    const code = (error as { code?: string } | null)?.code;
+    if (isSqliteContention(code)) return 'busy';
     const detail = isNativeBindingError(error)
       ? errorMessage(error)
       : `SQLite backend initialization failed: ${errorMessage(error)}`;
     sqliteBindingLoadError = nativeBindingDiagnostic(detail);
-    try { db?.close(); } catch { /* best effort */ }
-    return null;
+    return 'unavailable';
   }
+}
+
+// SQLITE_BUSY and SQLITE_LOCKED, and their extended codes (SQLITE_BUSY_RECOVERY, SQLITE_LOCKED_SHAREDCACHE, ...), are contention from a concurrent owner.
+function isSqliteContention(code: string | undefined): boolean {
+  return code?.startsWith('SQLITE_BUSY') === true || code?.startsWith('SQLITE_LOCKED') === true;
 }
 
 function acquireFileLockAt(path: string, attempts: number): MutationLock | null {
@@ -368,7 +461,7 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
-      linkSync(tempPath, path);
+      publishLockArtifact(tempPath, path, JSON.stringify(owner));
       try {
         unlinkSync(tempPath);
       } catch (error) {
@@ -395,8 +488,19 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
       if (observedIdentity === null) continue;
       const existing = readLockOwner(path);
       if (existing === 'absent') continue;
+      if (!existing && isFreshEmptyLockArtifact(path)) {
+        lastMutationLockFailure = 'contention';
+        if (attempt + 1 < attempts) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          continue;
+        }
+        return null;
+      }
       if (!existing) {
+        // No owner record and not fresh: the publisher died before writing it.
+        // Never reclaim automatically; a second owner could appear in the gap.
         lastMutationLockFailure = 'unverifiable';
+        lastMutationLockFailureDetail = invalidLockRefusal(path);
         return null;
       }
       // Re-verify the identity hasn't changed before probing liveness.
@@ -416,8 +520,9 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
         return null;
       }
       const reclaimed = reclaimDeadLockOwner(path, existing, observedIdentity);
-      if (reclaimed === 'failed') {
+      if (reclaimed === 'failed' || reclaimed === 'unsupported') {
         lastMutationLockFailure = 'unverifiable';
+        if (reclaimed === 'unsupported') lastMutationLockFailureDetail = deadLockRefusal(path);
         return null;
       }
     }
@@ -433,15 +538,14 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
   const held = localLocks.get(key);
   if (held) { held.depth += 1; return held; }
   const db = openMutationDb(path);
-  if (!db) {
-    if (sqliteBindingLoadError) {
-      return acquireFileLockAt(path, attempts);
-    }
+  if (db === 'unavailable') return acquireFileLockAt(path, attempts);
+  if (db === 'transient' || db === 'busy') {
     // Transient: sidecar validation can observe a mid-write WAL/SHM state
-    // from a concurrent owner. Retry with the same backoff as contention,
-    // rather than failing closed on a race that isn't a real integrity issue.
+    // from a concurrent owner. Busy: another owner holds the database. Both
+    // retry with the same backoff as contention. Only exhausted busy is
+    // reported as contention; exhausted sidecar validation stays unverifiable.
     if (attempts <= 1) {
-      lastMutationLockFailure = 'unverifiable';
+      lastMutationLockFailure = db === 'busy' ? 'contention' : 'unverifiable';
       return null;
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -490,11 +594,35 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
     }
     const artifact = readLockOwner(path);
     if (artifact !== 'absent') {
+      if (!artifact && isFreshEmptyLockArtifact(path)) {
+        db.exec('ROLLBACK');
+        db.close();
+        if (attempts > 1) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          return acquireLockAt(path, attempts - 1);
+        }
+        lastMutationLockFailure = 'contention';
+        return null;
+      }
       if (!artifact) {
         db.exec('ROLLBACK');
         db.close();
         lastMutationLockFailure = 'unverifiable';
+        lastMutationLockFailureDetail = invalidLockRefusal(path);
         console.error(`[omc-lock] state_mutation_lock_unverifiable: ${path}`);
+        return null;
+      }
+      // Capture the identity before the liveness probe, as acquireFileLockAt does.
+      // A vanished artifact is a race to retry, not an unverifiable lock.
+      const observedIdentity = lockArtifactIdentity(path);
+      if (observedIdentity === null) {
+        db.exec('ROLLBACK');
+        db.close();
+        if (attempts > 1) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          return acquireLockAt(path, attempts - 1);
+        }
+        lastMutationLockFailure = 'unverifiable';
         return null;
       }
       const live = ownerLive(artifact);
@@ -509,13 +637,6 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
         return acquireLockAt(path, attempts - 1);
       }
-      const observedIdentity = lockArtifactIdentity(path);
-      if (observedIdentity === null) {
-        db.exec('ROLLBACK');
-        db.close();
-        lastMutationLockFailure = 'unverifiable';
-        return null;
-      }
       const reclaimed = reclaimDeadLockOwner(path, artifact, observedIdentity);
       if (reclaimed !== 'removed') {
         db.exec('ROLLBACK');
@@ -525,6 +646,7 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
           return acquireLockAt(path, attempts - 1);
         }
         lastMutationLockFailure = reclaimed === 'changed' ? 'contention' : 'unverifiable';
+        if (reclaimed === 'unsupported') lastMutationLockFailureDetail = deadLockRefusal(path);
         return null;
       }
     }
@@ -559,11 +681,11 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
     // fails closed immediately.
     const code = (error as { code?: string } | null)?.code;
     if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] acquireLockAt caught-error ${path} code=${code} msg=${(error as Error)?.message}`);
-    if ((code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') && attempts > 1) {
+    if (isSqliteContention(code) && attempts > 1) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       return acquireLockAt(path, attempts - 1);
     }
-    lastMutationLockFailure = code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED'
+    lastMutationLockFailure = isSqliteContention(code)
       ? 'contention'
       : 'unverifiable';
     return null;
@@ -581,7 +703,12 @@ function releaseMutationLock(lock: MutationLock | null): boolean {
   if (lock.backend === 'file') {
     try {
       const artifact = readLockOwner(lock.path);
-      if (artifact === 'absent') return true;
+      if (artifact === 'absent') {
+        // Kept as on dev: a lock artifact that vanished before release is not a failure.
+        // The diagnostic makes the case visible, since exclusion may have been lost.
+        console.error(`[omc-lock] state_mutation_lock_absent_on_release: ${lock.path}`);
+        return true;
+      }
       if (!artifact || !sameOwner(artifact, lock.owner)) {
         lastMutationLockFailure = 'unverifiable';
         lastMutationLockFailureDetail = `State mutation lock release failed; owner metadata changed or disappeared: ${lock.path}`;
@@ -998,8 +1125,14 @@ function publishEmergencyFileExclusive(path: string, content: string): boolean {
     if (statSync(tempPath).size !== bytes.length) throw new Error('emergency publication truncated');
     closeSync(fd);
     fd = undefined;
-    linkSync(tempPath, path);
-    unlinkSync(tempPath);
+    publishLockArtifact(tempPath, path, content);
+    try {
+      unlinkSync(tempPath);
+    } catch (error) {
+      // The target link is already published; the finally block retries the temp cleanup.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOENT') throw error;
+    }
     return true;
   } catch (error) {
     if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] publishEmergencyFileExclusive failed path=${path} tempPath=${tempPath} pathExists=${existsSync(path)} err=${(error as NodeJS.ErrnoException)?.code} ${(error as Error)?.message}`);
@@ -1175,7 +1308,7 @@ function sameFile(path: string, expected: FileIdentity): boolean {
 
 function reconcileEmergencyPublicationTemps(filePath: string, authorizeState?: EmergencyStateAuthorization): boolean {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(`^${base}\\.emergency-(journal\\.json|recovery\\.claim|quarantine\\.[0-9a-f-]{36}\\.payload)\\.(\\d+)\\.([^.]+)\\.([0-9a-f-]{36})\\.tmp$`, 'i');
   let names: string[];
   try { names = readdirSync(directory); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
@@ -1271,7 +1404,7 @@ function recoveryGenerationsAuthorized(
  * claim publications are never attributable to the caller and must survive. */
 function hasUnattributableRecoveryClaimArtifact(filePath: string, recoveryClaim?: MutationLockOwner): boolean {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const tempPattern = new RegExp(`^${base}\\.emergency-recovery\\.claim\\.\\d+\\.[^.]+\\.[0-9a-f-]{36}\\.tmp$`, 'i');
   try {
     if (readdirSync(directory).some((name) => tempPattern.test(name))) {
@@ -1441,11 +1574,32 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
 
   if (hasPrimary && hasQuarantine) {
     if (intent === 'publish' && digest(filePath) === intendedDigest && digest(journal.quarantinePath) === originalDigest) return finalize();
-    // The primary is an unrelated replacement. It wins; discard only this transaction.
+    if (intent === 'publish' && digest(journal.quarantinePath) === originalDigest && isInterruptedPublication(filePath, payloadPath)) {
+      // A crash during the exclusive publication left a truncated primary, and the
+      // quarantined original is the only good copy. Move the partial file aside
+      // (kept for inspection, never deleted), then restore the original exclusively.
+      // Any other primary is a newer write and is left untouched below.
+      const partialPath = `${filePath}.emergency-partial.${journal.transactionId}`;
+      try {
+        renameSync(filePath, partialPath);
+        publishLockArtifact(journal.quarantinePath, filePath, readFileSync(journal.quarantinePath, 'utf8'));
+      } catch {
+        return false;
+      }
+      return removeOwnedEmergencyArtifacts(journalPath, journal, true);
+    }
+    // Otherwise the primary is an unrelated replacement. It wins; discard only this transaction.
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
   }
   if (hasPrimary) {
-    if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
+    // The transaction already completed, or an unrelated replacement won before
+    // capture: the newer primary stays and only this journal is finished.
+    // An unreadable primary (digest null) is not evidence of a replacement.
+    const primaryDigest = digest(filePath);
+    if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) {
+      return finalize();
+    }
+    if (!hasQuarantine && journal.phase === 'prepared' && primaryDigest === originalDigest) {
       if (intent === 'publish' && digest(payloadPath) !== intendedDigest) return false;
       if (!owned()) return false;
       if (!captureAndUnlinkPrimary(filePath, journal.quarantinePath, originalDigest)) {
@@ -1467,11 +1621,28 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
     if (intent === 'clear') return removeOwnedEmergencyArtifacts(journalPath, journal, true);
     const payload = readFileSync(payloadPath, 'utf8');
     if (stateDigest(payload) !== intendedDigest || !owned()) return false;
-    linkSync(payloadPath, filePath); // exclusive: never overwrite a replacement
+    publishLockArtifact(payloadPath, filePath, payload); // exclusive: never overwrite a replacement
     journal.phase = 'published';
     if (!writeEmergencyJournal(journalPath, journal)) return false;
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
   } catch { return false; }
+}
+
+/**
+ * True when the primary is empty or a byte prefix of the intended payload that is
+ * shorter than it: the shape an interrupted exclusive publication leaves behind.
+ * Any other primary is a newer write from another party and must not be replaced.
+ */
+function isInterruptedPublication(filePath: string, payloadPath: string): boolean {
+  let primary: Buffer;
+  let payload: Buffer;
+  try {
+    primary = readFileSync(filePath);
+    payload = readFileSync(payloadPath);
+  } catch {
+    return false;
+  }
+  return primary.length < payload.length && payload.subarray(0, primary.length).equals(primary);
 }
 
 function emergencyCrashAt(phase: string): boolean {
@@ -1541,15 +1712,24 @@ export function emergencyMutateStateFileIf(
       originalDigest: stateDigest(originalRaw),
       ...(transformedRaw === undefined ? { intent: 'clear' as const } : { intent: 'publish' as const, intendedDigest: stateDigest(transformedRaw) }),
     });
-    if (!owns() || !writeEmergencyJournal(journalPath, journal)) return false;
+    if (!owns() || !writeEmergencyJournal(journalPath, journal)) {
+      if (!removeOwnedEmergencyArtifacts(journalPath, journal, false)) abandonEmergencyJournal(journalPath, journal);
+      return false;
+    }
     if (transformedRaw !== undefined) {
       if (!owns()) return false;
-      if (!publishEmergencyFileExclusive(payloadPath, transformedRaw)) return false;
+      if (!publishEmergencyFileExclusive(payloadPath, transformedRaw)) {
+        if (!removeOwnedEmergencyArtifacts(journalPath, journal, false)) abandonEmergencyJournal(journalPath, journal);
+        return false;
+      }
       if (!owns()) return false;
     }
     if (emergencyCrashAt('after-payload')) { abandonEmergencyJournalForTest(journalPath, journal); return false; }
     journal.phase = 'prepared';
-    if (!writeEmergencyJournal(journalPath, journal)) return false;
+    if (!writeEmergencyJournal(journalPath, journal)) {
+      if (!removeOwnedEmergencyArtifacts(journalPath, journal, false)) abandonEmergencyJournal(journalPath, journal);
+      return false;
+    }
     const authenticatedRaw = readFileSync(filePath, 'utf8');
     const authenticated = JSON.parse(authenticatedRaw) as Record<string, unknown>;
     if (!owns() || stateDigest(authenticatedRaw) !== journal.originalDigest || !predicate(authenticated)) {
@@ -1563,17 +1743,26 @@ export function emergencyMutateStateFileIf(
       return false;
     }
     journal.phase = 'quarantined';
-    if (!writeEmergencyJournal(journalPath, journal)) return false;
+    if (!writeEmergencyJournal(journalPath, journal)) {
+      abandonEmergencyJournal(journalPath, journal);
+      return false;
+    }
     if (emergencyCrashAt('after-rename')) { abandonEmergencyJournalForTest(journalPath, journal); return false; }
     if (transformedRaw !== undefined) {
       if (!owns()) return false;
-      linkSync(payloadPath, filePath);
+      publishLockArtifact(payloadPath, filePath, transformedRaw);
       journal.phase = 'published';
-      if (!writeEmergencyJournal(journalPath, journal)) return false;
+      if (!writeEmergencyJournal(journalPath, journal)) {
+        abandonEmergencyJournal(journalPath, journal);
+        return false;
+      }
       if (emergencyCrashAt('after-publication')) { abandonEmergencyJournalForTest(journalPath, journal); return false; }
     } else {
       journal.phase = 'published';
-      if (!writeEmergencyJournal(journalPath, journal)) return false;
+      if (!writeEmergencyJournal(journalPath, journal)) {
+        abandonEmergencyJournal(journalPath, journal);
+        return false;
+      }
     }
     if (emergencyCrashAt('before-cleanup')) { abandonEmergencyJournalForTest(journalPath, journal); return false; }
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
@@ -2102,6 +2291,9 @@ export function clearModeStateFile(
         directPath,
         current => canClearStateForSession(current, sessionId),
       );
+      // Historical behaviour, kept from dev: a refused direct clear is recorded as
+      // failure, and the mode's runtime artifacts are still removed below. The
+      // expected-state branch above returns early instead.
       if (directResult === 'failed' || (directResult === 'skipped' && existsSync(directPath))) success = false;
       for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir, sessionId)) {
         unlinkIfPresent(artifactPath);

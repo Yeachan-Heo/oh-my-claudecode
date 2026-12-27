@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
 import { join, dirname, resolve } from 'path';
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync, type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
@@ -28,7 +28,10 @@ import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
+import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+// Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
+import { emitUpdateTelemetry, flushUpdateTelemetry } from '../../scripts/lib/update-telemetry.mjs';
 
 /** GitHub repository information */
 export const REPO_OWNER = 'Yeachan-Heo';
@@ -341,7 +344,7 @@ function replaceLastPathSegmentPreservingSeparators(pathValue: string, nextSegme
   }
 
   const trailingSeparator = /[\\/]$/.test(trimmed) ? trimmed.slice(-1) : '';
-  const withoutTrailingSeparator = trailingSeparator ? trimmed.slice(0, -1) : trimmed;
+  const withoutTrailingSeparator = trimmed.replace(/[\\/]+$/, '');
   const lastSeparatorIndex = Math.max(withoutTrailingSeparator.lastIndexOf('/'), withoutTrailingSeparator.lastIndexOf('\\'));
 
   if (lastSeparatorIndex < 0) {
@@ -349,6 +352,13 @@ function replaceLastPathSegmentPreservingSeparators(pathValue: string, nextSegme
   }
 
   return `${withoutTrailingSeparator.slice(0, lastSeparatorIndex + 1)}${nextSegment}${trailingSeparator}`;
+}
+
+/** Comparison key for the parent directory: separator style and case do not matter on Windows. */
+function parentDirKey(pathValue: string): string {
+  const normalized = pathValue.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const lastSeparatorIndex = normalized.lastIndexOf('/');
+  return lastSeparatorIndex < 0 ? '' : normalized.slice(0, lastSeparatorIndex);
 }
 
 function deriveUpdatedPluginInstallPath(
@@ -359,7 +369,11 @@ function deriveUpdatedPluginInstallPath(
   if (existingInstallPath?.trim()) {
     const normalized = existingInstallPath.replace(/\\/g, '/').toLowerCase();
     if (normalized.includes('/plugins/cache/') && normalized.includes('/oh-my-claudecode/')) {
-      return replaceLastPathSegmentPreservingSeparators(existingInstallPath, newVersion);
+      const derivedInstallPath = replaceLastPathSegmentPreservingSeparators(existingInstallPath, newVersion);
+      // Only reuse the existing entry when it sits under OMC's own plugin cache root.
+      if (parentDirKey(derivedInstallPath).endsWith('/plugins/cache/omc/oh-my-claudecode')) {
+        return derivedInstallPath;
+      }
     }
   }
 
@@ -420,6 +434,8 @@ function syncInstalledPluginRegistryVersion(
         }
         const pluginEntry = entry as Record<string, unknown>;
         const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
+        // The recorded commit belongs to the old version; a new version has none until its next install.
+        if (pluginEntry.version !== newVersion) delete pluginEntry.gitCommitSha;
         pluginEntry.version = newVersion;
         pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
         updated = true;
@@ -539,10 +555,21 @@ export function syncPluginCache(verbose: boolean = false): { synced: boolean; sk
   }
 }
 
-/** Installation paths (respects CLAUDE_CONFIG_DIR env var) */
+/**
+ * Installation paths (respects CLAUDE_CONFIG_DIR env var at import time).
+ * Functions resolve their files per call, so a later change to the env var is honored.
+ */
 export const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
 export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
 export const CONFIG_FILE = join(CLAUDE_CONFIG_DIR, OMC_CONFIG_FILE_REL);
+
+function getVersionFilePath(): string {
+  return join(getClaudeConfigDir(), '.omc-version.json');
+}
+
+function getConfigFilePath(): string {
+  return join(getClaudeConfigDir(), OMC_CONFIG_FILE_REL);
+}
 
 /**
  * Stop hook callback configuration for file logging
@@ -648,22 +675,25 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
+  /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+  telemetry?: { enabled?: boolean; endpoint?: string };
 }
 
 /**
  * Read the OMC configuration
  */
 export function getOMCConfig(): OMCConfig {
-  if (!existsSync(CONFIG_FILE)) {
+  const configFile = getConfigFilePath();
+  if (!existsSync(configFile)) {
     // No config file = disabled by default for security
     return { silentAutoUpdate: false };
   }
 
   try {
-    const content = readFileSync(CONFIG_FILE, 'utf-8');
+    const content = readFileSync(configFile, 'utf-8');
     const config = JSON.parse(content) as OMCConfig;
     return {
-      silentAutoUpdate: config.silentAutoUpdate ?? false,
+      silentAutoUpdate: config.silentAutoUpdate === true,
       configuredAt: config.configuredAt,
       configVersion: config.configVersion,
       taskTool: config.taskTool,
@@ -678,6 +708,7 @@ export function getOMCConfig(): OMCConfig {
       claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
+      telemetry: config.telemetry,
     };
   } catch {
     // If config file is invalid, default to disabled for security
@@ -690,7 +721,7 @@ export function getOMCConfig(): OMCConfig {
  */
 export function isSilentAutoUpdateEnabled(): boolean {
   if (isAutoUpdateDisabled()) return false;
-  return getOMCConfig().silentAutoUpdate;
+  return getOMCConfig().silentAutoUpdate === true;
 }
 
 /**
@@ -699,28 +730,6 @@ export function isSilentAutoUpdateEnabled(): boolean {
  */
 export function isAutoUpgradePromptEnabled(): boolean {
   return getOMCConfig().autoUpgradePrompt !== false;
-}
-
-/**
- * Check if team feature is enabled
- * Returns false by default - requires explicit opt-in
- * Checks ~/.claude/settings.json first, then env var fallback
- */
-export function isTeamEnabled(): boolean {
-  try {
-    const settingsPath = join(CLAUDE_CONFIG_DIR, 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      const val = settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-      if (val === '1' || val === 'true') {
-        return true;
-      }
-    }
-  } catch {
-    // Fall through to env check
-  }
-  const envVal = process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-  return envVal === '1' || envVal === 'true';
 }
 
 /**
@@ -784,7 +793,8 @@ export interface UpdateReconcileResult {
  * Read the current version metadata
  */
 export function getInstalledVersion(): VersionMetadata | null {
-  if (!existsSync(VERSION_FILE)) {
+  const versionFile = getVersionFilePath();
+  if (!existsSync(versionFile)) {
     // Try to detect version from package.json if installed via npm
     try {
       // Check if we can find the package in node_modules
@@ -808,7 +818,7 @@ export function getInstalledVersion(): VersionMetadata | null {
   }
 
   try {
-    const content = readFileSync(VERSION_FILE, 'utf-8');
+    const content = readFileSync(versionFile, 'utf-8');
     return JSON.parse(content) as VersionMetadata;
   } catch (error) {
     console.error('Error reading version file:', error);
@@ -820,11 +830,12 @@ export function getInstalledVersion(): VersionMetadata | null {
  * Save version metadata after installation/update
  */
 export function saveVersionMetadata(metadata: VersionMetadata): void {
-  const dir = dirname(VERSION_FILE);
+  const versionFile = getVersionFilePath();
+  const dir = dirname(versionFile);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
-  writeFileSync(VERSION_FILE, JSON.stringify(metadata, null, 2));
+  writeFileSync(versionFile, JSON.stringify(metadata, null, 2));
 }
 
 /**
@@ -949,11 +960,32 @@ export function compareVersions(a: string, b: string): number {
   return compareSemver(a, b);
 }
 
+export interface CheckForUpdatesOptions {
+  /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
+  background?: boolean;
+}
+
 /**
  * Check for available updates
  */
-export async function checkForUpdates(): Promise<UpdateCheckResult> {
+export async function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  emitUpdateTelemetry({ event: 'update_check_started', installMethod });
+  try {
+    const result = await fetchUpdateCheck(installed);
+    emitUpdateTelemetry({
+      event: 'update_check_completed',
+      installMethod,
+      result: result.updateAvailable ? 'available' : 'up_to_date',
+    });
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function fetchUpdateCheck(installed: VersionMetadata | null): Promise<UpdateCheckResult> {
   const release = await fetchLatestRelease();
 
   const currentVersion = installed?.version ?? null;
@@ -986,7 +1018,7 @@ export function reconcileUpdateRuntime(options?: {
 }): UpdateReconcileResult {
   const errors: string[] = [];
   const pluginCacheAlreadySynced = options?.pluginCacheAlreadySynced
-    ?? (process.env.OMC_UPDATE_RECONCILE === '1' && process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED === '1');
+    ?? (process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED === '1');
 
   const projectScopedPlugin = isProjectScopedPlugin();
   // Plugin installs execute hooks from <pluginRoot>/hooks/hooks.json. Re-running
@@ -1104,17 +1136,47 @@ function resolveOmcBinaryPath(): string {
   }), 'omc');
 }
 
-/**
- * Download and execute the install script to perform an update
- */
-export async function performUpdate(options?: {
+export interface PerformUpdateOptions {
   skipConfirmation?: boolean;
   verbose?: boolean;
   standalone?: boolean;
   clean?: boolean;
   unattended?: boolean;
-}): Promise<UpdateResult> {
+  /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
+  background?: boolean;
+  /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+  logFile?: string;
+}
+
+/**
+ * Download and execute the install script to perform an update
+ */
+export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  const blockedBySession = !options?.standalone && shouldBlockStandaloneUpdateInCurrentSession();
+  emitUpdateTelemetry({ event: 'update_install_started', installMethod });
+  try {
+    const result = await runPerformUpdate(options, installed);
+    if (result.success) {
+      emitUpdateTelemetry({ event: 'update_install_completed', installMethod, result: 'installed' });
+    } else {
+      emitUpdateTelemetry({
+        event: 'update_install_failed',
+        installMethod,
+        result: blockedBySession ? 'blocked_plugin_session' : 'failed',
+      });
+    }
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function runPerformUpdate(
+  options: PerformUpdateOptions | undefined,
+  installed: VersionMetadata | null,
+): Promise<UpdateResult> {
   const previousVersion = installed?.version ?? null;
 
   try {
@@ -1171,9 +1233,6 @@ export async function performUpdate(options?: {
       // still has OLD code loaded in memory. We must re-exec to run reconciliation
       // with the NEW code. Otherwise, installOmc() runs OLD logic against NEW files.
       if (!process.env.OMC_UPDATE_RECONCILE) {
-        // Set flag to prevent infinite loop
-        process.env.OMC_UPDATE_RECONCILE = '1';
-
         // Find the omc binary path
         const omcPath = resolveOmcBinaryPath();
 
@@ -1182,18 +1241,39 @@ export async function performUpdate(options?: {
         const reconcileTimeoutMs = options?.unattended
           ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
           : UPDATE_RECONCILE_TIMEOUT_MS;
+        // Unattended runs have no console: their hand-edit warnings go to the silent update log.
+        const reconcileSink = options?.unattended
+          ? (text: string) => silentLog(text, options.logFile)
+          : (text: string) => console.warn(text);
+        const reconcileExecOptions = {
+          encoding: 'utf-8' as const,
+          timeout: reconcileTimeoutMs,
+          env: {
+            ...process.env,
+            OMC_UPDATE_RECONCILE: '1',
+            OMC_UPDATE_PLUGIN_CACHE_SYNCED: pluginCacheAlreadySynced ? '1' : '0',
+          },
+        };
         try {
-          execFileSync(omcPath, reconcileArgs, {
-            encoding: 'utf-8',
-            stdio: options?.verbose ? 'inherit' : 'pipe',
-            timeout: reconcileTimeoutMs,
-            env: {
-              ...process.env,
-              OMC_UPDATE_RECONCILE: '1',
-              OMC_UPDATE_PLUGIN_CACHE_SYNCED: pluginCacheAlreadySynced ? '1' : '0',
-            },
-            ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
-          });
+          // Only a path that cmd would split (spaces, metacharacters) goes through
+          // COMSPEC; other paths keep the plain shell re-exec.
+          if (process.platform === 'win32' && quoteForCmd(omcPath) !== omcPath) {
+            const comspec = process.env.COMSPEC || 'cmd.exe';
+            // cmd /s strips the first and the last quote of the whole line, so the
+            // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
+            const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
+            const windowsReconcileOptions = {
+              ...reconcileExecOptions,
+              windowsHide: true,
+              windowsVerbatimArguments: true,
+            };
+            runReconcileChild(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions, options?.verbose ?? false, reconcileSink);
+          } else {
+            runReconcileChild(omcPath, reconcileArgs, {
+              ...reconcileExecOptions,
+              ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
+            }, options?.verbose ?? false, reconcileSink);
+          }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
           return {
@@ -1313,6 +1393,10 @@ export function shouldCheckForUpdates(intervalHours: number = 24): boolean {
   }
 
   const lastCheck = new Date(installed.lastCheckAt).getTime();
+  // An unparseable timestamp behaves like a missing one: check now.
+  if (!Number.isFinite(lastCheck)) {
+    return true;
+  }
   const now = Date.now();
   const hoursSinceLastCheck = (now - lastCheck) / (1000 * 60 * 60);
 
@@ -1328,7 +1412,7 @@ export function backgroundUpdateCheck(callback?: (result: UpdateCheckResult) => 
   }
 
   // Run the check asynchronously without blocking
-  checkForUpdates()
+  checkForUpdates({ background: true })
     .then(result => {
       if (callback) {
         callback(result);
@@ -1396,8 +1480,10 @@ export interface SilentUpdateConfig {
   maxRetries?: number;
 }
 
-/** State file for tracking silent update status */
-const SILENT_UPDATE_STATE_FILE = join(CLAUDE_CONFIG_DIR, '.omc-silent-update.json');
+/** State file for tracking silent update status (resolved per call) */
+function getSilentUpdateStateFile(): string {
+  return join(getClaudeConfigDir(), '.omc-silent-update.json');
+}
 
 interface SilentUpdateState {
   lastAttempt?: string;
@@ -1411,11 +1497,12 @@ interface SilentUpdateState {
  * Read silent update state
  */
 function getSilentUpdateState(): SilentUpdateState {
-  if (!existsSync(SILENT_UPDATE_STATE_FILE)) {
+  const stateFile = getSilentUpdateStateFile();
+  if (!existsSync(stateFile)) {
     return { consecutiveFailures: 0, pendingRestart: false };
   }
   try {
-    return JSON.parse(readFileSync(SILENT_UPDATE_STATE_FILE, 'utf-8'));
+    return JSON.parse(readFileSync(stateFile, 'utf-8'));
   } catch {
     return { consecutiveFailures: 0, pendingRestart: false };
   }
@@ -1425,11 +1512,28 @@ function getSilentUpdateState(): SilentUpdateState {
  * Save silent update state
  */
 function saveSilentUpdateState(state: SilentUpdateState): void {
-  const dir = dirname(SILENT_UPDATE_STATE_FILE);
+  const stateFile = getSilentUpdateStateFile();
+  const dir = dirname(stateFile);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
-  writeFileSync(SILENT_UPDATE_STATE_FILE, JSON.stringify(state, null, 2));
+  writeFileSync(stateFile, JSON.stringify(state, null, 2));
+}
+
+/**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+export function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+  const result = spawnSync(command, args, {
+    ...options,
+    encoding: 'utf-8',
+    stdio: verbose ? 'inherit' : ['ignore', 'pipe', 'pipe'] as Array<'ignore' | 'pipe'>,
+  });
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  if (stderr.trim() !== '') sink(stderr.trimEnd());
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Command failed: ${command} ${args.join(' ')}\n${stderr}`.trimEnd());
 }
 
 /**
@@ -1474,7 +1578,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
   const {
     checkIntervalHours = 24,
     autoApply = true,
-    logFile = join(CLAUDE_CONFIG_DIR, '.omc-update.log'),
+    logFile = join(getClaudeConfigDir(), '.omc-update.log'),
     maxRetries = 3
   } = config;
 
@@ -1495,7 +1599,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
   // Check for consecutive failures and apply exponential backoff
   if (state.consecutiveFailures >= maxRetries) {
     const backoffHours = Math.min(24 * state.consecutiveFailures, 168); // Max 1 week
-    const lastAttempt = state.lastAttempt ? new Date(state.lastAttempt).getTime() : 0;
+    const parsedLastAttempt = state.lastAttempt ? new Date(state.lastAttempt).getTime() : NaN;
+    const lastAttempt = Number.isFinite(parsedLastAttempt) ? parsedLastAttempt : 0;
     const hoursSinceLastAttempt = (Date.now() - lastAttempt) / (1000 * 60 * 60);
 
     if (hoursSinceLastAttempt < backoffHours) {
@@ -1509,7 +1614,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
   try {
     // Check for updates
-    const checkResult = await checkForUpdates();
+    const checkResult = await checkForUpdates({ background: true });
 
     if (!checkResult.updateAvailable) {
       silentLog(`No update available (current: ${checkResult.currentVersion})`, logFile);
@@ -1530,7 +1635,9 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     const result = await performUpdate({
       skipConfirmation: true,
       verbose: false,
-      unattended: true
+      unattended: true,
+      background: true,
+      logFile,
     });
 
     if (result.success) {

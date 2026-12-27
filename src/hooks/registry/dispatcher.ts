@@ -56,7 +56,12 @@ function matcherInputFor(event: HookEvent, input: unknown): string | undefined {
   if (event === 'SessionStart') {
     return typeof rec.source === 'string' ? rec.source : undefined;
   }
-  if (event === 'PermissionRequest' || event === 'PreToolUse' || event === 'PostToolUse') {
+  if (
+    event === 'PermissionRequest' ||
+    event === 'PreToolUse' ||
+    event === 'PostToolUse' ||
+    event === 'PostToolUseFailure'
+  ) {
     const tool = rec.tool_name ?? rec.toolName;
     return typeof tool === 'string' ? tool : undefined;
   }

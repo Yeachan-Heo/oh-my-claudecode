@@ -3,6 +3,7 @@ import fs, { createReadStream, mkdtempSync, mkdirSync, rmSync, utimesSync, write
 import { tmpdir } from 'os';
 import { join } from 'path';
 import * as artifacts from '../features/session-artifacts.js';
+import { formatSessionFrictionReport } from '../cli/commands/session-friction-report.js';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -65,6 +66,7 @@ describe('session friction report', () => {
   afterEach(() => {
     delete process.env.CLAUDE_CONFIG_DIR;
     delete process.env.OMC_STATE_DIR;
+    delete process.env.OMC_FRICTION_HYGIENE;
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
@@ -556,5 +558,183 @@ describe('session friction report', () => {
     expect(session?.inputTokens).toBe(82000);
     expect(session?.contextWindowTokens).toBe(100000);
     expect(session?.estimatedContextPercent).toBe(82);
+  });
+
+  describe('trajectory hygiene', () => {
+    const sessionId = 'hygiene';
+    const userEntry = { sessionId, type: 'user', message: { role: 'user', content: 'b' } };
+    const hook = { sessionId, type: 'attachment', attachment: { type: 'hook_additional_context' } };
+
+    // The JSONL line padded to exactly `bytes` bytes; the base line must fit within `bytes`.
+    function lineOf(entry: Record<string, unknown>, bytes: number): string {
+      const empty = Buffer.byteLength(JSON.stringify({ ...entry, pad: '' }), 'utf-8');
+      return JSON.stringify({ ...entry, pad: 'x'.repeat(bytes - empty) });
+    }
+
+    function writeTranscript(lines: string[]): void {
+      const file = join(claudeDir, 'projects', encodeProjectPath(repoRoot), `${sessionId}.jsonl`);
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, lines.join('\n') + '\n', 'utf-8');
+    }
+
+    function assistant(blocks: unknown[]): string {
+      return JSON.stringify({ sessionId, type: 'assistant', message: { role: 'assistant', content: blocks } });
+    }
+
+    function userRecord(blocks: unknown[]): string {
+      return JSON.stringify({ sessionId, type: 'user', message: { role: 'user', content: blocks } });
+    }
+
+    async function sessionOf() {
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId, hygiene: true });
+      expect(report.sessions).toHaveLength(1);
+      return report.sessions[0];
+    }
+
+    it('measures hook-injected context by records and by bytes', async () => {
+      writeTranscript([
+        ...Array.from({ length: 4 }, () => lineOf(hook, 100)),
+        ...Array.from({ length: 5 }, () => lineOf(userEntry, 100)),
+        lineOf({ sessionId, type: 'attachment', attachment: { type: 'file' } }, 100),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({
+        records: 10,
+        hookRecords: 4,
+        hookBytes: 400,
+        transcriptLineBytes: 1000,
+        hookEventDensity: 0.4,
+        hookCharDensity: 0.4,
+      });
+      expect(session.signals.map((signal) => signal.code)).toContain('hook-context-density');
+    });
+
+    it('counts repeated tool actions by tool name and target', async () => {
+      writeTranscript(Array.from({ length: 5 }, (_, i) => assistant([{ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: 'npm test' } }])));
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels).toEqual([{ label: 'Bash:npm test', count: 5 }]);
+    });
+
+    it('pairs tool uses with results by tool_use_id', async () => {
+      writeTranscript([
+        assistant(['a', 'b', 'c', 'd'].map((id) => ({ type: 'tool_use', id, name: 'Read', input: { file_path: `${id}.ts` } }))),
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'a', content: 'contents of a, long enough to be material' },
+          { type: 'tool_result', tool_use_id: 'b', content: 'contents of b, long enough to be material' },
+        ]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolUses: 4, toolUsesWithResult: 2, attributionCoverage: 0.5 });
+    });
+
+    it('counts error-free results of at most 16 trimmed characters as immaterial', async () => {
+      writeTranscript([
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'a', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'b', content: '  ok  ' },
+          { type: 'tool_result', tool_use_id: 'c', content: 'x'.repeat(16) },
+          { type: 'tool_result', tool_use_id: 'd', content: 'x'.repeat(17) },
+        ]),
+        userRecord([{ type: 'tool_result', tool_use_id: 'e', is_error: true, content: 'no' }]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolResults: 5, immaterialResults: 3, immaterialDensity: 0.6 });
+    });
+
+    it('counts an ok result as immaterial when a parallel result in the same record failed', async () => {
+      writeTranscript([
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'a', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'b', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'c', is_error: true, content: 'no' },
+        ]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolResults: 3, immaterialResults: 2 });
+    });
+
+    it('does not print a secret of a repeated command', async () => {
+      const command = "curl -H 'Authorization: Bearer ghp_0123456789abcdefghijklmnopqrstuvwxyz' https://example.invalid/x";
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `s${i}`, name: 'Bash', input: { command } }])));
+
+      const session = await sessionOf();
+      const labels = session.hygiene?.repeatedActionLabels ?? [];
+      expect(labels.map((entry) => entry.count)).toEqual([3]);
+      expect(labels[0].label).not.toContain('ghp_');
+    });
+
+    it('keeps two long commands with the same 60-character prefix apart', async () => {
+      const prefix = `cd /srv/${'x'.repeat(60)} && `;
+      writeTranscript([
+        ...Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `a${i}`, name: 'Bash', input: { command: `${prefix}npm test` } }])),
+        ...Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `b${i}`, name: 'Bash', input: { command: `${prefix}rm -rf dist` } }])),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels.map((entry) => entry.count)).toEqual([3, 3]);
+    });
+
+    it('does not report repeated edits of one file as a repeated action', async () => {
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `e${i}`, name: 'Edit', input: { file_path: '/repo/src/a.ts', old_string: 'a', new_string: `b${i}` } }])));
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels).toEqual([]);
+    });
+
+    it('keys a repeated search by its path as well as its pattern', async () => {
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `g${i}`, name: 'Grep', input: { pattern: 'TODO', path: `/repo/pkg${i}` } }])));
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels).toEqual([]);
+    });
+
+    it('counts a tool use that repeats on a second line once, and a tool use without an id apart', async () => {
+      const uses = assistant([
+        { type: 'tool_use', id: 'r0', name: 'Read', input: { file_path: '0.ts' } },
+        { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: '1.ts' } },
+      ]);
+      writeTranscript([
+        uses,
+        uses,
+        assistant([{ type: 'tool_use', name: 'Read', input: { file_path: '2.ts' } }]),
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'r0', content: 'contents of r0, long enough to be material' },
+          { type: 'tool_result', tool_use_id: 'r1', content: 'contents of r1, long enough to be material' },
+        ]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolUses: 2, toolUsesWithoutId: 1, toolUsesWithResult: 2, attributionCoverage: 1 });
+    });
+
+    it('is absent unless the option or OMC_FRICTION_HYGIENE=1 turns it on', async () => {
+      writeTranscript([lineOf(userEntry, 100)]);
+
+      const off = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId });
+      expect(off.sessions[0]).not.toHaveProperty('hygiene');
+      process.env.OMC_FRICTION_HYGIENE = '1';
+      const on = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId });
+      expect(on.sessions[0].hygiene).toBeDefined();
+    });
+
+    it('declares in the privacy block that the report quotes commands when hygiene is on', async () => {
+      writeTranscript([lineOf(userEntry, 100)]);
+
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId, hygiene: true });
+      expect(report.privacy.rawContentIncluded).toBe(true);
+      expect(report.privacy.summary).toContain('repeated-action labels quote the start of tool commands');
+    });
+
+    it('prints a Hygiene line for each session in the text report', async () => {
+      writeTranscript([lineOf(hook, 100), lineOf(userEntry, 100)]);
+
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId, hygiene: true });
+      expect(formatSessionFrictionReport(report)).toContain('   Hygiene: hook events 50% (1 of 2), hook text 50% of transcript bytes');
+    });
   });
 });

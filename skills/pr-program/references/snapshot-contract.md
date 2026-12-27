@@ -78,7 +78,7 @@ Under the state directory `<omc root>/state/pr-program/<id>/`, where `<omc root>
 - `baseline.json`: the last snapshot allowed to advance the baseline.
 - `monitor.json`: `last_checked_at`, `next_due_at` (set when `--every` is given), `result_hash` (sha256 of the material view of the rows), `consecutive_no_change`, and `material_change`.
 
-Writes are refused with `not_ignored` unless git ignores the directory.
+Writes are refused with `not_ignored` when the directory is inside a git repository that does not ignore it. A directory outside every repository (`OMC_STATE_DIR`, a workspace without a repository, `~/.omc`) is not checked.
 
 ## Privacy
 

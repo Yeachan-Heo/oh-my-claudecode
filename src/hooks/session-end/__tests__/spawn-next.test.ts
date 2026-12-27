@@ -122,6 +122,33 @@ describe('planSpawnNext', () => {
   it('rejects a malformed durable user-settings choice', () => {
     expect(() => planSpawnNext({ ...chain, includeUserSettings: '1' as unknown as boolean }, '/omc-root')).toThrow(/invalid chain user settings option/);
   });
+
+  it('rejects a routed directive whose stage or skill is not a plain label', () => {
+    const traversal = { ...chain, routeTable: { 'success:clear': { stage: '/../../escaped', skill: 'launch' } } };
+    expect(() => planSpawnNext(traversal, '/omc-root')).toThrow(/invalid stage\/skill/);
+    const badSkill = { ...chain, routeTable: { 'success:clear': { stage: 'launch', skill: 'launch; rm -rf /' } } };
+    expect(() => planSpawnNext(badSkill, '/omc-root')).toThrow(/invalid stage\/skill/);
+  });
+
+  it('writes no handoff for a routed stage that escapes the handoffs directory', () => {
+    const { spawnFn, calls } = spawnRecording();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
+    try {
+      const traversal = { ...chain, routeTable: { 'success:clear': { stage: '/../../escaped', skill: 'launch' } } };
+      expect(() => executeSpawnNext(traversal, directory, spawnFn)).toThrow(/invalid stage\/skill/);
+      expect(calls).toEqual([]);
+      expect(fs.existsSync(path.join(directory, '.omc', 'escaped.json'))).toBe(false);
+      expect(fs.existsSync(path.join(directory, 'escaped.json'))).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a chain whose tracker issue is not a positive integer', () => {
+    for (const issue of [0, -1, 1.5, NaN, '--help' as unknown as number]) {
+      expect(() => planSpawnNext({ ...chain, tracker: { ...chain.tracker!, issue } }, '/omc-root')).toThrow(/invalid tracker issue/);
+    }
+  });
 });
 
 describe('spawnNextAlertComment', () => {
@@ -133,6 +160,22 @@ describe('spawnNextAlertComment', () => {
 });
 
 describe('executeSpawnNext', () => {
+  it('spends the ended session ledger once its next link spawned, so a later end finds no chain (D05392)', () => {
+    const { spawnFn, calls } = spawnRecording();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: directory, stdio: 'ignore' });
+      const ledger = path.join(directory, '.omc', 'state', 'factory', `chain-${chain.sessionId}.json`);
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.writeFileSync(ledger, '{}', 'utf8');
+      executeSpawnNext(chain, directory, spawnFn);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(fs.existsSync(ledger)).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('writes the handoff file, the next-link ledger, and spawns the next session plus tracker writebacks', () => {
     const { spawnFn, calls, ctxs } = spawnRecording();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));

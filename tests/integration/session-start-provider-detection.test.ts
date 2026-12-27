@@ -63,9 +63,29 @@ describe("SessionStart hooks: provider detection from the session model", () => 
     mkdirSync(join(project, ".git"), { recursive: true });
   });
 
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
-  });
+  afterEach(async () => {
+    // A detached lifecycle child may still write under dir briefly. rmSync's
+    // maxRetries only retries the final rmdir after one recursive pass, so an
+    // entry recreated during that pass keeps the directory non-empty for every
+    // retry. Re-run the full removal until the child exits, without masking a
+    // persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "EPERM") ||
+          Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  }, 20_000);
 
   function context(entrypoint: string, env: Record<string, string>) {
     const result = spawnSync(process.execPath, [entrypoint], {
@@ -142,6 +162,20 @@ describe("SessionStart hooks: provider detection from the session model", () => 
 
     it("the Vertex flag with ' true ' (padded) announces the override (issue #5131)", () => {
       expect(context(entrypoint, { CLAUDE_CODE_USE_VERTEX: " true ", ANTHROPIC_MODEL: "claude-sonnet-4-6" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    const LOOPBACK = { ANTHROPIC_BASE_URL: "http://127.0.0.1:18787", ANTHROPIC_MODEL: "claude-sonnet-4-6" };
+
+    it("the loopback proxy of omc --headroom (OMC_PROXY_TRANSPARENT=1, its port) is not a foreign provider", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).not.toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the same loopback URL without the transparent marker still announces the override", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the transparent marker does not exempt a loopback URL on another port", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "19999" })).toContain("[MODEL ROUTING OVERRIDE");
     }, 20000);
   });
 });

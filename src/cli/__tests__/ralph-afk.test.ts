@@ -130,6 +130,55 @@ describe('omc ralph afk command', () => {
     }
   });
 
+  it('refuses from-map --execute --launch with OMC_BUDGET_ENFORCE=hard unless user settings are opted in', async () => {
+    const program = new Command();
+    program.exitOverride();
+    ralphCommand(program);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubEnv('OMC_BUDGET_ENFORCE', 'hard');
+    try {
+      await program.parseAsync(['ralph', 'from-map', '--map', 'owner/repo#46', '--execute', '--launch'], { from: 'user' });
+      expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy.mock.calls[0][0]).toContain('OMC_AFK_INCLUDE_USER_SETTINGS=1');
+    } finally {
+      process.exitCode = undefined;
+      vi.unstubAllEnvs();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('refuses to start with OMC_BUDGET_ENFORCE=hard unless user settings are opted in', async () => {
+    const program = new Command();
+    program.exitOverride();
+    ralphCommand(program);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubEnv('OMC_BUDGET_ENFORCE', 'hard');
+    try {
+      await program.parseAsync(['ralph', 'afk', 't'], { from: 'user' });
+      expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy.mock.calls[0][0]).toContain('OMC_AFK_INCLUDE_USER_SETTINGS=1');
+      vi.stubEnv('OMC_AFK_INCLUDE_USER_SETTINGS', '1');
+      const dir = tempDir();
+      const previousCwd = process.cwd();
+      process.chdir(dir);
+      try {
+        const accepted = new Command();
+        accepted.exitOverride();
+        ralphCommand(accepted);
+        await accepted.parseAsync(['ralph', 'afk', 't'], { from: 'user' });
+        expect(spawnMock.defaultSpawnFn).toHaveBeenCalledTimes(1);
+      } finally {
+        process.chdir(previousCwd);
+      }
+    } finally {
+      process.exitCode = undefined;
+      vi.unstubAllEnvs();
+      errorSpy.mockRestore();
+    }
+  });
+
   it('refuses more --verify commands than the budget instead of dropping them', async () => {
     const program = new Command();
     program.exitOverride();
@@ -439,6 +488,43 @@ operable program or batch file.`);
     }
   });
 
+  it('fails the gate on a new unrunnable command that has no baseline entry', () => {
+    writeFileSync(join(dir, 'printer.js'), 'console.log("fast");\nprocess.exit(0);\n', 'utf8');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'fb-fixture',
+      scripts: { fast: 'node printer.js', missing: `"${join(dir, 'missing-command')}"` },
+    }), 'utf8');
+    const prd = (feedbackCommands: string[]) => JSON.stringify({
+      project: 'fb-fixture',
+      branchName: 'main',
+      description: 'fixture',
+      userStories: [],
+      feedbackCommands,
+    });
+
+    // Baseline covers `npm run fast` only; the gate then meets `npm run missing`,
+    // which cannot run and has no baseline entry.
+    writePrd(prd(['npm run fast']));
+    expect(ralphVerify({ session: 'sess-unrunnable-new', writeBaseline: true }, dir)).toBe(0);
+    writePrd(prd(['npm run fast', 'npm run missing']));
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-unrunnable-new' }, dir)).toBe(1);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('NEW failure(s) since baseline');
+      expect(output).toContain('npm run missing: <command cannot run>');
+      expect(output).not.toContain('clean vs baseline');
+
+      logSpy.mockClear();
+      expect(ralphVerify({ session: 'sess-unrunnable-new', json: true }, dir)).toBe(1);
+      const result = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as { newFailures: string[] };
+      expect(result.newFailures).toEqual(['npm run missing: <command cannot run>']);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it('treats a missing baseline as a candidate, not a failure', () => {
     writeFailer('FAIL whatever');
     writePackage('node failer.js');
@@ -517,10 +603,10 @@ operable program or batch file.`);
     }
   }, 20000);
 
-  it('treats a timeout recorded in the baseline as environment noise', () => {
+  it('treats a timeout recorded in the baseline as a failing gate', () => {
     writePackage('node -e "setTimeout(() => {}, 3000)"');
     expect(ralphVerify({ session: 'sess-timeout-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(0);
-    expect(ralphVerify({ session: 'sess-timeout-baseline', timeoutMs: 500 }, dir)).toBe(0);
+    expect(ralphVerify({ session: 'sess-timeout-baseline', timeoutMs: 500 }, dir)).toBe(1);
   }, 30000);
 
   it('serializes timedOutCommands in JSON when the baseline has no entry for the command', () => {
@@ -553,23 +639,23 @@ operable program or batch file.`);
         timedOutCommands: string[];
       };
       expect(result.baselinePresent).toBe(true);
-      // A killed process has no failure output, so timedOutCommands — not
-      // newFailures — is the JSON consumer's signal here.
+      // A killed process has no failure output; the timeout marker in
+      // newFailures is what reports a command with no baseline entry.
       expect(result.timedOutCommands).toEqual(['npm run slow']);
-      expect(result.newFailures).toEqual([]);
+      expect(result.newFailures).toEqual(['npm run slow: <command timed out>']);
     } finally {
       logSpy.mockRestore();
     }
   }, 20000);
 
-  it('serializes a baseline-only timeout in JSON but exits 0', () => {
+  it('serializes a baseline-only timeout in JSON and exits 1', () => {
     writePackage('node -e "setTimeout(() => {}, 3000)"');
     expect(ralphVerify({ session: 'sess-timeout-json-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(0);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
-      // Same timedOutCommands as a new timeout; the exit code is what tells the
-      // consumer this one was already present in the baseline.
-      expect(ralphVerify({ session: 'sess-timeout-json-baseline', json: true, timeoutMs: 500 }, dir)).toBe(0);
+      // The baseline marks this timeout as known, but the gate still could not
+      // run it, so the exit code is 1 as for a new timeout.
+      expect(ralphVerify({ session: 'sess-timeout-json-baseline', json: true, timeoutMs: 500 }, dir)).toBe(1);
       const result = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as {
         baselinePresent: boolean;
         newFailures: string[];

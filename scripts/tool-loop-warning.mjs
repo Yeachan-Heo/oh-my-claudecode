@@ -3,17 +3,19 @@
 /**
  * PostToolUse warning about repeated successful tool calls and call cycles.
  *
- * Opt-in (OMC_JEV_LOOP_WARNING=1; off by default). When enabled, a PostToolUse
+ * Opt-in (OMC_JEV_LOOP_WARNING=1, or OMC_LOOP_GUARD=warn|stop; off by default). The file is not a hook and has no entry point:
+ * post-tool-verifier.mjs calls processCall once for each PostToolUse call. A PostToolUse command that runs this file does
+ * nothing, so a registration left over from older docs adds no second count. When enabled, a PostToolUse
  * call whose (tool name, tool input) signature and normalized response repeat
  * in a row warns the agent that it may be in a loop; a cycle of 2-6 call
  * signatures repeating in short succession warns too. The hook is advisory
  * only: it never blocks (no decision: block, no exit code 2) and never stops
  * a session.
  *
- * Input: the JSON object on stdin (PostToolUse): session_id, transcript_path
- * (never opened), cwd, hook_event_name (must be PostToolUse), tool_name,
+ * Input: the PostToolUse object that post-tool-verifier.mjs passes: session_id, transcript_path
+ * (never opened), cwd, hook_event_name, tool_name,
  * tool_input, tool_response, tool_use_id; agent_id and agent_type in calls
- * made inside a subagent. The only data source is stdin; the only files
+ * made inside a subagent. The only data source is that object; the only files
  * the hook uses are its own state file and journal (no session data,
  * transcripts or disk listings).
  *
@@ -64,7 +66,8 @@
  * Environment (defaults are starting values, meant to be measured against
  * real data; a non-positive value disables that detection):
  *   OMC_JEV_LOOP_WARNING            "1" enables the hook; anything else keeps
- *                                   it off (default).
+ *                                   it off (default). OMC_LOOP_GUARD=warn or
+ *                                   stop enables it too (see lib/loop-guard.mjs).
  *   OMC_JEV_LOOP_WARNING_STATE_DIR  directory for the state files instead of
  *                                   the session state path (see context); the
  *                                   JSONL journal sits next to it
@@ -75,8 +78,9 @@
  *   OMC_JEV_LOOP_WARNING_WINDOW     window of signatures for cycles (64).
  *   OMC_JEV_LOOP_WARNING_CYCLE_REPEATS  full pattern repeats of a cycle (3).
  *   OMC_JEV_LOOP_WARNING_STATE_DAYS state file age removed by the sweep of
- *                                   OMC_JEV_LOOP_WARNING_STATE_DIR (2); the
- *                                   session state files are not swept: they
+ *                                   OMC_JEV_LOOP_WARNING_STATE_DIR (2; a
+ *                                   non-positive value turns the sweep off);
+ *                                   the session state files are not swept: they
  *                                   stay in the session directory, like the
  *                                   other session files of the hooks.
  *   OMC_JEV_LOOP_WARNING_MCP_SUFFIXES  comma-separated MCP tool name suffixes
@@ -89,21 +93,20 @@
  * session_id, agent_id, kind (repeat, cycle or error), tool, count, period,
  * signature; an error row adds category. Never call or response content.
  *
- * Fail-open: every error (bad JSON, missing fields, state read or write
- * error, journal error) ends the hook with exit code 0 WITHOUT output (never
+ * Fail-open: every error (missing fields, state read or write
+ * error, journal error) gives the caller no warning text (never
  * blocks work), with an error row in the journal when possible (no input
  * content, category only).
  *
- * Warning: stdout only, as JSON
- *   {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "<text>"}}
- * with exit code 0.
+ * Warning: text only, returned by processCall; post-tool-verifier.mjs puts it in its output
  */
 
-import { appendFileSync, mkdirSync, openSync, closeSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { commandAsWritten } from './lib/secret-substitute.mjs';
 
 // --- constants: exemptions and ranges ---------------------------------------
 
@@ -126,7 +129,10 @@ function intFromEnv(value, fallback) {
   return /^-?\d+$/.test(text) ? Number(text) : fallback;
 }
 
-export const loopWarningEnabled = (env = process.env) => flag(env.OMC_JEV_LOOP_WARNING);
+// The warning is on with its own switch, and also in the warn and stop modes of the loop guard (lib/loop-guard.mjs).
+const loopWarningOn = (env) => flag(env.OMC_JEV_LOOP_WARNING) || ['warn', 'stop'].includes(String(env.OMC_LOOP_GUARD ?? '').trim());
+
+export const loopWarningEnabled = (env = process.env) => loopWarningOn(env);
 
 export function loopWarningConfig(env = process.env) {
   const explicitStateDir = String(env.OMC_JEV_LOOP_WARNING_STATE_DIR ?? '').trim();
@@ -135,7 +141,7 @@ export function loopWarningConfig(env = process.env) {
       try { return join(homedir(), '.omc', 'state', 'tool-loop'); } catch { return '.omc/state/tool-loop'; }
     })();
   return {
-    enabled: flag(env.OMC_JEV_LOOP_WARNING),
+    enabled: loopWarningOn(env),
     explicitStateDir: Boolean(explicitStateDir),
     stateDir,
     journalPath: join(dirname(stateDir), 'tool-loop-warnings.jsonl'),
@@ -178,8 +184,12 @@ export function normalizeResponse(resp) {
   return { text, error: flagValue };
 }
 
-/** sha256-12 of tool_name + NUL + stable JSON of tool_input. */
-export const callSignature = (tool, input) => digest12(String(tool) + '\x00' + stableJson(input ?? {}));
+/**
+ * sha256-12 of tool_name + NUL + stable JSON of tool_input, the command taken as the model wrote it (commandAsWritten). A call that
+ * PreToolUse sees with a secret marker and PostToolUse sees rewritten (nonce reads, proxy wrapper) gets the same signature.
+ */
+const asWrittenInput = (input) => (input && typeof input.command === 'string' ? { ...input, command: commandAsWritten(input.command) } : input ?? {});
+export const callSignature = (tool, input) => digest12(String(tool) + '\x00' + stableJson(asWrittenInput(input)));
 
 /** sha256-12 of the normalized response text plus the error flag (after a NUL). */
 export const responseSignature = (resp) => {
@@ -287,6 +297,7 @@ export function writeState(path, state) {
 // --- sweep (every 100th call, inside the state dir only) ---------------------
 
 export function sweep(config, ownPath) {
+  if (config.stateDays <= 0) return;
   const cutoff = Date.now() - config.stateDays * 86_400_000;
   let names;
   try {
@@ -369,7 +380,7 @@ export function recordError(config, category, data) {
   }
 }
 
-// --- warnings (stdout JSON only, never a block) -------------------------------
+// --- warnings (text only, never a block) -------------------------------
 
 export function repeatWarningText(tool, count) {
   return '[loop warning] The same ' + tool + ' call with the same result has repeated ' + count
@@ -381,11 +392,7 @@ export function cycleWarningText(tools, period, repeats) {
     + ' times. Break the cycle and change approach.';
 }
 
-export function warningOutput(text) {
-  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
-}
-
-// --- main ---------------------------------------------------------------------
+// --- one call ---------------------------------------------------------------------
 
 export function processCall(data, config, path) {
   const warnings = [];
@@ -430,9 +437,11 @@ export function processCall(data, config, path) {
       warnings.push(repeatWarningText(tool, state.loopCount));
       rows.push(journalRow(data, 'repeat', tool, state.loopCount, null, pair));
     }
-    state.sequence.push({ s: callSig, t: tool });
-    if (config.window > 0) state.sequence = state.sequence.slice(-config.window);
-    const detected = config.cycleRepeats > 0 ? detectCycle(state.sequence.map((item) => item.s), config.cycleRepeats) : null;
+    if (config.window > 0) {
+      state.sequence.push({ s: callSig, t: tool });
+      state.sequence = state.sequence.slice(-config.window);
+    }
+    const detected = config.window > 0 && config.cycleRepeats > 0 ? detectCycle(state.sequence.map((item) => item.s), config.cycleRepeats) : null;
     if (detected) {
       const [period, repeats] = detected;
       if (state.cyclePeriod !== period) {
@@ -454,42 +463,4 @@ export function processCall(data, config, path) {
   return { warnings, rows };
 }
 
-export async function main(argv, stdin, env = process.env) {
-  let data;
-  try {
-    data = JSON.parse(stdin);
-  } catch {
-    const config = loopWarningConfig(env);
-    if (config.enabled) recordError(config, 'json');
-    return 0;
-  }
-  const config = loopWarningConfig(env);
-  if (!config.enabled) return 0;
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    recordError(config, 'json');
-    return 0;
-  }
-  if (data.hook_event_name !== 'PostToolUse') return 0;
-  try {
-    const { warnings } = processCall(data, config, await resolveStatePath(config, data));
-    if (warnings.length > 0) console.log(warningOutput(warnings.join('\n\n')));
-  } catch {
-    // fail-open: exit 0 without output, an error row in the journal when possible
-    recordError(config, 'other', data);
-  }
-  return 0;
-}
 
-/* istanbul ignore next */
-if (process.argv[1] && /tool-loop-warning\.mjs$/.test(process.argv[1])) {
-  let stdin = '';
-  try {
-    stdin = readFileSync(0, 'utf8');
-  } catch {
-    // closed stdin: an empty input, the JSON error path
-  }
-  main(process.argv.slice(2), stdin).then(
-    (code) => process.exit(code),
-    () => process.exit(0), // fail-open
-  );
-}

@@ -360,6 +360,25 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals): boolean {
 // =============================================================================
 
 /**
+ * Build platform-specific spawn options for the Python bridge process.
+ *
+ * On Windows, `detached: true` can show a console window when a launcher
+ * process (for example a venv `python.exe` or `cmd`) sits between Node and the
+ * real interpreter, even with `windowsHide: true`. A non-detached child with
+ * `windowsHide: true` stays hidden; the parent watchdog in the bridge shuts it
+ * down if this process exits.
+ */
+export function getBridgeSpawnOptions(platform: NodeJS.Platform = process.platform): {
+  detached: boolean;
+  windowsHide: boolean;
+} {
+  return {
+    detached: platform !== 'win32',
+    windowsHide: true,
+  };
+}
+
+/**
  * Spawn a new bridge server process for the given session.
  *
  * @param sessionId - Unique session identifier
@@ -402,7 +421,13 @@ export async function spawnBridgeServer(
       OMC_PARENT_PID: String(process.pid),
       ...(isPythonSandboxEnabled() ? { OMC_PYTHON_SANDBOX: '1' } : {}),
     },
-    detached: true,
+    ...getBridgeSpawnOptions(),
+  });
+
+  // A failed spawn (for example EACCES or ENOENT) is emitted as 'error'; without a listener it crashes Node
+  let spawnError: Error | null = null;
+  proc.on('error', (err) => {
+    spawnError = err;
   });
 
   proc.unref();
@@ -432,6 +457,11 @@ export async function spawnBridgeServer(
   // Wait for socket (Unix) or port file (Windows) to appear
   const startTime = Date.now();
   while (!isBridgeReady(socketPath, sessionId)) {
+    // Short-circuit: the process never started, so no socket will appear
+    if (spawnError !== null) {
+      throw spawnError;
+    }
+
     // Short-circuit: process exited before creating the socket/port file
     if (procExitCode !== null) {
       // Clean up any non-socket file that might exist (poisoning attempt)
@@ -546,8 +576,9 @@ export async function ensureBridge(sessionId: string, projectDir?: string): Prom
     if (stillOurs) {
       // Security validation 4: Socket/port check
       if (meta.socketPath.startsWith('tcp:')) {
-        // TCP mode - port file existence confirms bridge is ready
-        if (fs.existsSync(getBridgePortPath(sessionId))) {
+        // TCP mode - accept only on the TCP fallback, and only for the port the port file holds
+        const port = readTcpPort(sessionId);
+        if (USE_TCP_FALLBACK && port !== undefined && meta.socketPath === `tcp:${port}`) {
           return meta;
         }
       } else if (isSocket(meta.socketPath)) {
@@ -566,6 +597,26 @@ export async function ensureBridge(sessionId: string, projectDir?: string): Prom
   }
 
   return spawnBridgeServer(sessionId, projectDir);
+}
+
+/**
+ * Return the metadata of a live bridge for the session, or null.
+ *
+ * Read-only counterpart of ensureBridge: it applies the same identity and
+ * socket checks but never spawns a bridge and never deletes metadata.
+ */
+export async function findLiveBridge(sessionId: string): Promise<BridgeMeta | null> {
+  const meta = await safeReadJson<BridgeMeta>(getBridgeMetaPath(sessionId));
+  if (!meta || !isValidBridgeMeta(meta) || meta.sessionId !== sessionId) return null;
+
+  const isTcpMeta = meta.socketPath.startsWith('tcp:');
+  if (!isTcpMeta && meta.socketPath !== getBridgeSocketPath(sessionId)) return null;
+  if (!(await verifyProcessIdentity(meta))) return null;
+
+  if (isTcpMeta) {
+    return fs.existsSync(getBridgePortPath(sessionId)) ? meta : null;
+  }
+  return isSocket(meta.socketPath) ? meta : null;
 }
 
 // =============================================================================
@@ -652,12 +703,14 @@ export async function killBridgeWithEscalation(
   await deleteBridgeMeta(sessionId);
   ownedBridgeSessionIds.delete(sessionId);
 
-  const sessionDir = getSessionDir(sessionId);
-  const socketPath = meta.socketPath;
-  if (socketPath.startsWith('tcp:')) {
+  // Remove only this session's own socket, never a path taken from metadata
+  if (meta.socketPath.startsWith('tcp:')) {
     safeUnlinkPortFile(sessionId);
-  } else if (socketPath.startsWith(sessionDir)) {
-    safeUnlinkSocket(socketPath);
+  } else {
+    const ownSocketPath = getBridgeSocketPath(sessionId);
+    if (isSocket(ownSocketPath)) {
+      safeUnlinkSocket(ownSocketPath);
+    }
   }
 
   return {

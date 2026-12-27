@@ -26,7 +26,11 @@
  */
 
 import { parseSealedGraphDescriptor } from "../descriptor.js";
-import { listReadyApprovalActivations, listReadyHumanAskActivations } from "../scheduler.js";
+import {
+  listReadyApprovalActivations,
+  listReadyGateActivations,
+  listReadyHumanAskActivations,
+} from "../scheduler.js";
 import type { GraphSchedulerProjection, SealedGraphDescriptor } from "../types.js";
 import { parseJournalText } from "./journal.js";
 import { foldJournalRecords, idleOutcome, initialRunProjection } from "./runner.js";
@@ -134,6 +138,7 @@ export function classifyRunFiles(runId: string, files: RunFileTexts, epochCeilin
     approvalPending:
       state === "in_progress" &&
       (listReadyApprovalActivations(descriptor, projection).length > 0 ||
-        listReadyHumanAskActivations(descriptor, projection).length > 0),
+        listReadyHumanAskActivations(descriptor, projection).length > 0 ||
+        listReadyGateActivations(descriptor, projection).length > 0),
   };
 }

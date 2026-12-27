@@ -4,8 +4,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 import { TEAM_NAME_SAFE_PATTERN } from './contracts.js';
 import {
-  canonicalTeamCwd,
   canonicalTeamStatePath,
+  teamIdentityCwd,
   canonicalTeamStateRoot,
   assertTeamStatePathSafe,
   assertTeamStatePathSafeSync,
@@ -13,6 +13,7 @@ import {
   teamWorkspaceHash,
   TeamPaths,
 } from './state-paths.js';
+import { removeTeamStateTree } from './external-push-guard.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import {
   currentProcessStartIdentity,
@@ -131,7 +132,7 @@ function validateCwd(cwd: string): string {
   if (typeof cwd !== 'string' || cwd.trim().length === 0) {
     fail('team_instance_cwd_invalid', 'invalid_cwd');
   }
-  return canonicalTeamCwd(cwd);
+  return teamIdentityCwd(cwd);
 }
 
 function validateInstanceId(instanceId: string): TeamInstanceId {
@@ -202,7 +203,7 @@ function sameBinding(a: Pick<TeamInstanceBinding, 'instance_id' | 'team_name' | 
   b: TeamInstanceBinding): boolean {
   return a.instance_id === b.instance_id
     && a.team_name === b.team_name
-    && canonicalTeamCwd(a.cwd) === b.cwd
+    && teamIdentityCwd(a.cwd) === b.cwd
     && a.workspace_hash === b.workspace_hash
     && canonicalTeamStatePath(b.cwd, a.state_root) === canonicalPath(b.state_root);
 }
@@ -424,7 +425,7 @@ function isValidReservation(value: unknown): value is TeamInstanceReservation {
     || !isNonEmptyString(value.lifecycle_lock_path)
     || !isTimestamp(value.created_at)
     || !isTimestamp(value.updated_at)) return false;
-  const recordCwd = canonicalTeamCwd(value.cwd);
+  const recordCwd = teamIdentityCwd(value.cwd);
   const recordBinding: TeamInstanceBinding = {
     instance_id: value.instance_id,
     team_name: value.team_name,
@@ -469,7 +470,7 @@ function isValidCleanupRecord(value: unknown, binding: TeamInstanceBinding): val
   const expected = expectedPaths(binding);
   return value.instance_id === binding.instance_id
     && value.team_name === binding.team_name
-    && canonicalTeamCwd(value.cwd) === binding.cwd
+    && teamIdentityCwd(value.cwd) === binding.cwd
     && canonicalTeamStatePath(binding.cwd, value.state_root) === canonicalPath(binding.state_root)
     && canonicalTeamStatePath(binding.cwd, value.detached_root) === canonicalPath(expected.detached)
     && canonicalTeamStatePath(binding.cwd, value.receipt_path) === expected.cleanup;
@@ -489,7 +490,7 @@ function identityFromDocument(value: unknown, binding: TeamInstanceBinding): Tea
     fail('team_instance_state_corrupt', 'invalid_team_instance_id');
   }
   if (value.leader_cwd !== undefined) {
-    if (typeof value.leader_cwd !== 'string' || canonicalTeamCwd(value.leader_cwd) !== binding.cwd) {
+    if (typeof value.leader_cwd !== 'string' || teamIdentityCwd(value.leader_cwd) !== binding.cwd) {
       fail('team_instance_mismatch', 'team_cwd_binding_mismatch');
     }
   }
@@ -531,10 +532,10 @@ async function inspectTeamState(binding: TeamInstanceBinding): Promise<TeamState
   }
 
   if (identities.length === 0) fail('team_instance_state_unknown', 'team_state_identity_missing');
+  if (new Set(identities).size !== 1) fail('team_instance_state_corrupt', 'team_state_identity_conflict');
   if (identities.some(identity => identity !== binding.instance_id.toLowerCase())) {
     fail('team_instance_newer_instance', 'team_instance_identity_mismatch');
   }
-  if (new Set(identities).size !== 1) fail('team_instance_state_corrupt', 'team_state_identity_conflict');
   return { observed_state: 'bound', instance_id: identities[0] };
 }
 
@@ -671,12 +672,12 @@ export function reserveTeamInstance(
 }
 
 /** Return the minimal config projection safe to write before startup effects. */
-export function buildTeamInstancePendingConfig(input: BoundTeamInstance): TeamInstancePendingConfig {
+export function buildTeamInstancePendingConfig(input: BoundTeamInstance, leaderCwd: string): TeamInstancePendingConfig {
   const binding = bindingFromBoundInput(input);
   return {
     name: binding.team_name,
     instance_id: binding.instance_id,
-    leader_cwd: binding.cwd,
+    leader_cwd: leaderCwd,
     team_state_root: binding.state_root,
     lifecycle_state: 'starting',
   };
@@ -744,8 +745,7 @@ export async function releaseFailedStartupReservationUnderLock(
     catch (error: unknown) { fail('team_instance_state_corrupt', `team_state_root_unreadable:${String(error)}`); }
     if (entries.length > 0) fail('team_instance_startup_not_empty', 'failed_startup_root_not_empty');
     try {
-      if (options.io?.removeTree) await options.io.removeTree(binding.state_root);
-      else await rm(binding.state_root, { recursive: true, force: true });
+      await removeTeamStateTree(binding.state_root, options.io?.removeTree);
     } catch (error: unknown) {
       throw new TeamInstanceError('team_instance_remove_failed', `empty_startup_root_remove_failed:${String(error)}`, { cause: error });
     }
@@ -799,8 +799,7 @@ async function removeDetachedRoot(
   if (kind === 'missing') return;
   if (kind !== 'directory') fail('team_instance_cleanup_inconsistent', 'detached_root_not_directory');
   try {
-    if (options.io?.removeTree) await options.io.removeTree(detached);
-    else await rm(detached, { recursive: true, force: true });
+    await removeTeamStateTree(detached, options.io?.removeTree);
   } catch (error: unknown) {
     throw new TeamInstanceError('team_instance_remove_failed', `detached_root_remove_failed:${String(error)}`, { cause: error });
   }

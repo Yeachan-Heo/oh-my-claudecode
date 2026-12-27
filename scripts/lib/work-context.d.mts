@@ -64,12 +64,22 @@ export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): vo
 /** The hook note for knowledge work, without its trailing blank line. At most 520 bytes. */
 export const KNOWLEDGE_WORK_NOTE: string;
 
+/** The word stems that mark knowledge work and dev work; each stem matches at the start of a word. */
+export const KNOWLEDGE_TERMS: readonly string[];
+export const DEV_TERMS: readonly string[];
+
 /**
  * Project file paths relative to the project root, with forward slashes. Breadth first, so root files come first; two
- * directory levels at most; at most `limit` files and 200 directories read. Dot directories and node_modules are skipped.
- * A directory that cannot be read contributes nothing.
+ * directory levels at most; at most `limit` files and 200 directories read and scheduled. Dot directories and node_modules
+ * are skipped. A directory that cannot be read contributes nothing.
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
+
+/**
+ * The project root a scan starts from: the nearest git root, then the nearest workspace marker (only when no git root
+ * holds the directory), then the directory itself. The search stops before home.
+ */
+export function projectScanDirectory(directory: string): string;
 
 export interface WorkContextSeenPaths {
   readonly readPath: string;
@@ -89,3 +99,18 @@ export interface WorkContextNote {
  * caller emits the note before persisting it. A low-confidence result leaves the record unchanged.
  */
 export function workContextNoteFor(paths: WorkContextSeenPaths | null, result: WorkContextResult): WorkContextNote;
+
+/** A stage hint: the skill that fits the stage of a plain prompt, and its one-line note of at most 160 bytes. */
+export interface StageSuggestion {
+  skill: string;
+  note: string;
+}
+
+/** The skill that fits the stage of a plain prompt in the given work context, or null when no rule matches. */
+export function suggestStageSkill(input: { prompt?: string; context: WorkContext }): StageSuggestion | null;
+
+/**
+ * The stage hint with its trailing blank line, or '' when none is due. Each skill is hinted once per state file, so once
+ * per session when statePath is the session's stage-hints state file. A read or write error gives ''.
+ */
+export function stageHintNoteFor(statePath: string, input: { prompt?: string; context: WorkContext }): string;

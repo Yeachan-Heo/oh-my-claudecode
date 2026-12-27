@@ -15,7 +15,7 @@ import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
-import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices } from './runtime-v2.js';
+import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
@@ -561,7 +561,9 @@ export async function runPersistentRecoveryOwnerLoop(
       const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
       await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
         await assertTeamInstanceUnderLock(binding);
-        await reconcileServices(current.config, input.cwd);
+        // Re-read under the lock: execute() above may have committed a new config.
+        const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+        await reconcileServices(latest?.config ?? current.config, input.cwd);
       });
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
@@ -622,7 +624,7 @@ export async function runPersistentRecoveryOwnerLoop(
       process.stderr.write(`[runtime-cli/v2] recovery owner monitor maintenance failed: ${error}\n`);
     }
     if (snapshot) {
-      const outstanding = snapshot.tasks.pending + snapshot.tasks.in_progress > 0;
+      const outstanding = snapshot.tasks.pending + snapshot.tasks.blocked + snapshot.tasks.in_progress > 0;
       const evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
       try {
         const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
@@ -969,7 +971,7 @@ export function createRuntimeStartupShutdownBarrier(): RuntimeStartupShutdownBar
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const startTime = Date.now();
   const logLeaderNudgeEventFailure = createSwallowedErrorLogger(
     'team.runtime-cli main appendTeamEvent failed',
@@ -1246,7 +1248,7 @@ async function main(): Promise<void> {
       }
 
       // Terminal check via task counts
-      const v2Observed = snap.tasks.pending + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
+      const v2Observed = snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
       if (v2Observed !== expectedTaskCount) {
         mismatchStreak += 1;
         process.stderr.write(
@@ -1260,11 +1262,6 @@ async function main(): Promise<void> {
         continue;
       }
       mismatchStreak = 0;
-
-      if (snap.phase === 'completed') {
-        await exitWithoutShutdown('complete');
-        return;
-      }
 
       if (snap.phase === 'failed') {
         await exitWithoutShutdown('failed');
@@ -1299,7 +1296,7 @@ async function main(): Promise<void> {
 
       // An all-dead team can be resumed by a replacement owner. Keep the durable
       // state intact for the full recovery grace interval before terminal cleanup.
-      const hasOutstanding = (snap.tasks.pending + snap.tasks.in_progress) > 0;
+      const hasOutstanding = (snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress) > 0;
       const evidence = classifyAllDeadRecoveryEvidence(paneRefresh, snap.workers, hasOutstanding);
       const grace = await updateAllDeadRecoveryGrace(teamName, cwd, evidence, Date.now(), instanceId);
       if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null
@@ -1340,6 +1337,12 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
     throw new Error('worker_launch_descriptor_required');
   }
   const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
+  // The descriptor file sits in the team state root; the digest after --worker-launch comes from the host that wrote it.
+  const flag = process.argv.indexOf('--worker-launch');
+  const expectedDigest = flag < 0 ? undefined : process.argv[flag + 1];
+  if (expectedDigest && (spec as { authority_digest?: unknown }).authority_digest !== expectedDigest) {
+    throw new Error('worker_launch_descriptor_replaced');
+  }
   const result = await runWorkerLaunchBootstrap(spec);
   if (result.outcome === 'binary_attestation_failed') throw new Error(result.error);
   if (result.outcome !== 'ran') throw new Error(`worker_launch_${result.outcome}`);
@@ -1392,7 +1395,17 @@ export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   }, { expectedEpoch });
 }
 
-export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'tmux-server-identity-guard' | 'main';
+/** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
+export async function runAutoMergeServiceFromEnvironment(): Promise<void> {
+  const raw = process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+  // Read once: the merges and hooks this process starts must not inherit the mode.
+  delete process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+  if (!raw) throw new Error('OMC_AUTO_MERGE_SERVICE_INPUT is required');
+  await runAutoMergeServiceLoop(JSON.parse(raw) as AutoMergeServiceInput);
+  process.exit(0);
+}
+
+export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'auto-merge-service' | 'tmux-server-identity-guard' | 'main';
 
 export interface TmuxServerIdentityGuardInput {
   expected: TmuxServerIdentity;
@@ -1470,6 +1483,7 @@ export function selectRuntimeCliMode(
   if (argv.includes('--worker-launch')) return 'worker-launch';
   if (argv.includes('--recovery-gate')) return 'recovery-gate';
   if (env.OMC_RECOVERY_OWNER_INPUT) return 'recovery-owner';
+  if (env.OMC_AUTO_MERGE_SERVICE_INPUT) return 'auto-merge-service';
   return 'main';
 }
 
@@ -1480,6 +1494,7 @@ if (require.main === module) {
     : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
     : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
     : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
+    : mode === 'auto-merge-service' ? runAutoMergeServiceFromEnvironment
     : main;
   entry().catch(err => {
     process.stderr.write(`[runtime-cli] Fatal error: ${err}\n`);

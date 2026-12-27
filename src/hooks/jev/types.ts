@@ -9,15 +9,11 @@
 export type JudgmentPointName =
   | 'intent'
   | 'loop-continuation'
-  | 'skill-trigger'
   | 'model-routing'
   | 'context-pruning'
-  | 'task-size'
-  | 'ralph-verdict'
   | 'learner-extraction'
-  | 'slop-warning'
   | 'simplifier-trigger'
-  | 'compaction';
+  | 'content-rule-judge';
 
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,

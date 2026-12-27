@@ -41,6 +41,7 @@ export function buildAgentsOverlay(
     maxDepth: mapConfig.maxDepth ?? options?.maxDepth ?? 4,
     ignorePatterns: options?.ignorePatterns ?? [],
     includeMetadata: options?.includeMetadata ?? true,
+    skipSymlinks: mapConfig.skipSymlinks ?? options?.skipSymlinks ?? false,
   };
 
   const result = generateCodebaseMap(directory, mergedOptions);

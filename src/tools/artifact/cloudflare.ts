@@ -13,14 +13,15 @@
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
-import type {
-  ArtifactBinding,
-  ArtifactCron,
-  ArtifactFile,
-  ArtifactProvider,
-  ArtifactPublishRequest,
-  ArtifactPublishResult,
-  ArtifactReceipt,
+import {
+  cronPathname,
+  type ArtifactBinding,
+  type ArtifactCron,
+  type ArtifactFile,
+  type ArtifactProvider,
+  type ArtifactPublishRequest,
+  type ArtifactPublishResult,
+  type ArtifactReceipt,
 } from './core.js';
 
 const COMPATIBILITY_DATE = '2026-11-01';
@@ -176,6 +177,17 @@ async function uploadAssets(cloudflare: Cloudflare, script: string, files: reado
 const resourceName = (script: string, binding: string): string =>
   `${script}-${binding.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 63).replace(/-+$/, '');
 
+/** Every item of a list endpoint: Cloudflare answers one page at a time, so pages are read until one comes back empty. */
+async function listAll<T>(cloudflare: Cloudflare, path: string): Promise<T[]> {
+  const items: T[] = [];
+  const separator = path.includes('?') ? '&' : '?';
+  for (let page = 1; ; page++) {
+    const batch = await cloudflare.api<T[]>('GET', `${path}${separator}page=${page}&per_page=100`);
+    if (batch.length === 0) return items;
+    items.push(...batch);
+  }
+}
+
 /** Creates the resource, or adopts the one an earlier, failed publish left under the same name. */
 async function provision(cloudflare: Cloudflare, kind: ArtifactBinding['kind'], name: string): Promise<string> {
   try {
@@ -192,14 +204,11 @@ async function provision(cloudflare: Cloudflare, kind: ArtifactBinding['kind'], 
 
 async function find(cloudflare: Cloudflare, kind: ArtifactBinding['kind'], name: string): Promise<string | undefined> {
   if (kind === 'sqlite') {
-    const databases = await cloudflare.api<{ uuid: string; name: string }[]>(
-      'GET',
-      `/d1/database?name=${encodeURIComponent(name)}`,
-    );
+    const databases = await listAll<{ uuid: string; name: string }>(cloudflare, `/d1/database?name=${encodeURIComponent(name)}`);
     return databases.find((database) => database.name === name)?.uuid;
   }
   if (kind === 'kv') {
-    const namespaces = await cloudflare.api<{ id: string; title: string }[]>('GET', '/storage/kv/namespaces');
+    const namespaces = await listAll<{ id: string; title: string }>(cloudflare, '/storage/kv/namespaces');
     return namespaces.find((namespace) => namespace.title === name)?.id;
   }
   try {
@@ -224,7 +233,9 @@ async function migrate(cloudflare: Cloudflare, database: string, files: readonly
   const applied = new Set((await query('SELECT name FROM d1_migrations'))[0]?.results.map((row) => String(row.name)));
   for (const file of files) {
     if (applied.has(file.name)) continue;
-    await query(`${file.sql}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
+    // A file that already ends with ';' is sent as before; only a file without a terminator (or ending in a comment) gets one.
+    const terminated = file.sql.trimEnd().endsWith(';') ? file.sql : `${file.sql}\n;`;
+    await query(`${terminated}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
       (error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
         throw new Error(`Migration ${file.name} failed, so the new server was not deployed: ${reason}`);
@@ -249,14 +260,17 @@ function entryModule(server: boolean, origin: string, crons: readonly ArtifactCr
     paths.push(cron.path ?? null);
     targets[cron.schedule] = paths;
   }
+  // The guard compares pathnames, as a request carries them. The scheduled call keeps the query.
+  const guarded = crons.flatMap((cron) => (cron.path === undefined ? [] : [cronPathname(cron.path)]));
   return [
     `import user from "./${APP}";`,
     `const origin = ${JSON.stringify(origin)};`,
     `const crons = ${JSON.stringify(targets)};`,
     `const secret = ${JSON.stringify(randomUUID())};`,
     'const header = "x-omc-cron";',
-    'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
-    'const paths = new Set(Object.values(crons).flat().filter((path) => path !== null).map(normalize));',
+    'const safeDecode = (path) => { try { return decodeURIComponent(path); } catch { return path; } };',
+    'const normalize = (path) => safeDecode(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+    `const paths = new Set(${JSON.stringify(guarded)}.map(normalize));`,
     'const invoke = (method, input, env, ctx) =>',
     '  typeof user === "function" ? new user(ctx, env)[method](input) : user[method](input, env, ctx);',
     'const worker = {',
@@ -281,7 +295,7 @@ function entryModule(server: boolean, origin: string, crons: readonly ArtifactCr
     '        await invoke("scheduled", controller, env, ctx);',
     '        continue;',
     '      }',
-    '      const response = await worker.fetch(new Request(new URL(path, origin), { headers: { [header]: secret } }), env, ctx);',
+    '      const response = await worker.fetch(new Request(new URL(origin + path), { headers: { [header]: secret } }), env, ctx);',
     '      if (!response.ok) throw new Error(path + " answered " + response.status);',
     '    }',
     '  },',
@@ -370,6 +384,7 @@ async function publishCloudflare(cloudflare: Cloudflare, request: ArtifactPublis
   const path = request.entry === 'index.html' || jwt === undefined ? '' : request.entry.split('/').map(encodeURIComponent).join('/');
   const state: CloudflareState = { script, bindings };
   return {
+    status: 'published',
     url: `${origin}/${path}`,
     objects: request.files.map((file) => file.path),
     state,

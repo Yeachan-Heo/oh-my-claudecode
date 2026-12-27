@@ -118,7 +118,7 @@ export function runChecks(
   }
 
   // H/C. Path checks
-  mismatches.push(...checkPaths(claims, policy));
+  mismatches.push(...checkPaths(claims, policy, runtimeCwd));
 
   // H. Command checks
   mismatches.push(...checkCommands(claims, policy));

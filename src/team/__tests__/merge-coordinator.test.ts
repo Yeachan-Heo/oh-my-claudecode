@@ -1,10 +1,111 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+
+describe('harness merge ledger', () => {
+  let repoDir: string;
+
+  const ledgerPath = (): string => join(repoDir, '.git', 'omc-harness-merge.json');
+  const attributesText = (): string => readFileSync(join(repoDir, '.git', 'info', 'attributes'), 'utf-8');
+  const localDriver = (): string | undefined => {
+    try {
+      return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-ledger-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+  });
+
+  afterEach(() => {
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('restores the driver recorded before OMC when the only lease belongs to a dead process', () => {
+    configureHarnessMergeAttributes(repoDir);
+    const recorded = JSON.parse(readFileSync(ledgerPath(), 'utf-8'));
+    writeFileSync(ledgerPath(), JSON.stringify({ ...recorded, leases: ['999999999:1'], driver: 'user-driver' }));
+    const lease = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBe('user-driver');
+    expect(attributesText()).not.toContain('merge=ours');
+    expect(existsSync(ledgerPath())).toBe(false);
+  });
+
+  it('keeps the attributes and the driver while another team still holds a lease', () => {
+    const teamA = configureHarnessMergeAttributes(repoDir);
+    const teamB = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, teamA);
+    expect(localDriver()).toBe('true');
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(JSON.parse(readFileSync(ledgerPath(), 'utf-8')).leases).toEqual([teamB]);
+    removeHarnessMergeAttributes(repoDir, teamB);
+    expect(localDriver()).toBeUndefined();
+    expect(attributesText()).not.toContain('merge=ours');
+    expect(existsSync(ledgerPath())).toBe(false);
+  });
+
+  it('leaves a driver the user set in the repo config alone', () => {
+    execFileSync('git', ['config', '--local', 'merge.ours.driver', 'user-driver'], { cwd: repoDir, stdio: 'pipe' });
+    const lease = configureHarnessMergeAttributes(repoDir);
+    expect(localDriver()).toBe('user-driver');
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBe('user-driver');
+  });
+});
+
+describe('harness merge driver scope', () => {
+  let repoDir: string;
+  let globalDir: string;
+  let previousGlobalConfig: string | undefined;
+
+  const localDriver = (): string | undefined => {
+    try {
+      return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-driver-scope-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+    globalDir = mkdtempSync(join(tmpdir(), 'merge-driver-global-'));
+    writeFileSync(join(globalDir, 'gitconfig'), '[merge "ours"]\n\tdriver = global-driver\n');
+    previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = join(globalDir, 'gitconfig');
+  });
+
+  afterEach(() => {
+    if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    rmSync(globalDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not copy a driver set only in the global config into the repo on restore', () => {
+    const lease = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBeUndefined();
+  });
+});
 
 describe('merge-coordinator', () => {
   let repoDir: string;
@@ -72,6 +173,80 @@ describe('merge-coordinator', () => {
       const conflicts = checkMergeConflicts(wt.branch, main, repoDir);
       expect(conflicts).toContain('file1.ts');
     });
+
+    it('returns the file path, not message text, for modify/delete conflicts', () => {
+      writeFileSync(join(repoDir, 'foo.txt'), 'base\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add foo'], { cwd: repoDir, stdio: 'pipe' });
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      writeFileSync(join(wt.path, 'foo.txt'), 'worker edit\n');
+      execFileSync('git', ['add', '.'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker edits foo'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['rm', '-q', 'foo.txt'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main deletes foo'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual(['foo.txt']);
+    });
+
+    it('returns the path left in the tree for rename/delete conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'renamed.ts'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker renames file1'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['rm', '-q', 'file1.ts'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main deletes file1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual(['renamed.ts']);
+    });
+
+    it('returns both new paths for rename/rename conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'worker-name.ts'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker renames file1'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['mv', 'file1.ts', 'main-name.ts'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main renames file1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir).sort()).toEqual(['main-name.ts', 'worker-name.ts']);
+    });
+
+    it('returns the directory path for file/directory conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      writeFileSync(join(wt.path, 'dir1'), 'worker file\n');
+      execFileSync('git', ['add', '.'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker adds file dir1'], { cwd: wt.path, stdio: 'pipe' });
+
+      mkdirSync(join(repoDir, 'dir1'));
+      writeFileSync(join(repoDir, 'dir1', 'inner.ts'), 'export const z = 3;\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main adds directory dir1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir)).toContain('dir1');
+    });
+
+    it('returns every conflicting path of a mixed conflict set', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'worker-name.ts'], { cwd: wt.path, stdio: 'pipe' });
+      writeFileSync(join(wt.path, 'README.md'), '# Worker\n');
+      execFileSync('git', ['commit', '-am', 'Worker renames file1 and edits README'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['mv', 'file1.ts', 'main-name.ts'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'README.md'), '# Main\n');
+      execFileSync('git', ['commit', '-am', 'Main renames file1 and edits README'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir).sort()).toEqual(['README.md', 'main-name.ts', 'worker-name.ts']);
+    });
   });
 
   describe('mergeWorkerBranch', () => {
@@ -109,6 +284,50 @@ describe('merge-coordinator', () => {
       expect(() => {
         execFileSync('git', ['status'], { cwd: repoDir, stdio: 'pipe' });
       }).not.toThrow();
+    });
+
+    it('does not abort a merge the user already had in progress when the tree is refused', () => {
+      const main = getMainBranch();
+      execFileSync('git', ['checkout', '-q', '-b', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 2;\n');
+      execFileSync('git', ['commit', '-am', 'User side change'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['checkout', '-q', main], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 3;\n');
+      execFileSync('git', ['commit', '-am', 'Main change'], { cwd: repoDir, stdio: 'pipe' });
+
+      // The user's own merge stops on a conflict and leaves MERGE_HEAD behind.
+      expect(() => {
+        execFileSync('git', ['merge', '--no-edit', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      }).toThrow();
+      const mergeHead = join(repoDir, '.git', 'MERGE_HEAD');
+      expect(existsSync(mergeHead)).toBe(true);
+
+      execFileSync('git', ['branch', 'wkr-clean', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      const result = mergeWorkerBranch('wkr-clean', main, repoDir);
+
+      expect(result.success).toBe(false);
+      expect(existsSync(mergeHead)).toBe(true);
+    });
+
+    it('does not abort a no-commit merge the user has in progress when git refuses a new merge', () => {
+      const main = getMainBranch();
+      execFileSync('git', ['checkout', '-q', '-b', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 4;\n');
+      execFileSync('git', ['commit', '-am', 'User side change'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['checkout', '-q', main], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 4;\n');
+      execFileSync('git', ['commit', '-am', 'Same change on main'], { cwd: repoDir, stdio: 'pipe' });
+
+      // The user's no-commit merge has nothing left to change: the index equals HEAD and MERGE_HEAD exists.
+      execFileSync('git', ['merge', '--no-commit', '--no-ff', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      const mergeHead = join(repoDir, '.git', 'MERGE_HEAD');
+      expect(existsSync(mergeHead)).toBe(true);
+
+      execFileSync('git', ['branch', 'wkr-same', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      const result = mergeWorkerBranch('wkr-same', main, repoDir);
+
+      expect(result.success).toBe(false);
+      expect(existsSync(mergeHead)).toBe(true);
     });
   });
 
@@ -168,6 +387,33 @@ describe('harness-file auto-merge (#3224)', () => {
     execFileSync('git', ['add', '-A'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', message], { cwd, stdio: 'pipe' });
   }
+
+  function attributesText(): string {
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    return readFileSync(join(repoDir, commonDir, 'info', 'attributes'), 'utf-8');
+  }
+
+  it('removeHarnessMergeAttributes keeps the driver and attribute lines the user set before OMC', () => {
+    execFileSync('sh', ['-c', 'printf "AGENTS.md merge=ours\\n" >> "$(git rev-parse --git-common-dir)/info/attributes"'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'merge.ours.driver', 'custom-driver'], { cwd: repoDir, stdio: 'pipe' });
+
+    removeHarnessMergeAttributes(repoDir, configureHarnessMergeAttributes(repoDir));
+
+    expect(execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim()).toBe('custom-driver');
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+  });
+
+  it('keeps the attributes while a second team still holds them', () => {
+    const first = configureHarnessMergeAttributes(repoDir);
+    const second = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, first);
+    expect(attributesText()).toContain('.claude/** merge=ours');
+
+    removeHarnessMergeAttributes(repoDir, second);
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+    expect(() => execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, stdio: 'pipe' })).toThrow();
+  });
 
   it('configureHarnessMergeAttributes registers the driver and is idempotent', () => {
     configureHarnessMergeAttributes(repoDir);

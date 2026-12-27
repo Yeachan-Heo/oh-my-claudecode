@@ -18,7 +18,7 @@ import {
   rmdirSync,
   rmSync,
 } from "fs";
-import { canClearStateForSession, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
+import { canClearStateForSession, clearStateFileLocked, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
 import { join, dirname } from "path";
 import type {
   ExecutionMode,
@@ -320,21 +320,23 @@ export function getActiveModes(
  * Check if any OMC mode is currently active
  *
  * @param cwd - Working directory
- * @returns true if any mode is active
+ * @returns true if any mode is active in the legacy path or in any session
  */
 export function isAnyModeActive(cwd: string): boolean {
-  return getActiveModes(cwd).length > 0;
+  return (Object.keys(MODE_CONFIGS) as ExecutionMode[]).some((mode) =>
+    isModeActiveInAnySession(mode, cwd),
+  );
 }
 
 /**
  * Get the currently active exclusive mode (if any)
  *
  * @param cwd - Working directory
- * @returns The active mode or null
+ * @returns The active mode (legacy path or any session) or null
  */
 export function getActiveExclusiveMode(cwd: string): ExecutionMode | null {
   for (const mode of EXCLUSIVE_MODES) {
-    if (isModeActive(mode, cwd)) {
+    if (isModeActiveInAnySession(mode, cwd)) {
       return mode;
     }
   }
@@ -360,13 +362,20 @@ export function canStartMode(mode: ExecutionMode, cwd: string): CanStartResult {
         return {
           allowed: false,
           blockedBy: exclusiveMode,
-          message: `Cannot start ${MODE_CONFIGS[mode].name} while ${config.name} is active. Cancel ${config.name} first with /oh-my-claudecode:cancel.`,
+          message: `Cannot start ${MODE_CONFIGS[mode].name} while ${config.name} is active. The blocking state is ${blockingModeStatePath(exclusiveMode, cwd)}. Cancel ${config.name} first with /oh-my-claudecode:cancel, run from ${cwd}.`,
         };
       }
     }
   }
 
   return { allowed: true };
+}
+
+/** The state file that makes a mode active: the legacy file, or the first session file that holds it. */
+function blockingModeStatePath(mode: ExecutionMode, cwd: string): string {
+  if (isJsonModeActive(cwd, mode)) return getStateFilePath(cwd, mode);
+  const sessionId = listSessionIds(cwd).find((sid) => isJsonModeActive(cwd, mode, sid));
+  return getStateFilePath(cwd, mode, sessionId);
 }
 
 /**
@@ -398,13 +407,15 @@ export function getAllModeStatuses(
 function clearObservedJsonFile(
   filePath: string,
   predicate: (state: Record<string, unknown>) => boolean = () => true,
+  removeUnreadable = false,
 ): boolean {
   if (!existsSync(filePath)) return true;
   let observed: Record<string, unknown>;
   try {
     observed = JSON.parse(readFileSync(filePath, "utf-8")) as Record<string, unknown>;
   } catch {
-    return false;
+    // Force paths remove a file they cannot parse; other callers keep it.
+    return removeUnreadable ? clearStateFileLocked(filePath) : false;
   }
   if (!predicate(observed)) return true;
   const snapshot = JSON.stringify(observed);
@@ -564,7 +575,7 @@ export function clearAllModeStates(cwd: string): boolean {
   // Clear skill-active-state.json (issue #1033)
   const skillStatePath = join(getStateDir(cwd), "skill-active-state.json");
   try {
-    if (!clearObservedJsonFile(skillStatePath)) throw new Error(getStateMutationLockFailureMessage());
+    if (!clearObservedJsonFile(skillStatePath, undefined, true)) throw new Error(getStateMutationLockFailureMessage());
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       success = false;
@@ -780,7 +791,7 @@ export function forceRemoveMarker(mode: ExecutionMode, cwd: string): boolean {
   }
 
   try {
-    if (!clearObservedJsonFile(markerPath)) return false;
+    if (!clearObservedJsonFile(markerPath, undefined, true)) return false;
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {

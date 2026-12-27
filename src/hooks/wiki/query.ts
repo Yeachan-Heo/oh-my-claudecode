@@ -15,7 +15,9 @@ import {
 import {
   readAllPages,
   appendLog,
+  isActivePage,
 } from './storage.js';
+import { pagesAt } from './past-time.js';
 
 /**
  * Tokenize text for search, with CJK bi-gram support.
@@ -80,10 +82,13 @@ export function queryWiki(
   queryText: string,
   options: WikiQueryOptions = {},
 ): WikiQueryMatch[] {
-  const { tags: filterTags, category, limit = 20 } = options;
-  const pages = readAllPages(root);
+  const { tags: filterTags, category, limit = 20, knownAsOf, asOf, includeInactive = false } = options;
+  const selected = knownAsOf !== undefined || asOf !== undefined
+    ? pagesAt(root, { knownAsOf, asOf }, includeInactive)
+    : readAllPages(root);
+  const pages = includeInactive ? selected : selected.filter(isActivePage);
   const queryLower = queryText.toLowerCase();
-  const queryTerms = tokenize(queryText);
+  const queryTerms = [...new Set(tokenize(queryText))];
 
   const matches: WikiQueryMatch[] = [];
 
@@ -112,7 +117,7 @@ export function queryWiki(
 
     // Title matching (weight: 5)
     const titleLower = page.frontmatter.title.toLowerCase();
-    if (titleLower.includes(queryLower)) {
+    if (queryLower.trim().length > 0 && titleLower.includes(queryLower)) {
       score += 5;
     } else {
       for (const term of queryTerms) {

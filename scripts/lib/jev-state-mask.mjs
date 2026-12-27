@@ -6,11 +6,7 @@
  * Two opt-in additions come in as options of maskJevState: the user's own private paths (hidePaths, from
  * jev-private-paths.mjs) and secrets written in prose (prose, from secretProseMask here).
  *
- * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH (COMPACTION_SECRET_PATH)
- * matches the same strings as the expression in hooks/jev-compaction.mjs, but it is not a textual copy any more:
- * its alternatives are written anchor-first for linear time (a hooks module may import only plain files of its
- * plugin, and the test of that module pins its imports). src/__tests__/jev-state-mask.test.mjs checks the two
- * expressions agree, both ways, on a corpus and on random strings, and checks the timing on long digit and dash runs.
+ * No Node imports and no Node APIs, like jev-mask.mjs. The first part of SECRET_PATH (COMPACTION_SECRET_PATH) is written anchor-first for linear time.
  */
 
 import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
@@ -76,7 +72,7 @@ const AWS_ANCHOR = String.raw`\.aws`;
 const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
 const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
 const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
-export const COMPACTION_SECRET_PATH = new RegExp([
+const COMPACTION_SECRET_PATH = new RegExp([
   `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
   `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
@@ -89,8 +85,7 @@ export const COMPACTION_SECRET_PATH = new RegExp([
   `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 
-// More general secret paths than the compaction module knows, for the state of every point (the compaction
-// module is not changed): a secrets directory (/run/secrets/x, ./secrets/a, src/secrets/b.ts too: code under
+// Secret paths for the state of every point: a secrets directory (/run/secrets/x, ./secrets/a, src/secrets/b.ts too: code under
 // such a directory is cut as well, on purpose), a file named exactly credentials, and a passwords file
 // (passwords, passwords.txt, passwords.kdbx, but not passwords.ts or passwords.test.mjs). A name in code
 // (ctx.credentials, credentials.ts, getCredentials(), secretsManager) is none of these.
@@ -267,10 +262,9 @@ export const PROGRAMS = Object.freeze({
   'redis-cli': Object.freeze(['redis-cli']),
 });
 // The tools whose `login` subcommand takes the password after -p: docker login -p, podman, buildah, nerdctl, skopeo and oc login -p, and
-// helm registry login -p. A `login` word is a program only right after one of them, so `git log -S login -p f` and
-// `docker run --name login -p 80:80` keep their -p. In text the tool and `login` are adjacent shell words (quoted words included,
-// see maskOptions/lexShell's programSeenAt); in an array they are two elements (loginAt). A tool with an option before `login`
-// (`docker --context x login -p`) is not read: the two stand next to each other.
+// helm registry login -p. A `login` word is a program only after one of them, with the global options of the tool between them
+// (`docker --context x login -p`, read by createLoginReader), so `git log -S login -p f` and `docker run --name login -p 80:80` keep
+// their -p. In text the words are read by maskOptions/lexShell's programSeenAt; in an array by secretArguments, element by element.
 const LOGIN_TOOLS = ['docker', 'podman', 'buildah', 'nerdctl', 'skopeo', 'oc'];
 const LOGIN_TOOL_NAME = new RegExp(`^(?:${LOGIN_TOOLS.join('|')})(?![a-z0-9_])`, 'i');
 const HELM_NAME = /^helm(?![a-z0-9_])/i;
@@ -279,6 +273,85 @@ const LOGIN_TOOL_WORD = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${LOGIN_TOOLS.join('|'
 const HELM_WORD = /(?:^|[^A-Za-z0-9_])helm(?:\.exe)?$/i;
 const LOGIN_WORD = /^login$/i;
 const REGISTRY_WORD = /^registry$/i;
+// The word of a command substitution (`$(...)`, a backtick, `<(...)`) in text: its text is unknown, so no reading names it (see createLoginReader).
+const SUBSTITUTION = '\u0000';
+// The login subcommand, read one word at a time, in text and in an array alike, after its tool. Options may stand between them
+// (`docker --context x login`, `helm --debug registry login`, `helm registry --debug login`), and an option without `=` may take the
+// next word as its value. A word cannot show which, so every reading keeps both (see feed). A word that is neither an option, nor the
+// value of one, nor `registry` after helm ends the reading: `docker --context x run --name login -p 80:80` is no login. A value that
+// looks like a tool (`helm --kube-context prod-oc registry login`) is only a value, and a reading that starts at it runs beside the others.
+// Fail closed: an option that takes no value also takes the next word as one, so `docker --debug run login -p 80:80` is masked too; the
+// options of the tools are not listed, so the two cannot be told apart.
+// `start` is { direct, helm } for a word that starts a login tool: direct when `login` may follow it, helm when `registry` may. A word
+// with no base name is both (secretArguments). `value` is SUBSTITUTION for a command substitution: a word of unknown text, which may be
+// the value of an option and is absent otherwise. feed returns the positions of the tools whose login the word is (an array, possibly
+// empty). The caller calls reset when two words are not adjacent in their command.
+// A reading is a state: its flags (direct, helm, after registry, waiting for a value). Readings in one state read every later word alike,
+// so only the earliest tool of each state is kept: programSeenAt needs only the earliest tool named in a command before an offset. The
+// states are therefore at most 16, however many tools the words name.
+const READ_DIRECT = 1;
+const READ_HELM = 2;
+const READ_AFTER_REGISTRY = 4;
+const READ_PENDING = 8;
+const NO_TOOLS = Object.freeze([]);
+function createLoginReader() {
+  // slot[flags] is the earliest tool mark of the reading with these flags, or -1: 16 slots, one per set of the four flags
+  let slot = new Int32Array(16).fill(-1);
+  let next = new Int32Array(16);
+  // whether slot holds a reading, and whether next does (set while it is filled)
+  let any = false;
+  let nextAny = false;
+  const put = (table, flags, mark) => {
+    if (table[flags] === -1 || mark < table[flags]) table[flags] = mark;
+    nextAny = true;
+  };
+  return {
+    reset() {
+      slot.fill(-1);
+      any = false;
+    },
+    feed(value, mark, start) {
+      // no reading is open and the word starts no tool: nothing to read (the common case, so it costs no more than this)
+      if (!any && start === null) return NO_TOOLS;
+      const substitution = value === SUBSTITUTION;
+      const login = LOGIN_WORD.test(value);
+      const dash = value.startsWith('-');
+      const registry = REGISTRY_WORD.test(value);
+      let tools = NO_TOOLS;
+      next.fill(-1);
+      nextAny = false;
+      for (let flags = 0; flags < 16; flags++) {
+        const m = slot[flags];
+        if (m === -1) continue;
+        if (flags & READ_PENDING) {
+          // the word is the value of the option before it
+          put(next, flags & ~READ_PENDING, m);
+          if (substitution) put(next, flags, m);
+        } else if (substitution) {
+          put(next, flags, m);
+        } else if ((flags & (READ_DIRECT | READ_AFTER_REGISTRY)) && login) {
+          if (tools === NO_TOOLS) tools = [];
+          tools.push(m);
+        } else if (dash) {
+          put(next, flags, m);
+          if (!value.includes('=')) put(next, flags | READ_PENDING, m);
+        } else if ((flags & READ_HELM) && !(flags & READ_AFTER_REGISTRY) && registry) {
+          put(next, flags | READ_AFTER_REGISTRY, m);
+        }
+      }
+      if (start !== null) put(next, (start.direct ? READ_DIRECT : 0) | (start.helm ? READ_HELM : 0), mark);
+      [slot, next] = [next, slot];
+      any = nextAny;
+      return tools;
+    },
+  };
+}
+// The start of a login tool in text: a word that is docker, podman, ... or helm, as a shell word of its own (see createLoginReader).
+const textLoginStart = (value) => {
+  const direct = LOGIN_TOOL_WORD.test(value);
+  const helm = !direct && HELM_WORD.test(value);
+  return direct || helm ? { direct, helm } : null;
+};
 const CURL_FLAGS = '0123469aBfgGhiIjJklLMnNOpqRsSvVZ#';
 const MYSQL_FLAGS = '?ABbCcEfGHiILnNoqrstTUvVwWX';
 export const CREDENTIAL_OPTIONS = Object.freeze([
@@ -334,6 +407,32 @@ function maskCredential(kind, value, closeAt = (i) => lexShell(value).closeAt(i)
     return value.slice(0, colon + 1) + MASKED_VALUE + quote + (/^[,\])}]*$/.test(after) ? after : '');
   }
   return colon === value.length - 1 ? value : value.slice(0, colon + 1) + MASKED_VALUE;
+}
+
+/**
+ * The first index at or after `i` that is no blank and no line continuation: the shell removes a backslash that ends a line (LF or CRLF),
+ * so the value of an option may start on the next line.
+ */
+function skipJoins(text, i, comma) {
+  for (;;) {
+    i = skipBlanks(text, i, comma);
+    if (text[i] !== '\\') return i;
+    if (text[i + 1] === '\n' || text[i + 1] === '\r') i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
+    else return i;
+  }
+}
+
+/**
+ * The first index at or after `i` past the line continuations (LF or CRLF) that stand there, with no blank skipped: after `--password=` a
+ * blank ends the empty value, so `--password= --token x` keeps `--token` (the shell takes `--password=\<LF>x` as `--password=x`).
+ */
+function skipLineJoins(text, i) {
+  while (text[i] === '\\') {
+    if (text[i + 1] === '\n') i += 2;
+    else if (text[i + 1] === '\r' && text[i + 2] === '\n') i += 3;
+    else break;
+  }
+  return i;
 }
 
 /** The first index at or after `i` that is no space or tab (and no comma, between the elements of a list written out as text). */
@@ -1553,7 +1652,8 @@ function lexShell(text) {
     if (state.timePrefix && !/\s/.test(c) && !caseContinuation) state.timePrefix = false;
     if (c === '\\') {
       if (text[i + 1] !== '\n' && text[i + 1] !== '\r') consumeWord(state);
-      i += 2;
+      // a line continuation of CRLF is three characters: its LF is no command end
+      i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
       continue;
     }
     if (/\s/.test(c)) {
@@ -2895,28 +2995,29 @@ function lexShell(text) {
         continue;
       }
       if (c === '#' && atWordStart && !inComment) inComment = true;
+      // A substitution at a word start is one word of unknown text (SUBSTITUTION), which may be the value of an option (createLoginReader).
       if (flat) {
         if (c === '$' && i + 1 < end && text[i + 1] === '(') {
-          if (close[i + 1] !== 0) {
-            i = afterRegion(i + 1, end);
-            atWordStart = false;
-            continue;
+          const from = i;
+          if (close[i + 1] !== 0) i = afterRegion(i + 1, end);
+          else {
+            const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
+            onSub?.(i + 1, i + 2, closeParen, closeParen);
+            i = Math.min(closeParen + 1, end);
           }
-          const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
-          onSub?.(i + 1, i + 2, closeParen, closeParen);
-          i = Math.min(closeParen + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
         if (c === '`') {
-          if (close[i] !== 0) {
-            i = afterRegion(i, end);
-            atWordStart = false;
-            continue;
+          const from = i;
+          if (close[i] !== 0) i = afterRegion(i, end);
+          else {
+            const closeTick = flatCloseBacktick(i, end, false);
+            onSub?.(i, i + 1, closeTick, closeTick);
+            i = Math.min(closeTick + 1, end);
           }
-          const closeTick = flatCloseBacktick(i, end, false);
-          onSub?.(i, i + 1, closeTick, closeTick);
-          i = Math.min(closeTick + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
@@ -2925,18 +3026,29 @@ function lexShell(text) {
           if (p < end && text[p] === '(') {
             const closeParen = flatCloseParen(p, end, false, serializedNewlines);
             onSub?.(p, p + 1, closeParen, closeParen);
-            i = Math.min(closeParen + 1, end);
+            const after = Math.min(closeParen + 1, end);
+            onWord(i, after, SUBSTITUTION);
+            i = after;
             atWordStart = false;
             continue;
           }
         }
       } else {
         if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
+          const from = i;
           i = afterRegion(i + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
-        if ((c === '`' || c === '(') && close[i] !== 0) {
+        if (c === '`' && close[i] !== 0) {
+          const from = i;
+          i = afterRegion(i, end);
+          onWord(from, i, SUBSTITUTION);
+          atWordStart = false;
+          continue;
+        }
+        if (c === '(' && close[i] !== 0) {
           i = afterRegion(i, end);
           atWordStart = false;
           continue;
@@ -3160,6 +3272,12 @@ function lexShell(text) {
               atWordStart = true;
               break;
             }
+            // a line continuation (CRLF) joins the lines and adds nothing to the word, as LF does
+            if (text[i + 1] === '\r' && text[i + 2] === '\n' && i + 2 < end) {
+              i += 3;
+              has = true;
+              continue;
+            }
             if (text[i + 1] !== '\n') value += text[i + 1];
             i += 2;
           } else {
@@ -3174,12 +3292,14 @@ function lexShell(text) {
         has = true;
       }
       if (has && value.length > 0) onWord(wordStart, i, value);
+      // a word whose text is only a substitution ("$(cat ctx)") is still a word, of unknown text
+      else if (has && /\$\(|`/.test(text.slice(wordStart, i))) onWord(wordStart, i, SUBSTITUTION);
     }
   };
   // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
   // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
   // The gap between two adjacent shell words: blanks only, with escaped newlines (line continuations) allowed in between.
-  const blankBetween = (from, to) => /^(?:[ \t]|\\\n)+$/.test(text.slice(from, to));
+  const blankBetween = (from, to) => /^(?:[ \t]|\\\r?\n)+$/.test(text.slice(from, to));
   // Command boundaries and nested quoted scripts inside the quoted scripts that are scanned as flat contexts, added to the
   // lexer's marks once.
   const isSerializedRegion = (id) => {
@@ -3233,12 +3353,9 @@ function lexShell(text) {
       const separated = (a, b) => !a.key && !b.key && /^\s*,\s*$/.test(text.slice(a.end, b.open));
       const adjacent = new Array(tokens.length);
       for (let k = 1; k < tokens.length; k++) adjacent[k] = separated(tokens[k - 1], tokens[k]);
-      for (let k = 1; k < tokens.length; k++) {
-        if (!adjacent[k] || !LOGIN_WORD.test(tokens[k].value)) continue;
-        let toolIndex = -1;
-        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
-        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && adjacent[k - 1] && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
-        if (toolIndex === -1) continue;
+      // A login word right after its tool (`docker login`, `helm registry login`) is read as before. The reader (createLoginReader)
+      // adds the tools it reads beside them. Both keep the tool; the caller sorts and deduplicates the events.
+      const addLogin = (toolIndex) => {
         const tool = tokens[toolIndex];
         const region = innermost(tool.open);
         logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
@@ -3247,6 +3364,18 @@ function lexShell(text) {
           array.scoped = true;
           scopes.push([array.open, array.close]);
         }
+      };
+      for (let k = 1; k < tokens.length; k++) {
+        if (!adjacent[k] || !LOGIN_WORD.test(tokens[k].value)) continue;
+        let toolIndex = -1;
+        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
+        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && adjacent[k - 1] && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
+        if (toolIndex !== -1) addLogin(toolIndex);
+      }
+      const login = createLoginReader();
+      for (let k = 0; k < tokens.length; k++) {
+        if (k === 0 || !adjacent[k]) login.reset();
+        for (const toolIndex of login.feed(tokens[k].value, k, textLoginStart(tokens[k].value))) addLogin(toolIndex);
       }
     }
     serializedCache = { logins, scopes };
@@ -3259,22 +3388,36 @@ function lexShell(text) {
     const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
       let prev2 = null;
+      const login = createLoginReader();
       scanContext(start, end, flat, (from, to, value) => {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
         // a quoted word is scanned from its region too, at the exact position of each of its words
         let foundRaw = false;
-        for (const match of text.slice(from, to).matchAll(allWords)) {
-          events.push([from + match.index, flat]);
-          foundRaw = true;
+        // a substitution's words are scanned in their own region, so its text is not read again here
+        if (value !== SUBSTITUTION) {
+          for (const match of text.slice(from, to).matchAll(allWords)) {
+            events.push([from + match.index, flat]);
+            foundRaw = true;
+          }
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
+          // the login word right after its tool, or after helm's registry, with blanks between them (as before the reader)
           const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
           if (blank && LOGIN_WORD.test(value)) {
             if (LOGIN_TOOL_WORD.test(prev.value)) events.push([prev.from, flat]);
             else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
               && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push([prev2.from, flat]);
+          }
+          // The reader adds the tools it reads beside these. A word that touches the word before it is the rest of one shell word
+          // (`$(pwd)` then `/cfg`, or `$(brew --prefix)` then `/bin/docker`): only a word that starts a tool is fed, and it resets nothing.
+          // Any other touching word is the rest of the substitution's word, so it is not fed.
+          const touch = prev !== null && prev.to === from;
+          const tool = textLoginStart(value);
+          if (!touch || tool !== null) {
+            if (!touch && (prev === null || prev.to > from || !blankBetween(prev.to, from))) login.reset();
+            for (const toolIndex of login.feed(value, from, tool)) events.push([toolIndex, flat]);
           }
           prev2 = prev;
           prev = { from, to, value };
@@ -3511,12 +3654,12 @@ function maskOptions(text) {
           end = close === -1 ? result.length : close;
         }
       } else if (rule.long) {
-        if (result[start] === '=') start++;
-        else if (result[start] === ' ' || result[start] === '\t') start = skipBlanks(result, start, false);
+        if (result[start] === '=') start = skipLineJoins(result, start + 1);
+        else if (result[start] === ' ' || result[start] === '\t') start = skipJoins(result, start, false);
         else continue;
         end = lex.wordEnd(start);
       } else {
-        start = skipBlanks(result, start, false);
+        start = skipJoins(result, start, false);
         end = lex.wordEnd(start);
       }
       if (end <= start) continue;
@@ -3626,19 +3769,32 @@ function programsOf(base) {
 // (the window of each one, see maskJevState) and what is no string; baseAt(i) is the base name of the whole element i (see baseNameOf),
 // which a window does not hold. The name of a pair is not looked at here (see treatment).
 function secretArguments(array, baseAt) {
-  // the `login` element is the subcommand of a login tool: the element before it is one (`docker login`, `/usr/bin/docker login`), or
-  // it is `registry` after helm (`helm registry login`)
+  // each base name is read once (baseAt pays for it, see maskJevState)
+  const bases = new Map();
+  const baseOf = (i) => {
+    if (!bases.has(i)) bases.set(i, baseAt(i));
+    return bases.get(i);
+  };
+  // The login subcommand: the element before it is a login tool (`docker login`, `/usr/bin/docker login`), or it is `registry` after helm
+  // (`helm registry login`). The reader (createLoginReader) reads the options between them too; both are kept.
   const loginAt = (i) => {
     if (!(typeof array[i] === 'string' && /^login$/i.test(array[i]))) return false;
     if (i >= 1 && typeof array[i - 1] === 'string') {
-      const base = baseAt(i - 1);
+      const base = baseOf(i - 1);
       if (base === null || LOGIN_TOOL_NAME.test(base)) return true;
     }
     if (i >= 2 && typeof array[i - 1] === 'string' && /^registry$/i.test(array[i - 1]) && typeof array[i - 2] === 'string') {
-      const base = baseAt(i - 2);
+      const base = baseOf(i - 2);
       return base === null || HELM_NAME.test(base);
     }
     return false;
+  };
+  const login = createLoginReader();
+  const loginStart = (i) => {
+    const base = baseOf(i);
+    const direct = base === null || LOGIN_TOOL_NAME.test(base);
+    const helm = base === null || HELM_NAME.test(base);
+    return direct || helm ? { direct, helm } : null;
   };
   const whole = new Set();
   const partial = new Map();
@@ -3658,10 +3814,16 @@ function secretArguments(array, baseAt) {
   }
   for (let i = 0; i < array.length; i++) {
     const element = array[i];
-    if (typeof element !== 'string') continue;
+    if (typeof element !== 'string') {
+      login.reset();
+      continue;
+    }
     if (first.size < needed.size) {
-      for (const kind of programsOf(baseAt(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
-      if (needed.has('password') && !first.has('password') && loginAt(i)) first.set('password', i);
+      for (const kind of programsOf(baseOf(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
+    }
+    if (needed.has('password') && !first.has('password')) {
+      const read = login.feed(element, i, loginStart(i)).length > 0;
+      if (read || loginAt(i)) first.set('password', i);
     }
     for (const rule of OPTION_RULES) {
       if (rule.program !== undefined && !(first.get(rule.program) < i)) continue;

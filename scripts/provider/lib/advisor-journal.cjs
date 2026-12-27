@@ -100,7 +100,9 @@ function parseEvent(argv, env = process.env) {
 // (at least 12 characters) are replaced by [REDACTED].
 function redact(text, secrets = []) {
   let s = String(text ?? '');
-  for (const w of Array.isArray(secrets) ? secrets : []) s = s.split(w).join('[REDACTED]');
+  const values = (Array.isArray(secrets) ? secrets : []).filter((w) => typeof w === 'string' && w !== '');
+  // Longest first: a shorter secret that is a prefix of a longer one would otherwise cut the longer one short.
+  for (const w of values.sort((a, b) => b.length - a.length)) s = s.split(w).join('[REDACTED]');
   return s;
 }
 

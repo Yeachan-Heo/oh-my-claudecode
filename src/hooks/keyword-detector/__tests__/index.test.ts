@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   removeCodeBlocks,
   sanitizeForKeywordDetection,
@@ -13,14 +13,6 @@ import {
   NON_LATIN_SCRIPT_PATTERN,
   parseExplicitWorkflowSlashInvocation,
 } from '../index.js';
-
-// Mock isTeamEnabled
-vi.mock('../../../features/auto-update.js', () => ({
-  isTeamEnabled: vi.fn(() => true),
-}));
-
-import { isTeamEnabled } from '../../../features/auto-update.js';
-const mockedIsTeamEnabled = vi.mocked(isTeamEnabled);
 
 describe('keyword-detector', () => {
   describe('removeCodeBlocks', () => {
@@ -135,6 +127,30 @@ Why did this happen?`);
     it('should strip self-closing XML tags', () => {
       const result = sanitizeForKeywordDetection('text <br /> more');
       expect(result).not.toContain('<br');
+    });
+
+    it('should keep the prompt after hyphenated, self-closing or same-line role tags', () => {
+      expect(detectKeywordsWithType('<system-reminder>hook context</system-reminder>\ncancelomc')
+        .find((r) => r.type === 'cancel')).toBeDefined();
+      expect(detectKeywordsWithType('<user>hi</user>\ncancelomc')
+        .find((r) => r.type === 'cancel')).toBeDefined();
+      expect(detectKeywordsWithType('<system />\ncancelomc')
+        .find((r) => r.type === 'cancel')).toBeDefined();
+    });
+
+    it('should not detect keywords inside a multi-line closed system-reminder', () => {
+      const text = '<system-reminder>\nhook context\ncancelomc\n</system-reminder>\nreview the draft';
+      expect(detectKeywordsWithType(text).find((r) => r.type === 'cancel')).toBeUndefined();
+    });
+
+    it('should not detect keywords in an unclosed system-reminder (truncated context)', () => {
+      expect(detectKeywordsWithType('<system-reminder>\nhook context\ncancelomc')
+        .find((r) => r.type === 'cancel')).toBeUndefined();
+    });
+
+    it('should keep diff context lines that start with one space inside the diff block', () => {
+      const text = 'Review this change:\ndiff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n const x = 1;\n+ralph: fix auth bug\n const y = 2;';
+      expect(detectKeywordsWithType(text).find((r) => r.type === 'ralph')).toBeUndefined();
     });
 
     it('should strip HTML comments that contain keyword triggers', () => {
@@ -359,6 +375,24 @@ Final draft.`);
 
       it('should NOT detect help-style use questions for autopilot', () => {
         expect(detectKeywordsWithType('How do I use autopilot?')).toEqual([]);
+      });
+
+      describe('autopilot as the last word of a parenthesized question', () => {
+        afterEach(() => {
+          vi.unstubAllEnvs();
+        });
+
+        it('should NOT detect autopilot as the last word of a parenthesized question when OMC_KEYWORD_QUESTION_GATE=1', () => {
+          vi.stubEnv('OMC_KEYWORD_QUESTION_GATE', '1');
+          expect(detectKeywordsWithType('One question (should I use autopilot)')
+            .find((r) => r.type === 'autopilot')).toBeUndefined();
+        });
+
+        it('should detect autopilot as the last word of a parenthesized question when OMC_KEYWORD_QUESTION_GATE is off (dev behavior)', () => {
+          vi.stubEnv('OMC_KEYWORD_QUESTION_GATE', '0');
+          expect(detectKeywordsWithType('One question (should I use autopilot)')
+            .find((r) => r.type === 'autopilot')).toBeDefined();
+        });
       });
 
       it('should NOT detect what-is plus how-to-use phrasing for autopilot', () => {
@@ -1558,48 +1592,6 @@ This article argues that fake popularity signals damage trust in open source.`;
       const result = getAllKeywords('autopilot autopilot fix errors');
       const autopilotCount = result.filter(k => k === 'autopilot').length;
       expect(autopilotCount).toBe(1);
-    });
-
-    describe('when team is disabled via config', () => {
-      beforeEach(() => {
-        mockedIsTeamEnabled.mockReturnValue(false);
-      });
-
-      afterEach(() => {
-        mockedIsTeamEnabled.mockReturnValue(true);
-      });
-
-      it('should NOT detect team keyword when disabled', () => {
-        const result = getAllKeywords('team build the API');
-        expect(result).not.toContain('team');
-      });
-
-      it('should NOT detect coordinated team when disabled', () => {
-        const result = getAllKeywords('coordinated team build');
-        expect(result).not.toContain('team');
-      });
-
-      it('should not detect deprecated ultrapilot regardless of team setting (#1131)', () => {
-        const result = getAllKeywords('ultrapilot build all');
-        expect(result).not.toContain('ultrapilot');
-      });
-
-      it('should not detect deprecated swarm regardless of team setting (#1131)', () => {
-        const result = getAllKeywords('swarm 5 agents fix errors');
-        expect(result).not.toContain('swarm');
-      });
-
-      it('should still detect other keywords when team disabled', () => {
-        const result = getAllKeywords('team ralph build the API');
-        expect(result).toContain('ralph');
-        expect(result).not.toContain('team');
-      });
-
-      it('should not suppress autopilot when team is disabled', () => {
-        const result = getAllKeywords('team autopilot build');
-        expect(result).toContain('autopilot');
-        expect(result).not.toContain('team');
-      });
     });
   });
 
@@ -2913,6 +2905,11 @@ This article argues that fake popularity signals damage trust in open source.`;
 
     it('returns null for /ralph inside inline backtick', () => {
       expect(parseExplicitWorkflowSlashInvocation('use `/ralph` to start')).toBeNull();
+    });
+
+    it('returns null when a code fence or inline code span precedes the slash', () => {
+      expect(parseExplicitWorkflowSlashInvocation('```\nconst x = 1;\n```\n/ralph crashed on line 5')).toBeNull();
+      expect(parseExplicitWorkflowSlashInvocation('`prefix`/autopilot')).toBeNull();
     });
 
     it('is case-insensitive: /RALPH is detected', () => {

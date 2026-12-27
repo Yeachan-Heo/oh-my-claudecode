@@ -92,9 +92,15 @@ export function gradeGate(gate: GateName, facts: GateFacts): GateVerdict {
     if (facts.diffAttached === false) return { kind: 'human', criterion: 'diff 未附：总结是二手源（由被评审方写的），签收必须基于一手源（diff 或变更文件清单）' };
     return { kind: 'human', criterion: '保留人闸：合并不可逆且外部可见（判据一），v1 无黑区' };
   }
-  for (const [key, label] of CRITERIA) {
-    if (facts[key]) return { kind: 'human', criterion: label };
+  // Only the tiered gates may auto-pass. The ledger is parsed without a schema
+  // check, so any other gate name (a typo, an unknown value) grades human.
+  if (gate !== 'spec-approve' && gate !== 'harbor-review') {
+    return { kind: 'human', criterion: '未识别的闸门：只有分级闸门可自动过' };
   }
-  if (!facts.mechanicalChecksPassed) return { kind: 'human', criterion: '机械验证项未全部通过' };
+  // A criterion must be explicitly clear (false); a fact left out grades human.
+  for (const [key, label] of CRITERIA) {
+    if (facts[key] !== false) return { kind: 'human', criterion: label };
+  }
+  if (facts.mechanicalChecksPassed !== true) return { kind: 'human', criterion: '机械验证项未全部通过' };
   return { kind: 'auto-pass', signerFact: '分级判据均未触发，机械验证项全部通过，自动过' };
 }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -62,6 +63,52 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('sweeps old files of gone sessions at session end and keeps unknown sessions', async () => {
+    const stateDir = path.join(tmpDir, '.omc', 'state');
+    const sessionsDir = path.join(tmpDir, '.omc', 'sessions');
+    const twoDaysAgo = (Date.now() - 2 * 24 * 60 * 60 * 1000) / 1000;
+    const write = (file: string, body: unknown): string => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(body));
+      fs.utimesSync(file, twoDaysAgo, twoDaysAgo);
+      return file;
+    };
+
+    // Ended normally: no marker, and the ended record exists.
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionsDir, 'pid-1427-ended.json'), '{}');
+    const endedFile = write(path.join(stateDir, 'autopilot-session-pid-1427-ended.json'), { active: false });
+
+    // Dead: its marker names a transcript that is older than a day.
+    const oldTranscript = path.join(tmpDir, 'old-transcript.jsonl');
+    fs.writeFileSync(oldTranscript, '{}\n');
+    fs.utimesSync(oldTranscript, twoDaysAgo, twoDaysAgo);
+    write(path.join(stateDir, 'sessions', 'pid-1427-dead', 'session-started.json'), {
+      session_id: 'pid-1427-dead',
+      transcript_path: oldTranscript,
+    });
+    const deadFile = write(path.join(stateDir, 'autopilot-session-pid-1427-dead.json'), { active: false });
+    const checkpoint = write(path.join(stateDir, 'checkpoints', 'checkpoint-dead.json'), { session_id: 'pid-1427-dead' });
+
+    // Unknown: no marker and no ended record.
+    const unknownFile = write(path.join(stateDir, 'autopilot-session-pid-1427-unknown.json'), { active: false });
+
+    await processSessionEnd({
+      session_id: 'pid-1427-current',
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'other',
+    });
+
+    expect(fs.existsSync(endedFile)).toBe(false);
+    expect(fs.existsSync(deadFile)).toBe(false);
+    expect(fs.existsSync(checkpoint)).toBe(false);
+    expect(fs.existsSync(unknownFile)).toBe(true);
   });
 
   it('removes active session-scoped mode state for the ending session', async () => {
@@ -229,8 +276,8 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
       JSON.stringify({
         updatedAt: new Date().toISOString(),
         missions: [
-          { id: `ultrawork-${endingSessionId}`, source: 'session', label: 'ending session mission' },
-          { id: `ultrawork-${otherSessionId}`, source: 'session', label: 'other session mission' },
+          { id: `session:${endingSessionId}:ultrawork`, source: 'session', label: 'ending session mission' },
+          { id: `session:${otherSessionId}:ultrawork`, source: 'session', label: 'other session mission' },
           { id: 'team-pipeline-abc', source: 'team', label: 'team mission' },
         ],
       }),
@@ -248,8 +295,51 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
 
     const updated = JSON.parse(fs.readFileSync(missionStatePath, 'utf-8'));
     expect(updated.missions).toHaveLength(2);
-    expect(updated.missions.some((m: Record<string, unknown>) => m.id === `ultrawork-${otherSessionId}`)).toBe(true);
+    expect(updated.missions.some((m: Record<string, unknown>) => m.id === `session:${otherSessionId}:ultrawork`)).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => m.source === 'team')).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => (m.id as string).includes(endingSessionId))).toBe(false);
+  });
+
+  it('removes the mission state file of the ending session and keeps the one of another session', async () => {
+    vi.stubEnv('OMC_ATTENTION', '1');
+    const endingSessionId = 'pid-session-file-ending';
+    const otherSessionId = 'pid-session-file-other';
+    const endingPath = resolveSessionStatePaths('mission-state', endingSessionId, tmpDir).sessionScoped;
+    const otherPath = resolveSessionStatePaths('mission-state', otherSessionId, tmpDir).sessionScoped;
+    for (const file of [endingPath, otherPath]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date().toISOString(), missions: [] }), 'utf-8');
+    }
+
+    await processSessionEnd({
+      session_id: endingSessionId,
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    });
+
+    expect(fs.existsSync(endingPath)).toBe(false);
+    expect(fs.existsSync(otherPath)).toBe(true);
+  });
+
+  it('keeps the mission state file of the ending session without OMC_ATTENTION=1', async () => {
+    vi.stubEnv('OMC_ATTENTION', '0');
+    const endingSessionId = 'pid-session-file-kept';
+    const endingPath = resolveSessionStatePaths('mission-state', endingSessionId, tmpDir).sessionScoped;
+    fs.mkdirSync(path.dirname(endingPath), { recursive: true });
+    fs.writeFileSync(endingPath, JSON.stringify({ updatedAt: new Date().toISOString(), missions: [] }), 'utf-8');
+
+    await processSessionEnd({
+      session_id: endingSessionId,
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    });
+
+    expect(fs.existsSync(endingPath)).toBe(true);
   });
 });

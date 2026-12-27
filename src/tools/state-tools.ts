@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import { createHash } from 'crypto';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import {
@@ -61,13 +61,39 @@ import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '..
 
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
 
+const REFUSE_SYMLINK_ANCESTORS_ENV = 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS';
+
+/**
+ * mkdir(recursive) would follow a symlinked ancestor of the root. Opt-in with OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS=1:
+ * refuses a symlink between the home directory and the root, which also refuses a ~/.omc that links to another disk.
+ */
+function refuseSymlinkedAncestorsUnderHome(rootResolved: string): void {
+  const home = resolve(homedir());
+  const fromHome = relative(home, rootResolved);
+  if (fromHome === '' || fromHome === '..' || fromHome.startsWith(`..${sep}`) || isAbsolute(fromHome)) return;
+  let cursor = home;
+  for (const segment of fromHome.split(/[\\/]+/).filter(Boolean)) {
+    cursor = join(cursor, segment);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(cursor);
+    } catch {
+      return; // first missing component: everything below it is created fresh
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error('state_migrate_non_git refuses symlinked migration roots');
+    }
+  }
+}
+
 function ensureMigrationDirectoryTree(root: string, target: string): void {
   const rootResolved = resolve(root);
   const targetResolved = resolve(target);
   const suffix = relative(rootResolved, targetResolved);
-  if (suffix.startsWith('..') || isAbsolute(suffix)) {
+  if (suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) {
     throw new Error('state_migrate_non_git refuses a destination outside the canonical root');
   }
+  if (process.env[REFUSE_SYMLINK_ANCESTORS_ENV] === '1') refuseSymlinkedAncestorsUnderHome(rootResolved);
   if (!existsSync(rootResolved)) mkdirSync(rootResolved, { recursive: true });
   const rootStat = lstatSync(rootResolved);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
@@ -111,12 +137,15 @@ const STATE_TOOL_MODES: [string, ...string[]] = [
   'skill-active',
   // Runtime guard mode for $ultragoal; not MODE_CONFIGS-backed (#3630).
   'ultragoal',
+  // Spec approval recorded by deep-interview's Crystallize step; kept apart from deep-interview state, whose release write replaces it.
+  'spec-approval',
 ];
 const STATE_WRITE_MODES: [string, ...string[]] = [
   ...EXECUTION_MODES,
   'ralplan',
   'omc-teams',
-  'skill-active'
+  'skill-active',
+  'spec-approval',
 ];
 const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active', 'ultragoal'] as const;
 type StateToolMode = typeof STATE_TOOL_MODES[number];
@@ -253,16 +282,6 @@ function hasValidatedNamedWorkflowTuple(record: Record<string, unknown>): boolea
   return typeof sessionId === 'string' && validateNamedWorkflowStateStructure(record as unknown as AutopilotState, sessionId) !== null;
 }
 
-/** The portable emergency path may only pause or clear an exact discovered run. */
-function isExactEmergencyNamedMutation(
-  record: Record<string, unknown>,
-  requestedRunId: string | undefined,
-): boolean {
-  return hasValidatedNamedWorkflowTuple(record) &&
-    typeof requestedRunId === 'string' &&
-    record.workflowRunId === requestedRunId;
-}
-
 /** A named pause request is an exact capability, not a state replay payload. */
 function isExactNamedPauseRequest(record: Record<string, unknown>): boolean {
   const allowed = new Set(['active', 'workflowRunId', 'target_state_sha256']);
@@ -348,9 +367,12 @@ function getConvergedStateCandidates(
   return [...paths];
 }
 
-function isConvergedCandidateActiveForSession(statePath: string, sessionId?: string): boolean {
+function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string, statePath: string, sessionId?: string): boolean {
   const raw = readJsonRecord(statePath);
   if (!raw || raw.active !== true) {
+    return false;
+  }
+  if (!isStateCandidateForProject(mode, statePath, raw, root)) {
     return false;
   }
   if (!sessionId) {
@@ -358,6 +380,7 @@ function isConvergedCandidateActiveForSession(statePath: string, sessionId?: str
   }
   return canClearStateForSession(raw, sessionId);
 }
+
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
@@ -521,7 +544,7 @@ function clearConvergedStateCandidates(
 
 function hasActiveConvergedState(mode: StateToolMode, root: string, sessionId?: string): boolean {
   return getConvergedStateCandidates(mode, root, sessionId)
-    .some((statePath) => isConvergedCandidateActiveForSession(statePath, sessionId));
+    .some((statePath) => isConvergedCandidateActiveForSession(mode, root, statePath, sessionId));
 }
 
 function recordTeamClearFailure(
@@ -627,19 +650,29 @@ function getLegacyStateFileCandidates(mode: StateToolMode, root: string): string
   return [...new Set(candidates)];
 }
 
+function isPathWithin(ancestor: string, descendant: string): boolean {
+  const fromAncestor = relative(ancestor, descendant);
+  return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
+}
+
 function isSharedHomeAutopilotCandidate(path: string, root: string): boolean {
   const sharedHomeStateRoot = resolve(homedir(), '.omc', 'state');
   const candidatePath = resolve(path);
   const canonicalStateRoot = resolve(getOmcRoot(root), 'state');
-  const isDescendant = (ancestor: string, descendant: string): boolean => {
-    const fromAncestor = relative(ancestor, descendant);
-    return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
-  };
-  return !isDescendant(canonicalStateRoot, candidatePath) && isDescendant(sharedHomeStateRoot, candidatePath);
+  return !isPathWithin(canonicalStateRoot, candidatePath) && isPathWithin(sharedHomeStateRoot, candidatePath);
+}
+
+/** Converged ralph and ultrawork files under ~/.omc are shared by every git repository. */
+function isSharedHomeConvergedCandidate(path: string, root: string): boolean {
+  const candidatePath = resolve(path);
+  return !isPathWithin(resolve(getOmcRoot(root)), candidatePath) && isPathWithin(resolve(homedir(), '.omc'), candidatePath);
 }
 
 function isStateCandidateForProject(mode: StateToolMode, path: string, state: Record<string, unknown>, root: string): boolean {
-  if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return true;
+  const sharedHome = mode === 'autopilot'
+    ? isSharedHomeAutopilotCandidate(path, root)
+    : CONVERGED_STATE_PATH_MODES.has(mode) && isSharedHomeConvergedCandidate(path, root);
+  if (!sharedHome) return true;
   return typeof state.project_path === 'string' && resolve(state.project_path) === resolve(root);
 }
 
@@ -761,6 +794,60 @@ function clearSessionOwnedStateCandidates(
     (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
     teamCleanup,
   );
+}
+
+// Compares project roots by their real location, so a symlinked project_path names the directory it points at.
+function canonicalProjectRoot(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+// A ralph state of this session can live under another project root: the converged copy under ~/.omc names that root in
+// project_path. isStateCandidateForProject hides such a copy from this root, so the roots are read from the same-session
+// copies before that filter applies.
+function collectRalphSessionProjectRoots(sessionCopies: StateFileDiscovery[], root: string): string[] {
+  const current = canonicalProjectRoot(root);
+  const roots = new Set<string>();
+  for (const copy of sessionCopies) {
+    const projectPath = copy.state.project_path;
+    if (typeof projectPath !== 'string' || projectPath.trim().length === 0) continue;
+    const projectRoot = canonicalProjectRoot(projectPath);
+    if (projectRoot === current) continue;
+    if (probeGitTopLevel(projectRoot).status !== 'ok') continue;
+    roots.add(projectRoot);
+  }
+  return [...roots];
+}
+
+// Clears this session's ralph copies under each foreign project root. A copy is removed only while it is still the snapshot
+// that was read and still owned by this session, so another session's state is never touched.
+function clearRalphSessionStateInProjectRoots(
+  projectRoots: string[],
+  sessionId: string,
+): { cleared: number; hadFailure: boolean } {
+  let cleared = 0;
+  let hadFailure = false;
+  for (const projectRoot of projectRoots) {
+    const copies = discoverStatePaths(getConvergedStateCandidates('ralph', projectRoot, sessionId), 'ralph')
+      .filter((copy) => getStateSessionOwner(copy.state) === sessionId &&
+        typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === projectRoot);
+    if (copies.length === 0) continue;
+    const signalSource = copies.find((copy) => copy.path === getSessionStatePath('ralph', projectRoot, sessionId)) ?? copies[0];
+    try { writeSessionCancelSignal(projectRoot, sessionId, 'ralph', signalSource); } catch { /* clearing still proceeds */ }
+    for (const copy of copies) {
+      const outcome = clearStateFileLockedIf(
+        copy.path,
+        (current) => JSON.stringify(current) === copy.snapshot && getStateSessionOwner(current) === sessionId,
+      );
+      if (outcome === 'cleared') cleared += 1;
+      else if (existsSync(copy.path)) hadFailure = true;
+    }
+  }
+  return { cleared, hadFailure };
 }
 
 function clearCompletedSessionStateCandidates(
@@ -1211,6 +1298,51 @@ export const stateReadTool: ToolDefinition<{
 // state_write - Write state for a mode
 // ============================================================================
 
+// A spec is a few kilobytes, and the deep-interview skill writes specs only under <project>/.omc/specs/.
+const SPEC_APPROVAL_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The fields of a spec approval. The hash is computed here from the file as it is now: a hash the model copies from a shell
+ * is never trusted. The file must be a regular file of at most 1 MB under <project>/.omc/specs/, so a device, a FIFO, a
+ * huge file or a file elsewhere is refused before anything is read. A path that does not qualify is refused at approval time,
+ * not at every later execution skill.
+ */
+function specApprovalFields(path: unknown, root: string): { approved_spec_path: string; approved_spec_sha256: string } {
+  if (typeof path !== 'string' || !isAbsolute(path)) {
+    throw new Error('spec-approval needs approved_spec_path: the absolute path of the spec file.');
+  }
+  const specsDir = join(OmcPaths.ROOT, 'specs');
+  let content: Buffer;
+  try {
+    const realPath = realpathSync(path);
+    const relativeToSpecs = relative(realpathSync(join(root, specsDir)), realPath);
+    if (relativeToSpecs === '' || relativeToSpecs === '..' || relativeToSpecs.startsWith(`..${sep}`) || isAbsolute(relativeToSpecs)) {
+      throw new Error('outside the specs directory');
+    }
+    const stats = statSync(realPath);
+    if (!stats.isFile() || stats.size > SPEC_APPROVAL_MAX_BYTES) throw new Error('not a regular file of at most 1 MB');
+    content = readFileSync(realPath);
+  } catch {
+    throw new Error(`spec-approval: ${path} is not a spec file: it must be a regular file of at most 1 MB under ${specsDir}.`);
+  }
+  return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
+}
+
+// Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other at iteration 1 without session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
+function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
+  if (next.active !== true) return false;
+  const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
+    ? next[key] !== current[key]
+    : !hasSessionId && next.iteration === 1 && current[key] !== undefined;
+  const otherRun = differs('prompt') || differs('task_description');
+  const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+  if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
+  return otherRun || restarted;
+}
+
 export const stateWriteTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_WRITE_MODES>;
   active: z.ZodOptional<z.ZodBoolean>;
@@ -1227,7 +1359,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A ralph write continues an active ralph run as an update, whatever the owner, but an active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero. A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1311,6 +1443,8 @@ export const stateWriteTool: ToolDefinition<{
       if (started_at !== undefined) builtState.started_at = started_at;
       if (completed_at !== undefined) builtState.completed_at = completed_at;
       if (error !== undefined) builtState.error = error;
+      // Ralph's Stop hook reads the owner and start time from the file itself, so ralph state stores both (D066-N1).
+      if (sessionId && mode === 'ralph') builtState.session_id = sessionId;
 
       // Merge custom state fields (explicit params take precedence)
       if (state) {
@@ -1321,9 +1455,16 @@ export const stateWriteTool: ToolDefinition<{
         }
       }
 
+      // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
+      if (mode === 'ralph' && typeof builtState.project_path !== 'string') builtState.project_path = resolve(root);
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
       }
+      // The ralplan intent stage is opt-in: without OMC_RALPLAN_INTENT=1 the phase is refused, so the default flow never enters it.
+      if (mode === 'ralplan' && builtState.current_phase === 'intent' && process.env.OMC_RALPLAN_INTENT !== '1') {
+        throw new Error('the ralplan intent phase is opt-in: set OMC_RALPLAN_INTENT=1 to use the intent stage');
+      }
+      if (mode === 'spec-approval') Object.assign(builtState, specApprovalFields(builtState.approved_spec_path, root));
 
       const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;
       const requestedStateDigest = typeof builtState.target_state_sha256 === 'string' ? builtState.target_state_sha256 : undefined;
@@ -1381,14 +1522,15 @@ export const stateWriteTool: ToolDefinition<{
             const written = emergencyMutateStateFileIf(
               statePath,
               (current) => JSON.stringify(current) === snapshot &&
-                isExactEmergencyNamedMutation(current, requestedRunId) &&
-                (requestedStateDigest === undefined || createHash('sha256').update(JSON.stringify(current)).digest('hex') === requestedStateDigest),
+                matchesNamedPauseTarget(current, sessionId, requestedRunId, requestedStateDigest),
               (current) => ({ ...current, active: false }),
             );
             if (!written) throw new Error('autopilot run changed before deactivation');
             namedPauseCommitted = true;
           }
         } else {
+          // A named pause needs an existing named run; it must not seed plain state with runtime markers.
+          if (isExactNamedPause) throw new Error('named autopilot pause requires an existing named workflow run');
           const result = writeStateFileLockedCreateIf(
             statePath,
             (current) => (!sessionId || !current || canClearStateForSession(current, sessionId)) && !hasNamedWorkflowMarker(current),
@@ -1422,7 +1564,21 @@ export const stateWriteTool: ToolDefinition<{
         const result = writeStateFileLockedCreateIf(
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
-          () => stateWithMeta,
+          (current) => {
+            // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
+            // A ralph write without session_id continues an active ralph run as an update, so the fields it does not name are kept (D066-N1,
+            // from #6171). A ralph write that starts a new run starts from zero and takes no field of the old run.
+            const sameActiveRun = current?.active === true && (mode === 'ralph'
+              ? !startsNewRalphRun(current, stateWithMeta, Boolean(sessionId))
+              : getStateSessionOwner(current) === sessionId);
+            writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
+            if (writtenState.active === true) {
+              // An active run always records when it started and which session owns it.
+              if (writtenState.started_at === undefined) writtenState.started_at = new Date().toISOString();
+              if (sessionId && writtenState.session_id === undefined) writtenState.session_id = sessionId;
+            }
+            return writtenState;
+          },
         );
         if (result !== 'written') {
           throw new Error(result === 'failed'
@@ -1559,6 +1715,9 @@ export const stateClearTool: ToolDefinition<{
     try {
       const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
+      // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
+      // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
+      const signalsCancel = mode !== 'spec-approval';
       if (mode === 'ultrawork') {
         try {
           if (lstatSync(join(resolve(root), OmcPaths.ROOT)).isSymbolicLink()) {
@@ -1607,6 +1766,20 @@ export const stateClearTool: ToolDefinition<{
         ].map((candidate) => [candidate.path, candidate])).values()];
         const directStatePath = getSessionStatePath(mode, root, sessionId);
         const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
+        // Foreign project roots are cleared before any state under this root: if that fails, the local state stays as it was.
+        const foreignRalphProjectRoots = mode === 'ralph'
+          ? collectRalphSessionProjectRoots(
+            discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode)
+              .filter((candidate) => getStateSessionOwner(candidate.state) === sessionId),
+            root,
+          )
+          : [];
+        const crossProjectCleanup = foreignRalphProjectRoots.length > 0
+          ? clearRalphSessionStateInProjectRoots(foreignRalphProjectRoots, sessionId)
+          : { cleared: 0, hadFailure: false };
+        if (crossProjectCleanup.hadFailure) {
+          throw new Error(`ralph state under another project root could not be cleared for session ${sessionId}; state under ${root} was left unchanged`);
+        }
         const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
         const namedPrimaryPaths = new Set(namedPrimaries.map((candidate) => candidate.path));
         let directCleared = 0;
@@ -1625,7 +1798,7 @@ export const stateClearTool: ToolDefinition<{
         const runtimeCleanup = mode === 'team'
           ? { cleared: 0, hadFailure: false }
           : clearModeRuntimeArtifacts(mode, root, sessionId);
-        const sessionSignalCandidates = operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+        const sessionSignalCandidates = signalsCancel ? operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
         const signaledCandidateDirs = new Set<string>();
         for (const candidate of sessionSignalCandidates) {
           const signalDir = dirname(candidate.path);
@@ -1644,7 +1817,7 @@ export const stateClearTool: ToolDefinition<{
           };
           try { writeStateFileLocked(signalPath, payload); } catch { /* best-effort */ }
         }
-        if (sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
+        if (signalsCancel && sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
 
         const sessionCleanup = clearSessionOwnedStateCandidates(
           mode,
@@ -1708,7 +1881,7 @@ export const stateClearTool: ToolDefinition<{
                 const success = clearAutopilotMarkerCandidate(ownerNamedPrimary, root);
                 if (!success || existsSync(ownerNamedPrimary.path)) throw new Error('primary state mutation failed; dependent state preserved');
               } else {
-                writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
+                if (signalsCancel) writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
                 clearModeState(mode as ExecutionMode, root, ownerSessionId, ownerDirectCandidate?.state);
               }
               const ownerRuntimeCleanup = clearModeRuntimeArtifacts(mode, root, ownerSessionId);
@@ -1745,7 +1918,7 @@ export const stateClearTool: ToolDefinition<{
           runtimeCleanup.cleared,
           ownerSessionId,
         );
-        const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
+        const clearedStateOrArtifacts = directCleared + crossProjectCleanup.cleared + completedSessionCleanup.cleared +
           sessionCleanup.cleared +
           legacyCleanup.cleared +
           convergedCleanup.cleared +
@@ -1801,7 +1974,10 @@ export const stateClearTool: ToolDefinition<{
           ...getAllRootSessionStatePaths(mode, root),
         ])
         : [];
-      const broadLegacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
+      const broadLegacyCandidates = discoverStatePaths([
+        ...getLegacyStateFileCandidates(mode, root),
+        ...getWorkingDirectoryLocalStateClearCandidates(mode, root),
+      ], mode)
         .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
       const broadSessionCandidates = [...new Map([
         ...findSessionOwnedStateCandidatesForSessions(mode, listSessionIds(root), root),
@@ -1821,8 +1997,8 @@ export const stateClearTool: ToolDefinition<{
         const success = clearAutopilotMarkerCandidate(candidate, root);
         if (!success || existsSync(candidate.path)) throw new Error(`primary state mutation failed; dependent state preserved: ${candidate.path}`);
       }
-      const broadLegacySignalCandidates = broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
-      const broadSessionSignalCandidates = broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+      const broadLegacySignalCandidates = signalsCancel ? broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
+      const broadSessionSignalCandidates = signalsCancel ? broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
       if (broadLegacySignalCandidates.length > 0 || broadSessionSignalCandidates.length > 0) {
         const now = Date.now();
         const cancelSignalPayload = {

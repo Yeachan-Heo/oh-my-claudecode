@@ -20,10 +20,16 @@ function shouldSkipSubagentTracker(action) {
   return skipHooks.includes(hookName) || skipHooks.includes('subagent-tracker');
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1): the pool module is imported only when the variable is set,
-// so with it unset this hook does no extra work. The pool is independent of the tracker skip
-// switches and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module and the spend
+// policy are imported only when one of them is set, so with both unset this hook does no extra work. The pool is independent of
+// the tracker skip switches and fails open.
+async function agentPoolEnabled() {
+  if (String(process.env.OMC_JEV_POOL ?? '').trim() === '1') return true;
+  // spendPolicy is null unless a ceiling variable is non-empty, so without one the module is not loaded.
+  if (!String(process.env.OMC_SPEND_CEILING_TOKENS ?? '').trim() && !String(process.env.OMC_SPEND_CEILING_USD ?? '').trim()) return false;
+  const { spendPolicy } = await import('./lib/spend-admission.mjs');
+  return spendPolicy(process.env) !== null;
+}
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
@@ -32,19 +38,22 @@ const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() ===
 const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
-// A provider session names its state directory in OMC_PROVIDER_STATE_DIR; there the account pool reads the role of each subagent
-// from the file written here. Outside a provider session the variable is unset and nothing is written. A failure is not an error
-// of the hook: the subagent then takes the account of its session.
+// The role of a subagent is written only when its provider session has the account pool on and some account lists roles: settings.cjs
+// sets OMC_PROVIDER_AGENT_ROLES=1 for exactly that case. The account pool reads the file from the state directory of the session
+// (OMC_PROVIDER_STATE_DIR). Every other session writes nothing. A failure is not an error of the hook: the subagent then takes the
+// account of its session.
+const agentRolesEnabled = () => process.env.OMC_PROVIDER_AGENT_ROLES === '1';
+
 function recordAgentRole(data) {
   const stateDir = process.env.OMC_PROVIDER_STATE_DIR;
-  if (!stateDir) return;
+  if (!stateDir || !agentRolesEnabled()) return;
   try {
     writeAgentRole(join(stateDir, 'accounts'), data?.session_id, data?.agent_id, roleOf(data?.agent_type));
   } catch { /* fail-open */ }
 }
 
 async function runAgentPool(data) {
-  if (!agentPoolEnabled()) return;
+  if (!(await agentPoolEnabled())) return;
   let timer;
   try {
     const step = import('./lib/jev-pool.mjs').then(({ handlePoolHookEvent }) => handlePoolHookEvent(data));
@@ -164,7 +173,7 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
+    if ((await agentPoolEnabled()) || (action === 'start' && agentRolesEnabled())) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);
@@ -185,10 +194,20 @@ async function main() {
     if (action === 'start') recordAgentRole(data);
     // A stop releases its pool reservation only after the tracker has decided: a blocked stop keeps the agent working.
     if (action !== 'stop') await runAgentPool(data);
-    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook.
+    // The session premise audit judges the critic's last message in this process, so it needs no hook entry of its own. Only a
+    // critic stop loads its module (verdictHook does nothing for any other agent), and a failure there never skips the rest of the stop.
+    let auditValid = false;
+    if (action === 'stop' && /(^|:)critic$/.test(String(data.agent_type ?? ''))) {
+      try {
+        const { verdictHook } = await import('./session-audit-verdict.mjs');
+        auditValid = (await verdictHook(data)) === true;
+      } catch { /* fail-open: the audit is advisory */ }
+    }
+    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook. A
+    // token-validated audit answer uses the audit vocabulary (OKAY, ITERATE, REJECT, INSUFFICIENT_EVIDENCE) instead.
     if (action === 'stop' && String(process.env.OMC_VERDICT_GATE ?? '').trim() === '1') {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
-      verdictBlock = decideVerdictGate(data);
+      verdictBlock = decideVerdictGate(data, process.env, { auditValid });
     }
     const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
@@ -225,6 +244,16 @@ async function main() {
     }
 
     if (verdictBlock) result = { ...result, ...verdictBlock };
+    // A stop that is not blocked ends the agent: its open questions answer to its parent from now on (OMC_WISHLIST=1, lib/wishlist.mjs).
+    if (action === 'stop' && result?.decision !== 'block' && data.agent_id && process.env.OMC_WISHLIST === '1') {
+      try {
+        const { markAskAgentEnded } = await import('./lib/wishlist.mjs');
+        const { resolveOmcStateRoot, sharedProjectDir } = await import('./lib/state-root.mjs');
+        markAskAgentEnded(await resolveOmcStateRoot(sharedProjectDir(data.cwd || process.cwd())), data.agent_id);
+      } catch {
+        // Best-effort: without the marker the answer waits for the agent's own next hook.
+      }
+    }
     // OMC_AGENT_RESULT=1: the full report is written after the answer is printed, so a slow write cannot hold the answer back. The path goes in
     // the systemMessage, which is why it is worked out here, before the print.
     const resultTarget = action === 'stop' && result?.decision !== 'block' ? await agentResultTarget(data) : undefined;

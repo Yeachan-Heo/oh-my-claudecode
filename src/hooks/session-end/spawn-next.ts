@@ -136,6 +136,9 @@ export function validateChainFields(chain: SpawnNextChain): void {
     if (!LABEL_PATTERN.test(tracker.nextLabel) || !LABEL_PATTERN.test(tracker.failedLabel)) {
       throw new Error(`invalid tracker label: ${tracker.nextLabel}/${tracker.failedLabel}`);
     }
+    if (!Number.isInteger(tracker.issue) || tracker.issue <= 0) {
+      throw new Error(`invalid tracker issue: ${String(tracker.issue)}`);
+    }
   }
   if (chain.visits) {
     for (const [stage, count] of Object.entries(chain.visits)) {
@@ -154,6 +157,9 @@ export function planSpawnNext(chain: SpawnNextChain, omcRoot: string): SpawnNext
   validateChainFields(chain);
   const directive = decideNextStage(chain.outcome, chain.reason, chain.routeTable);
   if (!directive) return null;
+  if (!LABEL_PATTERN.test(directive.stage) || !LABEL_PATTERN.test(directive.skill)) {
+    throw new Error(`invalid stage/skill: ${directive.stage}/${directive.skill}`);
+  }
   const handoffPath = path.join(omcRoot, 'handoffs', `${chain.sessionId}-${directive.stage}.json`);
   const trackerCommands = chain.tracker
     ? [
@@ -198,6 +204,8 @@ export function executeSpawnNext(chain: SpawnNextChain, directory: string, spawn
       includeUserSettings: chain.includeUserSettings === true,
     }, null, 2), 'utf8');
     spawnFn(plan.spawnArgv[0], plan.spawnArgv.slice(1), { cwd: directory });
+    // The ended session's ledger is spent now that its next link runs. A later end of this session finds no chain and spawns nothing (D05392).
+    try { fs.unlinkSync(path.join(factoryDir, `chain-${chain.sessionId}.json`)); } catch { /* the ledger is already gone */ }
   } catch (error) {
     // Don't leave a dead ledger pointing at a session that never started.
     try { fs.unlinkSync(ledgerPath); } catch { /* never written */ }

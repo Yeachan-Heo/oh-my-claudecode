@@ -4,8 +4,8 @@
  * Issue #804 - Startup codebase map injection hook
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -16,6 +16,13 @@ import {
   extractPackageMetadata,
 } from '../codebase-map.js';
 import { buildAgentsOverlay } from '../agents-overlay.js';
+import { loadConfig } from '../../config/loader.js';
+
+// Symlink creation needs privileges on Windows (EPERM without developer mode), so the symlink tests skip there.
+vi.mock('../../config/loader.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../config/loader.js')>();
+  return { ...actual, loadConfig: vi.fn(actual.loadConfig) };
+});
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -218,6 +225,41 @@ describe('buildTree and renderTree', () => {
     const zzzIdx = lines.findIndex((l) => l.includes('zzz.ts'));
     expect(srcIdx).toBeLessThan(zzzIdx);
   });
+
+  it.skipIf(process.platform === 'win32')('follows symlinks by default, as before (a symlinked directory keeps its files in the map)', () => {
+    writeFile(tempDir, 'shared/docs/guide.md', '');
+    symlinkSync(join(tempDir, 'shared', 'docs'), join(tempDir, 'docs'), 'dir');
+    const fileCount = { value: 0 };
+    const tree = buildTree(tempDir, 0, 4, fileCount, 200, []);
+    const lines: string[] = [];
+    renderTree(tree, '', lines);
+    const output = lines.join('\n');
+    expect(output).toContain('docs/');
+    expect(output).toContain('guide.md');
+  });
+
+  it.skipIf(process.platform === 'win32')('skips symlinks when skipSymlinks is set (no outside directories, loops or dangling targets)', () => {
+    const outsideDir = createTempDir();
+    try {
+      writeFile(outsideDir, 'secret.ts', '');
+      writeFile(tempDir, 'src/index.ts', '');
+      symlinkSync(outsideDir, join(tempDir, 'external'), 'dir');
+      symlinkSync(tempDir, join(tempDir, 'loop'), 'dir');
+      symlinkSync(join(tempDir, 'missing.ts'), join(tempDir, 'broken.ts'), 'file');
+      const fileCount = { value: 0 };
+      const tree = buildTree(tempDir, 0, 4, fileCount, 200, [], true);
+      const lines: string[] = [];
+      renderTree(tree, '', lines);
+      const output = lines.join('\n');
+      expect(output).not.toContain('external');
+      expect(output).not.toContain('secret.ts');
+      expect(output).not.toContain('loop');
+      expect(output).not.toContain('broken.ts');
+      expect(fileCount.value).toBe(1);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -304,6 +346,24 @@ describe('buildAgentsOverlay', () => {
 
   afterEach(() => {
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('reads skipSymlinks from startupCodebaseMap config', () => {
+    const outsideDir = createTempDir();
+    try {
+      writeFile(outsideDir, 'secret.ts', '');
+      writeFile(tempDir, 'src/index.ts', '');
+      symlinkSync(outsideDir, join(tempDir, 'external'), 'dir');
+      vi.mocked(loadConfig).mockReturnValueOnce({
+        startupCodebaseMap: { skipSymlinks: true },
+      } as ReturnType<typeof loadConfig>);
+      const result = buildAgentsOverlay(tempDir);
+      expect(result.message).toContain('index.ts');
+      expect(result.message).not.toContain('external');
+      expect(result.message).not.toContain('secret.ts');
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 
   it('returns a non-empty message when source files exist', () => {

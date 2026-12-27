@@ -88,13 +88,15 @@ interface LockFileSnapshot {
 // ============================================================================
 
 export interface SessionMapping {
-  platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
+  platform: string;
   messageId: string;
   sessionId: string;
   tmuxPaneId: string;
   tmuxSessionName: string;
   event: string;
   createdAt: string; // ISO timestamp
+  /** Chat thread the message started (Google Chat): a reply in that thread is a reply to the message. */
+  threadId?: string;
   projectPath?: string;
   /** AskUserQuestion metadata used to target the Other/free-text field for mobile replies. */
   askUserQuestionOptionCount?: number;
@@ -340,6 +342,13 @@ export function registerMessage(mapping: SessionMapping): boolean {
     );
     if (existing) return true;
 
+    // The first write creates the primary file, and reads stop at the first
+    // existing path. Carry legacy mappings over, or they would disappear.
+    if (!existsSync(getRegistryPath())) {
+      rewriteRegistryUnsafe([...readAllMappingsUnsafe(), mapping]);
+      return true;
+    }
+
     const line = JSON.stringify(mapping) + '\n';
     const fd = openSync(
       getRegistryPath(),
@@ -396,14 +405,21 @@ function readAllMappingsUnsafe(): SessionMapping[] {
 }
 
 /**
- * Look up a mapping by platform and message ID.
+ * Look up a mapping by platform and message ID, or by thread ID: a chat reply in a thread names the thread.
  * Returns the most recent entry when duplicates exist (last match in append-ordered JSONL).
  */
 export function lookupByMessageId(platform: string, messageId: string): SessionMapping | null {
   const mappings = loadAllMappings();
 
   // Use findLast so that the most recently appended entry wins when duplicates exist.
-  return mappings.findLast(m => m.platform === platform && m.messageId === messageId) ?? null;
+  return mappings.findLast(m => m.platform === platform && (m.messageId === messageId || m.threadId === messageId)) ?? null;
+}
+
+/**
+ * The most recent registry entry of a session: the pane a chat route with a session target injects into.
+ */
+export function lookupBySessionId(sessionId: string): SessionMapping | null {
+  return loadAllMappings().findLast(m => m.sessionId === sessionId) ?? null;
 }
 
 /**

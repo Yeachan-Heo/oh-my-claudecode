@@ -75,3 +75,24 @@ describe.each(SKILLS)('$name skill: script lookup', ({ name, file }) => {
     expect(result.stdout).toBe(skillDir);
   });
 });
+
+// The precheck block of project-session-manager looks for scripts/pr-safety-precheck.mjs at the repository root: two levels above the
+// skill directory, then the plugin root, then OMC_PLUGIN_ROOT. An empty or unsubstituted candidate must never resolve to /scripts/...
+describe('project-session-manager precheck lookup', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'project-session-manager', 'SKILL.md'), 'utf8');
+  const line = text.split('\n').find((candidate) => candidate.trim().startsWith('for H in "${CLAUDE_SKILL_DIR}/../.."')) ?? '';
+
+  it('tries the skill directory two levels up, then the plugin root and OMC_PLUGIN_ROOT', () => {
+    expect(line.trim()).toBe('for H in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -n "$H" ] && [ "$H" != "/../.." ] && [ -f "$H/scripts/pr-safety-precheck.mjs" ] && break; H=; done');
+  });
+
+  it('resolves no root when no variable is set', () => {
+    const result = resolveSkillDir(line, { CLAUDE_SKILL_DIR: undefined, CLAUDE_PLUGIN_ROOT: undefined, OMC_PLUGIN_ROOT: undefined });
+    expect(result.stdout).toBe('');
+  });
+
+  it('resolves the repository root through CLAUDE_PLUGIN_ROOT or OMC_PLUGIN_ROOT', () => {
+    expect(resolveSkillDir(line, { CLAUDE_SKILL_DIR: undefined, CLAUDE_PLUGIN_ROOT: ROOT, OMC_PLUGIN_ROOT: undefined }).stdout).toBe(ROOT);
+    expect(resolveSkillDir(line, { CLAUDE_SKILL_DIR: undefined, CLAUDE_PLUGIN_ROOT: undefined, OMC_PLUGIN_ROOT: ROOT }).stdout).toBe(ROOT);
+  });
+});

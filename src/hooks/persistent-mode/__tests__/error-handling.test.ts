@@ -84,6 +84,8 @@ describe('persistent-mode hook error handling (issue #319)', () => {
   it('honors persistent-mode environment skip before reading stdin', async () => {
     const skipEnvs: Array<Record<string, string>> = [
       { DISABLE_OMC: '1' },
+      { OMC_SKIP_HOOKS: 'persistent-mode' },
+      { OMC_SKIP_HOOKS: 'stop-continuation' },
       { OMC_SKIP_HOOKS: 'other,persistent-mode' },
       { OMC_SKIP_HOOKS: 'other,stop-continuation' },
     ];
@@ -98,6 +100,8 @@ describe('persistent-mode hook error handling (issue #319)', () => {
         expect(result.timedOut).toBe(false);
         expect(result.exitCode).toBe(0);
         expect(result.duration).toBeLessThan(1000);
+        // The skip path runs before stopInput is declared further down; a read there must not throw.
+        expect(result.stderr).not.toContain('ReferenceError');
         expect(JSON.parse(result.output)).toEqual({ continue: true, suppressOutput: true });
       }
     }

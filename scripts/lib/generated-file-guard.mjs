@@ -5,8 +5,8 @@
  * read from the first HEADER_BYTES bytes and at most HEADER_LINES lines. Any read error gives undefined, so the guard
  * never refuses a write because a file could not be read.
  */
-import { closeSync, openSync, readSync } from 'fs';
-import { basename, extname } from 'path';
+import { closeSync, openSync, readSync, statSync } from 'fs';
+import { extname } from 'path';
 
 const HEADER_BYTES = 1024;
 const HEADER_LINES = 40;
@@ -98,15 +98,17 @@ function readHead(absPath) {
 
 /**
  * The reason a file counts as generated, or undefined. The name is checked first and needs no read; then the leading
- * header comment. A missing file, a file that cannot be read, or any other error gives undefined (fail-open).
+ * header comment. A missing file, a file that cannot be read, or any other error gives undefined (fail-open). A path that is
+ * not a regular file (a directory, a FIFO, a device) is not opened, so a read cannot block.
  */
 export function generatedFileMarker(absPath) {
-  const name = basename(absPath);
+  const name = absPath.split(/[\\/]/).pop(); // a Windows path is split on its backslashes on every platform
   const byName = AUTO_GENERATED_FILENAME_PATTERNS.find(({ pattern }) => pattern.test(name));
   if (byName) return `file name matches ${byName.label}`;
   const style = COMMENT_STYLES.get(extname(name).toLowerCase());
   if (style === undefined) return undefined;
   try {
+    if (!statSync(absPath).isFile()) return undefined;
     return headerMarker(readHead(absPath), style);
   } catch {
     return undefined;

@@ -274,6 +274,29 @@ describe('resolveJudgment with the shared breaker', () => {
     expect(last.error).not.toHaveProperty('retry_s'); // the limit alone holds nothing back
   });
 
+  it('a failure logs the count of its own admission, not the count when it fails', async () => {
+    process.env.OMC_JEV_MAX_RPM = '5';
+    const left = 60_000 - (Date.now() % 60_000);
+    if (left < 3000) await new Promise((resolve) => setTimeout(resolve, left + 50));
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    const slow = (async () => {
+      started += 1;
+      return held;
+    }) as unknown as typeof fetch;
+    const first = judge(slow);
+    while (started < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    // A second call is admitted while the first one is still in flight: the minute's count moves from 1 to 2.
+    expect((await judge(counting(() => ok()).fetchFn)).mode).toBe('shadow');
+    release(failed(429, '120'));
+    expect((await first).mode).toBe('degraded');
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 1, limit: 5 } });
+  });
+
   it('the same fields are logged by the non-blocking shadow and active paths; an invalid body adds none', async () => {
     process.env.OMC_JEV_BREAKER = '1';
     const waitForRows = async (n: number) => {

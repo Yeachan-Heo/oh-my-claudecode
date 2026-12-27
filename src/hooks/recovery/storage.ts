@@ -29,6 +29,21 @@ import type {
 const SYNTHETIC_THINKING_CONTENT = '[Synthetic thinking block inserted to preserve message structure]';
 
 /**
+ * Session and message IDs become path segments, so an ID must not be able to leave the storage root.
+ */
+function isSafeStorageId(id: string): boolean {
+  if (typeof id !== 'string' || id === '' || id === '.' || id === '..') return false;
+  return !id.includes('/') && !id.includes('\\') && !id.includes('\0');
+}
+
+/**
+ * Stored JSON is untrusted: keep only values that carry the string field callers rely on.
+ */
+function hasStringField(value: unknown, field: 'id' | 'type'): boolean {
+  return typeof value === 'object' && value !== null && typeof (value as Record<string, unknown>)[field] === 'string';
+}
+
+/**
  * Generate a unique part ID
  */
 export function generatePartId(): string {
@@ -41,6 +56,7 @@ export function generatePartId(): string {
  * Get the directory containing messages for a session
  */
 export function getMessageDir(sessionID: string): string {
+  if (!isSafeStorageId(sessionID)) return '';
   if (!existsSync(MESSAGE_STORAGE)) return '';
 
   const directPath = join(MESSAGE_STORAGE, sessionID);
@@ -71,7 +87,8 @@ export function readMessages(sessionID: string): StoredMessageMeta[] {
     if (!file.endsWith('.json')) continue;
     try {
       const content = readFileSync(join(messageDir, file), 'utf-8');
-      messages.push(JSON.parse(content));
+      const parsed = JSON.parse(content);
+      if (hasStringField(parsed, 'id')) messages.push(parsed);
     } catch {
       continue;
     }
@@ -90,6 +107,7 @@ export function readMessages(sessionID: string): StoredMessageMeta[] {
  * @deprecated no replacement; removal in the next major
  */
 export function readParts(messageID: string): StoredPart[] {
+  if (!isSafeStorageId(messageID)) return [];
   const partDir = join(PART_STORAGE, messageID);
   if (!existsSync(partDir)) return [];
 
@@ -98,7 +116,8 @@ export function readParts(messageID: string): StoredPart[] {
     if (!file.endsWith('.json')) continue;
     try {
       const content = readFileSync(join(partDir, file), 'utf-8');
-      parts.push(JSON.parse(content));
+      const parsed = JSON.parse(content);
+      if (hasStringField(parsed, 'id') && hasStringField(parsed, 'type')) parts.push(parsed);
     } catch {
       continue;
     }
@@ -147,6 +166,7 @@ export function injectTextPart(
   messageID: string,
   text: string
 ): boolean {
+  if (!isSafeStorageId(messageID)) return false;
   const partDir = join(PART_STORAGE, messageID);
 
   if (!existsSync(partDir)) {
@@ -306,6 +326,7 @@ export function prependThinkingPart(
   sessionID: string,
   messageID: string
 ): boolean {
+  if (!isSafeStorageId(messageID)) return false;
   const partDir = join(PART_STORAGE, messageID);
 
   if (!existsSync(partDir)) {
@@ -335,6 +356,7 @@ export function prependThinkingPart(
  * @deprecated no replacement; removal in the next major
  */
 export function stripThinkingParts(messageID: string): boolean {
+  if (!isSafeStorageId(messageID)) return false;
   const partDir = join(PART_STORAGE, messageID);
   if (!existsSync(partDir)) return false;
 
@@ -365,6 +387,7 @@ export function replaceEmptyTextParts(
   messageID: string,
   replacementText: string = PLACEHOLDER_TEXT
 ): boolean {
+  if (!isSafeStorageId(messageID)) return false;
   const partDir = join(PART_STORAGE, messageID);
   if (!existsSync(partDir)) return false;
 

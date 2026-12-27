@@ -49,7 +49,7 @@ function criteriaDescriptions(criteria) {
   return Array.isArray(criteria) ? criteria : Object.values(criteria);
 }
 
-/** The text of one criterion: a string, or the {what} entry of the compaction module. Undefined when it is neither. */
+/** The text of one criterion: a string, or the {what} entry. Undefined when it is neither. */
 function criterionText(criterion) {
   if (typeof criterion === "string") return criterion;
   if (criterion !== null && typeof criterion === "object" && typeof criterion.what === "string") return criterion.what;
@@ -57,8 +57,7 @@ function criterionText(criterion) {
 }
 
 /**
- * The text of a question's instructions: a string, or the {question, compare, focus} object of the compaction
- * module. Null when it is neither.
+ * The text of a question's instructions: a string, or the {question, compare, focus} object. Null when it is neither.
  */
 function instructionsText(instructions) {
   if (!instructions) return "";
@@ -172,7 +171,8 @@ function answerChoice(question, reply, names, log, name) {
     return { type: "choice", choice, probabilities, confidence: probabilities[choice] };
   }
   log(JSON.stringify({ event: "no-logprobs", question: name }));
-  const index = LETTERS.indexOf(replyText(reply).toUpperCase().charAt(0));
+  const text = replyText(reply);
+  const index = text ? LETTERS.indexOf(text.toUpperCase().charAt(0)) : -1;
   if (index < 0 || index >= names.length) {
     throw new HttpError(502, `engine answer has no criterion letter for "${name}"`);
   }
@@ -196,7 +196,8 @@ function answerScore(question, reply, log, name) {
     return { type: "score", score: weighted / total, probabilities, confidence: Math.min(1, total) };
   }
   log(JSON.stringify({ event: "no-logprobs", question: name }));
-  const digit = Number(replyText(reply).charAt(0));
+  const text = replyText(reply);
+  const digit = text ? Number(text.charAt(0)) : NaN;
   if (!Number.isInteger(digit) || digit < 0 || digit >= count) {
     throw new HttpError(502, `engine answer has no scale digit for "${name}"`);
   }

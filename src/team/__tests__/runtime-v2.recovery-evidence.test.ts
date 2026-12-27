@@ -1,0 +1,207 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const environmentIsolation = await vi.hoisted(async () => {
+  const [{ mkdtempSync }, { join: pathJoin }, { tmpdir: osTmpdir }] = await Promise.all([
+    import('node:fs'),
+    import('node:path'),
+    import('node:os'),
+  ]);
+  const previous = {
+    home: process.env.HOME,
+    userProfile: process.env.USERPROFILE,
+    stateDir: process.env.OMC_STATE_DIR,
+  };
+  const root = mkdtempSync(pathJoin(osTmpdir(), 'omc-recovery-evidence-import-'));
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  process.env.OMC_STATE_DIR = pathJoin(root, 'state');
+  return { previous, root };
+});
+
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { hasCurrentWorkerStartupEvidence, isExactRecoverySidecar } from '../runtime-v2.js';
+import { teamClaimTask, teamCreateTask, teamTransitionTaskStatus } from '../team-ops.js';
+import type { RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import type { TeamConfig, TeamTask } from '../types.js';
+
+const teamName = 'recovery-evidence-team';
+const timestamp = '2026-12-20T10:00:00.000Z';
+
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[name];
+  } else {
+    process.env[name] = value;
+  }
+}
+
+afterAll(() => {
+  restoreEnv('HOME', environmentIsolation.previous.home);
+  restoreEnv('USERPROFILE', environmentIsolation.previous.userProfile);
+  restoreEnv('OMC_STATE_DIR', environmentIsolation.previous.stateDir);
+});
+
+async function writeTeamConfig(cwd: string): Promise<void> {
+  const root = join(getOmcRoot(cwd), 'state', 'team', teamName);
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    name: teamName,
+    task: 'recovery evidence',
+    agent_type: 'claude',
+    worker_launch_mode: 'interactive',
+    worker_count: 2,
+    max_workers: 20,
+    workers: [
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] },
+      { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] },
+    ],
+    created_at: timestamp,
+    tmux_session: `${teamName}:0`,
+    next_task_id: 1,
+    leader_pane_id: null,
+    hud_pane_id: null,
+    resize_hook_name: null,
+    resize_hook_target: null,
+    lifecycle_state: 'active',
+  }, null, 2), 'utf8');
+}
+
+describe('startup evidence of a claim that finished quickly', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-recovery-evidence-'));
+  });
+
+  afterEach(async () => {
+    restoreEnv('OMC_WORKER_LAUNCH_ATTEMPT_ID', undefined);
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('counts the launch attempt of a claim that completed the task before the startup check', async () => {
+    await writeTeamConfig(cwd);
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = 'attempt-1';
+    await teamCreateTask(teamName, { subject: 'Quick task', description: 'finishes at once', status: 'pending' }, cwd);
+    const claimed = await teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
+    const done = await teamTransitionTaskStatus(teamName, 'task-1', 'in_progress', 'completed', claimed.claimToken, cwd, { result: 'done' });
+    expect(done.ok).toBe(true);
+
+    await expect(hasCurrentWorkerStartupEvidence(
+      teamName,
+      'worker-1',
+      'task-1',
+      cwd,
+      { taskFingerprint: null, statusFingerprint: 'no-status' },
+      'attempt-1',
+    )).resolves.toBe(true);
+  });
+});
+
+describe('recovery sidecar of an adopted task', () => {
+  const adoptionToken = 'adoption-token';
+  const checkpointHash = 'a'.repeat(64);
+  const active = {
+    recovery_id: 'rec-1',
+    request_id: 'req-1',
+    worker_name: 'worker-1',
+    phase: 'active',
+    state_revision: 1,
+    updated_at: timestamp,
+  } as unknown as NonNullable<TeamConfig['active_recovery']>;
+  const input = { requestId: 'req-1', workerName: 'worker-1', instanceId: 'instance-1' } as unknown as RecoverDeadWorkerOwnerInput;
+  const sidecar = {
+    schema_version: 1,
+    recovery_id: 'rec-1',
+    request_id: 'req-1',
+    task_id: 'task-1',
+    old_owner: 'worker-1',
+    old_task_version: 1,
+    old_claim_token: 'old-token',
+    old_claim_leased_until: '2026-12-20T11:00:00.000Z',
+    continuation_sequence: 1,
+    checkpoint_path: '/checkpoints/task-1.json',
+    checkpoint_hash: checkpointHash,
+    replacement_worker: 'worker-1',
+    replacement_generation: 1,
+    adoption_token_hash: createHash('sha256').update(adoptionToken).digest('hex'),
+    created_at: '2026-12-20T10:30:00.000Z',
+  };
+  const adoption = {
+    recovery_id: 'rec-1',
+    request_id: 'req-1',
+    continuation_sequence: 1,
+    checkpoint_path: '/checkpoints/task-1.json',
+    checkpoint_hash: checkpointHash,
+    replacement_worker: 'worker-1',
+    replacement_generation: 1,
+    adopted_at: '2026-12-20T10:40:00.000Z',
+  };
+  // Adoption moves the task to version old+2 with a claim held by the replacement, which keeps the dead worker's name.
+  const adoptedTask = (overrides: Partial<TeamTask> = {}): TeamTask => ({
+    id: 'task-1',
+    subject: 'Adopted task',
+    description: 'Taken over by the successor.',
+    status: 'in_progress',
+    created_at: timestamp,
+    version: 3,
+    owner: 'worker-1',
+    claim: { owner: 'worker-1', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    recovery_adoption: adoption,
+    ...overrides,
+  });
+
+  it('accepts an adopted claim that was rebound to a new launch attempt (version old+3)', () => {
+    const rebound = adoptedTask({
+      version: 4,
+      claim: { owner: 'worker-1', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z', launch_attempt_id: 'attempt-2' },
+    });
+    expect(isExactRecoverySidecar(sidecar, rebound, input, active, 1, adoptionToken)).toBe(true);
+  });
+
+  it('accepts an adopted task that the successor completed after adoption', () => {
+    const completed = adoptedTask({ status: 'completed', version: 4, claim: undefined, completed_at: timestamp });
+    expect(isExactRecoverySidecar(sidecar, completed, input, active, 1, adoptionToken)).toBe(true);
+  });
+
+  it('still accepts the adopted claim at version old+2', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask(), input, active, 1, adoptionToken)).toBe(true);
+  });
+
+  it('rejects the sidecar when the adoption token does not match', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask(), input, active, 1, 'other-token')).toBe(false);
+  });
+
+  it('accepts an adopted task that failed after adoption without a claim', () => {
+    const failed = adoptedTask({ status: 'failed', version: 4, claim: undefined, completed_at: timestamp });
+    expect(isExactRecoverySidecar(sidecar, failed, input, active, 1, adoptionToken)).toBe(true);
+  });
+
+  it('rejects an adopted task whose version is below old+2', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ version: 2 }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it('rejects an adopted task that another worker owns', () => {
+    const reowned = adoptedTask({
+      owner: 'worker-2',
+      claim: { owner: 'worker-2', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    });
+    expect(isExactRecoverySidecar(sidecar, reowned, input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it.each(['completed', 'failed'] as const)('rejects a %s adopted task that still holds a claim', status => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ status, version: 4 }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it.each(['pending', 'blocked'] as const)('rejects an adopted task in %s status', status => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ status, claim: undefined }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it('rejects an in_progress adopted task without a claim', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ claim: undefined }), input, active, 1, adoptionToken)).toBe(false);
+  });
+});

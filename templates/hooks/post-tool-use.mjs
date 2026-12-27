@@ -4,8 +4,12 @@
 // Saves to .omc/notepad.md for compaction-resilient memory
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
+import { scanConflictLines } from './lib/conflict-scan.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { escapeIdentifier } from './lib/context-text-sanitize.mjs';
+import { MASKED_WRITE_WARNING, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -18,6 +22,43 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+
+// The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
+// module, this throws and the caller withholds the result.
+async function loadSecretMask() {
+  try {
+    const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
+    const { literals, notice } = loadSecretLiterals();
+    return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
+  } catch (error) {
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) throw error;
+    return { literals: [], notice: '', mask: (value) => value };
+  }
+}
+
+// Text that replaces a result stored secrets could not be masked out of. Same shape as replacementShape: an MCP result takes a content list.
+const SECRET_MASK_WITHHELD = 'Tool output withheld: it cannot be masked for stored secrets, so it is not passed on. Run "omc update" or reinstall OMC to fix it.';
+
+function withheldShape(toolName) {
+  const isMcp = typeof toolName === 'string' && toolName.startsWith('mcp__');
+  return isMcp ? [{ type: 'text', text: SECRET_MASK_WITHHELD }] : SECRET_MASK_WITHHELD;
+}
+
+
+// Writes the answer. A masked result goes out as hookSpecificOutput.updatedToolOutput, the field the verifier uses; a store that cannot be
+// read goes out as a notice. Without either, the answer is the one the hook always wrote.
+function answerHook(response, notice, replacement) {
+  if (!notice && replacement === undefined) {
+    console.log(JSON.stringify(response));
+    return;
+  }
+  const hookSpecificOutput = { hookEventName: 'PostToolUse', ...response.hookSpecificOutput };
+  const context = [hookSpecificOutput.additionalContext, notice].filter(Boolean).join('\n\n');
+  if (context) hookSpecificOutput.additionalContext = context;
+  if (replacement !== undefined) hookSpecificOutput.updatedToolOutput = replacement;
+  console.log(JSON.stringify({ ...response, hookSpecificOutput }));
+}
 
 // Constants
 const NOTEPAD_TEMPLATE = '# Notepad\n' +
@@ -182,19 +223,35 @@ async function activateState(directory, stateName, state, sessionId) {
   } catch {}
 }
 
-// Set priority context
-function setPriorityContext(notepadPath, content) {
-  try {
-    let notepad = readFileSync(notepadPath, 'utf-8');
+// Priority Context keeps what the user wrote. An agent note is appended to it while the section stays within
+// PRIORITY_MAX_CHARS; otherwise it goes to MANUAL. Keep in sync with addPriorityNote in src/hooks/notepad/index.ts.
+const PRIORITY_MAX_CHARS = 500;
 
-    // Find and replace Priority Context section
-    const priorityMatch = notepad.match(/## Priority Context[\s\S]*?(?=## Working Memory)/);
-    if (priorityMatch) {
-      const newPriority = '## Priority Context\n' +
-        '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->\n' +
-        content.trim() + '\n\n';
-      notepad = notepad.replace(priorityMatch[0], newPriority);
-      atomicWriteFileSync(notepadPath, notepad);
+// Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
+function framedAgentText(text, source) {
+  return `[untrusted agent output from ${source}]\n${text}`;
+}
+
+// True when the body already holds the note as whole lines; line endings do not matter.
+function holdsNote(body, note) {
+  return `\n${body.replace(/\r\n/g, '\n')}\n`.includes(`\n${note.replace(/\r\n/g, '\n')}\n`);
+}
+
+function addPriorityNote(notepadPath, content) {
+  try {
+    const notepad = readFileSync(notepadPath, 'utf-8');
+    const match = notepad.match(/## Priority Context\r?\n(<!--[\s\S]*?-->\r?\n)?([\s\S]*?)(?=## Working Memory)/);
+    const body = match ? match[2].replace(/\s+$/, '') : '';
+    if (match && holdsNote(body, content)) return;
+    const next = body ? `${body}\n${content}` : content;
+    if (match && next.length <= PRIORITY_MAX_CHARS) {
+      // The header and the comment keep their own line endings; only the body is rewritten.
+      const head = match[0].slice(0, match[0].length - match[2].length);
+      const replaced = `${head}${next}\n\n`;
+      atomicWriteFileSync(notepadPath, notepad.slice(0, match.index) + replaced + notepad.slice(match.index + match[0].length));
+    } else if (notepad.includes('## MANUAL')) {
+      const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      atomicWriteFileSync(notepadPath, notepad.replace(/\s*$/, '\n') + `### ${timestamp}\n${content}\n`);
     }
   } catch {}
 }
@@ -217,7 +274,7 @@ function addWorkingMemoryEntry(notepadPath, content) {
 }
 
 // Process remember tags
-function processRememberTags(output, notepadPath) {
+function processRememberTags(output, notepadPath, source) {
   if (!output) return;
 
   // Process priority remember tags
@@ -226,7 +283,7 @@ function processRememberTags(output, notepadPath) {
   while ((match = priorityRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      setPriorityContext(notepadPath, content);
+      addPriorityNote(notepadPath, framedAgentText(content, source));
     }
   }
 
@@ -235,9 +292,49 @@ function processRememberTags(output, notepadPath) {
   while ((match = regularRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      addWorkingMemoryEntry(notepadPath, content);
+      addWorkingMemoryEntry(notepadPath, framedAgentText(content, source));
     }
   }
+}
+
+// Conflict hint (opt-in, OMC_CONFLICT_HINT=1): a Read of a file with git conflict markers gets one line with its block count
+// and line ranges. The text and limits are those of conflictHintFor() in scripts/post-tool-rules-injector.mjs; change both together.
+const CONFLICT_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const CONFLICT_HINT_RANGES = 10;
+const CONFLICT_HINT_PATH_MAX = 300;
+
+function conflictHintFor(toolName, toolInput, cwd) {
+  if (process.env.OMC_CONFLICT_HINT !== '1' || toolName !== 'Read') return '';
+  const rawPath = toolInput.file_path || toolInput.path || null;
+  if (!rawPath) return '';
+  const offset = toolInput.offset;
+  if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
+  const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
+  let content;
+  try {
+    // Only a regular file is read: a named pipe or a device can report size 0 and would block the read.
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > CONFLICT_SCAN_MAX_BYTES) return '';
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+  // A bare marker (no label) is a valid conflict too; the same pre-check as conflictHintFor in post-tool-rules-injector.mjs.
+  if (!content.includes('<<<<<<<')) return '';
+  const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const blocks = scanConflictLines(lines, 1);
+  if (blocks.length === 0) return '';
+  // A removed character or a structure marker in the path is escaped, not written (see escapeIdentifier).
+  const shown = escapeIdentifier(rawPath.length > CONFLICT_HINT_PATH_MAX
+    ? `...${rawPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
+    : rawPath);
+  const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
+  const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
+  const word = blocks.length === 1 ? 'conflict' : 'conflicts';
+  const next = isToolGroupEnabled('conflict', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
+    ? 'Use conflict_list to see the blocks and conflict_resolve to replace one.'
+    : 'See the fix-merge-conflicts skill for the procedure.';
+  return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
 }
 
 async function main() {
@@ -250,9 +347,39 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
     // tool_response may be string or object — normalize to string for .includes() check
     const rawResponse = data.tool_response || data.toolOutput || '';
-    const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    // The stored secret values and, with OMC_REDACT_TOOL_OUTPUT=1, the credential patterns are masked, as the plugin masks a result.
+    // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
+    const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+    let secrets;
+    let redacted;
+    try {
+      secrets = await loadSecretMask();
+      redacted = redactToolResponse(toolName, rawResponse, { literals: secrets.literals, patterns });
+    } catch {
+      // The result cannot be checked for credentials: it is withheld, and neither passed on nor written to the notes.
+      answerHook({ continue: true, suppressOutput: true }, undefined, withheldShape(toolName));
+      return;
+    }
+    const maskedResponse = redacted.value;
+    const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
+    const replacement = redacted.changed ? maskedResponse : undefined;
+    const redactNotice = redacted.changed && patterns
+      ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session without OMC_REDACT_TOOL_OUTPUT=1. ${MASKED_WRITE_WARNING}`
+      : '';
+    const answerNotice = [secrets.notice, redactNotice].filter(Boolean).join('\n') || undefined;
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). AskUserQuestion has its own event.
+    if (sessionId && toolName !== 'AskUserQuestion' && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('post-tool-use', { sessionId, projectPath: directory, toolName, toolInput }), () => {});
+    }
+
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, sessionId, toolName, toolInput);
+    }
 
     // Handle Skill("...:ralph") invocations so ralph handoffs activate persistent states.
     if (String(toolName).toLowerCase() === 'skill') {
@@ -267,7 +394,7 @@ async function main() {
       }
       if (skillName === 'ralph') {
         const now = new Date().toISOString();
-        const promptText = data.prompt || data.message || 'Ralph loop activated via Skill tool';
+        const promptText = secrets.mask(data.prompt || data.message || 'Ralph loop activated via Skill tool');
         await activateState(directory, 'ralph', {
           active: true,
           iteration: 1,
@@ -278,7 +405,14 @@ async function main() {
           project_path: directory,
         }, sessionId);
       }
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
+      return;
+    }
+
+    // Conflict hint for a Read (OMC_CONFLICT_HINT=1). Without the switch or a conflict the output stays as before.
+    const conflictHint = secrets.mask(conflictHintFor(toolName, toolInput, directory));
+    if (conflictHint) {
+      answerHook({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint } }, answerNotice, replacement);
       return;
     }
 
@@ -289,21 +423,21 @@ async function main() {
       toolName !== 'TaskCreate' &&
       toolName !== 'TaskUpdate'
     ) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Check for remember tags
     if (!toolOutput.includes('<remember')) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(toolOutput, notepadPath);
+    processRememberTags(toolOutput, notepadPath, toolName);
 
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

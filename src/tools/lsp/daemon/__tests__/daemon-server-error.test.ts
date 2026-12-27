@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
-import { createDaemonTestHarness } from './daemon-test-helpers.js';
+import { CALLER, createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const netControl = vi.hoisted(() => ({ servers: [] as net.Server[] }));
 
@@ -44,7 +44,7 @@ describe('LSP daemon post-listen server errors', () => {
       expect(errorLog).toHaveBeenCalledWith('LSP daemon server error: post-listen failure');
 
       const connection = await connect(paths);
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
 

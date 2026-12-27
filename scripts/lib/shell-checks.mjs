@@ -1,4 +1,4 @@
-// Shell command checks for the Bash and PowerShell tools (opt-in: OMC_SHELL_CHECKS=1).
+// Shell command checks for the Bash, Monitor (with a command) and PowerShell tools (opt-in: OMC_SHELL_CHECKS=1).
 //
 // Without the variable no hook imports this file. With it, pre-tool-enforcer.mjs runs runShellChecks() before the
 // rest of the hook, and post-tool-verifier.mjs / post-tool-use-failure.mjs run recordShellToolErrors() after the tool.
@@ -17,7 +17,7 @@
 //   heredoc    all platforms: a here-document without its closing line (bash -n only warns and exits 0) -> deny
 //   backslash  win32: a run of backslashes not directly before " -> additionalContext warning (Git Bash halves it)
 //   dev-path   all platforms: a command that deletes, moves, overwrites, truncates, re-owns or recreates a path under /dev
-//              -> deny; also the Write, Edit, MultiEdit and NotebookEdit tools aimed at such a path (dev-guard.mjs)
+//              -> deny; also the Write, Edit, MultiEdit and NotebookEdit tools and edit_file aimed at such a path (dev-guard.mjs)
 // Checks (PowerShell, warnings only):
 //   ps-ssh-dollar  ssh with \$ inside "..." (in PowerShell \$ is no escape, the expansion happens locally)
 //   ps-dev-null    win32: 2>/dev/null outside quotes (write 2>$null)
@@ -32,7 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DEV_FILE_TOOLS, checkBashDevPath, checkDevFileTool } from './dev-guard.mjs';
+import { checkBashDevPath, checkDevFileTool, isDevFileTool } from './dev-guard.mjs';
 import { tokenizeBash, tokenizePowerShell, walkBashParts, walkParts } from './shell-parse.mjs';
 
 // The tokenizers, their walkers and MAX_NESTING are defined in shell-parse.mjs. They stay exported from this module for dev-guard.mjs and the tests that import it.
@@ -416,16 +416,19 @@ function logContextOf(data) {
 // The rules of scripts/lib/jev-mask.mjs (copied, so that this module stays self-contained), in time linear in the text
 // length; the comments there say why the mysql, JWT and KEY= rules have their shape.
 export function maskSecrets(text) {
-  // The private key blocks run first (a pair value holding a key block is masked as a block). Every other rule then reads that same
-  // text and only reports what it would mask, so none can erase the field name, the separator, the quote or the marker that another
-  // one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with keys that start with each kind of token). What each
-  // rule masks is joined with the rest, and a part masked twice is masked once. Then the long-string rule reads the result, and the
-  // whole is read once more, which only adds masking.
-  return maskRules(maskSplitValues(String(text ?? '')).replace(/(-{4,5} ?BEGIN +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'), [
+  // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
+  // leave. Every other rule then reads that same text and only reports what it would mask, so none can erase the field name, the
+  // separator, the quote or the marker that another one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with
+  // keys that start with each kind of token). What each rule masks is joined with the rest, and a part masked twice is masked once.
+  // Then the long-string rule reads the result, and the whole is read once more, which only adds masking.
+  return maskRules(maskSplitValues(String(text ?? '').replace(/(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2')), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
-    // URL credentials, headers, flags and the word rules that need a marker:
-    [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
-    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
+    [urlPasswordParts],
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*(?:["']\s*(?=(?:bearer|basic|token)\s+))?)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept. A credential that starts with `name=`
+    // (Digest: `username="u", response="..."`) is masked to the end of the line, quotes included; any other is one raw value after the scheme.
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*(?:["']\s*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
     [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g],
@@ -440,7 +443,9 @@ export function maskSecrets(text) {
     [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
     // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
     [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
-    [/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, 4], // ASIA: temporary AWS keys
+    // A Google API key is `AIza` and 35 characters; a key of letters only is not a long mixed string.
+    [/(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g],
+    [/(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, 4], // AWS key ids: AKIA, temporary ASIA, and the ABIA and ACCA kinds
     // A JWT, or else the rest of the run kept unchanged; the run class has no dot, so a match with a dot is the JWT.
     [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
@@ -512,13 +517,20 @@ const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[
 // A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
 // line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
 // (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
-// A line that is no value is skipped: a markdown heading, a `---` delimiter (a PEM header), or a `Name: value` field of its own (a header
-// or a key). A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
+// A line that is no value is skipped: a markdown heading, a `---` delimiter, or a `Name: value` field of its own (a header or a key).
+// A PEM private key header is no value either, but the rest of its line is one: the header is kept (after an optional quote or escaped
+// quote, as the key rule leaves it, `-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----`, or with its first word masked by a value
+// rule, `"*** PRIVATE KEY-----`), and the words after it on that line are masked, so a secret placed after a key's END is read.
+// A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
-const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
+const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
 const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
+// The PEM private key header of a value line: an indent, an optional quote or escaped quote, then `-----BEGIN ` (or the `*** ` of a value
+// rule that masked its first word), the type, `PRIVATE KEY`, and the END part the key rule leaves on the same line. The prefix is
+// mandatory, so a run of spaces before it is read once, not once per start.
+const SPLIT_KEY_HEAD = /^[^\S\n]*(?:\\*["'`])?(?:-{4,5} ?BEGIN |\*\*\* )[A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5}(?:\*\*\*(?:-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5})?)?/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
 function splitValueLineMasked(line) {
@@ -544,8 +556,10 @@ function maskSplitValues(text, name = SPLIT_NAME) {
     if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
-    if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
-    const masked = splitValueLineMasked(lines[at]);
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const masked = keyHead + splitValueLineMasked(lines[at].slice(keyHead.length));
     if (masked !== lines[at]) { lines[at] = masked; changed = true; }
   }
   return changed ? lines.join('') : text;
@@ -559,16 +573,83 @@ function maskSplitValues(text, name = SPLIT_NAME) {
 // `p\u0061ssword`. A key starts after a whitespace escape (`\n`, `\t`, `\r`, `\f` or `\u0020`) as after a space.
 const KEY_ESCAPE = String.raw`\\+u(?!(?:${WS_CODES}))[0-9a-fA-F]{4}`;
 const KEY_CHAR = String.raw`[^\s\x00-\x2c\x2e\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f]`;
-const ESCAPED_KEY = new RegExp(String.raw`(?:(?<!${KEY_CHAR}|\\)|(?<=\\+(?:[ntrf]|u(?:${WS_CODES}))))((?=(?:${KEY_CHAR}|${KEY_ESCAPE})*${KEY_ESCAPE})(?:${KEY_CHAR}|${KEY_ESCAPE})+)((?:\\*["'])?${WS}*[:=]${WS}*(?:\\*["'])?)`, 'g');
+const KEY_CHAR_AT = new RegExp(KEY_CHAR);
+const KEY_ESCAPE_AT = new RegExp(KEY_ESCAPE, 'y');
+const KEY_SEPARATOR_AT = new RegExp(String.raw`(?:\\*["'])?${WS}*[:=]${WS}*(?:\\*["'])?`, 'y');
+const WS_ESCAPE_END = new RegExp(String.raw`\\+(?:[ntrf]|u(?:${WS_CODES}))$`);
+const WS_ESCAPE_AT = new RegExp(String.raw`\\+(?:[ntrf]|u(?:${WS_CODES}))`, 'y');
+// A key starts where no key character and no backslash comes before it, or where a whitespace escape ends: the lookbehind of the key
+// reading, checked on the characters before the start.
+function keyStartsAt(source, at) {
+  if (at === 0) return true;
+  const before = source[at - 1];
+  if (before === '\\') return false;
+  if (!KEY_CHAR_AT.test(before)) return true;
+  return WS_ESCAPE_END.test(source.slice(Math.max(0, at - 8), at));
+}
+// The run of key characters and escapes that starts at `at`: where it ends, and whether an escape is in it.
+function keyRunAt(source, at) {
+  let end = at;
+  let escaped = false;
+  while (end < source.length) {
+    if (KEY_CHAR_AT.test(source[end])) {
+      end++;
+    } else if (source[end] === '\\') {
+      KEY_ESCAPE_AT.lastIndex = end;
+      if (!KEY_ESCAPE_AT.test(source)) break;
+      end = KEY_ESCAPE_AT.lastIndex;
+      escaped = true;
+    } else {
+      break;
+    }
+  }
+  return { end, escaped };
+}
+// The keys that hold a JSON escape, each with the separator after it: { index, key, length }. The text is read once, from start to end,
+// without a regular expression that repeats over a run: a run of many characters overflowed the regex stack. A whitespace escape ends
+// the run before it (a key after `\n` or `\u0020` starts after it), so the scan skips it and starts a run there.
+function escapedKeys(source) {
+  const keys = [];
+  let at = 0;
+  while (at < source.length) {
+    const ch = source[at];
+    if (ch === '\\') {
+      KEY_ESCAPE_AT.lastIndex = at;
+      if (!KEY_ESCAPE_AT.test(source)) {
+        // Not an escape of a key: a whitespace escape is skipped, and any other run of backslashes starts no key.
+        WS_ESCAPE_AT.lastIndex = at;
+        if (WS_ESCAPE_AT.test(source)) at = WS_ESCAPE_AT.lastIndex;
+        else while (source[at] === '\\') at++;
+        continue;
+      }
+    } else if (!KEY_CHAR_AT.test(ch)) {
+      at++;
+      continue;
+    }
+    const { end, escaped } = keyRunAt(source, at);
+    if (escaped && keyStartsAt(source, at)) {
+      KEY_SEPARATOR_AT.lastIndex = end;
+      const separator = KEY_SEPARATOR_AT.exec(source);
+      if (separator) {
+        keys.push({ index: at, key: source.slice(at, end), length: end - at + separator[0].length });
+        at = end + separator[0].length;
+        continue;
+      }
+    }
+    // Positions inside the run start no key, so the scan goes on at the end of the run.
+    at = end;
+  }
+  return keys;
+}
 const FIELD_VALUE_AT = new RegExp(FIELD_VALUE, 'y');
 // The masked part (from, to, replacement) of the value of each field whose escaped key names a secret.
 function keyParts(source) {
   const parts = [];
   // A key that starts inside a value that is masked already is masked with it, so each value is read once.
   let masked = 0;
-  for (const m of source.matchAll(ESCAPED_KEY)) {
-    if (m.index < masked || !secretPairName(m[1])) continue;
-    FIELD_VALUE_AT.lastIndex = m.index + m[0].length;
+  for (const m of escapedKeys(source)) {
+    if (m.index < masked || !secretPairName(m.key)) continue;
+    FIELD_VALUE_AT.lastIndex = m.index + m.length;
     const value = FIELD_VALUE_AT.exec(source);
     if (!value) continue;
     masked = FIELD_VALUE_AT.lastIndex;
@@ -602,17 +683,36 @@ const PAIR_VALUE_WORDS = ['value', 'val'];
 const NON_WORD = /[^\p{L}\p{N}\p{M}_]/u;
 // A key of ASCII letters, digits and underscores only has no escape and no separator: its head is the key itself (a shortcut, same result).
 const ASCII_WORD = /^[A-Za-z0-9_]*$/;
+// Whether one code point is a character `NON_WORD` keeps out of a word: a letter, digit, mark or underscore is a word character.
+function isNonWord(cp) {
+  return cp < 128
+    ? !((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95)
+    : NON_WORD.test(String.fromCodePoint(cp));
+}
+// Where the code point that ends at `end` starts: two code units for a surrogate pair, one otherwise.
+const codePointStartBefore = (text, end) =>
+  end >= 2 && text.charCodeAt(end - 1) >= 0xdc00 && text.charCodeAt(end - 1) <= 0xdfff && text.charCodeAt(end - 2) >= 0xd800 && text.charCodeAt(end - 2) <= 0xdbff
+    ? end - 2 : end - 1;
 // A decoded key cut after its last word, in lower case: what follows it (separators, spaces, a line break or tab such as `password\n`)
-// does not count, as in the word rules. One pass from the end of the key.
+// does not count, as in the word rules. One pass from the end of the key; the string is not split into code points, so a long key costs no array.
 function cutHead(text) {
-  const chars = [...text.toLowerCase()];
-  let end = chars.length;
+  const lower = text.toLowerCase();
+  let end = lower.length;
   for (;;) {
-    while (end > 0 && NON_WORD.test(chars[end - 1])) end--;
-    if (end < 2 || chars[end - 2] !== '\\' || !'nrtbf'.includes(chars[end - 1])) break;
-    end--;
+    while (end > 0) {
+      const start = codePointStartBefore(lower, end);
+      if (!isNonWord(lower.codePointAt(start))) break;
+      end = start;
+    }
+    if (end === 0) break;
+    const lastStart = codePointStartBefore(lower, end);
+    if (lastStart === 0) break;
+    const prevStart = codePointStartBefore(lower, lastStart);
+    const last = lower.codePointAt(lastStart);
+    if (lower.codePointAt(prevStart) !== 92 || !(last === 98 || last === 102 || last === 110 || last === 114 || last === 116)) break;
+    end = lastStart;
   }
-  return chars.slice(0, end).join('');
+  return lower.slice(0, end);
 }
 // The heads of a quoted key, in two readings. Every comparison of two keys, of a key and a prefix and of a key and a word reads these
 // forms, so two spellings of the same key (`ns/name`, `ns\/name`, the slash as a `\uXXXX` escape) meet: the first reading is the one
@@ -620,7 +720,10 @@ function cutHead(text) {
 // how it reads where JSON takes a backslash and a letter for an escape (`ns\name` is `ns`, a line break and `ame` to JSON). A pair is
 // masked when either reading says so, so the second can only add masking.
 function keyHeads(key, depth) {
-  if (ASCII_WORD.test(key)) return [key.toLowerCase(), key.toLowerCase()];
+  if (ASCII_WORD.test(key)) {
+    const lower = key.toLowerCase();
+    return [lower, lower];
+  }
   const json = cutHead(decodeKey(key, depth));
   return [json, key.includes('\\') ? cutHead(decodeUnicode(key)) : json];
 }
@@ -651,8 +754,26 @@ const decodeUnicode = (text) => text.replace(/(?<!\\)\\+u([0-9a-f]{4})/gi, (_, h
 // (the depth of the quote that delimits it), so `\\name` is a backslash and `name`, not a line break and `ame`. Then a `\uXXXX` after any
 // run of backslashes is decoded, in either case of its hex digits (as it always was, whatever the depth; the two halves of a surrogate
 // pair decode to the character). A key without a backslash is its own reading.
-const JSON_ESCAPES = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-const unescapeJson = (text) => text.replace(/\\(["\\/bfnrt])/g, (_, ch) => JSON_ESCAPES[ch] ?? ch);
+const JSON_ESCAPES = { 98: '\b', 102: '\f', 110: '\n', 114: '\r', 116: '\t' };
+// One scan of the text: a backslash before `"`, `\`, `/`, `b`, `f`, `n`, `r` or `t` is decoded, as JSON reads it.
+function unescapeJson(text) {
+  let i = text.indexOf('\\');
+  if (i < 0) return text;
+  let out = '';
+  let at = 0;
+  while (i >= 0 && i + 1 < text.length) {
+    const code = text.charCodeAt(i + 1);
+    const replacement = JSON_ESCAPES[code] ?? (code === 34 || code === 92 || code === 47 ? text[i + 1] : undefined);
+    if (replacement === undefined) {
+      i = text.indexOf('\\', i + 1);
+      continue;
+    }
+    out += text.slice(at, i) + replacement;
+    at = i + 2;
+    i = text.indexOf('\\', at);
+  }
+  return at === 0 ? text : out + text.slice(at);
+}
 function decodeKey(key, depth = 0) {
   let text = key;
   for (let level = 0; level <= depth && text.includes('\\'); level++) text = unescapeJson(text);
@@ -660,10 +781,21 @@ function decodeKey(key, depth = 0) {
 }
 const SECRET_PAIR_NAME = new RegExp(String.raw`${ENGLISH_KEYWORDS}|${localNames(false)}|^securestring$`, 'i');
 const secretPairName = (name) => SECRET_PAIR_NAME.test(decodeUnicode(name));
+// The last word of a key head: the part after its last run of non-word characters, read from the end without splitting the key.
+function lastWord(head) {
+  if (ASCII_WORD.test(head)) return head;
+  let start = head.length;
+  while (start > 0) {
+    const from = codePointStartBefore(head, start);
+    if (isNonWord(head.codePointAt(from))) break;
+    start = from;
+  }
+  return head.slice(start);
+}
 // A quoted key read whole: decoded, it is classified by the word it ends in (the part the word rules read before a separator), so
 // punctuation, spaces and escapes in front of that word do not change the result. A key that is one plain word is classified too: the
 // word rules read it only where nothing but a quote stands between it and its separator (not in a serialized string).
-const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(ASCII_WORD.test(head) ? head : head.split(/[^\p{L}\p{N}\p{M}_]+/u).pop());
+const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(lastWord(head));
 
 // The text of a quoted value without its quotes and without the backslashes of an escaped closing quote.
 function unquoted(value, quote) {
@@ -673,6 +805,36 @@ function unquoted(value, quote) {
     while (end > quote.length && value[end - 1] === '\\') end--;
   }
   return value.slice(quote.length, end);
+}
+
+// The password of a URL with credentials (`scheme://user:password@host`), read in one scan. A regular expression that repeats a group
+// over the password overflows the regex stack on a password with many slashes, so the scan reads it character by character. A `//`
+// starts a URL; its user is the run up to the first `/`, whitespace, `:` or `@`, and that run must end in a `:`. The password runs to the
+// last `@` before the next whitespace or `//`, and it is masked when it is not empty. The scan goes on at that `@`, or after the `//` of
+// a URL that does not match.
+const URL_USER_STOP = /[/\s:@]/;
+const URL_SPACE = /\s/;
+function urlPasswordParts(source) {
+  const parts = [];
+  let at = source.indexOf('//');
+  while (at >= 0) {
+    let j = at + 2;
+    while (j < source.length && !URL_USER_STOP.test(source[j])) j++;
+    let next = -1;
+    if (source[j] === ':') {
+      const from = j + 1;
+      let end = from;
+      while (end < source.length && !URL_SPACE.test(source[end]) && !(source[end] === '/' && source[end + 1] === '/')) end++;
+      let last = end - 1;
+      while (last >= from && source[last] !== '@') last--;
+      if (last > from) {
+        parts.push([from, last, '***']);
+        next = last;
+      }
+    }
+    at = source.indexOf('//', next >= 0 ? next : at + 1);
+  }
+  return parts;
 }
 
 // Applies the rules to one text, and then once more to what it made (a value that only shows once the first value of a field is
@@ -690,6 +852,10 @@ function maskRules(source, rules, lastRules) {
 function maskParts(source, rules, scan) {
   const parts = [];
   for (const [pattern, keep = (m) => m[1].length, replacement = '***'] of rules) {
+    if (typeof pattern === 'function') { // a rule that is a function of the text returns its parts (urlPasswordParts)
+      for (const part of pattern(source)) parts.push(part);
+      continue;
+    }
     for (const m of source.matchAll(pattern)) {
       const from = m.index + (typeof keep === 'function' ? keep(m) : keep);
       const to = m.index + m[0].length;
@@ -777,10 +943,10 @@ function pairParts(source) {
 
 const excerptForLog = (text) => maskSecrets(text).slice(0, EXCERPT_CHARS);
 
-// The hook entry point: checks for a Bash or PowerShell call (data = hook input), one checks.jsonl row. Returns the verdict.
+// The hook entry point: checks for a Bash, Monitor or PowerShell call (data = hook input), one checks.jsonl row. Returns the verdict.
 export function runShellChecks(toolName, data, { platform = process.platform, env = process.env, logDir } = {}) {
   const started = process.hrtime.bigint();
-  if (DEV_FILE_TOOLS.has(toolName)) { // the /dev guard for the file writers: a row only for a denial or a failure of the guard, so checks.jsonl keeps one row per shell command
+  if (isDevFileTool(toolName)) { // the /dev guard for the file writers: a row only for a denial or a failure of the guard, so checks.jsonl keeps one row per shell command
     const fileVerdict = checkDevFileTool(toolName, data);
     if (fileVerdict.checks.length) {
       let target = '';
@@ -792,7 +958,7 @@ export function runShellChecks(toolName, data, { platform = process.platform, en
   const input = data?.tool_input || data?.toolInput || {};
   const command = typeof input.command === 'string' ? input.command : '';
   if (!command) return { decision: 'allow', reason: '', context: '', checks: [] };
-  const verdict = toolName === 'Bash' ? checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env), cwd: data?.cwd }) : checkPowerShellCommand(command, { platform });
+  const verdict = toolName === 'PowerShell' ? checkPowerShellCommand(command, { platform }) : checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env), cwd: data?.cwd });
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e5) / 10;
   const row = {
     ts: new Date().toISOString(),

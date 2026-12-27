@@ -30,7 +30,7 @@ const HARD_RISK_ENTRYPOINTS: ReadonlyMap<string, RiskClass> = new Map([
   ['permission-handler.mjs', 'security-boundary'],
 ]);
 
-const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)((?:"|\s)[^"]*)?$/;
+const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)"?((?:\s[^"]*)?)$/;
 
 const EXEC_SCRIPT_RE = /^[A-Za-z0-9._-]+\.mjs$/;
 
@@ -91,16 +91,21 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
   const entries: HookRegistryEntry[] = [];
   for (const [event, groups] of Object.entries(hooksJson)) {
     if (!HOOK_EVENTS.includes(event as HookEvent)) continue;
-    for (const group of groups) {
-      group.hooks.forEach((hook, order) => {
+    // Groups sharing a matcher form one sequence: SessionStart '*' holds two groups, and their order is the array order.
+    const positions = new Map<string, number>();
+    for (const [groupIndex, group] of groups.entries()) {
+      for (const hook of group.hooks) {
+        const order = positions.get(group.matcher) ?? 0;
+        positions.set(group.matcher, order + 1);
         const parsed = parseEntrypointCommand(hook.command, hook.args);
-        if (!parsed) return;
+        if (!parsed) continue;
         const riskClass = riskClassForEntrypoint(parsed.entrypoint);
         entries.push({
           id: entryId(event, group.matcher, parsed.entrypoint, parsed.args),
           event: event as HookEvent,
           matcher: group.matcher,
           order,
+          groupIndex,
           entrypoint: parsed.entrypoint,
           args: parsed.args,
           timeoutMs: (hook.timeout ?? 0) * 1000,
@@ -108,7 +113,7 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
           riskClass,
           failMode: failModeForRisk(riskClass),
         });
-      });
+      }
     }
   }
   return entries;
@@ -154,6 +159,11 @@ export function validateRegistryAgainstHooksJson(
   return issues;
 }
 
+/** The empty matcher selects every input, as `*` does; hooks.json declares UserPromptExpansion with the empty matcher. */
+function matchesEveryInput(matcher: string): boolean {
+  return matcher === '*' || matcher === '';
+}
+
 /** Registry entries applicable to one event+matcher input, in execution order. */
 export function selectApplicableEntries(
   registry: readonly HookRegistryEntry[],
@@ -164,9 +174,14 @@ export function selectApplicableEntries(
     .filter(
       (e) =>
         e.event === event &&
-        (e.matcher === '*' ||
+        (matchesEveryInput(e.matcher) ||
           (matcherInput !== undefined &&
             e.matcher.split('|').includes(matcherInput))),
     )
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    .sort(
+      (a, b) =>
+        (a.groupIndex ?? 0) - (b.groupIndex ?? 0) ||
+        a.order - b.order ||
+        a.id.localeCompare(b.id),
+    );
 }

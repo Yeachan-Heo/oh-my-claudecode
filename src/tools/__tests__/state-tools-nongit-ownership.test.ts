@@ -36,6 +36,7 @@ beforeEach(() => {
   mkdirSync(centralState, { recursive: true });
   process.chdir(workingDirectory);
   process.env.OMC_STATE_DIR = centralState;
+  delete process.env.OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS;
   clearWorktreeCache();
 });
 
@@ -341,5 +342,55 @@ describe('#3873 real non-git state ownership', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('symlinked migration roots');
     expect(existsSync(join(outsideState, 'sessions', 'destination-owner', 'ralph-state.json'))).toBe(false);
+  });
+
+  it('refuses to create the migration tree through a symlinked ancestor of the canonical root', async () => {
+    const realCentral = join(suiteRoot, 'central-real');
+    const linkedCentral = join(osPaths.home, 'central-link');
+    mkdirSync(realCentral, { recursive: true });
+    symlinkSync(realCentral, linkedCentral);
+    process.env.OMC_STATE_DIR = linkedCentral;
+    const sourceRoot = join(osPaths.home, 'legacy-link-project');
+    const sourceSession = join(sourceRoot, '.omc', 'state', 'sessions', 'link-a');
+    mkdirSync(sourceSession, { recursive: true });
+    writeFileSync(join(sourceSession, 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'link-a', _meta: { sessionId: 'link-a' } }));
+
+    process.env.OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS = '1';
+    const beforeCwd = process.cwd();
+    process.chdir(sourceRoot);
+    let result;
+    try {
+      result = await stateMigrateTool.handler({ mode: 'ralph', workingDirectory: sourceRoot, session_id: 'link-a' });
+    } finally {
+      process.chdir(beforeCwd);
+    }
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('symlinked migration roots');
+    expect(existsSync(join(realCentral, 'non-git'))).toBe(false);
+  });
+
+  it('migrates through a symlinked ancestor of the canonical root when OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS is unset', async () => {
+    const realCentral = join(suiteRoot, 'central-real-default');
+    const linkedCentral = join(osPaths.home, 'central-link-default');
+    mkdirSync(realCentral, { recursive: true });
+    symlinkSync(realCentral, linkedCentral);
+    process.env.OMC_STATE_DIR = linkedCentral;
+    const sourceRoot = join(osPaths.home, 'legacy-link-default-project');
+    const sourceSession = join(sourceRoot, '.omc', 'state', 'sessions', 'link-default');
+    mkdirSync(sourceSession, { recursive: true });
+    writeFileSync(join(sourceSession, 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'link-default', _meta: { sessionId: 'link-default' } }));
+
+    const beforeCwd = process.cwd();
+    process.chdir(sourceRoot);
+    let result;
+    try {
+      result = await stateMigrateTool.handler({ mode: 'ralph', workingDirectory: sourceRoot, session_id: 'link-default' });
+    } finally {
+      process.chdir(beforeCwd);
+    }
+
+    expect(result.isError).not.toBe(true);
+    expect(existsSync(join(realCentral, 'non-git', 'state', 'sessions', 'link-default', 'ralph-state.json'))).toBe(true);
   });
 });

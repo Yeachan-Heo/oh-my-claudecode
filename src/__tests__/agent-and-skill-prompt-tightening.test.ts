@@ -51,6 +51,28 @@ function bashBlocks(fragment: string): string[] {
   return out;
 }
 
+describe('scientist prompt: one read-only rule in five places', () => {
+  const RULE =
+    'Python runs only through python_repl or research_exec, never through Bash; never write project files from Python, and research_exec output goes to the run notebook in the omc state directory.';
+  const text = read('agents/scientist.md');
+  const section = (tag: string): string => {
+    const start = text.indexOf(`<${tag}>`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return text.slice(start, text.indexOf(`</${tag}>`, start));
+  };
+
+  test.each(['Role', 'Constraints', 'Failure_Modes_To_Avoid', 'Final_Checklist'])(
+    'the %s section states the rule',
+    (tag) => {
+      expect(section(tag)).toContain(RULE);
+    },
+  );
+
+  test('the agent description in src/agents/scientist.ts states the rule', () => {
+    expect(read('src/agents/scientist.ts')).toContain(RULE);
+  });
+});
+
 describe('git-master agent prompt', () => {
   const text = read('agents/git-master.md');
 
@@ -228,6 +250,20 @@ describe('reviewer and architect agent prompts', () => {
     expect(text).toMatch(/Noise thresholds: do not report startup code staying under ~1 s; work running less often than once a minute that stays under 100 ms; microsecond-level differences in readable code\. These never justify a review round\. A path with a declared latency budget is judged against that budget, not against these floors\./);
   });
 
+  test('code-reviewer keeps coverage-first discovery by default: every finding is reported, filtering stays downstream', () => {
+    const text = read('agents/code-reviewer.md');
+    expect(text).toContain('- Coverage is the goal during discovery: surface every finding including low-severity and uncertain ones; do not pre-filter');
+    expect(text).toContain('Report every issue you find, including low-severity and uncertain ones; filtering happens in a downstream verification stage, not here.');
+    expect(text).toContain('(Mirrors the self-audit pattern from #1335.)');
+  });
+
+  test('code-reviewer default prompt carries no text added by the review rounds change', () => {
+    const text = read('agents/code-reviewer.md');
+    expect(text).not.toContain('The noise thresholds of Performance_Review_Mode');
+    expect(text).not.toContain('Direction:');
+    expect(text).not.toContain('Baseline:');
+  });
+
   test('debugger ranks newest evidence first', () => {
     expect(read('agents/debugger.md')).toMatch(/Newest evidence wins: the latest logs, stack traces, and diagnostics are first-class evidence; drop any hypothesis contradicted by the newest test output/);
   });
@@ -315,7 +351,8 @@ describe('omc-doctor skill', () => {
     // The skill holds no code of the cache commands; they are the cacheRepair function of scripts/omc-doctor.mjs.
     expect(text + guide).not.toMatch(/rmSync\(|renameSync\(/);
     const lines = script.split('\n');
-    expect(lines.filter((l) => l.includes('rmSync('))).toEqual([]);
+    // The one rmSync left removes the temp home that the same function created with mkdtemp.
+    expect(lines.filter((l) => l.includes('rmSync('))).toEqual(['    fs.rmSync(home, { recursive: true, force: true });']);
     const moves = lines.flatMap((l, i) => (l.includes('renameSync(') ? [i] : []));
     // The move out of the cache and the put-back of a version that showed use right after it was moved.
     expect(moves).toHaveLength(2);

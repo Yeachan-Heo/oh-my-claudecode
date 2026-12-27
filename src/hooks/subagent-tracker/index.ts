@@ -24,9 +24,11 @@ import {
   readdirSync,
 } from "fs";
 import { dirname, join } from "path";
-import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
+import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { recordAgentStart, recordAgentStop, recordIntervention, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
@@ -43,6 +45,7 @@ import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedTask } from './o
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
@@ -326,7 +329,9 @@ export function mergeTrackerStates(
         ? new Date(agent.completed_at).getTime()
         : new Date(agent.started_at).getTime();
 
-      if (pendingTime >= existingTime) {
+      // On an equal timestamp a finished entry is kept over a running one, so a stale running write cannot undo a stop.
+      const runningOverFinished = existing.status !== "running" && agent.status === "running";
+      if (pendingTime > existingTime || (pendingTime === existingTime && !runningOverFinished)) {
         agentMap.set(agent.agent_id, agent);
       }
     }
@@ -412,7 +417,7 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
   // Legacy file absent — scan session-scoped files and merge them all.
   // This handles the backward-compat case where a hook wrote to session-scoped paths
   // but the caller reads without a session ID (e.g. after flushPendingWrites).
-  const sessionsDir = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsDir)) return empty();
 
   let merged = empty();
@@ -515,6 +520,28 @@ export function executeFlush(
 }
 
 /**
+ * Keep only the newest MAX_COMPLETED_AGENTS finished agents. Running agents are never evicted.
+ */
+function evictCompletedAgents(state: SubagentTrackingState): void {
+  const completedAgents = state.agents.filter(
+    (a) => a.status === "completed" || a.status === "failed",
+  );
+  if (completedAgents.length > MAX_COMPLETED_AGENTS) {
+    // Sort by completed_at and keep only the most recent
+    completedAgents.sort((a, b) => {
+      const timeA = a.completed_at ? new Date(a.completed_at).getTime() : 0;
+      const timeB = b.completed_at ? new Date(b.completed_at).getTime() : 0;
+      return timeB - timeA; // Newest first
+    });
+
+    const toRemove = new Set(
+      completedAgents.slice(MAX_COMPLETED_AGENTS).map((a) => a.agent_id),
+    );
+    state.agents = state.agents.filter((a) => !toRemove.has(a.agent_id));
+  }
+}
+
+/**
  * Durable merge-and-write for a caller that ALREADY holds the state lock.
  *
  * R1 (#3663): the state lock is a non-reentrant O_CREAT|O_EXCL advisory lock
@@ -547,6 +574,8 @@ function writeTrackingStateLocked(
     pendingWrites.delete(writePath);
   }
   const merged = mergeTrackerStates(readDiskState(directory, sessionId), state);
+  // The disk entries are merged back in, so the cap has to be applied after the merge.
+  evictCompletedAgents(merged);
   writeTrackingStateImmediate(directory, merged, sessionId);
 }
 
@@ -653,8 +682,8 @@ export function flushPendingWrites(): void {
 /**
  * Detect the current parent mode from state files
  */
-function detectParentMode(directory: string): string {
-  const stateDir = join(getOmcRoot(directory), "state");
+function detectParentMode(directory: string, sessionId?: string): string {
+  const stateDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state");
 
   if (!existsSync(stateDir)) {
     return "none";
@@ -668,25 +697,34 @@ function detectParentMode(directory: string): string {
     { file: "team-state.json", mode: "team" },
   ];
 
+  // The session's own mode state is read first; the legacy root file is read only when it does not name another session.
+  const candidates: Array<{ filePath: string; legacy: boolean; mode: string }> = [];
+  if (sessionId) {
+    for (const { mode } of modeFiles) {
+      const sessionScoped = resolveSessionStatePaths(mode, sessionId, directory).sessionScoped;
+      candidates.push({ filePath: sessionScoped, legacy: false, mode });
+    }
+  }
   for (const { file, mode } of modeFiles) {
-    const filePath = join(stateDir, file);
-    if (existsSync(filePath)) {
-      {
-        // JSON file check
-        try {
-          const content = readFileSync(filePath, "utf-8");
-          const state = JSON.parse(content);
-          if (
-            state.active === true ||
-            state.status === "running" ||
-            state.status === "active"
-          ) {
-            return mode;
-          }
-        } catch {
-          continue;
-        }
+    candidates.push({ filePath: join(stateDir, file), legacy: true, mode });
+  }
+
+  for (const { filePath, legacy, mode } of candidates) {
+    if (!existsSync(filePath)) continue;
+    try {
+      const state = JSON.parse(readFileSync(filePath, "utf-8"));
+      if (legacy && sessionId && state.session_id !== undefined && state.session_id !== sessionId) {
+        continue;
       }
+      if (
+        state.active === true ||
+        state.status === "running" ||
+        state.status === "active"
+      ) {
+        return mode;
+      }
+    } catch {
+      continue;
     }
   }
 
@@ -731,7 +769,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
   try {
     return withFileLockSync(lockPath, () => {
       const state = readTrackingState(input.cwd, sessionId);
-      const parentMode = detectParentMode(input.cwd);
+      const parentMode = detectParentMode(input.cwd, sessionId);
       const startedAt = new Date().toISOString();
       const taskDescription = input.prompt?.substring(0, 200); // Truncate for storage
       // Agent-tool name/description (may be absent for legacy hook payloads).
@@ -1037,10 +1075,22 @@ export function processSubagentStop(
   // smaller of its own limit and what is left of this budget.
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
+  // The file edit claims of a stopped agent end with it (OMC_FILE_LOCKS=1). Best-effort: a claim left behind
+  // is taken over by the next writer once its lease ends.
+  if (input.agent_id) {
+    try {
+      // The state root of the hook (no fallback to the process directory, which may be another repository).
+      const claimRoot = resolveSessionStateAnchor(input.cwd);
+      releaseOwnerClaims({ stateDir: join(getOmcRoot(claimRoot), 'state'), agentId: input.agent_id, sessionId: sessionId ?? '' });
+    } catch { /* the lease ends the claim */ }
+  }
   const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
 
+  // One abnormal classification for the whole stop, read from the output or, without one, from the whole final message.
+  // The failure envelopes match on any line, so a failure envelope after the first line is still seen.
+  const abnormalStop = isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message });
   // Issue #3663: collect dirty-worktree evidence OUTSIDE the session-state
   // lock. The collector is bounded by EVIDENCE_DEADLINE_MS (4s) — comfortably
   // below the 5s SubagentStop hook budget with the 500ms run.cjs cushion — so
@@ -1050,7 +1100,7 @@ export function processSubagentStop(
   // non-dirty evidence kind, never a thrown hook, and never commits/resets/
   // removes anything.
   let abnormalEvidence: WorktreeDirtyEvidence | undefined;
-  if (isAbnormalTermination(input)) {
+  if (abnormalStop) {
     try {
       abnormalEvidence = collectWorktreeDirtyEvidence(input.cwd, {
         deadlineMs: Math.min(EVIDENCE_DEADLINE_MS, preLockDeadline - now()),
@@ -1080,7 +1130,7 @@ export function processSubagentStop(
   // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
   // lock, where a stop that misses the lock would drop the question with its tracking update.
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
-    ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
+    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text, loadSecretLiterals().literals)
     : null;
   // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
   let needRecorded = false;
@@ -1103,7 +1153,7 @@ export function processSubagentStop(
       // terminations). The same classification already gates the dirty-evidence
       // collection above, so tracking status, counters, replay, and mission
       // surfaces can never disagree about whether a stop was abnormal.
-      const abnormal = isAbnormalTermination(input);
+      const abnormal = abnormalStop;
       const succeeded = !abnormal;
       const nowIso = new Date().toISOString();
 
@@ -1125,14 +1175,14 @@ export function processSubagentStop(
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
       if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !needRecorded) {
         const gated = state.agents[agentIndex];
-        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const report = resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input);
         const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? confirmedOwnedJobs(options.ownedTasks ?? [], input.background_tasks) : [];
         const attempts = gated.stop_gate_attempts ?? 0;
         const verdict = evaluateStopGate({
           report: report.text,
           agentType: gated.agent_type || input.agent_type,
           attempts,
-          abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
+          abnormal,
           openTasks: [],
           ownedJobs,
           yieldPending: options.yieldPending === true,
@@ -1185,7 +1235,7 @@ export function processSubagentStop(
           agent_id: input.agent_id,
           agent_type: input.agent_type || UNTRACKED_NATIVE_FORK_AGENT_TYPE,
           started_at: nowIso,
-          parent_mode: detectParentMode(input.cwd),
+          parent_mode: detectParentMode(input.cwd, sessionId),
           status: succeeded ? "completed" : "failed",
           completed_at: nowIso,
           output_summary: input.output ? input.output.substring(0, 500) : undefined,
@@ -1235,22 +1285,7 @@ export function processSubagentStop(
       // deterministic.
 
       // Evict oldest completed agents if over limit
-      const completedAgents = state.agents.filter(
-        (a) => a.status === "completed" || a.status === "failed",
-      );
-      if (completedAgents.length > MAX_COMPLETED_AGENTS) {
-        // Sort by completed_at and keep only the most recent
-        completedAgents.sort((a, b) => {
-          const timeA = a.completed_at ? new Date(a.completed_at).getTime() : 0;
-          const timeB = b.completed_at ? new Date(b.completed_at).getTime() : 0;
-          return timeB - timeA; // Newest first
-        });
-
-        const toRemove = new Set(
-          completedAgents.slice(MAX_COMPLETED_AGENTS).map((a) => a.agent_id),
-        );
-        state.agents = state.agents.filter((a) => !toRemove.has(a.agent_id));
-      }
+      evictCompletedAgents(state);
 
       // B8 + R1 (#3663): write the tracking state DURABLY before the hook
       // returns. writeTrackingState alone is debounced (100ms) and its flush can
@@ -1275,7 +1310,7 @@ export function processSubagentStop(
       const reviewRole = verdictRoleOf(reviewType);
       if (input.agent_id && stopBinding !== undefined && reviewType && reviewRole !== undefined) {
         try {
-          const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+          const report = resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input);
           const startDirtyHash = stoppedAgent?.startBinding?.dirtyHash ?? null;
           const dirtyHash = stopBinding.dirtyHash;
           const valid = startDirtyHash !== null && dirtyHash !== null && startDirtyHash === dirtyHash;
@@ -1873,7 +1908,9 @@ export function getAgentPerformance(
   const agent = state.agents.find((a) => a.agent_id === agentId);
   if (!agent) return null;
 
-  const toolTimings: Record<string, ToolTimingStats> = {};
+  // No prototype: a tool named "constructor" or "__proto__" must get its own entry.
+  const toolTimings: Record<string, ToolTimingStats> = Object.create(null);
+  const timedCounts: Record<string, number> = Object.create(null);
 
   for (const entry of agent.tool_usage || []) {
     if (!toolTimings[entry.tool_name]) {
@@ -1888,18 +1925,20 @@ export function getAgentPerformance(
     const stats = toolTimings[entry.tool_name];
     stats.count++;
     if (entry.duration_ms !== undefined) {
+      // avg_ms divides by the timed entries only; untimed PreToolUse entries would dilute it.
+      timedCounts[entry.tool_name] = (timedCounts[entry.tool_name] ?? 0) + 1;
       stats.total_ms += entry.duration_ms;
       stats.max_ms = Math.max(stats.max_ms, entry.duration_ms);
-      stats.avg_ms = Math.round(stats.total_ms / stats.count);
+      stats.avg_ms = Math.round(stats.total_ms / timedCounts[entry.tool_name]);
     }
     if (entry.success === false) stats.failures++;
   }
 
-  // Find bottleneck (tool with highest avg_ms that has been called 2+ times)
+  // Find bottleneck (tool with highest avg_ms that has 2+ timed calls)
   let bottleneck: string | undefined;
   let maxAvg = 0;
   for (const [tool, stats] of Object.entries(toolTimings)) {
-    if (stats.count >= 2 && stats.avg_ms > maxAvg) {
+    if ((timedCounts[tool] ?? 0) >= 2 && stats.avg_ms > maxAvg) {
       maxAvg = stats.avg_ms;
       bottleneck = `${tool} (${(stats.avg_ms / 1000).toFixed(1)}s avg)`;
     }
@@ -2002,6 +2041,12 @@ export async function handleSubagentStop(
  */
 export function clearTrackingState(directory: string, sessionId?: string): void {
   const statePath = resolveWritePath(directory, sessionId);
+  // A debounced write still queued for this path would bring the cleared state back.
+  const pending = pendingWrites.get(statePath);
+  if (pending) {
+    clearTimeout(pending.timeout);
+    pendingWrites.delete(statePath);
+  }
   if (existsSync(statePath)) {
     try {
       unlinkSync(statePath);

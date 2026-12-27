@@ -957,3 +957,28 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("find / -name '*.log'", { env: { DISABLE_OMC: '1' } }))).toBe('allow');
   });
 });
+
+describe('root search guard for Monitor commands (pre-tool-enforcer.mjs)', () => {
+  const monitor = (command: string, options: CallOptions = {}) => callTool('Monitor', { command }, options);
+
+  it('denies a Monitor command that searches the filesystem root or the home directory', () => {
+    for (const command of ["find / -name '*.log'", 'sudo rg foo ~', 'grep -r foo $HOME', 'echo ok && find / -name x']) {
+      expect(verdictOf(monitor(command)), command).toBe('deny');
+    }
+    expect(reasonOf(monitor("find / -name '*.log'"))).toContain('OMC_ALLOW_ROOT_SEARCH=1');
+  });
+
+  it('lets a Monitor command through when it is shallow or searches nothing at the root', () => {
+    for (const command of ['find / -maxdepth 1 -name x', 'tail -f build.log', 'ls -la', 'echo find /']) {
+      expect(verdictOf(monitor(command)), command).toBe('allow');
+    }
+  });
+
+  it('gives no decision for a Monitor without a command', () => {
+    expect(verdictOf(callTool('Monitor', { description: 'watch the build' }))).toBe('allow');
+  });
+
+  it('has no effect on a Monitor command without the variable', () => {
+    expect(verdictOf(monitor("find / -name '*.log'", { env: { OMC_ROOT_SEARCH_GUARD: undefined } }))).toBe('allow');
+  });
+});

@@ -33,6 +33,7 @@ describe('Task System Support', () => {
 
   beforeEach(() => {
     vi.mocked(os.homedir).mockReturnValue(mockHomedir);
+    vi.mocked(fs.realpathSync).mockImplementation((p: any) => String(p));
     vi.clearAllMocks();
   });
 
@@ -77,6 +78,12 @@ describe('Task System Support', () => {
       const result = getTaskDirectory('session-123');
       // Reads the store Claude Code actually writes under the override, not
       // the session dir — otherwise successful writes look like they vanished.
+      expect(result).toBe(path.join(mockHomedir, '.claude', 'tasks', 'my-team-tasks'));
+    });
+
+    it('should trim surrounding whitespace from the override before validating it', () => {
+      process.env.CLAUDE_CODE_TASK_LIST_ID = ' my-team-tasks ';
+      const result = getTaskDirectory('session-123');
       expect(result).toBe(path.join(mockHomedir, '.claude', 'tasks', 'my-team-tasks'));
     });
 
@@ -771,6 +778,17 @@ describe('Task System Support', () => {
 
       const result = checkLegacyTodos('session123');
       expect(result.count).toBe(1);
+    });
+
+    it('should not read todo files for a session id that fails validation', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readFileSync).mockReturnValue(
+        JSON.stringify([{ content: 'Todo', status: 'pending' }])
+      );
+
+      const result = checkLegacyTodos('../../outside');
+      expect(result.count).toBe(0);
+      expect(vi.mocked(fs.readFileSync)).not.toHaveBeenCalled();
     });
 
     it('should read from project .omc directory', () => {

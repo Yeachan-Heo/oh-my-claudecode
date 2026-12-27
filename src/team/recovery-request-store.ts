@@ -18,6 +18,12 @@ function assertSafeRecoveryRequestId(requestId: string): void {
   if (!isSafeRecoveryRequestId(requestId)) throw new Error('invalid_recovery_request_id');
 }
 
+/** Team and worker names follow the request-ID rule: each must be one safe path segment. */
+function assertSafeRecoveryPayload(payload: RecoveryRequestPayload): void {
+  if (!/^[a-f0-9]{64}$/.test(payload.workspaceHash) || !isSafeRecoveryRequestId(payload.teamName)
+    || !isSafeRecoveryRequestId(payload.workerName)) throw new Error('invalid_recovery_request_payload');
+}
+
 export interface RecoveryRequestPayload {
   operation: 'recover-worker';
   workspaceHash: string;
@@ -165,6 +171,7 @@ export function canonicalRecoveryPayloadHash(payload: RecoveryRequestPayload): s
 export function reserveRecoveryRequest(cwd: string, requestId: string, payload: RecoveryRequestPayload, recoveryId: string = randomUUID()): RequestReservationResult {
   assertSafeRecoveryRequestId(requestId);
   assertSafeRecoveryRequestId(recoveryId);
+  assertSafeRecoveryPayload(payload);
   const payloadHash = canonicalRecoveryPayloadHash(payload);
   const now = new Date();
   const reservation: RecoveryRequestReservation = {
@@ -200,6 +207,7 @@ export function aliasActiveRecoveryRequest(cwd: string, requestId: string, paylo
   assertSafeRecoveryRequestId(requestId);
   assertSafeRecoveryRequestId(active.request_id);
   assertSafeRecoveryRequestId(active.recovery_id);
+  assertSafeRecoveryPayload(payload);
   const payloadHash = canonicalRecoveryPayloadHash(payload);
   if (active.operation !== payload.operation || active.payload_hash !== payloadHash || active.team_name !== payload.teamName
     || active.worker_name !== payload.workerName || active.workspace_hash !== payload.workspaceHash
@@ -240,8 +248,8 @@ export function readRecoveryRequestReservation(cwd: string, requestId: string): 
     || reservation.request_id !== requestId || reservation.operation !== 'recover-worker'
     || typeof reservation.payload_hash !== 'string' || !/^[a-f0-9]{64}$/.test(reservation.payload_hash)
     || typeof reservation.workspace_hash !== 'string' || !/^[a-f0-9]{64}$/.test(reservation.workspace_hash)
-    || typeof reservation.team_name !== 'string' || reservation.team_name.length === 0
-    || typeof reservation.worker_name !== 'string' || reservation.worker_name.length === 0
+    || typeof reservation.team_name !== 'string' || !isSafeRecoveryRequestId(reservation.team_name)
+    || typeof reservation.worker_name !== 'string' || !isSafeRecoveryRequestId(reservation.worker_name)
     || !isValidTeamInstanceId(reservation.instance_id)
     || reservation.payload_hash !== canonicalRecoveryPayloadHash({ operation: reservation.operation,
       workspaceHash: reservation.workspace_hash, teamName: reservation.team_name, workerName: reservation.worker_name,
@@ -315,7 +323,9 @@ export function writeRecoveryPhase(cwd: string, phase: RecoveryOutcomePending): 
     throw new Error('invalid_persisted_state');
   }
   const sequence = `${Date.now().toString().padStart(16, '0')}-${process.hrtime.bigint().toString().padStart(20, '0')}-${randomUUID()}.json`;
-  return publishImmutable(join(phaseDirectory(cwd, phase.request_id), sequence), { ...phase, schema_version: 1, kind: 'phase' as const, updated_at: phase.updated_at || new Date().toISOString() });
+  const candidate = { ...phase, schema_version: 1 as const, kind: 'phase' as const, updated_at: phase.updated_at || new Date().toISOString() };
+  if (!isValidRecoveryPhase(candidate, reservation)) throw new Error('invalid_persisted_state');
+  return publishImmutable(join(phaseDirectory(cwd, phase.request_id), sequence), candidate);
 }
 
 export function writeRecoveryFinal(cwd: string, outcome: RecoveryOutcomeFinal): RecoveryOutcomeFinal {

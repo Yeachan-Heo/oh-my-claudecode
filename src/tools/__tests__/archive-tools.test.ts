@@ -43,8 +43,8 @@ interface ZipSpec {
   /** Raw bytes of the name when it is not the UTF-8 encoding of `name`. */
   nameBytes?: Buffer;
   data?: string;
-  /** 0 = stored, 8 = deflate. */
-  method?: 0 | 8;
+  /** 0 = stored, 8 = deflate. Any other number is written through, for the unsupported-method check. */
+  method?: number;
   /** General purpose flags; bit 0 marks the entry as encrypted. */
   flags?: number;
   /** Written in the central directory instead of the real uncompressed size. */
@@ -359,6 +359,7 @@ describe('archive_read on a zip archive', () => {
         {
           name: 'data.bin',
           data: 'x'.repeat(10),
+          method: 8,
           flags: 8,
           localCrc: 0,
           localSize: 0,
@@ -371,6 +372,65 @@ describe('archive_read on a zip archive', () => {
     const result = await readTool({ path: oversized, entry: 'data.bin' });
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/Invalid ZIP archive/);
+  });
+
+  it('reads a ZIP64 archive with a prepended prefix', async () => {
+    const prefixed = writeArchive(
+      'prefixed-zip64.zip',
+      Buffer.concat([Buffer.from('PREFIX'), buildZip([{ name: 'a.txt', data: 'zip64 body', method: 8 }], { zip64: true })]),
+    );
+    const listing = await readTool({ path: prefixed });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('a.txt');
+    const entry = await readTool({ path: prefixed, entry: 'a.txt' });
+    expect(entry.isError).toBe(false);
+    expect(entry.text).toContain('zip64 body');
+  });
+
+  it('refuses an unsupported compression method before it reads the entry data', async () => {
+    // The method is checked before the data: with a huge advertised compressed size, reading first would end in
+    // 'Invalid ZIP archive' (the data does not fit the file), not in the unsupported-method error.
+    const bzip = writeArchive(
+      'bzip.zip',
+      buildZip([
+        {
+          name: 'data.bin',
+          data: 'x',
+          method: 12,
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          zip64Sizes: true,
+          centralCompressedSize: 2 ** 50,
+        },
+      ]),
+    );
+    const result = await readTool({ path: bzip, entry: 'data.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/unsupported compression method \(12\)/);
+    expect(result.text).not.toMatch(/Invalid ZIP archive/);
+  });
+
+  it('refuses a stored entry whose compressed size differs before it reads the payload', async () => {
+    const mismatched = writeArchive(
+      'stored-size.zip',
+      buildZip([
+        {
+          name: 'data.bin',
+          data: 'x',
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          zip64Sizes: true,
+          centralCompressedSize: 64 * 1024 * 1024,
+        },
+      ]),
+    );
+    const result = await readTool({ path: mismatched, entry: 'data.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match its size/);
   });
 
   it('cuts an archive-controlled name to 120 characters in the error text', async () => {

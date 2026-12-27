@@ -15,6 +15,7 @@ import {
   findMessagesWithThinkingBlocks,
   findMessagesWithThinkingOnly,
   injectTextPart,
+  messageHasContent,
   prependThinkingPart,
   readParts,
   replaceEmptyTextParts,
@@ -62,20 +63,45 @@ function getErrorMessage(error: unknown): string {
   if (typeof error === 'string') return error.toLowerCase();
 
   const errorObj = error as Record<string, unknown>;
+  const data = errorObj.data as Record<string, unknown> | undefined;
+  const errorData = errorObj.error as Record<string, unknown> | undefined;
   const paths = [
     errorObj.data,
     errorObj.error,
     errorObj,
-    (errorObj.data as Record<string, unknown>)?.error,
+    data?.error,
+    errorData?.error,
   ];
 
+  // Join every candidate text, so a generic top-level message does not hide
+  // the provider's own message (same approach as parseTokenLimitError).
+  const texts: string[] = [];
   for (const obj of paths) {
     if (obj && typeof obj === 'object') {
       const msg = (obj as Record<string, unknown>).message;
       if (typeof msg === 'string' && msg.length > 0) {
-        return msg.toLowerCase();
+        texts.push(msg);
       }
     }
+  }
+  // Read only the provider's error.message from a JSON body: the raw body
+  // would add its key names ("message") to the match. A body that is not
+  // JSON is ignored, as it was before responseBody was read.
+  const responseBody = data?.responseBody;
+  if (typeof responseBody === 'string') {
+    try {
+      const parsed = JSON.parse(responseBody) as { error?: { message?: unknown } } | null;
+      const providerMessage = parsed?.error?.message;
+      if (typeof providerMessage === 'string' && providerMessage.length > 0) {
+        texts.push(providerMessage);
+      }
+    } catch {
+      // Not JSON: nothing to add.
+    }
+  }
+
+  if (texts.length > 0) {
+    return texts.join(' ').toLowerCase();
   }
 
   try {
@@ -300,13 +326,12 @@ async function recoverEmptyContentMessage(
     }
   }
 
-  // Try failed message ID
-  if (failedID) {
+  // Try failed message ID, only when it still has no content
+  if (failedID && !messageHasContent(failedID)) {
     if (replaceEmptyTextParts(failedID, PLACEHOLDER_TEXT)) {
-      return true;
-    }
-    if (injectTextPart(sessionID, failedID, PLACEHOLDER_TEXT)) {
-      return true;
+      anySuccess = true;
+    } else if (injectTextPart(sessionID, failedID, PLACEHOLDER_TEXT)) {
+      anySuccess = true;
     }
   }
 

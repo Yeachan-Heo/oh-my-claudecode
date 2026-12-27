@@ -92,8 +92,6 @@ interface RawHookInput {
 /** Hooks where unknown fields are dropped (strict allowlist only) */
 const SENSITIVE_HOOKS = new Set([
   'permission-request',
-  'setup-init',
-  'setup-maintenance',
   'session-end',
 ]);
 
@@ -166,12 +164,13 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
   if (isAlreadyCamelCase(rawObj)) {
     const passthrough = filterPassthrough(rawObj, hookType);
     // Resolve worktree-mismatched transcript paths (issue #1094)
-    if (passthrough.transcript_path) {
+    if (typeof passthrough.transcript_path === 'string' && passthrough.transcript_path) {
       passthrough.transcript_path = resolveTranscriptPath(
         passthrough.transcript_path as string,
         rawObj.directory as string | undefined,
       );
     }
+    const hookEventName = rawObj.hookEventName as string | undefined;
     return {
       sessionId: rawObj.sessionId as string | undefined,
       toolName: rawObj.toolName as string | undefined,
@@ -181,6 +180,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
       prompt: rawObj.prompt as string | undefined,
       message: rawObj.message as HookInput['message'],
       parts: rawObj.parts as HookInput['parts'],
+      ...(hookEventName !== undefined ? { hookEventName } : {}),
       ...passthrough,
     } as HookInput;
   }
@@ -196,13 +196,15 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
 
   const extraFields = filterPassthrough(input, hookType);
   // Resolve worktree-mismatched transcript paths (issue #1094)
-  if (extraFields.transcript_path) {
+  if (typeof extraFields.transcript_path === 'string' && extraFields.transcript_path) {
+    const cwd = input.cwd ?? input.directory;
     extraFields.transcript_path = resolveTranscriptPath(
       extraFields.transcript_path as string,
-      (input.cwd ?? input.directory) as string | undefined,
+      typeof cwd === 'string' ? cwd : undefined,
     );
   }
 
+  const hookEventName = input.hook_event_name ?? input.hookEventName;
   return {
     sessionId: input.session_id ?? input.sessionId,
     toolName: input.tool_name ?? input.toolName,
@@ -213,6 +215,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
     prompt: input.prompt,
     message: input.message,
     parts: input.parts,
+    ...(hookEventName !== undefined ? { hookEventName } : {}),
     // Pass through extra fields with sensitivity filtering
     ...extraFields,
   } as HookInput;

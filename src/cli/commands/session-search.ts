@@ -1,15 +1,21 @@
 import chalk from 'chalk';
+import { terminalText } from '../../lib/terminal-text.js';
 import {
+  resolveCurrentSearchRoots,
   searchSessionHistory,
   type SessionHistorySearchReport,
 } from '../../features/session-history-search/index.js';
+import { listPullRequestBindings, requireSessionPrSwitch } from '../../features/session-pr/store.js';
 
 export interface SessionSearchCommandOptions {
   limit?: number;
   session?: string;
+  /** Only sessions bound to this pull request number (requires OMC_SESSION_PR=1). */
+  pr?: number;
   since?: string;
   project?: string;
   workspaceOnly?: boolean;
+  includeArchived?: boolean;
   json?: boolean;
   caseSensitive?: boolean;
   context?: number;
@@ -18,11 +24,6 @@ export interface SessionSearchCommandOptions {
 
 interface LoggerLike {
   log: (message?: unknown) => void;
-}
-
-function terminalText(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f-\x9f]/g,
-    character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
 
 function formatTimestamp(timestamp?: string): string {
@@ -64,13 +65,27 @@ export async function sessionSearchCommand(
   options: SessionSearchCommandOptions,
   logger: LoggerLike = console,
 ): Promise<SessionHistorySearchReport> {
+  let allowedSessionIds: ReadonlySet<string> | undefined;
+  if (options.pr !== undefined) {
+    requireSessionPrSwitch();
+    if (options.project !== undefined && options.project !== 'current') {
+      throw new Error('--pr reads bindings from the current project only; drop --project or use --project current');
+    }
+    const roots = resolveCurrentSearchRoots({ workingDirectory: options.workingDirectory, workspaceOnly: options.workspaceOnly });
+    allowedSessionIds = new Set(roots.flatMap((directory) => listPullRequestBindings({
+      directory,
+      prNumber: options.pr,
+    }).map((entry) => entry.sessionId)));
+  }
   const report = await searchSessionHistory({
     query,
     limit: options.limit,
     sessionId: options.session,
+    allowedSessionIds,
     since: options.since,
     project: options.project,
     workspaceOnly: options.workspaceOnly,
+    includeArchived: options.includeArchived,
     caseSensitive: options.caseSensitive,
     contextChars: options.context,
     workingDirectory: options.workingDirectory,

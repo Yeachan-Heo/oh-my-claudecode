@@ -84,6 +84,16 @@ describe('validateCommitMessage', () => {
       const result = validateCommitMessage('ship!: breaking deploy', { types: ['ship'] });
       expect(result.valid).toBe(true);
     });
+
+    it('accepts a custom type that contains regex metacharacters', () => {
+      const result = validateCommitMessage('c++: add plugin', { types: ['c++'] });
+      expect(result.valid).toBe(true);
+    });
+
+    it('matches a custom type containing a dot literally', () => {
+      expect(validateCommitMessage('featX: add plugin', { types: ['feat.'] }).valid).toBe(false);
+      expect(validateCommitMessage('feat.: add plugin', { types: ['feat.'] }).valid).toBe(true);
+    });
   });
 
   describe('other config options still work alongside custom types', () => {
@@ -103,6 +113,17 @@ describe('validateCommitMessage', () => {
       });
       expect(result.valid).toBe(false);
       expect(result.errors.some(e => e.includes('Scope is required'))).toBe(true);
+    });
+
+    it('does not count a parenthesized phrase in the description as a scope', () => {
+      const result = validateCommitMessage('feat: add support (v2)', { requireScope: true });
+      expect(result.valid).toBe(false);
+      expect(result.errors.some(e => e.includes('Scope is required'))).toBe(true);
+    });
+
+    it('accepts a scope in the header when the description has parentheses', () => {
+      const result = validateCommitMessage('feat(core): add support (v2)', { requireScope: true });
+      expect(result.valid).toBe(true);
     });
 
     it('enforces requireBody with custom types', () => {

@@ -278,6 +278,19 @@ export function formatCodeActions(actions: CodeAction[] | null): string {
 }
 
 /**
+ * A WorkspaceEdit.documentChanges entry: a text edit, or a resource operation
+ * (create, rename, delete) that the client type does not describe.
+ */
+interface DocumentChange {
+  kind?: string;
+  uri?: string;
+  oldUri?: string;
+  newUri?: string;
+  textDocument?: { uri: string };
+  edits?: Array<{ range: Range; newText: string }>;
+}
+
+/**
  * Format workspace edit
  */
 export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
@@ -300,7 +313,21 @@ export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
   }
 
   if (edit.documentChanges) {
-    for (const docChange of edit.documentChanges) {
+    for (const docChange of edit.documentChanges as DocumentChange[]) {
+      if (docChange.kind !== undefined) {
+        const renamed = docChange.newUri !== undefined;
+        if (renamed ? docChange.oldUri === undefined : docChange.uri === undefined) {
+          throw new Error(`malformed ${docChange.kind} resource operation`);
+        }
+        const target = renamed
+          ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri ?? '')}`
+          : uriToPath(docChange.uri ?? '');
+        lines.push(`${docChange.kind}: ${target}`);
+        continue;
+      }
+      if (!docChange.textDocument || !docChange.edits) {
+        throw new Error('malformed document change');
+      }
       const path = uriToPath(docChange.textDocument.uri);
       lines.push(`File: ${path}`);
       for (const change of docChange.edits) {
@@ -331,8 +358,12 @@ export function countEdits(edit: WorkspaceEdit | null): { files: number; edits: 
   }
 
   if (edit.documentChanges) {
-    files += edit.documentChanges.length;
-    edits += edit.documentChanges.reduce((sum, doc) => sum + doc.edits.length, 0);
+    for (const doc of edit.documentChanges as DocumentChange[]) {
+      files += 1;
+      if (doc.kind !== undefined) continue;
+      if (!doc.edits) throw new Error('malformed document change');
+      edits += doc.edits.length;
+    }
   }
 
   return { files, edits };

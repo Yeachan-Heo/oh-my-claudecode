@@ -130,10 +130,12 @@ describe("project memory frame", () => {
       expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: " TRUE " })).toBe(true);
     });
 
-    it("stays off for any other value", () => {
+    it("is off for 0, false and any other value", () => {
       expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: "0" })).toBe(false);
+      expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: " FALSE " })).toBe(false);
       expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: "yes" })).toBe(false);
       expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: "" })).toBe(false);
+      expect(projectMemoryFrameEnabled({ OMC_PROJECT_MEMORY_FRAME: "2" })).toBe(false);
     });
   });
 
@@ -342,13 +344,22 @@ describe("project memory frame", () => {
   });
 
   describe("PreCompact message", () => {
-    it("keeps the previous wording and no frame when the variable is unset", async () => {
+    it("keeps the previous wording and no frame when the variable is 0", async () => {
+      process.env.OMC_PROJECT_MEMORY_FRAME = "0";
       const result = await processPreCompact(baseInput);
       const message = String(result.systemMessage ?? "");
       expect(message).toContain(OLD_PRECOMPACT_FIRST);
       expect(message).toContain(OLD_PRECOMPACT_IMPORTANT);
       expect(message).not.toContain("[REFERENCE ONLY]");
       expect(message).not.toContain(NEW_PRECOMPACT_FIRST);
+    });
+
+    it("keeps the previous wording and no frame by default, when the variable is unset", async () => {
+      const result = await processPreCompact(baseInput);
+      const message = String(result.systemMessage ?? "");
+      expect(message).toContain(OLD_PRECOMPACT_FIRST);
+      expect(message).toContain(OLD_PRECOMPACT_IMPORTANT);
+      expect(message).not.toContain("[REFERENCE ONLY]");
     });
 
     it("adds the frame before the summary and switches the wording when the variable is on", async () => {

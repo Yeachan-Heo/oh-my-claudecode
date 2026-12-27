@@ -8,8 +8,11 @@
  */
 
 import { StringDecoder } from 'string_decoder';
+import { z } from 'zod';
+import type { OutputContext } from '../../grouped-file-output.js';
 
-export const LSP_DAEMON_PROTOCOL_VERSION = 1;
+// Version 2 added the output context of each call. A daemon of another version is not attached to.
+export const LSP_DAEMON_PROTOCOL_VERSION = 2;
 
 /** Upper bound on one message, so a broken peer cannot grow the read buffer without limit. */
 export const LSP_DAEMON_MAX_LINE_LENGTH = 8 * 1024 * 1024;
@@ -21,7 +24,7 @@ export interface LspToolResult {
 
 export type LspDaemonRequest =
   | { id: string; method: 'attach' }
-  | { id: string; method: 'call'; tool: string; args: Record<string, unknown> }
+  | { id: string; method: 'call'; tool: string; args: Record<string, unknown>; context: OutputContext }
   | { id: string; method: 'cancel' };
 
 export type LspDaemonResponse = { id: string; result: unknown } | { id: string; error: string };
@@ -56,9 +59,22 @@ export function encodeMessage(message: LspDaemonRequest | LspDaemonResponse): st
   return JSON.stringify(message) + '\n';
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const responseSchema = z.union([
+  z.object({ id: z.string(), result: z.unknown().refine((value) => value !== undefined) }).strict(),
+  z.object({ id: z.string(), error: z.string() }).strict(),
+]);
+
+const requestSchema = z.union([
+  z.object({ id: z.string(), method: z.literal('attach') }).strict(),
+  z.object({ id: z.string(), method: z.literal('cancel') }).strict(),
+  z.object({
+    id: z.string(),
+    method: z.literal('call'),
+    tool: z.string(),
+    args: z.record(z.unknown()),
+    context: z.object({ groupedOutput: z.boolean(), cwd: z.string() }).strict(),
+  }).strict(),
+]);
 
 /** Parses one line into a response, or null when it is not a well-formed response. */
 export function parseResponse(line: string): LspDaemonResponse | null {
@@ -68,12 +84,8 @@ export function parseResponse(line: string): LspDaemonResponse | null {
   } catch {
     return null;
   }
-  if (!isRecord(value) || typeof value.id !== 'string') return null;
-  const hasResult = 'result' in value;
-  const hasError = 'error' in value;
-  if (hasResult === hasError) return null;
-  if (hasError && typeof value.error !== 'string') return null;
-  return value as LspDaemonResponse;
+  const parsed = responseSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 /** Parses one line into a request, or null when it is not a well-formed request. */
@@ -84,10 +96,6 @@ export function parseRequest(line: string): LspDaemonRequest | null {
   } catch {
     return null;
   }
-  if (!isRecord(value) || typeof value.id !== 'string') return null;
-  if (value.method === 'attach' || value.method === 'cancel') return value as LspDaemonRequest;
-  if (value.method === 'call' && typeof value.tool === 'string' && isRecord(value.args)) {
-    return value as LspDaemonRequest;
-  }
-  return null;
+  const parsed = requestSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }

@@ -111,6 +111,8 @@ export function analyzeLog(logPath: string): SentinelStats {
       // Skip malformed lines
       continue;
     }
+    // Skip lines that parse to a non-object (null, numbers, arrays)
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
 
     stats.total_runs++;
 

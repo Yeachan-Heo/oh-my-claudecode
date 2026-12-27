@@ -71,15 +71,20 @@ function pathOfUri(uri: string): string {
   }
 }
 
-/** Group edits by file. Both `changes` and `documentChanges` are read. */
-function groupEdits(edit: WorkspaceEdit): Map<string, TextEdit[]> {
-  const byPath = new Map<string, TextEdit[]>();
+/**
+ * Group edits by file. Each batch keeps its own boundary: the batches of one file apply in order.
+ * `documentChanges` takes precedence over `changes` when it has entries (LSP 3.17); an empty list leaves `changes` in use.
+ */
+function groupEdits(edit: WorkspaceEdit): Map<string, TextEdit[][]> {
+  const byPath = new Map<string, TextEdit[][]>();
   const add = (path: string, edits: TextEdit[]): void => {
-    byPath.set(path, [...(byPath.get(path) ?? []), ...edits]);
+    if (edits.length > 0) byPath.set(path, [...(byPath.get(path) ?? []), edits]);
   };
 
-  for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
-    add(pathOfUri(uri), edits);
+  if (!edit.documentChanges?.length) {
+    for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
+      add(pathOfUri(uri), edits);
+    }
   }
 
   for (const change of (edit.documentChanges ?? []) as DocumentChange[]) {
@@ -114,6 +119,9 @@ function lineStarts(content: string): number[] {
 function offsetOf(content: string, starts: number[], position: Position): number {
   const start = starts[position.line];
   if (start === undefined) refuse(`line ${position.line + 1} is outside the file`);
+  if (!Number.isInteger(position.character) || position.character < 0) {
+    refuse(`invalid character ${position.character} on line ${position.line + 1}`);
+  }
   let end = start;
   while (end < content.length && content[end] !== '\n' && content[end] !== '\r') end++;
   return Math.min(start + position.character, end);
@@ -143,7 +151,7 @@ function applyTextEdits(content: string, edits: TextEdit[], path: string): strin
 }
 
 /** The real path decides: a link inside the root is allowed only when its target is inside the root too. */
-function planFile(path: string, edits: TextEdit[], rootReal: string, serverText: string | undefined): PlannedFile {
+function planFile(path: string, batches: TextEdit[][], rootReal: string, serverText: string | undefined): PlannedFile {
   let real: string;
   try {
     real = realpathSync(path);
@@ -166,9 +174,9 @@ function planFile(path: string, edits: TextEdit[], rootReal: string, serverText:
 
   return {
     path: real,
-    content: applyTextEdits(text, edits, path),
+    content: batches.reduce((content, edits) => applyTextEdits(content, edits, path), text),
     mode: stat.mode & 0o777,
-    edits: edits.length,
+    edits: batches.reduce((sum, edits) => sum + edits.length, 0),
   };
 }
 
@@ -184,9 +192,8 @@ export function applyWorkspaceEdit(
   const planned: PlannedFile[] = [];
   const seen = new Set<string>();
 
-  for (const [path, edits] of groupEdits(edit)) {
-    if (edits.length === 0) continue;
-    const file = planFile(path, edits, rootReal, options.openText(path));
+  for (const [path, batches] of groupEdits(edit)) {
+    const file = planFile(path, batches, rootReal, options.openText(path));
     if (seen.has(file.path)) refuse(`two edits target the same file: ${file.path}`);
     seen.add(file.path);
     planned.push(file);

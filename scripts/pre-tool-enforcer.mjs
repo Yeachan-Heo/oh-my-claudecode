@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process */
+/* global process, URL, console, Buffer */
 
 /**
  * PreToolUse Hook: OMC Reminder Enforcer (Node.js)
@@ -7,14 +7,19 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
+import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
+import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { CONFLICT_WRITE_TOOL, OFFLOAD_WRITE_TOOL, offloadTargetsOf, offloadWriteRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
@@ -22,30 +27,61 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
-import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
+import { readDedupDenial } from './lib/read-dedup.mjs';
+import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
+import { writeReadSkeleton } from './lib/code-skeleton.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { loadSecretLiterals } from './lib/secret-literals.mjs';
+import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
-import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
-import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { canonicalTeamRole, DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
+import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
+import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
+import { anyPathJudge, bashWriteTargets, subLists } from './lib/bash-write-targets.mjs';
+import { ansiValue, tokenizeBash } from './lib/shell-parse.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
+import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { evaluateSecretSubagentCall, isCodexPreToolUse, loadSecretCommandRules, secretDenyOutput, secretSandboxDeny, withSecretCommand } from './lib/secret-hook.mjs';
+import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { evaluateEffectGuard } from './lib/effect-guard.mjs';
+import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
+import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { checkedOutBranch, claimFile, fileClaimWarning, fileLocksOn, markFileClaimWarned } from './lib/file-edit-claims.mjs';
+import { absoluteClaimTargets, absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
+import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -134,7 +170,7 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
@@ -472,7 +508,7 @@ function toSafeSkillName(name) {
  * loadSkillsFromDirectory's entitlement filter. Hidden skills must never be
  * suggested as invocable, even when their directory exists on disk.
  */
-let cachedCanonicalSkillRegistry = null;
+const canonicalSkillRegistryByDirectory = new Map();
 
 /**
  * Build the canonical bundled-skill registry exactly like the runtime loader
@@ -484,10 +520,12 @@ let cachedCanonicalSkillRegistry = null;
  * - the first claim of a name wins (seenNames dedup), so a directory whose
  *   name is claimed as another skill's alias is not registered under its own
  *   name.
+ * Skill states are read for `directory`, the working directory of the hook call, and the registry is cached per directory.
  * Returns Map<lowercaseName, primaryName>.
  */
-function buildCanonicalSkillRegistry() {
-  if (cachedCanonicalSkillRegistry) return cachedCanonicalSkillRegistry;
+function buildCanonicalSkillRegistry(directory) {
+  const cached = canonicalSkillRegistryByDirectory.get(directory);
+  if (cached) return cached;
   const registry = new Map();
   for (const skillsDir of getPluginSkillsDirs()) {
     let entries = [];
@@ -514,6 +552,8 @@ function buildCanonicalSkillRegistry() {
         continue;
       }
       const primary = toSafeSkillName(parsed.primary || entry.name);
+      // Opt-in skill states: a skill that is off under its registered name is left out, aliases included.
+      if (isSkillOffByState(primary, directory)) continue;
       const allNames = [primary, ...parsed.aliases.map(toSafeSkillName)];
       for (const candidate of allNames) {
         const key = candidate.toLowerCase();
@@ -522,7 +562,7 @@ function buildCanonicalSkillRegistry() {
       }
     }
   }
-  cachedCanonicalSkillRegistry = registry;
+  canonicalSkillRegistryByDirectory.set(directory, registry);
   return registry;
 }
 
@@ -622,7 +662,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
   // Canonical registry first: covers primaries and aliases (incl. collisions
   // like learner -> skillify, cancel-ralph -> cancel).
-  const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
+  const canonicalPrimary = buildCanonicalSkillRegistry(directory).get(foldedName);
   if (canonicalPrimary) return { primary: canonicalPrimary };
   // Bare identifiers stop here: the directory shortcut is reserved for the
   // pinned plugin namespace so native/session-defined agents (e.g. `Plan`)
@@ -643,7 +683,10 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      const safePrimary = toSafeSkillName(primary);
+      // Opt-in skill states: an off skill is not suggested under its registered name.
+      if (isSkillOffByState(safePrimary, directory)) return null;
+      return { primary: safePrimary };
     }
   }
   return null;
@@ -819,8 +862,6 @@ function shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText) {
 
 // --- Jev script-side shadow points ---
 
-const SLOP_WARNING_QUESTIONS = JEV_POINTS['slop-warning'].variants.script.questionSets[0];
-
 const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script.questionSets[0];
 
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds two sentences to the effort question and a clause to
@@ -925,38 +966,6 @@ function effortFromScore(score, maxEffort) {
   const fraction = score - below;
   const index = fraction < 0.5 ? below : fraction > 0.5 ? below + 1 : below % 2 === 0 ? below : below + 1;
   return capEffort(EFFORT_LEVELS[index], maxEffort);
-}
-
-// OMC_JEV_SLOP_WARNING_APPLY=1 lets the active `slop-warning` answer decide whether the
-// warning is shown. Off by default: the heuristic decides and the answer is only logged.
-function isSlopWarningApplyEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_SLOP_WARNING_APPLY ?? '').trim().toLowerCase());
-}
-
-// Probability of "yes" at or above which the active answer warns. Default 0.8;
-// OMC_JEV_SLOP_WARNING_THRESHOLD overrides it with a number above 0 up to 1.
-const DEFAULT_SLOP_WARNING_THRESHOLD = 0.8;
-
-function resolveSlopWarningThreshold(env = process.env) {
-  const raw = String(env.OMC_JEV_SLOP_WARNING_THRESHOLD ?? '').trim();
-  if (!raw) return DEFAULT_SLOP_WARNING_THRESHOLD;
-  const value = Number(raw);
-  if (Number.isFinite(value) && value > 0 && value <= 1) return value;
-  if (env.OMC_JEV_QUIET !== '1') {
-    console.error('[jev] slop-warning: OMC_JEV_SLOP_WARNING_THRESHOLD=' + raw.slice(0, 40) + ' is not a number above 0 up to 1; using ' + DEFAULT_SLOP_WARNING_THRESHOLD);
-  }
-  return DEFAULT_SLOP_WARNING_THRESHOLD;
-}
-
-function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode, waitForAnswer) {
-  return recordJevShadow({
-    point: 'slop-warning',
-    state: { toolName, toolInput },
-    questions: SLOP_WARNING_QUESTIONS,
-    heuristic: warned,
-    permissionMode,
-    waitForAnswer,
-  });
 }
 
 const MODEL_ROUTING_METADATA_MAX_CHARS = 500;
@@ -1621,30 +1630,12 @@ function generateSlopWarning(data, toolName) {
   const inspectedText = collectStringValues(toolInput)
     .concat(collectStringValues(promptLikeFields))
     .join('\n');
-  let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
-  let appliedAction = null;
-  const applyAnswer = isSlopWarningApplyEnabled();
-  const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
-  if (applyAnswer) {
-    // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
-    const noul = jevNoulOf(jevResult, 'slop_advisory');
-    if (noul !== undefined) {
-      const activeWarning = noul >= resolveSlopWarningThreshold();
-      if (activeWarning !== warned) {
-        appliedAction = {
-          action: { from: warned ? 'warn' : 'none', to: activeWarning ? 'warn' : 'none', noul },
-        };
-      }
-      warned = activeWarning;
-    }
-  }
-  if (!warned) return { warning: '', appliedAction };
+  if (!shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText)) return '';
 
-  const warning = '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
+  return '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
     'Do not make potential slop: avoid ad-hoc fallback layers, workaround shims, or environment-specific patches unless explicitly justified. ' +
     'For architecture concerns, consult the architect for a concrete design first. ' +
     'If this seems environment-specific, ask the user to confirm constraints before proceeding.';
-  return { warning, appliedAction };
 }
 
 function combineHookMessages(...messages) {
@@ -1727,9 +1718,7 @@ function shouldEmitAdvisoryMessage(stateDir, sessionId, message) {
       state.entries = pruneAdvisoryThrottleEntries(state.entries, nowMs, cooldownMs);
       state.updated_at = new Date(nowMs).toISOString();
       mkdirSync(dirname(throttlePath), { recursive: true });
-      const tmpPath = `${throttlePath}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, throttlePath);
+      atomicWriteFileSync(throttlePath, JSON.stringify(state, null, 2));
     }
 
     return shouldEmit;
@@ -2012,6 +2001,27 @@ async function getTodoStatus(directory, data) {
   return '';
 }
 
+// omc_info (opt-in group info) reads the permission mode of the session from this file. The switch is read from the hook's
+// own environment; a group named in OMC_DISABLE_TOOLS stays off, as in the server.
+const PERMISSION_MODE_FILE = 'permission-mode.json';
+
+function isInfoGroupOn() {
+  const names = (value) => (value || '').split(',').map((name) => name.trim().toLowerCase());
+  return names(process.env.OMC_ENABLE_TOOLS).includes('info') && !names(process.env.OMC_DISABLE_TOOLS).includes('info');
+}
+
+// The record is advisory: a failed write keeps the previous value and never blocks the tool call.
+async function recordPermissionMode(directory, sessionId, permissionMode) {
+  try {
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'permission', sessionId, { fileName: PERMISSION_MODE_FILE });
+    let recorded = null;
+    try { recorded = JSON.parse(readFileSync(writePath, 'utf8')).permission_mode; } catch { /* no record yet */ }
+    if (recorded === permissionMode) return;
+    const { atomicWriteFileSync } = await import('./lib/atomic-write.mjs');
+    atomicWriteFileSync(writePath, `${JSON.stringify({ permission_mode: permissionMode })}\n`);
+  } catch { /* advisory only */ }
+}
+
 function isValidSessionId(sessionId) {
   return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId);
 }
@@ -2075,7 +2085,8 @@ function normalizePhase(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : '';
 }
 
-function isUltragoalTerminalState(state, directory) {
+// omcRoot is the state root the hook resolved (resolveOmcStateRoot), the same root the Stop hook reads the plan from.
+function isUltragoalTerminalState(state, omcRoot) {
   if (!state || typeof state !== 'object') return true;
   if (state.active === false) return true;
   if (typeof state.completed_at === 'string' && state.completed_at.length > 0) return true;
@@ -2084,14 +2095,11 @@ function isUltragoalTerminalState(state, directory) {
   const phase = normalizePhase(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
-  if (!plan || typeof plan !== 'object') return false;
-  if (plan.aggregateCompletion?.status === 'complete') return true;
-  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.every(goal => {
-    const status = normalizePhase(goal?.status);
-    return status === 'complete' || status === 'review_blocked';
-  });
+  // Plan-aware judgement with OMC_JEV_STOP_PROGRESS=1 or when the state names a plan (the same rule as the Stop hook);
+  // otherwise the legacy goals.json decides, as before.
+  const planAware = isDenialSwitchOn('OMC_JEV_STOP_PROGRESS') || hasPlanId(state.plan_id);
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, state.plan_id) : join(omcRoot, 'ultragoal');
+  return ultragoalPlanTerminal(readJsonFile(join(planDir, 'goals.json')), planAware);
 }
 
 function readSessionModeState(stateDir, mode, sessionId) {
@@ -2109,7 +2117,7 @@ function readSessionModeState(stateDir, mode, sessionId) {
   return { state: null, path: '' };
 }
 
-function getExpectedUltragoalObjective(state, directory) {
+function getExpectedUltragoalObjective(state, omcRoot) {
   const candidates = [
     state?.claude_goal_objective,
     state?.claudeGoalObjective,
@@ -2123,7 +2131,7 @@ function getExpectedUltragoalObjective(state, directory) {
     if (typeof value === 'string' && value.trim()) return value.trim();
   }
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(omcRoot, 'ultragoal', 'goals.json'));
   if (typeof plan?.claudeObjective === 'string' && plan.claudeObjective.trim()) return plan.claudeObjective.trim();
   if (typeof plan?.aggregateCompletion?.objective === 'string' && plan.aggregateCompletion.objective.trim()) {
     return plan.aggregateCompletion.objective.trim();
@@ -2280,7 +2288,7 @@ function extractClaudeGoalSnapshot(data, sessionId, cwd) {
 }
 
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
-const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans)(?:\s|$)/;
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans|steer|classify-blocker)(?:\s|$)/;
 
 function isCancelSkillBootstrapTool(toolName, toolInput) {
   const skillName = extractSkillName(toolInput);
@@ -2317,11 +2325,13 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
 function activeUltragoalState(stateDir, directory, sessionId) {
-  const state = readSessionModeState(stateDir, 'ultragoal', sessionId).state;
+  const { state, path } = readSessionModeState(stateDir, 'ultragoal', sessionId);
   if (!state?.active) return null;
+  // The shared ultragoal state without session_id names no session, so it is not this session's run.
+  if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
-  if (isUltragoalTerminalState(state, directory)) return null;
+  if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
 }
@@ -2336,7 +2346,7 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
   const state = activeUltragoalState(stateDir, directory, sessionId);
   if (!state) return null;
 
-  const expected = getExpectedUltragoalObjective(state, directory);
+  const expected = getExpectedUltragoalObjective(state, dirname(stateDir));
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
   // With the text cleaning switch on the deny reason shows the expected objective cleaned and not cut, so the objectives are
   // compared in their cleaned form: a goal typed from that text matches an expected objective that contains a removed character.
@@ -2634,11 +2644,12 @@ const SKILL_PROTECTION_MAP = {
   'deep-interview': 'heavy',
   review: 'medium', 'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  sciomc: 'medium', learner: 'medium', 'omc-setup': 'medium',
+  // Retired names (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they have no skill and keep no state.
+  'omc-setup': 'medium',
   setup: 'medium',        // alias for omc-setup
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
+  'project-session-manager': 'medium',
   psm: 'medium',          // alias for project-session-manager
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  'ralph-init': 'medium',
   release: 'medium',
 
   // === Heavy protection (long-running, 10 reinforcements) ===
@@ -2680,12 +2691,71 @@ function isForceInheritEnabled() {
   return config.routing?.forceInherit === true;
 }
 
+// Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
+// the registry and denied at the Skill tool. A config file that cannot be read enforces nothing; the other file still applies.
+let cachedSkillStateLists = null;
+let cachedSkillStateCwd;
+function skillStateListsForHook(cwd) {
+  if (!cachedSkillStateLists || cachedSkillStateCwd !== cwd) {
+    cachedSkillStateLists = resolveSkillStatesFailOpen({ cwd });
+    cachedSkillStateCwd = cwd;
+  }
+  return cachedSkillStateLists;
+}
+
+function isSkillOffByState(name, directory) {
+  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
+}
+
+// The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
+function rawSkillNameOf(data) {
+  const toolInput = data.toolInput || data.tool_input || {};
+  const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
+  return typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+}
+
+function evaluateSkillStateDeny(rawSkillName, directory) {
+  if (!skillStatesEnabled()) return null;
+  const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
+  if (!key) return null;
+  const state = skillStateOf(key, skillStateListsForHook(directory));
+  if (state.state !== 'off') return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: skillStateDenialReason(key, state.by, { cwd: directory }),
+    },
+  };
+}
+
 function extractSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
   if (typeof rawSkill !== 'string' || !rawSkill.trim()) return null;
   const normalized = rawSkill.trim();
   return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
+}
+
+// A symbolic link below the state directory is never written through: the write is refused instead.
+function isSymbolicLinkPath(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// True when any component below the state directory, down to the path, is a symbolic link.
+// The state directory itself is not checked: it may be a link (e.g. .omc/state), as in development setups.
+function pathHasSymbolicLink(stateDir, path) {
+  let current = stateDir;
+  for (const part of path.slice(stateDir.length).split(/[\\/]/).filter(Boolean)) {
+    current = join(current, part);
+    if (isSymbolicLinkPath(current)) return true;
+  }
+  return false;
 }
 
 function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
@@ -2701,6 +2771,7 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     ? join(stateDir, 'sessions', safeSessionId)
     : stateDir;
   const targetPath = join(targetDir, 'skill-active-state.json');
+  if (pathHasSymbolicLink(stateDir, targetPath)) return;
 
   // Nesting guard: when a skill (e.g. omc-setup) invokes a child skill
   // (e.g. mcp-setup), the child must not overwrite the parent's active state.
@@ -2737,13 +2808,11 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
-    const tmpPath = targetPath + '.tmp';
     const envelope = {
       ...state,
       _meta: { written_at: now, mode: 'skill-active', ...(safeSessionId ? { sessionId: safeSessionId } : {}) },
     };
-    writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { mode: 0o600 });
-    renameSync(tmpPath, targetPath);
+    atomicWriteFileSync(targetPath, JSON.stringify(envelope, null, 2));
   } catch {
     // Best-effort; don't fail the hook
   }
@@ -2759,13 +2828,11 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
 
   for (const statePath of paths) {
     try {
-      if (!existsSync(statePath)) continue;
+      if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
       delete state.awaiting_confirmation;
-      const tmpPath = statePath + '.tmp';
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, statePath);
+      atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
       // Best-effort; don't fail the hook
     }
@@ -2808,20 +2875,17 @@ async function recordToolInvocation(data, directory) {
   } catch { /* best-effort, never block tool execution */ }
 }
 
-// Codex identifies plugin hooks with PLUGIN_ROOT and does not accept the
-// common continue/suppressOutput fields on PreToolUse. Its updatedInput shape
-// also requires an explicit allow decision.
-function isCodexPreToolUse(input) {
-  return Boolean(process.env.PLUGIN_ROOT) ||
-    Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
-}
-
 // The file writers reach the opt-in shell checks whatever their path field says: a relative path (read from the cwd of the input) or a symbolic link can name /dev.
 function isDevFileCall(toolName) {
-  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
+  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName) || isEditFileTool(toolName);
 }
 
-// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
+// The calls whose command text the shell guards read: Bash, and Monitor when it carries a command string (a Monitor without one has no text to read).
+function isShellCommandCall(toolName, toolInput) {
+  return toolName === 'Bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
+}
+
+// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, the snapshot note of the git guardrails and the loop guard, OMC_LOOP_GUARD) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -2838,24 +2902,110 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// The note of a Bash rewrite (OMC_BASH_INTERCEPT, bash-intercept.mjs) rides on the output that carries the new command (updatedInput), unless
-// it denies. The note is set only when the rewrite is decided, after every refusal, so an output without updatedInput never takes it.
-let rewriteNote = '';
-function withRewriteNote(output) {
-  if (!rewriteNote || !output || typeof output !== 'object') return output;
+// The instruction of a tool policy in the instruct decision (lib/tool-policy.mjs) rides on the output of the call, unless it denies.
+let toolPolicyContext = '';
+function withToolPolicyContext(output) {
+  if (!toolPolicyContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  if (hookOutput.permissionDecision === 'deny' || hookOutput.updatedInput === undefined) return output;
+  if (hookOutput.permissionDecision === 'deny') return output;
   const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext
-    ? `${rewriteNote}
+    ? `${toolPolicyContext}
 
 ${hookOutput.additionalContext}`
-    : rewriteNote;
+    : toolPolicyContext;
   const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
-  delete merged.suppressOutput; // the note is meant to be seen
-  rewriteNote = '';
+  delete merged.suppressOutput; // the instruction is meant to be seen
+  toolPolicyContext = '';
   return merged;
 }
 
+// The note of a change to the tool input (a Bash rewrite, bash-intercept.mjs, or an image copy, OMC_IMAGE_DOWNSCALE) rides on the output that carries the new input (updatedInput), unless
+// it denies. The note is set only when the rewrite is decided, after every refusal, so an output without updatedInput never takes it.
+let updatedInputNote = '';
+function withUpdatedInputNote(output) {
+  if (!updatedInputNote || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny' || hookOutput.updatedInput === undefined) return output;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext
+    ? `${updatedInputNote}
+
+${hookOutput.additionalContext}`
+    : updatedInputNote;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the note is meant to be seen
+  updatedInputNote = '';
+  return merged;
+}
+
+// The real path of `path` as realpathSync.native spells it: the plain realpathSync keeps an 8.3 short name on Windows (RUNNER~1), where git and os.tmpdir() may give the long one, so the paths compared must come from the native call. For a path that does not exist yet (ENOENT, or ENOTDIR when a parent is a file), the real path of its nearest existing ancestor with the rest appended. Any other error gives null, and the caller makes no copy.
+function realpathOfNearest(path) {
+  const rest = [];
+  let current = resolve(path);
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...rest);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return null;
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      rest.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+// True when the real path `path` is `root` or lies below it.
+function isWithin(path, root) {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
+// file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
+// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows the `Settings` value under `HKLM` or `HKCU` `SOFTWARE\Policies\ClaudeCode` counts as well, and a Windows managed settings file counts like the file of the system; in WSL the function is always off), when the file or its real path is a private
+// path of OMC_JEV_COMPACT_PRIVATE_PATHS, when a settings file cannot be read, or when a path cannot be resolved (other than a missing one). The note names the original and both sizes.
+function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
+  if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
+  if (permissionMode === 'auto') return null;
+  const cwd = directory || process.cwd();
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || cwd;
+  const original = resolve(cwd, toolInput.file_path);
+  const realOriginal = realpathOfNearest(original);
+  const realProject = realpathOfNearest(projectDir);
+  const realImages = realpathOfNearest(join(stateDir, 'images'));
+  if (!realOriginal || !realProject || !realImages || !isWithin(realOriginal, realProject) || !isWithin(realImages, realProject)) return null;
+  // A private path is matched as the user wrote it (a short 8.3 name stays short); its real path is matched after the candidate check, below.
+  const hidePaths = privatePathMask(process.env);
+  if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
+  // The policy check (a registry read on Windows) runs only for a PNG whose header is above the bound (isDownscaleCandidate): every other Read stops here.
+  // That test reads no pixels, so an interlaced, 16-bit or tRNS PNG above the bound still gets the check, and then no copy.
+  if (!isDownscaleCandidate({ toolName, toolInput: { ...toolInput, file_path: original }, cwd })) return null;
+  // An absolute private entry also counts as its real path, the spelling realpathOfNearest gives (a link, or a short 8.3 name on Windows). Only a candidate
+  // pays for these realpaths, and only the entries privatePathMask reads (the first 200) are resolved.
+  const realEntries = privatePathEntries(process.env).filter((entry) => isAbsolute(entry)).map((entry) => realpathOfNearest(entry));
+  if (realEntries.includes(null)) return null;
+  const hideRealPaths = privatePathMask({ OMC_JEV_COMPACT_PRIVATE_PATHS: realEntries.join(',') });
+  if (hideRealPaths && (hideRealPaths(original) !== original || hideRealPaths(realOriginal) !== realOriginal)) return null;
+  try {
+    const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
+    if (settings.orgPolicyPresent(getClaudeConfigDir())) return null;
+    const files = [join(getClaudeConfigDir(), 'settings.json')];
+    for (const source of new Set([projectDir, cwd])) {
+      for (const entry of settings.projectSettingSources(source)) files.push(entry.file);
+    }
+    if (files.some((file) => settings.settingsReadRules(file, 'settings').length > 0)) return null;
+  } catch {
+    return null;
+  }
+  // The checked path is the one that is read: a `link/..` segment resolves differently in the kernel than in path.resolve.
+  const downscaled = downscaledReadInput({ toolName, toolInput: { ...toolInput, file_path: original }, cwd, stateDir });
+  if (!downscaled) return null;
+  const { original: source, from, to } = downscaled;
+  return {
+    updatedInput: downscaled.toolInput,
+    note: `[OMC IMAGE DOWNSCALE] ${source} is ${from.width}x${from.height} px; this Read returns a ${to.width}x${to.height} px copy (OMC_IMAGE_DOWNSCALE=1).`,
+  };
+}
 // The text of the content rules that matched with action remind (OMC_CONTENT_RULES=1, content-rules.mjs) rides on whatever output the
 // hook emits, unless it denies. Their once-rules count as fired only when the text is attached here, so a call that a later guard
 // refuses keeps them for the next call that passes.
@@ -2900,11 +3050,26 @@ function withHandoffContext(output) {
 // no denial path needs to give one back. The SubagentStart, SubagentStop and PostToolUseFailure hooks commit or
 // release the reservation. A read error of the pool state never refuses (fail-open).
 let poolPending = null; // set by evaluateAgentPool when the occupancy check passed: what settlePoolReservation reserves
-function evaluateAgentPool(toolName, data, stateDir) {
+// The spend ceiling (scripts/lib/spend-admission.mjs, OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD) is measured here, once the
+// call passed the occupancy check, and admitted under the pool lock in settlePoolReservation. With the ceiling on, the reservations
+// are kept even with the pool off, and the occupancy limit counts only with the pool on.
+// A ceiling variable set to a value that is not a positive number: a refusal in hard mode, a warning in soft mode.
+function invalidCeilingNote(invalid, stateDir) {
+  if (invalid.length === 0) return {};
+  const reason = spendReason('spend_ceiling_invalid', { name: invalid[0] });
+  return spendMode(process.env) === 'hard' ? { refuse: reason, stateDir } : { warn: reason, stateDir };
+}
+
+function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   poolPending = null;
-  if (!poolEnabled()) return null;
+  const invalid = invalidCeilingsOf(process.env);
+  if (!agentPoolActive()) {
+    if (invalid.length > 0) poolPending = { ...invalidCeilingNote(invalid, stateDir), reserve: false };
+    return null;
+  }
+  const policy = spendPolicy(process.env);
   const dir = poolDir(process.env, stateDir);
-  const limit = agentLimit();
+  const limit = poolEnabled() ? agentLimit() : 0;
   const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : '';
   const toolUseId = typeof data?.tool_use_id === 'string' ? data.tool_use_id : '';
@@ -2926,8 +3091,33 @@ function evaluateAgentPool(toolName, data, stateDir) {
   if (decision === 'deny') {
     return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[AGENT POOL] ${refusalText(occupied, limit)}` } };
   }
-  if (decision === 'allow') poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir };
+  // An unreadable pool still goes to settlePoolReservation under a ceiling: there the spend admission fails closed.
+  if (decision === 'allow' || (decision === 'unreadable' && policy !== null)) {
+    const spend = policy === null ? null : measureLaunchSpend(policy, omcRoot, data);
+    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend, reserve: true, ...invalidCeilingNote(invalid, stateDir) };
+  }
   return null;
+}
+
+// The spend of the window for one launch: the session transcript is read into the ledger first. A transcript that is missing or unreadable is not zero spend.
+function measureLaunchSpend(policy, omcRoot, data) {
+  const transcriptPath = typeof data?.transcript_path === 'string' && data.transcript_path ? data.transcript_path : null;
+  let measured;
+  try {
+    measured = transcriptPath === null
+      ? { error: 'spend_measurement_unreadable' }
+      : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
+  } catch {
+    measured = { error: 'spend_measurement_unreadable' };
+  }
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed };
+}
+
+// Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).
+function withAdditionalContext(output, text) {
+  const hookSpecificOutput = output?.hookSpecificOutput ?? { hookEventName: 'PreToolUse' };
+  const prior = typeof hookSpecificOutput.additionalContext === 'string' && hookSpecificOutput.additionalContext ? `${hookSpecificOutput.additionalContext}\n` : '';
+  return { ...output, hookSpecificOutput: { ...hookSpecificOutput, additionalContext: `${prior}${text}` } };
 }
 
 // True when the hook output refuses the call: a deny decision, or the shapes that end in one (continue false, a block decision).
@@ -2942,15 +3132,30 @@ function settlePoolReservation(output, input) {
   const pending = poolPending;
   poolPending = null;
   if (!pending || outputDeniesCall(output)) return output;
+  if (pending.refuse) return spendDenial(pending.refuse, input, pending.stateDir);
+  if (pending.warn) output = withAdditionalContext(output, pending.warn);
+  if (!pending.reserve) return output;
   try {
-    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label });
+    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label, spend: pending.spend });
+    if (result.ok === false && result.spend) {
+      writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny', spend_code: result.spend.code });
+      return spendDenial(formatSpendReason(result.spend, pending.spend.unit), input, pending.stateDir);
+    }
     if (result.ok === false) {
       writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny' });
       const reason = denialReasonWithCounter('agent-pool', `[AGENT POOL] ${refusalText(result.occupied, result.limit)}`, input, pending.stateDir);
       return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
     }
-  } catch { /* an I/O failure: allow without a reservation (fail-open) */ }
+    if (result.warning) return withAdditionalContext(output, spendReason(result.warning, {}, pending.spend.unit));
+  } catch {
+    // An I/O failure allows the call without a reservation (fail-open), but a launch under a spend ceiling is refused: its spend is unknown.
+    if (pending.spend !== null) return spendDenial(spendReason('spend_measurement_unreadable'), input, pending.stateDir);
+  }
   return output;
+}
+
+function spendDenial(reason, input, stateDir) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denialReasonWithCounter('agent-pool', reason, input, stateDir) } };
 }
 
 // The named-only Jev point `delegation` (OMC_JEV=delegation, delegation:shadow or delegation:active; `all` never enables it,
@@ -3006,6 +3211,7 @@ const DENIAL_POLL_TOOLS = new Set(['BashOutput', 'TaskOutput']);
 const DENIAL_TEXT_NOT_DONE = 'Action NOT performed: do not write that it succeeded.';
 const DENIAL_TEXT_NO_REPEAT = 'Do not repeat the same call: do independent work or change the plan.';
 const DENIAL_WAY_OUT_GUARDS = new Set(['agent-pool', 'agent-type', 'ultragoal-goal', 'ultragoal-goal-missing']);
+const DENIAL_REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
 function denialWayOut(toolName) {
   return DENIAL_POLL_TOOLS.has(String(toolName || '').trim())
     ? 'Arm a monitor or wait for the notification.'
@@ -3028,12 +3234,35 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
       },
     });
     if (result.release) return null;
-    const texts = [DENIAL_TEXT_NOT_DONE, DENIAL_TEXT_NO_REPEAT, ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : [])];
+    // read-dedup names the identical repeat as its way out, so the do-not-repeat sentence would contradict its reason.
+    const texts = [
+      DENIAL_TEXT_NOT_DONE,
+      ...(DENIAL_REPEAT_IS_WAY_OUT.has(guard) ? [] : [DENIAL_TEXT_NO_REPEAT]),
+      ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : []),
+    ];
     const appended = [denialMarker(result.key, result.n), ...texts, result.text].filter(Boolean).join('\n\n');
     return appended ? `${reason}\n\n${appended}` : reason;
   } catch {
     return reason; // the counter never changes a denial
   }
+}
+
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an Agent or Task call runs with the block at the end of its prompt, through
+// updatedInput alone. The permission decision stays as the guards left it: the block never allows a call. A refusal or an ask
+// is left as it is.
+function withCodePointers(output, input) {
+  if (!codePointerBlock) return output;
+  const hook = output.hookSpecificOutput;
+  if (hook && (hook.permissionDecision === 'deny' || hook.permissionDecision === 'ask')) return output;
+  const base = hook?.updatedInput ?? input?.tool_input ?? input?.toolInput ?? {};
+  if (typeof base.prompt !== 'string' || base.prompt === '') return output;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      ...(hook ?? { hookEventName: 'PreToolUse' }),
+      updatedInput: { ...base, prompt: `${base.prompt}\n\n${codePointerBlock}` },
+    },
+  };
 }
 
 // Opt-in (OMC_BG_JOBS_GATE=1): a background Bash or Agent call of a subagent is recorded for its SubagentStop gate, which holds the stop
@@ -3063,8 +3292,8 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
 async function evaluateAgentYield(toolName, data, omcRoot) {
   if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
-  // Only the omc server's tool (the omc-tools server is named t): a same-named tool of another MCP server is not ours to record or allow.
-  if (toolName !== 'mcp__t__agent_yield') return undefined;
+  // Only the omc server's tool (the omc-tools server is named t, with or without the plugin prefix): a same-named tool of another MCP server is not ours to record or allow.
+  if (toolName !== 'mcp__t__agent_yield' && toolName !== 'mcp__plugin_oh-my-claudecode_t__agent_yield') return undefined;
   const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
   const { hookSessionId } = await import('./lib/agent-result-store.mjs');
   const sessionId = hookSessionId(data);
@@ -3116,18 +3345,86 @@ async function declareAgentYield(data, omcRoot) {
   return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
+// An ask from the tool policy catalog or the injection scan is held until the call is about to be allowed. Every refusal that runs
+// after it is emitted as a deny and wins; an allow becomes the ask, and the output's updatedInput is kept.
+let pendingToolAsk = null;
+function withPendingToolAsk(output) {
+  if (pendingToolAsk === null) return output;
+  const specific = output.hookSpecificOutput;
+  if (specific?.permissionDecision === 'deny' || specific?.permissionDecision === 'ask') return output;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      ...specific,
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: pendingToolAsk,
+    },
+  };
+}
+
+// The memory guard's ask, held until the call's output is known: it reaches the output unless a later guard denies the call.
+let pendingMemoryAsk = null;
+
+/**
+ * The output with the held memory ask. A deny of a later guard stays as it is; an allow takes the ask; an ask of another guard
+ * keeps its reason next to the memory reason.
+ */
+function withPendingMemoryAsk(output) {
+  if (!pendingMemoryAsk || output?.continue === false) return output;
+  const existing = output?.hookSpecificOutput;
+  if (existing?.permissionDecision === 'deny') return output;
+  const reason = existing?.permissionDecision === 'ask' && existing.permissionDecisionReason
+    ? `${pendingMemoryAsk.reason}\n${existing.permissionDecisionReason}`
+    : pendingMemoryAsk.reason;
+  return {
+    ...output,
+    hookSpecificOutput: { ...(existing ?? {}), hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason },
+  };
+}
+
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
+let secretCommandRules = null;
+
+// The notice of an automatic checkpoint that the snapshot could not take in time: it rides on the next output of the hook, once.
+let checkpointNotice = '';
+function withCheckpointNotice(output) {
+  if (!checkpointNotice || !output || typeof output !== 'object') return output;
+  const merged = { ...output, systemMessage: output.systemMessage ? `${checkpointNotice}\n${output.systemMessage}` : checkpointNotice };
+  delete merged.suppressOutput; // the notice is meant to be seen
+  checkpointNotice = '';
+  return merged;
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
-  output = withRewriteNote(output);
+  output = withCheckpointNotice(output);
+  output = withToolPolicyContext(output);
+  output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
+  output = withCodePointers(output, input);
+  output = withPendingToolAsk(output);
+  // After the tool ask, so that the memory reason is shown next to it.
+  output = withPendingMemoryAsk(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
   // the switch off the output is written as it is.
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
+  output = withSecretCommand(output, input, secretCommandRules);
   flushJevRouting(output);
+  // OpenClaw wake for pre-tool-use: allowed tools only, AskUserQuestion has its own event (non-blocking; OMC_OPENCLAW=1 only).
+  {
+    if (process.env.OMC_OPENCLAW === '1') {
+      // input is null on the DISABLE_OMC and OMC_SKIP_HOOKS exits, so it is read here only, and with optional chaining.
+      const wakeToolName = input?.tool_name || input?.toolName || '';
+      if ((input?.session_id || input?.sessionId) && wakeToolName !== 'AskUserQuestion' && output?.hookSpecificOutput?.permissionDecision !== 'deny') {
+        import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('pre-tool-use', { sessionId: input.session_id || input.sessionId, projectPath: input.cwd || process.cwd(), toolName: wakeToolName, toolInput: input.tool_input || input.toolInput }), () => {});
+      }
+    }
+  }
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -3180,10 +3477,13 @@ function emitPreToolUseOutput(output, input, space = 0) {
 // deny reason, and every output of the hook is cleaned and bounded in emitPreToolUseOutput, only when the switch is on. main()
 // loads the module right after it reads the input; with the switch off nothing is imported.
 let contextText = null;
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): the block for the prompt of the Agent or Task call being decided, set in main and added
+// to an allowed call by withCodePointers. Empty while the switch is off or the call is not an Agent or Task call.
+let codePointerBlock = '';
 // Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
 const wholeTexts = [];
-// Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit or NotebookEdit call made inside a
-// subagent whose agent_type is in the guarded list is denied unless the target is a Markdown file under <cwd>/.omc/plans/.
+// Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit, NotebookEdit, apply_patch or text_edit
+// call made inside a subagent whose agent_type is in the guarded list is denied unless the target is a Markdown file under <cwd>/.omc/plans/.
 // The list comes from OMC_PLANNER_WRITE_GUARD_TYPES (comma separated, exact match after trimming; default:
 // oh-my-claudecode:planner). Calls without agent_type and calls of other agent types pass. The path is normalized
 // lexically first. The raw path and the normalized path are then walked from the working directory the way the kernel
@@ -3196,6 +3496,12 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
+
+/** Every write tool the guards below check: the built-in writers, edit_file, the patch and text tools, and conflict_resolve and offload_task of the opt-in groups. */
+function isWriteTool(toolName) {
+  return PLAN_WRITE_TOOLS.has(toolName) || isEditFileTool(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName)
+    || OFFLOAD_WRITE_TOOL.test(toolName);
+}
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
 const PLAN_WRITE_MAX_LINKS = 40;
@@ -3249,6 +3555,17 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
+// The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file, and the two directories of custom
+// policy files (tool-policy-custom.mjs). Same paths, kept here so that the catalog module stays unloaded while none of them exists.
+function toolPolicyFilesExist(cwd) {
+  // The project files and directory sit in the project root, an ancestor of cwd, so every ancestor is checked (a superset of the root).
+  for (let dir = resolve(cwd); ; dir = join(dir, '..')) {
+    if (['tool-policies.json', 'tool-policies.local.json', 'tool-policies'].some((name) => existsSync(join(dir, '.omc', name)))) return true;
+    if (join(dir, '..') === dir) break;
+  }
+  return ['tool-policies.json', 'tool-policies'].some((name) => existsSync(join(homedir(), '.omc', name)));
+}
+
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
 function appendGuardLogRow(data, toolName, stateDir, point, row) {
   try {
@@ -3274,14 +3591,31 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
+// Built-in writers resolve relative paths against the call's cwd. The patch, text and edit_file tools resolve them against the
+// writer's project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs
+// from a subdirectory or a directory without Git.
+// The cwd the call names, else the hook's directory. freezeVerdict takes this cwd and resolves the writer root itself.
+function callCwd(data, directory) {
+  return typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+}
+
+function writeGuardCwd(toolName, data, directory) {
+  const cwd = callCwd(data, directory);
+  if (OFFLOAD_WRITE_TOOL.test(toolName)) return offloadWriteRoot(cwd);
+  return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
+}
+
+// The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
+function reviewRecordsGuardOn(env = process.env) {
+  return env.OMC_ULTRAGOAL_STRICT_GATE === '1'
+    || env.OMC_ULTRAGOAL_BOUNDARY_REVIEW === '1'
+    || String(env.OMC_ULTRAGOAL_STRICT_REVIEWERS ?? '').trim() !== '';
+}
+
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  const filePaths = [data.tool_input, data.toolInput]
-    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
-    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
-    .filter((value) => typeof value === 'string' && value.trim() !== '');
-  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  if (!reviewRecordsGuardOn() || !isWriteTool(toolName)) return null;
+  const cwd = writeGuardCwd(toolName, data, directory);
+  const recordsPath = writeToolTargets(toolName, data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
   return {
@@ -3294,38 +3628,117 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   };
 }
 
-// The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
-// toolInput, resolved against the call's cwd. Null for any other tool and when no field names a path.
-function writeTargetPath(toolName, data, directory) {
-  if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of PLAN_WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') return resolve(cwd, value);
-    }
+// The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
+function writeTargetPaths(toolName, data, directory) {
+  if (!isWriteTool(toolName)) return [];
+  const cwd = writeGuardCwd(toolName, data, directory);
+  return writeToolTargets(toolName, data).map((target) => resolve(cwd, target));
+}
+
+// The paths a Bash or Monitor command writes or moves (bashWriteTargets with anyPathJudge), resolved against the call's cwd. A removal
+// (rm, unlink, rmdir, find -delete) is no write of content, so it is not listed: a generated file may be deleted.
+// A text the scanner cannot read to its end gives no path: the guard fails open there.
+function bashCommandTargets(data, directory) {
+  const input = data.toolInput || data.tool_input || {};
+  const command = typeof input.command === 'string' ? input.command : '';
+  if (command.trim() === '') return [];
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  return bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })
+    .filter((target) => !target.unread && !REMOVAL_TARGET.test(target.what))
+    .map((target) => target.path);
+}
+
+// Opt-in edit claims (OMC_FILE_LOCKS=1): one owner per file. A write claims its target for the agent, or for the main
+// thread. A file that another live owner holds is not denied: its owner gets one warning line (fileClaimWarning) with the
+// holder's session, branch and time, and the edit goes on. A claim that is taken is also recorded in the subagent tracker
+// (file_ownership) so the HUD and the interventions see it. Fail-open: an error gives no warning.
+async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return;
+  try {
+    const distPath = join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js');
+    if (!existsSync(distPath)) return;
+    const tracker = await import(pathToFileURL(distPath).href);
+    tracker.recordFileOwnership(directory, agentId, target, sessionId);
+    tracker.flushPendingWrites(); // the tracker writes are debounced, and this hook process exits before a timer would fire
+  } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
+}
+
+// The files a call writes: the targets of a write tool, or the write targets that the Bash scanner reads in a command. Pseudo devices
+// (a redirect to /dev/null, for example) are not claimed: no agent edits them, and the /dev guard covers them. The set is DEV_SINK of
+// dev-guard.mjs, repeated here so the hook does not load the guard. Other paths under /dev, such as /dev/shm scratch files, are claimed.
+const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
+
+function fileEditTargets(toolName, data, directory) {
+  const targets = toolName === 'Bash' ? absoluteClaimTargets(data, directory).map((found) => found.path) : writeTargetPaths(toolName, data, directory);
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
+}
+
+// Warnings that the current call has given. commitFileClaimWarnings records them as given once the hook has written the warning
+// to its output; a call that stops before that is warned again on its next try.
+const pendingFileClaimWarnings = [];
+
+function commitFileClaimWarnings() {
+  for (const warning of pendingFileClaimWarnings) {
+    try {
+      markFileClaimWarned(warning);
+    } catch { /* fail-open: a warning that is not recorded is given again */ }
   }
-  return null;
+}
+
+async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
+  if (!fileLocksOn(process.env)) return null;
+  const targets = fileEditTargets(toolName, data, directory);
+  if (targets.length === 0) return null;
+  try {
+    const rawAgent = data.agent_id ?? data.agentId;
+    const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
+    const sessionId = String(data.session_id || data.sessionId || '');
+    const branch = checkedOutBranch(directory);
+    const notes = []; // one warning line per target that a live owner holds, and only the first time this owner asks
+    const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
+    for (const target of targets) {
+      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, branch, env: process.env });
+      if (claim.status === 'held_by_other') {
+        if (claim.warn) {
+          notes.push(fileClaimWarning(target, claim.record));
+          pendingFileClaimWarnings.push({ stateDir, holder: claim.record, warnKey: claim.warnKey });
+        }
+      } else if (claim.status === 'claimed' || claim.status === 'taken_over') {
+        taken.push(target);
+      }
+    }
+    // The tracker entry is written once for each new claim of the call.
+    if (agentId !== 'main') for (const target of taken) await recordAgentFileOwnership(directory, agentId, target, sessionId);
+    return notes.length > 0 ? notes.join('\n') : null;
+  } catch { return null; }
 }
 
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
-// into the generator's source. Only the write tools are checked, and Bash writes are not. Fail-open: an error gives no denial.
+// into the generator's source. Every target of a write tool call is checked, and so is every path a Bash or Monitor command
+// writes or moves (a removal is not listed, see bashCommandTargets). Fail-open: an error gives no denial.
 function evaluateGeneratedFileGuard(toolName, data, directory) {
   if (process.env.OMC_GENERATED_FILE_GUARD !== '1') return null;
   try {
-    const target = writeTargetPath(toolName, data, directory);
-    if (target === null) return null;
-    const marker = generatedFileMarker(target);
-    if (marker === undefined) return null;
-    return {
-      continue: true,
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: `[GENERATED FILE GUARD] Cannot modify auto-generated file "${target.slice(0, 300)}" (${marker}). Change the generator's source and regenerate the file instead.`,
-      },
-    };
+    const viaShell = toolName === 'Bash' || toolName === 'Monitor';
+    const targets = viaShell ? bashCommandTargets(data, directory) : writeTargetPaths(toolName, data, directory);
+    // A shell write is a redirect, tee or sed -i; the generator itself must write the file through its own output option, which the scanner does not read.
+    const advice = viaShell
+      ? "Change the generator's source and regenerate the file instead: run the generator with its own output option (for example -o FILE or -destination=FILE) so that it writes the file itself."
+      : "Change the generator's source and regenerate the file instead.";
+    for (const target of targets) {
+      const marker = generatedFileMarker(target);
+      if (marker === undefined) continue;
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[GENERATED FILE GUARD] Cannot modify auto-generated file "${target.slice(0, 300)}" (${marker}). ${advice}`,
+        },
+      };
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -3336,8 +3749,254 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// The judge of the Bash part of the hook integrity guard: a leading ~ is the home directory. A path the scanner cannot place keeps its text
+// (a variable leaves a NUL in it, a relative path after a cd it cannot follow stays relative), and the guard reads it as unread.
+const integrityJudge = {
+  ...anyPathJudge,
+  keep: () => true, // a mode, owner, ACL or time change of the baseline or of its parents is refused too (as in hardeningJudge of the TDD guard)
+  locate(raw, follow, resolve, cwd) {
+    const path = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
+    return anyPathJudge.locate(path, follow, resolve, cwd) ?? (path === '' ? null : path);
+  },
+};
+
+// One segment of a path against one segment of the baseline: a wildcard (* ? and [...]) matches the names it can match.
+function segmentMatches(pattern, name) {
+  if (!/[*?[]/.test(pattern)) return pattern === name;
+  const re = pattern.replace(/\[[^\]]*\]|[*?[]|[^*?[]+/g, (token) => {
+    if (token === '*') return '.*';
+    if (token === '?' || (token.length > 1 && token.startsWith('[') && token.endsWith(']'))) return '.';
+    return token === '[' ? '\\[' : token.replace(/[.+^${}()|\\\]]/g, '\\$&');
+  });
+  return new RegExp(`^${re}$`).test(name);
+}
+
+// True when a path names the baseline directory, one of its parents or a path inside it: every segment the path shares with the baseline
+// matches. Only an absolute path with no NUL is placed; any other text is decided by the unread check of the guard.
+function overlapsBaseline(path, baselineDir) {
+  if (!isAbsolute(path) || path.includes('\u0000')) return false;
+  const want = baselineDir.split(sep).filter(Boolean);
+  return path.split(sep).filter(Boolean).slice(0, want.length).every((segment, i) => segmentMatches(segment, want[i]));
+}
+
+// The text of a Bash word as the shell reads it: quotes and escapes removed. An expansion, or an ANSI-C text that does not decode, is a NUL,
+// so it never reads as a part of the command name.
+function bashWordText(parts) {
+  return parts.map((p) => {
+    if (p.kind === 'lit') return p.text.replace(/\\\n/g, '').replace(/\\(.)/gs, '$1');
+    if (p.kind === 'single') return p.text;
+    if (p.kind === 'ansi') return (p.closed ? ansiValue(p.text) : null) ?? '\u0000';
+    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\(?:\n|([$`"\\]))/g, '$1') : '\u0000')).join('');
+    return '\u0000';
+  }).join('');
+}
+
+// True when a word the shell reads in part (a NUL stands for an expansion) may read as the target text: the literal parts sit in place and
+// the expansions stand for any text, so hook-"$X" may be hook-integrity.
+function mayRead(word, target) {
+  const segments = word.split('\u0000');
+  if (segments.length === 1) return word === target;
+  const [first, ...rest] = segments;
+  const last = rest.pop();
+  if (!target.startsWith(first)) return false;
+  let text = target.slice(first.length);
+  for (const middle of rest) {
+    const at = text.indexOf(middle);
+    if (at < 0) return false;
+    text = text.slice(at + middle.length);
+  }
+  return text.endsWith(last);
+}
+
+const STORE_MAX_DEPTH = 8;
+
+// True when a Bash text runs `omc hook-integrity store`. The words are read as the shell reads them, so st"ore" and sto\re are the store; a
+// word that holds the name, or a here-document, is read as a command of its own (bash -c, eval, a substitution). The words are joined by spaces,
+// so the name is found across the words of one command and an expansion right after it counts as store.
+function runsBaselineStore(src, depth = 0, heredocBody = false) {
+  if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
+  const { tokens, heredocs, errors } = tokenizeBash(src);
+  // Text the tokenizer cannot read is refused only when it names the store or the baseline directory: a commit message with an apostrophe
+  // names the checker and is no store. The words read before the error are checked below as usual: bash runs them before it stops.
+  if (errors.length && /hook-integrity\s+store|hook-integrity[\\/]/.test(src)) return true;
+  const words = [];
+  const bodies = heredocs.map((h) => h.body ?? '');
+  const texts = [];
+  // The word after a redirection operator is its target, not an argument: `omc hook-integrity >/tmp/x store` runs the store. A here-document's
+  // delimiter is in the token itself (target), not in the token list.
+  const collect = (list) => {
+    let redirTarget = false;
+    for (const token of list) {
+      if (token.type === 'redir') {
+        redirTarget = token.target === undefined;
+        continue;
+      }
+      if (token.type !== 'word') {
+        redirTarget = false;
+        continue;
+      }
+      const text = bashWordText(token.parts);
+      if (!redirTarget) words.push(text);
+      redirTarget = false;
+      if (text.includes('hook-integrity') && text !== src) texts.push(text);
+      for (const inner of subLists(token.parts)) collect(inner);
+    }
+  };
+  collect(tokens);
+  const joined = words.join(' ');
+  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)/.test(joined)) return true;
+  // After a bin name (omc, omc-cli, oh-my-claudecode, oh-my-claudecode.js, the bundled cli.cjs: the whole last path segment) come the hook-integrity
+  // word, which may itself be partly unreadable (hook-"$X"), and its verb. `--` is no verb: commander reads the word after it. A literal store is
+  // refused. An unreadable verb (an expansion, or a brace such as {store,}) is refused only after a hook-integrity word with a literal part, so
+  // `node "$ROOT/bridge/cli.cjs" "$A" "$B"` passes. A literal verify, another literal word or no word passes: `grep -rn hook-integrity "$DIR"` is a search.
+  // A here-document body the tokenizer cannot read (an apostrophe in a commit message) keeps only the name rule above: its backtick name is text.
+  if (!heredocBody || errors.length === 0) {
+    const parts = joined.split(/\s+/).filter((w) => w !== '--');
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      if (!/(?:^|[\\/])(?:omc|omc-cli|oh-my-claudecode(?:\.js)?|cli\.cjs)$/.test(parts[i]) || !mayRead(parts[i + 1], 'hook-integrity')) continue;
+      const verb = parts[i + 2];
+      if (verb !== undefined && (verb === 'store' || (/[\u0000{]/.test(verb) && /[^\u0000]/.test(parts[i + 1])))) return true;
+    }
+  }
+  for (const [list, fromBody] of [[bodies, true], [texts, false]]) {
+    for (const text of list) if (text !== src && runsBaselineStore(text, depth + 1, fromBody)) return true;
+  }
+  return false;
+}
+
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
+// (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
+async function evaluateHookIntegrityGuard(toolName, data, directory) {
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
+  try {
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const baselineDir = join(integrityStateDir(), 'hook-integrity');
+    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
+    const paths = toolName === 'Bash'
+      ? scanned.filter((target) => !target.unread).map((target) => target.path)
+      : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
+    const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
+    const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
+      && /hook-integrity|\.omc/.test(command);
+    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
+    if (!inside && !unreadNamed && !storesBaseline) return null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'hook-integrity: the baseline under the OMC state directory is written by the hooks and omc hook-integrity only.',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+// The `input` text of a patch tool call (apply_patch). Empty when the call carries none.
+function patchInputs(data) {
+  return [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.input === 'string')
+    .map((input) => input.input);
+}
+
+// Every file a patch names in its Add, Update, Delete and Move to headers, from both input fields (patchTargetsOf).
+function patchWriteTargets(data) {
+  return [data.tool_input, data.toolInput].flatMap(patchTargetsOf);
+}
+
+// Every path a write tool call names: its path fields (planWriteTargets), the files of its patch text (patchWriteTargets) and
+// the files of its edit_file sections (editWriteTargets).
+function writeToolTargets(toolName, data) {
+  return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data), ...offloadWriteTargets(toolName, data)];
+}
+
+function offloadWriteTargets(toolName, data) {
+  return OFFLOAD_WRITE_TOOL.test(toolName) ? [data.tool_input, data.toolInput].flatMap(offloadTargetsOf) : [];
+}
+
+function editWriteTargets(toolName, data) {
+  return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
+}
+
+// TDD state hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc
+// tdd-guard. Reading them stays allowed. It runs before the effect guard, so a call that both guards cover gets this text.
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
+async function evaluateTddHardening(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
+    if (target === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
+      },
+    };
+  } catch { return null; }
+}
+
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot), which holds the session state. The rules and the instructions live under
+// the rules root (resolveTddRulesRoot): the project's state root inside git or a workspace, else the .omc of the directory.
+async function evaluateTddGuard(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  const stateDir = join(stateRoot, 'state');
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    const toolInput = data.tool_input ?? data.toolInput;
+    // offload_task with a target writes one file, so it is judged like a Write of that file. Only this gate reads it: the PostToolUse
+    // hooks do not count it as a test edit.
+    const [offloadTarget] = OFFLOAD_WRITE_TOOL.test(toolName) ? offloadTargetsOf(toolInput) : [];
+    if (toolName !== 'Bash' && offloadTarget === undefined && !isTddWriteCall(toolName, toolInput)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const [writeTool, writeData] = offloadTarget === undefined
+      ? [toolName, data]
+      : ['Write', { tool_input: { file_path: resolve(offloadWriteRoot(cwd), offloadTarget) } }];
+    const { rules, error: rulesError } = readTddRules(rulesRoot);
+    if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
+    // A Bash command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
+    const sources = toolName === 'Bash'
+      ? bashWriteRels((data.toolInput || data.tool_input || {}).command, cwd).filter((rel) => isGuardedSource(rel, rules))
+      : tddWriteTargets(writeTool, writeData, cwd).filter((rel) => isGuardedWrite(writeTool, rel, tddProjectRoot(cwd), rules));
+    if (sources.length === 0) return null;
+    // The state decides for the call, whatever its targets. The model check (OMC_TDD_GUARD_MODEL=1, loaded only while it is on) is asked
+    // once for the call, with every guarded path in its prompt: one claude call per target would outlast the hook's time limit.
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rels: sources, data, state, rulesRoot });
+    }
+    if (refusal === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+    };
+  } catch { return null; }
+}
+
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !isWriteTool(toolName)) return null;
   try {
     const guardedTypes = planWriteGuardTypes();
     const agentTypes = [data?.agent_type, data?.agentType].filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean);
@@ -3350,33 +4009,175 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
-    const filePaths = planWriteTargets(data);
-    if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      const id = [data?.tool_input, data?.toolInput]
+        .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.id === 'string')
+        .map((input) => input.id)[0] ?? '';
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        agent_type: agentType.slice(0, 200),
+        path: id.slice(0, 300),
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN WRITE GUARD] The planner cannot undo patches; it may write only Markdown files under ${PLAN_WRITE_DIR}/.`,
+        },
+      };
+    }
+    const filePaths = writeToolTargets(toolName, data);
+    // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
+    const unnamedPatch = filePaths.length === 0 && !isEditFileTool(toolName) && patchInputs(data).length > 0;
+    if (filePaths.length === 0 && !unnamedPatch) return null;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
-    const allowed = deniedPath === undefined;
-    const filePath = deniedPath ?? filePaths[0];
+    const allowed = deniedPath === undefined && !unnamedPatch;
+    const filePath = deniedPath ?? filePaths[0] ?? '';
     appendPlanWriteGuardRow(data, toolName, stateDir, {
       agent_type: agentType.slice(0, 200),
       path: filePath.slice(0, 300),
       decision: allowed ? 'allow' : 'deny',
     });
     if (allowed) return null;
+    const reason = unnamedPatch
+      ? `[PLAN WRITE GUARD] The patch names no file this guard can read, so it is refused. The planner may write only Markdown files under ${PLAN_WRITE_DIR}/.`
+      : `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`;
     return {
       continue: true,
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`,
+        permissionDecisionReason: reason,
       },
     };
   } catch { return null; }
 }
 
-// Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile only when the launch guarded it
+// (OMC_TEAM_READ_GUARD=1: the guarded or probe switch, see isReadRoleGuarded). Under bypass the worker is not judged here. The team read
+// profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
+// write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
+// command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
+// output, null when the call passes, or undefined when this check does not judge the call.
+function evaluateTeamReadWorker(toolName, data, stateDir) {
+  if (process.env.OMC_TEAM_READ_GUARD !== '1') return undefined;
+  const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
+  if (role === '') return undefined;
+  const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
+  if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;
+  const workerName = String(process.env.OMC_TEAM_WORKER ?? '').split('/').pop();
+  const stateRoot = String(process.env.OMC_TEAM_STATE_ROOT ?? '').trim();
+  const ownWorkerDir = stateRoot && workerName ? join(stateRoot, 'workers', workerName) : undefined;
+  const base = { team_role: role.slice(0, 200), profile };
+  const deny = (reason) => ({
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[ROLE BASH] team worker ${role} runs with a read-only shell: ${reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
+    },
+  });
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { teamApi: true, ownWorkerDir, cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory });
+    if (verdict.ok) return null;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'deny', reason: verdict.reason.slice(0, 300) });
+    return deny(verdict.reason);
+  } catch (error) {
+    const reason = String(error?.message ?? error).slice(0, 300);
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason });
+    return deny(`the guard failed (${reason})`);
+  }
+}
+
+// The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
+// context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
+async function bashCommandChecks(command, data, cwd, stateDir) {
+  const notes = [];
+  if (process.env.OMC_SHELL_CHECKS === '1') {
+    const { runShellChecks } = await import('./lib/shell-checks.mjs');
+    const verdict = runShellChecks('Bash', { tool_name: 'Bash', tool_input: { command }, cwd }, { logDir: join(stateDir, 'shell-checks') });
+    if (verdict?.decision === 'deny' && verdict.reason) return { deny: verdict.reason };
+    if (verdict?.context) notes.push(verdict.context);
+  }
+  if (process.env.OMC_ROOT_SEARCH_GUARD === '1') {
+    const { rootSearchTarget } = await import('./lib/root-search.mjs');
+    const rootHit = rootSearchTarget('Bash', { command }, { cwd });
+    if (rootHit) return { deny: rootHit.reason };
+  }
+  if (process.env.OMC_PR_AUTHORITY_GATE === '1') {
+    try {
+      const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
+      const gate = evaluatePrAuthorityGate(command, cwd, 'Bash');
+      if (gate) return { deny: gate.reason };
+    } catch { /* fail-open, as for a Bash call */ }
+  }
+  return { notes };
+}
+
+// The PR authority gate of a sandbox_batch command that follows another command of the batch (OMC_PR_AUTHORITY_GATE=1). The gate reads each
+// command alone, so the check happens here, at the split of the batch, where the position of the command is known. Fail-open, as the gate above.
+async function batchPrCreateDenial(command) {
+  if (process.env.OMC_PR_AUTHORITY_GATE !== '1') return null;
+  try {
+    const { evaluatePrCreateAfterOtherCommand } = await import('./lib/pr-authority-gate.mjs');
+    return evaluatePrCreateAfterOtherCommand(command)?.reason ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox-run group is enabled). A python or node program that
+// imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
+// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
+// the notes of the checks ride on the output of a passing call. In the careful mode (sessionGuard) the label of a destructive bash run is
+// kept in sandboxCarefulLabel, and main asks with it after every guard that can refuse the call has passed, as for a Bash call. The git
+// guardrails of a bash run are judged by the git-guardrails hook. Fail-open: an error here passes the call.
+let sandboxCarefulLabel = null;
+
+async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
+  sandboxCarefulLabel = null;
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  try {
+    const rules = bashInterceptRules().rules;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const notes = [];
+    let careful = null;
+    for (const [index, run] of sandboxRuns(toolName, data.tool_input ?? data.toolInput).entries()) {
+      let reason = sandboxImportDenial(run.language, run.code);
+      if (!reason && run.language === 'bash' && index > 0) reason = await batchPrCreateDenial(run.code);
+      if (!reason && run.language === 'bash') {
+        reason = denyBashCommand(run.code, rules)?.reason ?? null;
+        if (!reason) {
+          const checks = await bashCommandChecks(run.code, data, cwd, stateDir);
+          reason = checks.deny ?? null;
+          notes.push(...(checks.notes ?? []));
+        }
+        if (!reason && sessionGuard?.careful && careful === null) careful = carefulLabel(run.code) || null;
+      }
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+    if (notes.length) shellCheckContext = [shellCheckContext, ...notes].filter(Boolean).join('\n\n');
+    sandboxCarefulLabel = careful;
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
+}
+
+// Role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny|off, shadow by default; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
-// which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
+// which refuses the call; a PowerShell call is only logged). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const teamWorker = evaluateTeamReadWorker(toolName, data, stateDir);
+  if (teamWorker) return teamWorker;
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
   const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
@@ -3384,13 +4185,15 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
   if (profile === undefined || !roleGuardsTool(profile, toolName)) return null;
   const base = { agent_type: agentType.slice(0, 200), profile };
   try {
-    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput);
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory });
     if (verdict.ok) {
       appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
       return null;
     }
-    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
-    if (mode !== 'deny') return null;
+    // A verdict with enforce false (PowerShell) is only logged, in every mode.
+    const enforced = mode === 'deny' && verdict.enforce !== false;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: enforced ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
+    if (!enforced) return null;
     const shell = profile === 'readonly' ? 'a read-only shell' : 'a restricted shell';
     return {
       continue: true,
@@ -3411,7 +4214,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
 // is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
 // directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
 // not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
-// autoresearch silences the guard: that mode is the work the planning hands to. Only the four write tools are checked.
+// autoresearch silences the guard: that mode is the work the planning hands to. Only the write tools (isWriteTool) are checked.
 const PLAN_PHASE_MODES = [
   { mode: 'ralplan', phase: null },
   { mode: 'deep-interview', phase: 'deep-interview' },
@@ -3489,15 +4292,32 @@ function omcWritePathAllowed(filePath, roots, cwd) {
 }
 
 function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId) {
-  if (process.env.OMC_PLAN_PHASE_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (process.env.OMC_PLAN_PHASE_WRITE_GUARD !== '1' || !isWriteTool(toolName)) return null;
   try {
     const hasAgentType = [data?.agent_type, data?.agentType].some((value) => typeof value === 'string' && value.trim() !== '');
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
-    const filePaths = planWriteTargets(data);
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        point: 'plan-phase-write-guard',
+        agent_type: null,
+        mode,
+        path: '',
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN PHASE WRITE GUARD] ${mode} planning is active in this session, so apply_patch_undo is refused. Code changes wait until the user approves them and the work moves to an execution mode. To stop planning, the user runs /oh-my-claudecode:cancel.`,
+        },
+      };
+    }
+    const filePaths = writeToolTargets(toolName, data);
     if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);
     const deniedPath = filePaths.find((candidate) => !omcWritePathAllowed(candidate, roots, cwd));
     if (deniedPath === undefined) return null;
@@ -3543,11 +4363,150 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
+// the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
+function offRecordEgressToolName(toolName) {
+  const name = String(toolName || '');
+  return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+}
+// The voice_call actions that hand nothing to the call: get_status reads the local call store, and end_call hangs up, which stops
+// the audio of a call that is already running. end_call with text, a task or a pane is refused like every other action.
+function endsOrReadsVoiceCall(input) {
+  if (input?.action === 'get_status') return true;
+  return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
+}
+// The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
+// CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
+function offRecordEgressRefusal(data) {
+  const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
+  if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  if (tool === 'voice_call' && endsOrReadsVoiceCall(data?.tool_input ?? data?.toolInput)) return undefined;
+  const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
+  // A marker that cannot be read counts as present, as in every other gate: the call is refused.
+  if (!offRecordMarkedSync(sessionId)) return undefined;
+  return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
+}
+// The PreToolUse output that refuses an egress call, or undefined when the call may go on.
+function offRecordDenyOutput(data) {
+  const reason = offRecordEgressRefusal(data);
+  if (!reason) return undefined;
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+}
+
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
+// directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command, or a sandbox_run or sandbox_batch program of any language, that names
+// it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
+// is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
+// writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
+const CONSENT_LOG_NAME = 'consents.jsonl';
+// The text names the consent log in any letter case, or runs `consent grant`.
+function namesConsentLog(text) {
+  return text.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(text);
+}
+function evaluateConsentLogGuard(toolName, data, directory) {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
+  try {
+    const logPath = walkKernelPath(join(getClaudeConfigDir(), CONSENT_LOG_NAME), directory);
+    if (logPath === null) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    let hit = false;
+    if (isWriteTool(toolName)) {
+      // A file system that ignores letter case (macOS, Windows) reads any case of the name as the log, and the log may not exist yet.
+      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
+    } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && namesConsentLog(command);
+    } else if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      // Each program of a sandbox call (bash, python or node) is text, read by the same rule.
+      hit = sandboxRuns(toolName, data.tool_input ?? data.toolInput).some((run) => namesConsentLog(run.code));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[CONSENT] The standing consent log is written only by the user, through omc consent grant in a terminal. This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Opt-in:
+// the guard runs only with OMC_REWARD_GUARD=1. When it runs it denies a write tool call on a decisions.jsonl of an ultragoal
+// directory of a state root (.omc/ultragoal/, or $OMC_STATE_DIR/<project>/ultragoal/ when OMC_STATE_DIR is set; plans/<id>/ under either), with the target resolved as the kernel reaches it, and a Bash
+// or PowerShell command that runs `reward apply` after `ultragoal` (options may sit between) at the start of a command.
+// A Bash or PowerShell command that names decisions.jsonl and writes to it is denied too. The routes are matched in the
+// text of the command, in any project: a redirect when decisions.jsonl is its target, cp, mv, ln, install and rsync when it
+// is the last argument, tee, sed -i, perl -i, awk -i inplace, dd of=, truncate, and the write calls of an interpreter or of
+// PowerShell. A read with a write-looking word (a redirect to another file, cp from the file, open for reading) is allowed.
+// The guard sees only the text of the command: a script file written by an earlier call, a path built at run time, a pty
+// wrapper, and a command that puts a non-option word between the CLI and `ultragoal`, are not seen. Quotes are not read: a `;`, `&`, `|` or `(` inside them counts as a separator, and a heredoc line that starts with
+// the phrase is read as one.
+const REWARD_DECISIONS_FILE = /[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
+// An option's value never starts with a dash: a value that could also be read as the next option made the loop below
+// backtrack exponentially on a long run of options.
+const REWARD_APPLY_COMMAND = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n]+\s+)?(?:-[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n-][^\s;&|()'"\n]*\s+)?)*ultragoal\b[^;&|\n]*\breward\s+apply\b/;
+const REWARD_WRITE_ROUTE = new RegExp([
+  String.raw`(?:^|[^<&=\-])>>?\s*['"]?[^\s;&|<>'"]*decisions\.jsonl`,
+  String.raw`\btee\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\bsed\b[^|;&\n]*\s-i`,
+  String.raw`\bperl\b[^;&|\n]*\s-\w*i`,
+  String.raw`\bawk\b[^;&|\n]*-i\s*inplace`,
+  String.raw`\bdd\b[^;&|\n]*\bof=\S*decisions\.jsonl`,
+  String.raw`\btruncate\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\b(?:cp|mv|ln|install|rsync)\b[^;&|\n]*decisions\.jsonl['"]?\s*(?:$|[;&|\n])`,
+  String.raw`\b(?:write|append)\w*\s*\(`,
+  String.raw`\bfile_put_contents\b|\bcreateWriteStream\b`,
+  String.raw`\bopen\w*\s*\([^)]*,\s*['"][wax+]`,
+  String.raw`\b(?:os\.(?:replace|rename)|shutil\.\w+|copyFile\w*|rename\w*)\s*\(`,
+  String.raw`\b(?:Set-Content|Add-Content|Out-File|Tee-Object|Copy-Item|Move-Item|Rename-Item|Clear-Content)\b`,
+  String.raw`\[(?:System\.)?IO\.File\]::\w*(?:Write|Append|Copy|Move|Replace|Create)`,
+].join('|'), 'i');
+function evaluateRewardRecordGuard(toolName, data, directory) {
+  if (process.env.OMC_REWARD_GUARD !== '1') return null;
+  try {
+    let hit = false;
+    if (isWriteTool(toolName)) {
+      hit = writeTargetPaths(toolName, data, directory).some((target) => {
+        const resolved = walkKernelPath(target, directory);
+        return resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+      });
+    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_WRITE_ROUTE.test(command)));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[REWARD] The human reward is recorded by the user, from a terminal (omc ultragoal reward apply). This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 async function main() {
-  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
-  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
-  if (process.env.DISABLE_OMC === '1' || _skipHooks.includes('pre-tool-use')) {
+  // DISABLE_OMC=1 switches the whole hook off, the off-record refusal included.
+  if (process.env.DISABLE_OMC === '1') {
     emitPreToolUseOutput({ continue: true }, null);
+    return;
+  }
+
+  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838). A skipped hook still refuses the egress tools of an
+  // off-record session, which needs OMC_OFF_RECORD=1; the payload is read only then.
+  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
+  if (_skipHooks.includes('pre-tool-use')) {
+    let data = null;
+    if (offRecordSwitchOn()) {
+      try { data = JSON.parse(await readStdin()); } catch { data = null; }
+    }
+    const deny = data ? offRecordDenyOutput(data) : undefined;
+    emitPreToolUseOutput(deny ?? { continue: true }, deny ? data : null);
     return;
   }
 
@@ -3560,7 +4519,16 @@ async function main() {
   let input = '';
   try {
     input = await readStdin();
+    // An off-record session refuses the egress tools before the context and the state root are read.
+    data = {};
+    try { data = JSON.parse(input); } catch {}
+    const offRecordDeny = offRecordDenyOutput(data);
+    if (offRecordDeny) {
+      emitPreToolUseOutput(offRecordDeny, data);
+      return;
+    }
     contextText = await loadContextText();
+    secretCommandRules = await loadSecretCommandRules();
 
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
@@ -3571,17 +4539,80 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     const stateDir = join(omcRoot, 'state');
 
-    // Record Skill invocations to flow trace
-    data = {};
-    try { data = JSON.parse(input); } catch {}
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
     await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(data.session_id, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
+
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce) refuses first: a command that reaches its guard files is refused with its reason,
+    // not with the effect guard's.
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
+    // TDD state hardening (OMC_TDD_GUARD_HARDEN=1) runs before the effect guard below: a call both guards cover gets the TDD text.
+    const tddHardeningDeny = await evaluateTddHardening(toolName, data, directory, omcRoot);
+    if (tddHardeningDeny) {
+      tddHardeningDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddHardeningDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddHardeningDeny, data);
+      return;
+    }
+
+    // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
+    // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
+    const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
+    if (effectGuard) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: effectGuard.reason,
+        },
+      }, data);
+      return;
+    }
+
+    // Each program of a sandbox call (bash, python or node) is judged by the effect guard as a Bash command, so a run cannot remove
+    // or forge the effect state that a Bash call cannot touch. Outside evaluateSandboxGuard: its fail-open catch does not cover this.
+    if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      const sandboxCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+        // A bash program is judged as it is; a python or node program is judged with its interpreter name, as Bash judges `node -e`.
+        const command = run.language === 'bash' ? run.code : `${run.language} ${run.code}`;
+        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command }, omcRoot, sandboxCwd);
+        if (sandboxEffectGuard) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: sandboxEffectGuard.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+      // Opt-in secrets group: the runs are read as shell commands for the store and the model's get and proxy commands (secret-hook.mjs).
+      const secretRunDeny = secretSandboxDeny(secretCommandRules, toolName, data.tool_input ?? data.toolInput, sandboxCwd);
+      if (secretRunDeny) {
+        emitPreToolUseOutput(secretDenyOutput(secretRunDeny), data);
+        return;
+      }
+    }
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
-      const poolDeny = evaluateAgentPool(toolName, data, stateDir);
+      const poolDeny = evaluateAgentPool(toolName, data, stateDir, omcRoot);
       if (poolDeny) {
         poolDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-pool', poolDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(poolDeny, data);
@@ -3596,13 +4627,31 @@ async function main() {
           ? data.sessionId
           : '';
 
+    // A Write, Edit or MultiEdit that would put masked text in place of a real value is refused: the real value would be overwritten.
+    // The stored secret literals are read for these tools only.
+    const writeToolName = data.tool_name || data.toolName || '';
+    const maskedRefusal = MASKED_WRITE_TOOLS.has(writeToolName) ? maskedLineWriteRefusal(writeToolName, data.tool_input || data.toolInput || {}, loadSecretLiterals()) : null;
+    if (maskedRefusal) {
+      emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
+      return;
+    }
+
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): an Edit, MultiEdit or Write of a tracked temp file is marked for the PostToolUse of this call.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId) {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          temp.markTempRewrite({ stateDir, sessionId, toolName, toolInput: data.toolInput ?? data.tool_input, toolUseId: data.tool_use_id });
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
-    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash or Monitor command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, callCwd(data, directory), sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
         emitPreToolUseOutput({
@@ -3617,8 +4666,24 @@ async function main() {
       }
     }
 
+    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): a direct write to the consent log by name, or a grant command, is refused.
+    const consentLogDeny = evaluateConsentLogGuard(toolName, data, directory);
+    if (consentLogDeny) {
+      consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
+    // Human reward (omc ultragoal reward apply): refused to an agent on the usual routes; the user runs it in a terminal.
+    const rewardRecordDeny = evaluateRewardRecordGuard(toolName, data, directory);
+    if (rewardRecordDeny) {
+      rewardRecordDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('reward-record-guard', rewardRecordDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(rewardRecordDeny, data);
+      return;
+    }
+
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
+    if (isWriteTool(toolName)) {
       const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
       if (reviewRecordsDeny) {
         reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3642,9 +4707,26 @@ async function main() {
       return;
     }
 
+    // Opt-in memory write guard (OMC_MEMORY_GUARD=1): a Write, Edit or MultiEdit of a Claude Code memory file is judged before it runs.
+    // The memory guard has its own try: a failure asks and skips no other guard. A deny returns now; an ask is held in
+    // pendingMemoryAsk and reaches the output only when no later guard denies the call.
+    let memoryWrite = null;
+    try {
+      memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
+    } catch (error) {
+      memoryWrite = { decision: 'ask', reason: `Memory guard failed (${String(error?.message ?? error).slice(0, 300)}). The write needs confirmation.` };
+    }
+    if (memoryWrite?.decision === 'deny') {
+      emitPreToolUseOutput({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: memoryWrite.reason },
+      }, data);
+      return;
+    }
+    if (memoryWrite) pendingMemoryAsk = memoryWrite;
+
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
     // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
+    if (isWriteTool(toolName)) {
       const planPhaseDeny = evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessionId);
       if (planPhaseDeny) {
         planPhaseDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-phase-write-guard', planPhaseDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3653,13 +4735,27 @@ async function main() {
       }
     }
 
-    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
+    // Role Bash guard (OMC_ROLE_BASH_GUARD, shadow by default): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
     const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
     if (roleBashDeny) {
       roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(roleBashDeny, data);
       return;
     }
+    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+    if (curatorLockReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+
     // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
     // adds its text (remind). Placed before every side effect of this call (the routing records, the question notice, the flow trace,
     // the Bash rewrite, the read budget), so a denied call leaves none behind. A failure here skips only these rules.
@@ -3670,8 +4766,15 @@ async function main() {
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
+        // A subagent reads only its own transcript: without one its history is '' (see historyPathOf).
+        transcriptPath: historyPathOf(typeof data.transcript_path === 'string' ? data.transcript_path : '', typeof data.session_id === 'string' ? data.session_id : '', typeof data.agent_id === 'string' ? data.agent_id : ''),
       });
-      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+      if (contentSession) {
+        const bashCommands = SANDBOX_TOOL_PATTERN.test(toolName)
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : [];
+        contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {}, bashCommands });
+      }
     } catch { /* the content rules are skipped for this call */ }
     if (contentDecision?.deny) {
       emitPreToolUseOutput({
@@ -3684,6 +4787,7 @@ async function main() {
       }, data);
       return;
     }
+
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
@@ -3700,9 +4804,37 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+
+    // Opt-in skill states come first: a Skill call refused for a disabled skill is no skill call for the TDD guard or the flow trace.
+    if (toolName === 'Skill') {
+      const stateDeny = evaluateSkillStateDeny(rawSkillNameOf(data), directory);
+      if (stateDeny) {
+        stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(stateDeny, data);
+        return;
+      }
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
+    const sandboxOutput = await evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory);
+    if (sandboxOutput) {
+      if (sandboxOutput.hookSpecificOutput.permissionDecision === 'deny') {
+        sandboxOutput.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxOutput.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      }
+      emitPreToolUseOutput(sandboxOutput, data);
+      return;
+    }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
-    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
-    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+    // in Grep, Glob and Bash calls, and in Monitor calls that carry a command. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || isShellCommandCall(toolName, data.tool_input ?? data.toolInput))) {
       try {
         const { rootSearchTarget } = await import('./lib/root-search.mjs');
         const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
@@ -3722,9 +4854,62 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
+    // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
+    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped. With
+    // OMC_PUBLIC_BOUNDARY_LOCK=1 the rules are locked for the session (lib/public-boundary.mjs) and any error in that
+    // check refuses the call.
+    if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
+      const { lockOn, publicBoundaryDenial, publicBoundaryLockDenial, publicBoundarySnapshotPath } = await import('./lib/public-boundary.mjs');
+      const configPath = join(getClaudeConfigDir(), '.omc-config.json');
+      const toolInput = data.tool_input ?? data.toolInput ?? {};
+      let boundaryReason = null;
+      try {
+        // A sandbox call is judged as the bash programs of its call: each command of a batch is one program, read on its own.
+        const isSandbox = SANDBOX_TOOL_PATTERN.test(toolName);
+        const commands = isSandbox
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : undefined;
+        const boundaryCall = isSandbox ? { toolName: 'Bash', toolInput: {}, commands } : { toolName, toolInput };
+        // The runner of a sandbox call works in the Git top-level of the server's directory, which the hook cannot read for certain:
+        // the call is judged in the session directory and in the project root (patchWriterRoot), and a denial in either one denies it.
+        const boundaryDirs = isSandbox ? [...new Set([directory, patchWriterRoot(directory)])] : [directory];
+        if (lockOn(process.env)) {
+          const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+          const snapshotPath = await publicBoundarySnapshotPath(directory, sessionId);
+          // Under the lock each bash program of a sandbox call is checked as a Bash call of its own.
+          const lockCalls = isSandbox
+            ? commands.map((command) => ({ toolName: 'Bash', toolInput: { command }, data: { ...data, tool_name: 'Bash', tool_input: { command } } }))
+            : [{ toolName, toolInput, data }];
+          const lockDirs = isSandbox ? boundaryDirs : [typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory];
+          for (const cwd of lockDirs) {
+            for (const lockCall of lockCalls) {
+              boundaryReason ??= publicBoundaryLockDenial({ ...lockCall, cwd, configPath, snapshotPath });
+            }
+          }
+        }
+        for (const cwd of boundaryDirs) {
+          boundaryReason ??= publicBoundaryDenial({ ...boundaryCall, cwd, configPath });
+        }
+      } catch (error) {
+        if (!lockOn(process.env)) throw error;
+        boundaryReason = '[PUBLIC BOUNDARY] the rules lock could not be checked, so the call is refused.';
+      }
+      if (boundaryReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
+
+    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash, Monitor (with a command) and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
-    if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
+    if (process.env.OMC_SHELL_CHECKS === '1' && (isShellCommandCall(toolName, data.tool_input ?? data.toolInput) || toolName === 'PowerShell' || isDevFileCall(toolName))) {
       try {
         const { runShellChecks } = await import('./lib/shell-checks.mjs');
         const verdict = runShellChecks(toolName, data, { logDir: join(stateDir, 'shell-checks') });
@@ -3743,6 +4928,118 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+    // Opt-in tool policies (lib/tool-policy.mjs): the catalog and pack policies that a .omc/tool-policies*.json file or
+    // ~/.omc/tool-policies.json enables, and the trusted custom policy files, decide the call. OMC_TOOL_POLICIES=0 turns it off. The
+    // module is imported only when one of those files or directories exists. Fail-open: an error here leaves the hook as without it.
+    const toolPolicyCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    if (process.env.OMC_TOOL_POLICIES !== '0' && toolPolicyFilesExist(toolPolicyCwd)) {
+      try {
+        const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
+        const verdict = await evaluateToolPolicies({
+          toolName,
+          toolInput: data.toolInput || data.tool_input || {},
+          payload: data,
+          sessionId,
+          cwd: toolPolicyCwd,
+          permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
+          careful: sessionGuard?.careful === true,
+          stateDir,
+        });
+        if (verdict?.decision === 'deny') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('tool-policy', verdict.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+        // An ask waits for the refusals that run after it: the call is asked only when nothing else refuses it.
+        if (verdict?.decision === 'ask') pendingToolAsk ??= verdict.reason;
+        if (verdict?.decision === 'instruct') toolPolicyContext = verdict.reason;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, or a per-agent list in OMC_LOOP_GUARD_AGENTS; lib/loop-guard.mjs): a note rides on
+    // the output; in stop mode a call that repeats past the stop count is refused and ends the turn. Fail-open: any error leaves the
+    // hook behaving as without the guard.
+    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim()) || String(process.env.OMC_LOOP_GUARD_AGENTS ?? '').trim()) {
+      try {
+        const { evaluateLoopGuard } = await import('./lib/loop-guard.mjs');
+        const verdict = await evaluateLoopGuard(data, directory);
+        if (verdict?.deny) {
+          const reason = denialReasonWithCounter('loop-guard', verdict.deny.reason, data, stateDir);
+          if (reason !== null) {
+            emitPreToolUseOutput({
+              continue: false,
+              stopReason: verdict.deny.stopReason,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: reason,
+              },
+            }, data);
+            return;
+          }
+        }
+        if (verdict?.note) shellCheckContext = [shellCheckContext, verdict.note].filter(Boolean).join('\n\n');
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in PR authority gate (OMC_PR_AUTHORITY_GATE=1): gh pr create is refused while the branch adds an allow rule or a hook to the
+    // settings files. Fail-open on an error in the gate itself, as the shell checks above.
+    if (process.env.OMC_PR_AUTHORITY_GATE === '1' && (toolName === 'Bash' || toolName === 'PowerShell')) {
+      try {
+        const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
+        const bashInput = data.toolInput || data.tool_input || {};
+        const gate = typeof bashInput.command === 'string'
+          ? evaluatePrAuthorityGate(bashInput.command, typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory, toolName)
+          : null;
+        if (gate) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('pr-authority-gate', gate.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in delegate guard (OMC_DELEGATE=1): refuses send on level 1 and a hard block on every level. Loaded only when on.
+    if (process.env.OMC_DELEGATE === '1') {
+      const { delegateGuardDenial } = await import('./lib/delegate-guard.mjs');
+      const writeTargets = writeTargetPaths(toolName, data, directory);
+      const delegateReason = delegateGuardDenial(toolName, data, { cwd: directory, stateDir, env: process.env, writeTargets });
+      if (delegateReason) {
+        const reason = denialReasonWithCounter('delegate', delegateReason, data, stateDir);
+        if (reason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+          }, data);
+          return;
+        }
+      }
+    }
+
+    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
+    // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
+    const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+        const notice = await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir });
+        if (notice) checkpointNotice = notice;
+      } catch { /* fail-open */ }
+    }
+
     recordToolInvocation(data, directory);
 
     // Activate skill state when Skill tool is invoked (issue #1033)
@@ -3754,9 +5051,17 @@ async function main() {
       if (skillName) {
         const sid = typeof data.session_id === 'string' ? data.session_id
           : typeof data.sessionId === 'string' ? data.sessionId : '';
+        // A crystallized spec approved in deep-interview: an execution skill is refused while the approved spec differs on disk.
+        const specApproval = checkApprovedSpec(omcRoot, sid, skillName);
+        if (!specApproval.allowed) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: specApproval.reason },
+          }, data);
+          return;
+        }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
-        const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
-        const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+        const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
       }
@@ -3764,6 +5069,10 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
+    // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
+    if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
+      await recordPermissionMode(directory, sessionId, data.permission_mode);
+    }
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
     // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the
@@ -3821,6 +5130,19 @@ async function main() {
     // Opt-in Bash intercept (OMC_BASH_INTERCEPT, bash-intercept.mjs): refuses a command that a dedicated tool does better (cat, sed, search).
     // It runs after the state guards above, so no advice is given for a call that one of them refuses. Bash only: Monitor passes, and so does
     // Codex (no Read or Edit tool there). The tail and tail-strip conflict is logged once per Bash call.
+    // Opt-in secrets group: a subagent may not ask for a secret (evaluateSecretSubagentCall).
+    const secretDeny = await evaluateSecretSubagentCall(toolName, data);
+    if (secretDeny) {
+      emitPreToolUseOutput(secretDeny, data);
+      return;
+    }
+    // Opt-in secrets group: the agent does not read, search or change the secret store, which holds every value (secretStoreDenial).
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretDenyOutput(storeDeny), data);
+      return;
+    }
+
     const bashIntercept = toolName === 'Bash' && !isCodexPreToolUse(data) ? bashInterceptRules() : null;
     const bashInput = data.toolInput || data.tool_input || {};
     const bashCommand = typeof bashInput.command === 'string' ? bashInput.command : '';
@@ -3876,11 +5198,26 @@ async function main() {
       }
       const toolModel = toolInput.model;
       if (isForceInheritEnabled()) {
+        // A model param that is not a string has no model ID to check. Refuse it here: the checks below
+        // would throw on it, and the top-level catch would then allow the call.
+        if (toolModel != null && typeof toolModel !== 'string') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] The \`model\` parameter is not a string (${Array.isArray(toolModel) ? 'array' : typeof toolModel}), so it cannot be read as a model ID. Remove the \`model\` parameter, or pass a tier alias (sonnet/opus/haiku) as a string.`, data, stateDir)
+            }
+          }, data);
+          return;
+        }
+        // Trimmed: a trailing space or newline must not hide the [1m] suffix or the tier alias.
+        const requestedModel = (toolModel || '').trim();
         // Check both vars: if either carries [1m] the session model is unsafe for sub-agents.
         // Avoids a split-brain between the hook and runtime code that may read the vars in
         // different orders (e.g. model-contract.ts uses ANTHROPIC_MODEL first).
-        const claudeModel = process.env.CLAUDE_MODEL || '';
-        const anthropicModel = process.env.ANTHROPIC_MODEL || '';
+        const claudeModel = (process.env.CLAUDE_MODEL || '').trim();
+        const anthropicModel = (process.env.ANTHROPIC_MODEL || '').trim();
         const sessionHasLmSuffix =
           hasExtendedContextSuffix(claudeModel) || hasExtendedContextSuffix(anthropicModel);
         // For error messages: prefer whichever var actually carries the [1m] suffix.
@@ -3890,15 +5227,16 @@ async function main() {
             ? anthropicModel
             : claudeModel || anthropicModel;
 
+        // A non-empty model param is always checked, even when it is only whitespace (which denies as before).
         if (toolModel) {
           // Allow tier aliases (sonnet/opus/haiku) when a subagent-safe model can be
           // resolved for that tier. Resolution chain: OMC_SUBAGENT_MODEL (global override)
           // → CLAUDE_CODE_BEDROCK_*_MODEL → ANTHROPIC_DEFAULT_*_MODEL.
-          if (isTierAlias(toolModel) && resolveTierAliasToSafeModel(toolModel)) {
+          if (isTierAlias(requestedModel) && resolveTierAliasToSafeModel(requestedModel)) {
             // fall through to continue — tier alias resolves to a safe provider-specific ID
-          } else if (!isSubagentSafeModelId(toolModel) && !isAltProviderModelId(toolModel)) {
-            const tierUpper = isTierAlias(toolModel) ? toolModel.toUpperCase() : '';
-            const derivedTier = tierUpper || (normalizeToCcAlias(toolModel) || '').toUpperCase();
+          } else if (!isSubagentSafeModelId(requestedModel) && !isAltProviderModelId(requestedModel)) {
+            const tierUpper = isTierAlias(requestedModel) ? requestedModel.toUpperCase() : '';
+            const derivedTier = tierUpper || (normalizeToCcAlias(requestedModel) || '').toUpperCase();
             const guidance = derivedTier
               ? `Set ANTHROPIC_DEFAULT_${derivedTier}_MODEL=<valid-bedrock-id> in settings.json env, or set OMC_SUBAGENT_MODEL as a global override.`
               : `Remove the \`model\` parameter, or set ANTHROPIC_DEFAULT_SONNET_MODEL=<valid-bedrock-id> in settings.json env.`;
@@ -3907,7 +5245,7 @@ async function main() {
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'deny',
-                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${toolModel}" is not valid for this provider.`, data, stateDir)
+                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${requestedModel}" is not valid for this provider.`, data, stateDir)
               }
             }, data);
             return;
@@ -4052,18 +5390,40 @@ async function main() {
       }
     }
 
+    // Recovery (OMC_RECOVER=1): the open question stays on disk until it is answered, interrupted, or shown on a resume.
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const { savePendingAsk } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        savePendingAsk(omcRoot, sessionId, {
+          toolUseId: data.tool_use_id || data.toolUseID,
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
+          questions: (data.toolInput || data.tool_input || {}).questions,
+        });
+      } catch {
+        // Recovery is advisory: a failed write never blocks the question.
+      }
+    }
+
+    // OpenClaw wake for ask-user-question (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (toolName === 'AskUserQuestion' && process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId)) {
+      const askQuestions = (data.toolInput || data.tool_input || {}).questions || [];
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('ask-user-question', { sessionId: data.session_id || data.sessionId, projectPath: directory, question: askQuestions.map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }), () => {});
+    }
     // Send notification when AskUserQuestion is about to execute (user input needed)
     // Fires in PreToolUse so users get notified BEFORE the tool blocks for input (#597)
     if (toolName === 'AskUserQuestion') {
       try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-        if (pluginRoot) {
+        const notifySessionId = data.session_id || data.sessionId || '';
+        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
+        // check is made here, before the question text is handed to it.
+        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
           const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
 
           const toolInput = data.toolInput || data.tool_input || {};
           const questions = toolInput.questions || [];
           const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = data.session_id || data.sessionId || '';
+          const sessionId = notifySessionId;
 
           // Fire and forget - don't block tool execution
           notify('ask-user-question', {
@@ -4074,6 +5434,25 @@ async function main() {
         }
       } catch {
         // Notification not available, skip
+      }
+    }
+
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: writeDeckEntry masks credential patterns and the stored secret literals in the question text.
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
       }
     }
 
@@ -4101,17 +5480,113 @@ async function main() {
       return;
     }
 
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): a Read of content the agent still holds is
+    // refused once, before the read budget; the identical call repeated right after the refusal goes through.
+    if (toolName === 'Read') {
+      const dedupReason = await readDedupDenial({
+        directory,
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+        toolInput: data.toolInput || data.tool_input || {},
+        cwd: directory,
+        loadConfig: loadOmcConfig,
+      });
+      if (dedupReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('read-dedup', dedupReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
+
+    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
+    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
+    if (injectionScanEnabled()) {
+      const verdict = await injectionVerdict({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        permissionMode: data.permission_mode,
+      });
+      if (verdict) {
+        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
+          decision: verdict.decision,
+          id: verdict.id,
+          source: verdict.source,
+          score: verdict.score,
+          error: verdict.error,
+        });
+        if (verdict.decision === 'deny') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: verdict.reason,
+            },
+          }, data);
+          return;
+        }
+        // An ask waits for the security patterns and the agent declaration below, which may still refuse the call.
+        if (verdict.decision === 'ask') pendingToolAsk ??= verdict.reason;
+      }
+    }
+
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
-    const readBudget = evaluateReadBudget({
+    // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
+    // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
+    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
+    // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
+    let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
+      allowSkeleton: data.permission_mode !== 'auto',
       loadOmcConfig,
       cwd: directory,
+      historyLookup,
     });
+    // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. A file outside the
+    // workspace, one a Read deny or ask rule can cover, or any file while an organization policy source exists, gets no skeleton
+    // (skeletonMayShow). When no skeleton can be written, the read falls back to the warn-then-deny gate below.
+    if (readBudget?.decision === 'skeleton') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      const displayName = relative(directory, readBudget.path) || readBudget.path;
+      let skeletonPath = null;
+      try {
+        if (skeletonMayShow(readBudget.path, directory, getClaudeConfigDir())) skeletonPath = writeReadSkeleton(readBudget.path, omcRoot, displayName);
+      } catch {
+        // An unreadable file or an unwritable state root leaves the read to the gate below.
+      }
+      if (skeletonPath) {
+        const timeline = timelineText(readBudget.history, HISTORY_CONTEXT_BYTES);
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...toolInput, file_path: skeletonPath },
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.${timeline ? `\n${timeline}` : ''}`,
+          },
+        }, data);
+        return;
+      }
+      readBudget = evaluateReadBudget({
+        toolName,
+        toolInput,
+        stateDir,
+        allowSkeleton: false,
+        loadOmcConfig,
+        cwd: directory,
+        historyLookup,
+      });
+    }
     if (readBudget?.decision === 'block') {
       emitPreToolUseOutput({
         continue: true,
@@ -4134,9 +5609,58 @@ async function main() {
       return;
     }
 
-    const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
-    // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
-    if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
+    // Opt-in security patterns (OMC_SECURITY_PATTERNS=block, security-patterns.mjs): a write whose new text or path trips a rule is denied
+    // with the rule name and its fix hint.
+    if (securityPatternsBlocking()) {
+      const securityHit = securityPatternDenial(toolName, data.toolInput || data.tool_input || {});
+      if (securityHit) {
+        appendGuardLogRow(data, toolName, stateDir, 'security-patterns', { decision: 'deny', rule: securityHit.name });
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `[SECURITY PATTERN ${securityHit.name}] ${securityHit.hint}`,
+          },
+        }, data);
+        return;
+      }
+    }
+    // Opt-in edit claims (OMC_FILE_LOCKS=1): a file that another live owner holds gets one warning line; the edit goes on.
+    const fileClaimNote = await evaluateFileEditClaim(toolName, data, directory, stateDir);
+
+    // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
+    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale) {
+      updatedToolInput = downscale.updatedInput;
+      updatedInputNote = downscale.note;
+    }
+
+    // OMC_READ_GATE_HISTORY=1: a smaller file gets its observation timeline once per session as context (main agent only).
+    if (!readBudget) {
+      const historyContext = evaluateReadHistoryContext({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        agentId: data.agent_id || data.agentId || '',
+        sessionId: data.session_id || data.sessionId || '',
+        stateDir,
+        cwd: directory,
+        historyLookup,
+      });
+      if (historyContext) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            additionalContext: historyContext,
+            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
+          },
+        }, data);
+        return;
+      }
+    }
+
+    const slopWarning = generateSlopWarning(data, toolName);
     let message;
     let delegationHint = '';
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
@@ -4161,6 +5685,9 @@ async function main() {
 
     if (toolName === 'Task' || toolName === 'Agent') {
       const toolInput = data.toolInput || data.tool_input || null;
+      const pointerPrompt = (updatedToolInput || toolInput)?.prompt;
+      // Not in auto mode, where an input changed without a decision may be rejected (as for the Bash rewrite below).
+      codePointerBlock = data.permission_mode === 'auto' ? '' : await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
       delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only
@@ -4169,31 +5696,41 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
-    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && toolName === 'Bash') {
-      const label = carefulLabel(bashCommand);
-      if (label) {
-        emitPreToolUseOutput({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'ask',
-            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
-          },
-        }, data);
-        return;
-      }
+    // Opt-in session guard, careful mode: asks before a destructive Bash or Monitor command, or before a destructive bash run of a
+    // sandbox call (its label is kept by evaluateSandboxGuard). It comes after every guard above that can refuse the call, so their
+    // deny wins, and before the Bash rewrites, which see the command as the user wrote it.
+    const carefulLabelOfCall = sandboxCarefulLabel ?? (sessionGuard?.careful && isShellCommandCall(toolName, bashInput) ? carefulLabel(bashCommand) : null);
+    if (carefulLabelOfCall) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: `[GUARD] ${carefulLabelOfCall}: confirm to run it, or lift the careful mode with the guard skill.`,
+          ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
+        },
+      }, data);
+      return;
     }
 
-    // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
+    // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and updatedInputNote says why. Decided here, last,
     // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.
     if (bashIntercept && bashIntercept.rules.size > 0 && data.permission_mode !== 'auto') {
       const rewrite = rewriteBashCommand(bashCommand, bashIntercept.rules);
       if (rewrite) {
         updatedToolInput = { ...bashInput, command: rewrite.command };
-        rewriteNote = rewrite.note;
+        updatedInputNote = rewrite.note;
       }
+    }
+
+    // Opt-in rtk rewrite (OMC_RTK, rtk-rewrite.mjs): rtk shortens the command text that the model reads. One updatedInput per call, so it
+    // is skipped after an intercept rewrite. Not in auto mode (a changed input may be rejected there) and not on the Codex path (its
+    // updatedInput gets an allow decision). With the TDD guard on, a test command keeps its text: the PostToolUse recorder reads the
+    // command it ran, and a rtk prefix would hide the test run from the guard.
+    if (toolName === 'Bash' && !updatedToolInput && data.permission_mode !== 'auto' && !isCodexPreToolUse(data)
+      && !(tddStateOn(process.env) && isTestCommand(bashCommand))) {
+      const rtkCommand = rtkRewriteBashCommand(bashCommand, { stateDir });
+      if (rtkCommand !== null) updatedToolInput = { ...bashInput, command: rtkCommand };
     }
 
     // Carry any per-agent model injection (issue #3242) even when the advisory
@@ -4201,6 +5738,8 @@ async function main() {
     const modelInjection = updatedToolInput
       ? { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: updatedToolInput } }
       : null;
+
+    if (fileClaimNote) message = message ? `${fileClaimNote}\n\n${message}` : fileClaimNote;
 
     if (!message) {
       emitPreToolUseOutput(
@@ -4212,7 +5751,7 @@ async function main() {
       return;
     }
 
-    if (!delegationHint && !shouldEmitAdvisoryMessage(stateDir, sessionId, message)) { // the hint is a decision of this call, never throttled
+    if (!delegationHint && !fileClaimNote && !shouldEmitAdvisoryMessage(stateDir, sessionId, message)) { // the hint and a file-claim warning are decisions of this call, never throttled
       emitPreToolUseOutput(
         modelInjection
           ? { continue: true, suppressOutput: true, ...modelInjection }
@@ -4230,9 +5769,7 @@ async function main() {
         ...(updatedToolInput ? { updatedInput: updatedToolInput } : {})
       }
     }, data, 2);
-    if (slopWarning && appliedAction && appliedAction.action.to === 'warn') {
-      recordJevApplied('slop-warning', appliedAction);
-    }
+    commitFileClaimWarnings();
   } catch (error) {
     // On error, always continue. A decision noted before the error is not applied, so it is not recorded either.
     pendingJevRouting = undefined;

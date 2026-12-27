@@ -140,6 +140,7 @@ function runHookWithPlugin(
   payload: Record<string, unknown>,
   project: string,
   home: string,
+  extraEnv: Record<string, string> = {},
 ): RunResult {
   const stdout = execFileSync(NODE, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
@@ -149,6 +150,7 @@ function runHookWithPlugin(
       HOME: home,
       USERPROFILE: home,
       CLAUDE_PLUGIN_ROOT: join(__dirname, '..', '..'),
+      ...extraEnv,
     },
     timeout: 15000,
   });
@@ -192,13 +194,30 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     project = makeProject(tempDir);
   });
 
-  afterEach(() => {
-    try {
-      rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
-    } catch (error) {
-      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY') throw error;
+  afterEach(async () => {
+    // A detached helper may still write under tempDir briefly. rmSync's
+    // maxRetries only retries the final rmdir after one recursive pass, so an
+    // entry recreated during that pass keeps the directory non-empty for every
+    // retry. Re-run the full removal until the helper exits, without masking a
+    // persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform === 'win32' && code === 'EBUSY' && Date.now() >= deadline) return;
+        if (
+          (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM')
+          || Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
     }
-  });
+  }, 20_000);
 
   it('restores the newest checkpoint when source=compact', () => {
     writeCheckpoint(project, new Date(Date.now() - 60_000).toISOString());
@@ -235,6 +254,62 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     } else {
       expect(context).not.toContain('PRECOMPACT CHECKPOINT RESTORED');
     }
+  });
+
+  it.each([
+    ['without', {}],
+    ['with', { OMC_CONTEXT_TEXT_SANITIZE: '1' }],
+  ])('restores the ultragoal story and plan artifact when source=compact, %s the cleaning writers', (_label, env) => {
+    writeCheckpoint(project, new Date().toISOString(), {
+      session_id: `ultragoal-story-${_label}`,
+      active_modes: { ultragoal: { cycle: 0, story: 'G002-second', artifact: '.omc/ultragoal/goals.json' } },
+    });
+
+    const { stdout } = runHookWithPlugin(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: `ultragoal-story-${_label}`,
+        cwd: project,
+      },
+      project,
+      home,
+      env,
+    );
+
+    const context = parseContext(stdout);
+    expect(context).toContain('PRECOMPACT CHECKPOINT RESTORED');
+    expect(context).toContain('- ultragoal (cycle 0) story G002-second artifact .omc/ultragoal/goals.json');
+  });
+
+  it('restores the current work block (last request, last action, recent files) at compaction', () => {
+    writeCheckpoint(project, new Date().toISOString(), {
+      session_id: 'current-work-restore',
+      current_work: {
+        last_user_message: 'fix the login redirect',
+        last_tool_call: { tool: 'Edit', where: '/work/login.ts' },
+        recent_files: ['/work/login.ts', '/work/session.ts'],
+      },
+    });
+
+    const { stdout } = runHookWithPlugin(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'current-work-restore',
+        cwd: project,
+      },
+      project,
+      home,
+      {},
+    );
+
+    const context = parseContext(stdout);
+    expect(context).toContain('PRECOMPACT CHECKPOINT RESTORED');
+    expect(context).toContain('Current work at compaction time:');
+    expect(context).toContain('- Last user request: fix the login redirect');
+    expect(context).toContain('- Last action: Edit (/work/login.ts)');
+    expect(context).toContain('- Recent files: /work/login.ts, /work/session.ts');
   });
 
   it('does not restore on plain startup (no source)', () => {

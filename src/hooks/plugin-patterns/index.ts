@@ -30,6 +30,9 @@ export function isValidFilePath(filePath: string): boolean {
   // Block shell metacharacters
   if (/[;&|`$()<>{}[\]*?~!#\n\r\t\0]/.test(normalized)) return false;
 
+  // Block option-like paths: a leading dash would be read as a tool flag (e.g. --config=...)
+  if (normalized.startsWith('-')) return false;
+
   // Block path traversal
   if (normalize(normalized).includes('..')) return false;
 
@@ -230,9 +233,10 @@ export function validateCommitMessage(
 
   // Determine effective types: prefer config.types when non-empty
   const effectiveTypes = config?.types?.length ? config.types : DEFAULT_COMMIT_TYPES;
+  const escapedTypes = effectiveTypes.map(type => type.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   const commitRegex = effectiveTypes === DEFAULT_COMMIT_TYPES
     ? CONVENTIONAL_COMMIT_REGEX
-    : new RegExp(`^(${effectiveTypes.join('|')})(\\([a-z0-9-]+\\))?(!)?:\\s.+$`);
+    : new RegExp(`^(${escapedTypes.join('|')})(\\([a-z0-9-]+\\))?(!)?:\\s.+$`);
 
   // Check conventional commit format
   if (!commitRegex.test(subject)) {
@@ -250,7 +254,9 @@ export function validateCommitMessage(
 
   // Check for scope if required
   if (config?.requireScope) {
-    const hasScope = /\([a-z0-9-]+\)/.test(subject);
+    // Only the header before the first colon can carry the scope
+    const header = subject.split(':')[0];
+    const hasScope = /\([a-z0-9-]+\)/.test(header);
     if (!hasScope) {
       errors.push('Scope is required in commit message');
     }

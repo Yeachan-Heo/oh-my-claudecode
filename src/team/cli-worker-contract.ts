@@ -31,6 +31,24 @@ export const CONTRACT_ROLES: ReadonlySet<CanonicalTeamRole> = new Set<CanonicalT
   'test-engineer',
 ]);
 
+/**
+ * Reviewer roles judge the work and do not publish it: under the team PR flow they get no publication step and no PR line. A
+ * test-engineer writes code, so it is not one of them.
+ */
+export const REVIEWER_ROLES: ReadonlySet<CanonicalTeamRole> = new Set<CanonicalTeamRole>([
+  'critic',
+  'code-reviewer',
+  'security-reviewer',
+]);
+
+/** The PR-flow base branch of a task of this role: undefined for a reviewer role, so its instruction has no publication step and no PR line. */
+export function prFlowPublishBase(
+  role: CanonicalTeamRole | null | undefined,
+  base: string | undefined,
+): string | undefined {
+  return role && REVIEWER_ROLES.has(role) ? undefined : base;
+}
+
 export type CliWorkerVerdict = 'approve' | 'revise' | 'reject';
 
 export type CliWorkerFindingSeverity = 'critical' | 'major' | 'minor' | 'nit';

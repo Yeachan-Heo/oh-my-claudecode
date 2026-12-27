@@ -7,6 +7,8 @@ import { LineReader, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection } from '../client.js';
 import { startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
 
+export { CALLER } from './daemon-harness.js';
+
 export type LspDaemonPaths = { dir: string; socketPath: string; pidPath: string };
 
 export interface RawPeer {

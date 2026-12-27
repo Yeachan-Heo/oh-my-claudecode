@@ -47,6 +47,7 @@ import {
 } from "../adapters/index.js";
 
 import { readAutopilotState, writeAutopilotState } from "../state.js";
+import { checkAutopilot } from "../enforcement.js";
 
 describe("Pipeline Types", () => {
   it("should have 4 stages in canonical order", () => {
@@ -398,6 +399,14 @@ describe("Pipeline Orchestrator (with state)", () => {
       const adapter = getCurrentStageAdapter(tracking!);
       expect(adapter).toBe(executionAdapter);
     });
+
+    it("should return null when the current stage failed", () => {
+      initPipeline(testDir, "test");
+      failCurrentStage(testDir, "build failed");
+      const state = readAutopilotState(testDir);
+      const tracking = readPipelineTracking(state!);
+      expect(getCurrentStageAdapter(tracking!)).toBeNull();
+    });
   });
 
   it("generates prompts only for structurally valid named workflow state", () => {
@@ -528,9 +537,47 @@ describe("Pipeline Orchestrator (with state)", () => {
         RALPLAN_COMPLETION_SIGNAL,
       );
     });
+
+    it("should return null when the current stage failed", () => {
+      initPipeline(testDir, "test");
+      failCurrentStage(testDir, "build failed");
+      const state = readAutopilotState(testDir);
+      const tracking = readPipelineTracking(state!);
+      expect(getCurrentCompletionSignal(tracking!)).toBeNull();
+    });
+
+    it("should return null when the current stage is complete and no stage follows", () => {
+      const state = initPipeline(testDir, "test", undefined, undefined, {
+        planning: false,
+        verification: false,
+        qa: false,
+      });
+      const tracking = readPipelineTracking(state!);
+      tracking!.stages[tracking!.currentStageIndex].status = "complete";
+      expect(getCurrentCompletionSignal(tracking!)).toBeNull();
+    });
+
+    it("should follow getCurrentStageAdapter when the index points at a skipped stage", () => {
+      const state = initPipeline(testDir, "test", undefined, undefined, {
+        planning: false,
+      });
+      const tracking = readPipelineTracking(state!);
+      tracking!.currentStageIndex = 0;
+      expect(getCurrentCompletionSignal(tracking!)).toBe(
+        EXECUTION_COMPLETION_SIGNAL,
+      );
+    });
   });
 
   describe("advanceStage", () => {
+    it("should return the failed phase with no adapter when the current stage failed", () => {
+      initPipeline(testDir, "test");
+      failCurrentStage(testDir, "build failed");
+      const { adapter, phase } = advanceStage(testDir);
+      expect(adapter).toBeNull();
+      expect(phase).toBe("failed");
+    });
+
     it("should advance from ralplan to execution", () => {
       initPipeline(testDir, "test");
       const { adapter, phase } = advanceStage(testDir);
@@ -621,6 +668,35 @@ describe("Pipeline Orchestrator (with state)", () => {
       expect(status.currentStage).toBe("execution");
       expect(status.completedStages).toEqual(["ralplan"]);
       expect(status.progress).toBe("1/4 stages");
+    });
+
+    it("should not report completion when a stage failed", () => {
+      initPipeline(testDir, "test", undefined, undefined, {
+        verification: false,
+        qa: false,
+      });
+      advanceStage(testDir);
+      failCurrentStage(testDir, "build failed");
+
+      const state = readAutopilotState(testDir);
+      const tracking = readPipelineTracking(state!);
+      const status = getPipelineStatus(tracking!);
+
+      expect(status.isComplete).toBe(false);
+      expect(status.progress).toBe("1/2 stages");
+    });
+  });
+
+  describe("checkAutopilot with a failed stage", () => {
+    it("should not report the pipeline as complete", async () => {
+      const sessionId = "11111111-1111-4111-8111-111111111111";
+      initPipeline(testDir, "test", sessionId);
+      failCurrentStage(testDir, "build failed", sessionId);
+
+      const result = await checkAutopilot(sessionId, testDir);
+
+      expect(result?.phase).toBe("failed");
+      expect(result?.message).not.toContain("AUTOPILOT COMPLETE");
     });
   });
 

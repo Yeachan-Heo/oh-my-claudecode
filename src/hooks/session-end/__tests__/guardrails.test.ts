@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -178,6 +178,50 @@ describe('acquireChainSlot — daily N=10 cap', () => {
     const retry = acquireChainSlot('intent-usage', root);
     expect(retry.allowed).toBe(true);
     if (retry.allowed) releaseChainSlot(retry);
+  });
+});
+
+describe('chain guardrails — hostile intentIds and corrupt usage file', () => {
+  it('counts the intentId "__proto__" against the daily cap as an own key', () => {
+    const root = tempStateRoot();
+    for (let i = 0; i < DAILY_CHAIN_LIMIT; i++) {
+      releaseChainSlot(permitOf(acquireChainSlot('__proto__', root)));
+    }
+    expect(acquireChainSlot('__proto__', root)).toMatchObject({ allowed: false, reason: 'daily-cap' });
+
+    const usage = JSON.parse(readFileSync(join(root, 'chain-usage.json'), 'utf-8'));
+    expect(Object.keys(usage)).toEqual(['__proto__']);
+  });
+
+  it('refuses to read or clear a stop marker reached through a traversal intentId', () => {
+    const parent = tempStateRoot();
+    const root = join(parent, 'state');
+    const outside = join(parent, 'victim.stopped.json');
+    writeFileSync(
+      outside,
+      JSON.stringify({ intentId: 'victim', reason: 'daily-cap', dateKey: '2026-09-28', count: 10, stoppedAt: 'x' }),
+    );
+
+    expect(readChainStopMarker('/../../victim', root)).toBeNull();
+    clearChainStopMarker('/../../victim', root);
+    expect(existsSync(outside)).toBe(true);
+  });
+
+  it.each(['null', '123', '"text"'])('reads a non-object chain-usage.json (%s) as empty', (text) => {
+    const root = tempStateRoot();
+    writeFileSync(join(root, 'chain-usage.json'), text);
+
+    const permit = acquireChainSlot('intent-x', root);
+    expect(permitOf(permit).linkIndex).toBe(1);
+    releaseChainSlot(permitOf(permit));
+  });
+
+  it('a failed usage write frees the serial lock instead of holding it for 24 h', () => {
+    const root = tempStateRoot();
+    mkdirSync(join(root, 'chain-usage.json'));
+
+    expect(() => acquireChainSlot('intent-w', root)).toThrow();
+    expect(existsSync(join(root, 'chain-intent-w.active.lock'))).toBe(false);
   });
 });
 

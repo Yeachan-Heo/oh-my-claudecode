@@ -5,22 +5,23 @@
 # Returns 0 if valid, 1 if invalid
 # Usage: validate_worktree_path <path>
 validate_worktree_path() {
-    local path="$1"
+    # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
+    local wt_path="$1"
     local worktree_root
     worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
 
     # Path must exist and be a directory
-    if [[ ! -d "$path" ]]; then
+    if [[ ! -d "$wt_path" ]]; then
         return 1
     fi
 
     # Resolve to absolute paths for comparison
     local abs_path abs_root
-    abs_path=$(cd "$path" 2>/dev/null && pwd) || return 1
+    abs_path=$(cd "$wt_path" 2>/dev/null && pwd) || return 1
     abs_root=$(cd "$worktree_root" 2>/dev/null && pwd) || return 1
 
     # Check path is under root and doesn't contain ..
-    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$path" == *".."* ]]; then
+    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$wt_path" == *".."* ]]; then
         echo "error|Invalid worktree path: not under PSM root" >&2
         return 1
     fi
@@ -51,13 +52,126 @@ psm_bootstrap_review_dependencies() {
     return 0
 }
 
+# Copies core.bare and core.worktree from the clone's shared config to config.worktree of its main worktree, the file git
+# reads them from once extensions.worktreeConfig is set. Git makes the same move itself: core.bare only when it is true,
+# core.worktree whenever it is set. The main worktree's config.worktree is in the common git dir, also when local_repo is
+# a linked worktree. The shared config keeps its keys here, and git ignores config.worktree while the extension is off,
+# so a failure in this step changes nothing git reads.
+# Usage: psm_copy_core_keys_to_worktree_config <local_repo>
+psm_copy_core_keys_to_worktree_config() {
+    local local_repo="$1"
+    local common_dir key value
+    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
+    for key in core.bare core.worktree; do
+        value="$(git -C "$local_repo" config --local --get "$key" 2>/dev/null)" || continue
+        if [[ "$key" == core.bare ]] && [[ "$(git -C "$local_repo" config --local --type=bool --get "$key" 2>/dev/null)" != true ]]; then
+            continue
+        fi
+        git config --file "${common_dir}/config.worktree" "$key" "$value" || return 1
+    done
+    return 0
+}
+
+# Removes from the clone's shared config the keys that psm_copy_core_keys_to_worktree_config copied. Each key it removes
+# is remembered with its value in PSM_REMOVED_CORE_KEYS as flat key, value pairs, so psm_restore_core_keys puts back
+# exactly those keys. A call that removes nothing leaves the array empty.
+# Usage: psm_remove_copied_core_keys <local_repo>
+psm_remove_copied_core_keys() {
+    local local_repo="$1"
+    local key value
+    PSM_REMOVED_CORE_KEYS=()
+    for key in core.bare core.worktree; do
+        value="$(git -C "$local_repo" config --local --get "$key" 2>/dev/null)" || continue
+        if [[ "$key" == core.bare ]] && [[ "$(git -C "$local_repo" config --local --type=bool --get "$key" 2>/dev/null)" != true ]]; then
+            continue
+        fi
+        git -C "$local_repo" config --local --unset "$key" || return 1
+        PSM_REMOVED_CORE_KEYS+=("$key" "$value")
+    done
+    return 0
+}
+
+# Puts back into the clone's shared config the keys that psm_remove_copied_core_keys removed, with the values it
+# remembered, and only those keys: a key that is present again is left alone. Restores nothing when that call removed
+# nothing. Used after a failed disable, so the keys stay readable once the extension is switched off again.
+# Usage: psm_restore_core_keys <local_repo>
+psm_restore_core_keys() {
+    local local_repo="$1"
+    local i key
+    for ((i = 0; i < ${#PSM_REMOVED_CORE_KEYS[@]}; i += 2)); do
+        key="${PSM_REMOVED_CORE_KEYS[i]}"
+        git -C "$local_repo" config --local --get "$key" >/dev/null 2>&1 && continue
+        git -C "$local_repo" config --local "$key" "${PSM_REMOVED_CORE_KEYS[i + 1]}" || return 1
+    done
+    PSM_REMOVED_CORE_KEYS=()
+    return 0
+}
+
+# Adds PSM's own files to info/exclude in the clone's common git dir, which every worktree of the clone reads: .psm/,
+# .psm-session.json and the node_modules link. Without it those files make a worktree dirty, and cleanup and kill keep it.
+# Usage: psm_exclude_psm_files <local_repo>
+psm_exclude_psm_files() {
+    local local_repo="$1"
+    local common_dir exclude pattern
+    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
+    mkdir -p "${common_dir}/info" || return 1
+    exclude="${common_dir}/info/exclude"
+    for pattern in /.psm/ /.psm-session.json /node_modules; do
+        grep -qxF "$pattern" "$exclude" 2>/dev/null && continue
+        # A last line without its newline would fuse with the pattern: a user's `.env` becomes `.env/.psm/`.
+        if [[ -s "$exclude" ]] && [[ -n "$(tail -c 1 "$exclude")" ]]; then
+            printf '\n' >> "$exclude" || return 1
+        fi
+        printf '%s\n' "$pattern" >> "$exclude" || return 1
+    done
+    return 0
+}
+
+# Turns off the PR-tree hooks for one review worktree, for good. The clone gets extensions.worktreeConfig, which lets
+# the worktree hold its own core.hooksPath=/dev/null; git reads it for every later command run in that worktree. The
+# clone's own core.hooksPath is not changed. Git's messages go to /dev/null: the caller reads the stdout of this library.
+# Usage: psm_disable_worktree_hooks <local_repo> <worktree_path>
+psm_disable_worktree_hooks() {
+    local local_repo="$1"
+    local worktree_path="$2"
+    local ext enabled_by_psm=0
+
+    # Keys remembered by an earlier call must not be restored by this one: a failure before the removal restores nothing.
+    PSM_REMOVED_CORE_KEYS=()
+    ext="$(git -C "$local_repo" config --local --type=bool --get extensions.worktreeConfig 2>/dev/null)" || ext=""
+    if [[ "$ext" != true ]]; then
+        enabled_by_psm=1
+    fi
+
+    # Order: copy the core keys, enable the extension, set the worktree's hooksPath, then drop the copied keys from the
+    # shared config. Git reads a core key from the shared config until the extension is on, so the copy comes first.
+    if psm_copy_core_keys_to_worktree_config "$local_repo" \
+        && git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 \
+        && git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 \
+        && psm_remove_copied_core_keys "$local_repo"; then
+        return 0
+    fi
+
+    # Failed: the keys go back to the shared config first, then the extension is switched off if PSM switched it on.
+    psm_restore_core_keys "$local_repo" >/dev/null 2>&1 || true
+    if [[ "$enabled_by_psm" == 1 ]]; then
+        git -C "$local_repo" config --local --unset extensions.worktreeConfig >/dev/null 2>&1 || true
+    fi
+    return 1
+}
+
 # Create a worktree for PR review
-# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch>
+# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
+# skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
+# The review worktree never gets a hook from the PR tree, see psm_disable_worktree_hooks.
 psm_create_pr_worktree() {
     local local_repo="$1"
     local alias="$2"
     local pr_number="$3"
     local pr_branch="$4"
+    # The head SHA the precheck assessed; empty when the precheck did not run. The fetched head must be that commit.
+    local assessed_sha="${5:-}"
+    local skip_deps="${6:-0}"
 
     local worktree_root=$(psm_get_worktree_root)
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
@@ -71,20 +185,45 @@ psm_create_pr_worktree() {
     # Ensure parent directory exists
     mkdir -p "${worktree_root}/${alias}"
 
-    # Fetch the PR branch
     cd "$local_repo" || return 1
+
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
+        return 1
+    }
+
+    # Fetch the PR branch
     git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to fetch PR #${pr_number}"
         return 1
     }
 
-    # Create worktree
-    git worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
+    if [[ -n "$assessed_sha" ]]; then
+        local fetched_sha
+        fetched_sha=$(git rev-parse --verify --quiet "psm-pr-${pr_number}-review^{commit}") || fetched_sha=""
+        if [[ "$fetched_sha" != "$assessed_sha" ]]; then
+            git branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+            echo "error|PR #${pr_number} head moved after the precheck (assessed ${assessed_sha}, fetched ${fetched_sha:-none}); review stopped"
+            return 1
+        fi
+    fi
+
+    # Create worktree. The add runs with core.hooksPath=/dev/null, and the worktree then gets its own
+    # core.hooksPath=/dev/null before any other command runs in it.
+    git -c core.hooksPath=/dev/null worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to create worktree"
         return 1
     }
+    if ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
+        psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
+        git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+        echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+        return 1
+    fi
 
-    psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    if [[ "$skip_deps" != "1" ]]; then
+        psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    fi
 
     echo "created|$worktree_path"
     return 0
@@ -112,6 +251,11 @@ psm_create_issue_worktree() {
     mkdir -p "${worktree_root}/${alias}"
 
     cd "$local_repo" || return 1
+
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
+        return 1
+    }
 
     # Fetch latest from origin
     git fetch origin "$base_branch" >/dev/null 2>&1 || {
@@ -158,6 +302,11 @@ psm_create_feature_worktree() {
 
     cd "$local_repo" || return 1
 
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
+        return 1
+    }
+
     # Fetch latest
     git fetch origin "$base_branch" >/dev/null 2>&1 || {
         echo "error|Failed to fetch $base_branch"
@@ -177,21 +326,98 @@ psm_create_feature_worktree() {
     return 0
 }
 
+# Write the output of a command to a file inside a worktree. The worktree comes
+# from a pull request, so its .psm directory or the target file may be a symlink
+# pointing outside the repo, or a directory may sit where the file goes.
+#
+# Usage: psm_write_worktree_file <worktree_path> <relative_path> <command> [args...]
+#
+# Returns 3 (after printing error|...) when a symlink or file sits where the
+# directory must be, or a directory sits where the file must be; nothing is
+# written then. Returns 1 when the command or the write fails. Otherwise the
+# output goes to a temp file in the target directory and is moved over the
+# target. A symlink at the target is replaced, never written through.
+psm_write_worktree_file() {
+    local worktree_path="$1"
+    local rel_path="$2"
+    shift 2
+
+    local dir="$worktree_path"
+    if [[ "$rel_path" == */* ]]; then
+        dir="${worktree_path}/${rel_path%/*}"
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            echo "error|Refusing to write ${rel_path}: ${rel_path%/*} is a symlink or file in the worktree" >&2
+            return 3
+        fi
+        mkdir -p -- "$dir" || return 1
+    fi
+
+    local target="${worktree_path}/${rel_path}"
+    if [[ -d "$target" && ! -L "$target" ]]; then
+        echo "error|Refusing to write ${rel_path}: a directory is in its place" >&2
+        return 3
+    fi
+
+    local tmp rc=0
+    tmp=$(mktemp "${dir}/.${rel_path##*/}.XXXXXX") || return 1
+    "$@" > "$tmp" || rc=$?
+    if [[ $rc -eq 0 && -L "$target" ]]; then
+        rm -f -- "$target" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        mv -f -- "$tmp" "$target" || rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    return 0
+}
+
 # Remove a worktree
 # Usage: psm_remove_worktree <local_repo> <worktree_path>
 psm_remove_worktree() {
     local local_repo="$1"
     local worktree_path="$2"
+    local status_out
 
     if [[ ! -d "$worktree_path" ]]; then
         echo "not_found|$worktree_path"
         return 1
     fi
 
-    # Check for uncommitted changes
+    # Check for uncommitted changes, untracked and ignored files included, whatever the user's status.showUntrackedFiles
+    # says. An ignored path is user work unless PSM wrote it: psm_exclude_psm_files lists those paths in info/exclude.
+    # Rebuildable output does not block: node_modules at any depth, and dist, build, coverage, .turbo, .next, .omc at the
+    # root. git removes it together with the worktree.
+    # A status that git cannot read is a refusal, not a clean tree. git -C keeps the caller's working directory.
     if [[ -d "$worktree_path/.git" ]] || [[ -f "$worktree_path/.git" ]]; then
-        cd "$worktree_path" || return 1
-        if [[ -n $(git status --porcelain 2>/dev/null) ]]; then
+        if ! status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal 2>/dev/null); then
+            echo "error|git status failed in $worktree_path"
+            return 1
+        fi
+        local -a blocking=()
+        local entry entry_path i listed=""
+        while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            if [[ "$entry" == "!! "* ]]; then
+                entry_path="${entry#!! }"
+                entry_path="${entry_path%/}"
+                case "$entry_path" in
+                    .psm | .psm-session.json) continue ;;
+                    node_modules | */node_modules | dist | build | coverage | .turbo | .next | .omc) continue ;;
+                esac
+            else
+                entry_path="${entry:3}"
+            fi
+            blocking+=("$entry_path")
+        done <<< "$status_out"
+        if [[ ${#blocking[@]} -gt 0 ]]; then
+            for ((i = 0; i < ${#blocking[@]} && i < 5; i++)); do
+                listed+="${blocking[i]}, "
+            done
+            echo "kept ${worktree_path}: ${#blocking[@]} path(s) with changes or ignored user files: ${listed%, }" >&2
+            echo "Move those paths out of the worktree, or remove the worktree by hand: git worktree remove --force ${worktree_path}" >&2
             echo "dirty|$worktree_path"
             return 1
         fi
@@ -201,13 +427,59 @@ psm_remove_worktree() {
 
     # Validate path is under PSM worktree root before any deletion
     if validate_worktree_path "$worktree_path"; then
-        git worktree remove "$worktree_path" --force 2>/dev/null || {
-            # Force remove the directory if git worktree remove fails
-            rm -rf "$worktree_path"
+        # No --force and no rm -rf: git refuses a locked worktree, and a refusal of git is reported, not overridden.
+        git worktree remove "$worktree_path" 2>/dev/null || {
+            echo "error|git worktree remove refused: $worktree_path"
+            return 1
         }
     else
         echo "error|Refusing to delete path outside worktree root: $worktree_path" >&2
         return 1
+    fi
+
+    echo "removed|$worktree_path"
+    return 0
+}
+
+# Prints a directory's path with symlinks resolved (pwd -P); the path as given when it is missing.
+# Usage: psm_resolve_dir <dir>
+psm_resolve_dir() {
+    (cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Remove a worktree that the current call created and then refused to use. Call it
+# only for a worktree this call created: the refusal happens before any write, so the
+# checkout and the node_modules link from psm_bootstrap_review_dependencies are all
+# that is in it. Untracked files are removed with it; a link is removed as a link and
+# its target (the source repo's node_modules) is never followed.
+# Usage: psm_discard_new_worktree <local_repo> <worktree_path>
+psm_discard_new_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+
+    validate_worktree_path "$worktree_path" || return 1
+
+    cd "$local_repo" || return 1
+    if ! git worktree remove --force "$worktree_path" >/dev/null 2>&1; then
+        # Match the administrative entries while the worktree directory still exists, so both
+        # sides of the comparison are resolved with pwd -P. Entries of other worktrees stay.
+        # `git worktree prune` is not used: it would also drop the entries of worktrees whose
+        # directories are temporarily missing.
+        local wanted_gitdir admin_dir recorded dir
+        local -a stale_admin=()
+        wanted_gitdir="$(psm_resolve_dir "$worktree_path")/.git"
+        for admin_dir in "$(git rev-parse --git-common-dir)"/worktrees/*; do
+            [[ -f "$admin_dir/gitdir" ]] || continue
+            recorded="$(<"$admin_dir/gitdir")"
+            dir="$(psm_resolve_dir "$(dirname -- "$recorded")")"
+            if [[ "$dir/.git" == "$wanted_gitdir" ]]; then
+                stale_admin+=("$admin_dir")
+            fi
+        done
+        rm -rf -- "$worktree_path" || return 1
+        if (( ${#stale_admin[@]} )); then
+            rm -rf -- "${stale_admin[@]}"
+        fi
     fi
 
     echo "removed|$worktree_path"

@@ -51,6 +51,16 @@ function existsSyncSafe(path: string): boolean {
 }
 
 describe('runs ledger', () => {
+  it('stamps the boot time on start edges only', () => {
+    const dir = fixture();
+    appendRunLedger(dir, { ts: '2026-12-16T08:00:00Z', run: 'ralph', sessionId: 's1', event: 'start', outcome: 'running' });
+    appendRunLedger(dir, { ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: 's1', event: 'end', outcome: 'completed' });
+    const lines = ledgerLines(dir);
+    expect(lines[0].bootTime).toEqual(expect.any(Number));
+    expect(lines[0].bootTime as number).toBeGreaterThan(0);
+    expect(lines[1]).not.toHaveProperty('bootTime');
+  });
+
   it('records a start edge when a watched mode state becomes active', () => {
     const dir = fixture();
     const path = statePath(dir, 'ralph');

@@ -5,7 +5,7 @@
  * to ToolCategory values, and that the filtering logic works as expected.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { parseDisabledGroups, DISABLE_TOOLS_GROUP_MAP } from '../mcp/omc-tools-server.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 
@@ -201,6 +201,25 @@ describe('OMC_DISABLE_TOOLS', () => {
     it('maps project-memory and memory to the same category', () => {
       expect(DISABLE_TOOLS_GROUP_MAP['project-memory']).toBe(DISABLE_TOOLS_GROUP_MAP['memory']);
     });
+
+    it('maps ext to the extension manager category, so OMC_DISABLE_TOOLS=ext names it', () => {
+      expect(DISABLE_TOOLS_GROUP_MAP['ext']).toBe(TOOL_CATEGORIES.EXT);
+      expect(parseDisabledGroups('ext').has(TOOL_CATEGORIES.EXT)).toBe(true);
+    });
+
+    it('leaves the extension manager tools out of the in-process server, even with OMC_EXT_MANAGER=1', async () => {
+      vi.stubEnv('OMC_EXT_MANAGER', '1');
+      vi.resetModules();
+      try {
+        const server = await import('../mcp/omc-tools-server.js');
+        for (const name of ['ext_search', 'ext_enable', 'ext_disable']) {
+          expect(server.omcToolNames).not.toContain(`mcp__t__${name}`);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    }, 60_000);
 
     it('maps to valid ToolCategory values', () => {
       const validCategories = new Set(Object.values(TOOL_CATEGORIES));

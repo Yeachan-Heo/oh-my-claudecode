@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import * as jevMask from '../../scripts/lib/jev-mask.mjs';
 import { maskSecrets as shellChecksMaskSecrets } from '../../scripts/lib/shell-checks.mjs';
 import { maskListText } from '../../scripts/lib/jev-task-list.mjs';
-import { cleanForJevLong } from '../../scripts/lib/jev-series-mask.mjs';
 import { maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
 const { maskSecrets, maskSplitValues } = jevMask;
@@ -21,6 +20,10 @@ describe('maskSplitValues: the value of a name on the line before', () => {
 
   it('reads the value after blank lines', () => {
     expect(maskSplitValues(`password:\n\n${VALUE}`)).toBe('password:\n\n***');
+  });
+
+  it('reads the value after a lone backslash at the end of a name line, which is no value', () => {
+    expect(maskSplitValues(`API_TOKEN=\\\n${VALUE}`)).toBe('API_TOKEN=\\\n***');
   });
 
   it('reads the value after a serialized line break (a JSON-escaped text)', () => {
@@ -98,6 +101,76 @@ describe('maskSecrets: a value on the line after its name', () => {
   });
 });
 
+describe('maskSecrets: a quoted private key on the line after its name', () => {
+  // A key as source code: each `\n` is two characters, as in a JS string. The body has no digit, so no other rule reads it.
+  const quotedKey = (q) => `const privateKey =\n  ${q}-----BEGIN PRIVATE KEY-----\\n${q} +\n  ${q}MIIEabc\\n${q} +\n  ${q}-----END PRIVATE KEY-----\\n${q};`;
+  const BODY = 'MIIEabc';
+
+  it.each([
+    ['a double quote', '"'],
+    ['a single quote', "'"],
+    ['a backtick', '`'],
+  ])('masks the key with %s, and a second pass changes nothing', (_label, q) => {
+    const out = maskSecrets(quotedKey(q));
+    expect(out).not.toContain(BODY);
+    expect(out).toContain('PRIVATE KEY-----***-----END PRIVATE KEY-----');
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('masks the key when a blank line comes between the name and the key', () => {
+    const out = maskSecrets(quotedKey('"').replace('=\n  "', '=\n\n  "'));
+    expect(out).not.toContain(BODY);
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('masks a key that is cut before its END line, and a second pass changes nothing', () => {
+    const out = maskSecrets('const privateKey =\n  "-----BEGIN PRIVATE KEY-----\\n" +\n  "MIIEabc\\n');
+    expect(out).not.toContain(BODY);
+    expect(out).toContain('PRIVATE KEY-----***');
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('still masks a value after a name line when the value starts with "---', () => {
+    expect(maskSplitValues('token:\n"---abcdef"')).toBe('token:\n"***"');
+    expect(maskSecrets('token:\n"---abcdef"')).not.toContain('abcdef');
+  });
+
+  it('reads a quoted certificate header after a token name as a value: only a private key header is kept', () => {
+    expect(maskSplitValues('token:\n"-----BEGIN CERTIFICATE-----"')).toBe('token:\n"*** ***"');
+  });
+
+  it.each([
+    ['a double quote', 'password:\n"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----" Hunter2zz9'],
+    ['no quote', 'password:\n-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- Hunter2zz9'],
+  ])('masks a secret after the END line of a key on the same line (%s)', (_label, text) => {
+    const out = maskSecrets(text);
+    expect(out).not.toContain('abc');
+    expect(out).not.toContain('Hunter2zz9');
+  });
+
+  it('keeps the header of a key that a serialized line holds, masks its body, and a second pass changes nothing', () => {
+    // The text as a JSON string writes it: each line break and each quote is a backslash and one character.
+    const keyed = String.raw`token:\n\"-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----\"`;
+    expect(maskSplitValues(keyed)).toBe(keyed);
+    const out = maskSecrets(String.raw`token:\n\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\"`);
+    expect(out).not.toContain('abc');
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('shell-checks.mjs masks the key the same way, and a second pass changes nothing', () => {
+    const out = shellChecksMaskSecrets(quotedKey('"'));
+    expect(out).not.toContain(BODY);
+    expect(shellChecksMaskSecrets(out)).toBe(out);
+  });
+
+  it('the task list masks the key after a secret name, and a second pass changes nothing', () => {
+    const out = maskListText(quotedKey('"').replace('privateKey', 'token'));
+    expect(out).not.toContain(BODY);
+    expect(maskListText(out)).toBe(out);
+  });
+
+});
+
 describe('maskSecrets: provider key prefixes behind an underscore or a dash', () => {
   it('masks a gsk_ key with 20 characters behind an underscore', () => {
     expect(maskSecrets(`env_gsk_${BODY_20}`)).toBe('env_gsk_***');
@@ -135,18 +208,17 @@ describe('maskSecrets: provider key prefixes behind an underscore or a dash', ()
 describe('the split rule is one text in every file that holds it', () => {
   const MARK = '// A value on the line after its name';
   const readSource = (file) => readFileSync(new URL(`../../scripts/lib/${file}`, import.meta.url), 'utf8');
-  // From the rule to the next block of the file (jev-mask.mjs and shell-checks.mjs keep it in their shared rules; jev-series-mask.mjs has no imports).
+  // From the rule to the next block of the file (jev-mask.mjs and shell-checks.mjs keep it in their shared rules).
   const ruleOf = (file, end) => {
     const source = readSource(file);
     const from = source.indexOf(MARK);
     return source.slice(from, source.indexOf(end, from));
   };
 
-  it('is the same in jev-mask.mjs, shell-checks.mjs and jev-series-mask.mjs', () => {
+  it('is the same in jev-mask.mjs and shell-checks.mjs', () => {
     const rule = ruleOf('jev-mask.mjs', '// A field key that holds JSON');
     expect(rule).toContain('function maskSplitValues(');
     expect(ruleOf('shell-checks.mjs', '// A field key that holds JSON')).toBe(rule);
-    expect(ruleOf('jev-series-mask.mjs', 'function maskSecrets(text) {')).toBe(rule);
   });
 });
 
@@ -202,15 +274,15 @@ describe('the other copies read the same rules', () => {
     expect(maskListText(`TOKEN:\n|${VALUE}`)).not.toContain(VALUE);
   });
 
-  it('the series mask masks an hf_ token behind an underscore', () => {
-    expect(cleanForJevLong(`env_hf_${'a1'.repeat(10)}`)).toBe('env_hf_***');
+  it('the shared mask masks an hf_ token behind an underscore', () => {
+    expect(maskSecrets(`env_hf_${'a1'.repeat(10)}`)).toBe('env_hf_***');
   });
 
-  it('the series mask masks an sk- key behind an underscore', () => {
-    expect(cleanForJevLong(`env_sk-${'a'.repeat(12)}`)).toBe('env_sk-***');
+  it('the shared mask masks an sk- key behind an underscore', () => {
+    expect(maskSecrets(`env_sk-${'a'.repeat(12)}`)).toBe('env_sk-***');
   });
 
-  it('the series mask masks a value on the line after its name', () => {
-    expect(cleanForJevLong(`credentials:\\n"${VALUE}"`)).not.toContain(VALUE);
+  it('the shared mask masks a value on the line after its name', () => {
+    expect(maskSecrets(`credentials:\\n"${VALUE}"`)).not.toContain(VALUE);
   });
 });

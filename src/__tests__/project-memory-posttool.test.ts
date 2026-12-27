@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -47,10 +47,8 @@ function runHook(
   mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
   const copiedScriptPath = join(root, 'scripts', 'project-memory-posttool.mjs');
   writeFileSync(copiedScriptPath, readFileSync(SCRIPT_PATH));
-  writeFileSync(
-    join(root, 'scripts', 'lib', 'stdin.mjs'),
-    readFileSync(join(process.cwd(), 'scripts', 'lib', 'stdin.mjs')),
-  );
+  // The hook imports its helpers from scripts/lib (stdin, off-record-gate and the modules those import).
+  cpSync(join(process.cwd(), 'scripts', 'lib'), join(root, 'scripts', 'lib'), { recursive: true });
   const memoryPath = join(root, '.omc', 'project-memory.json');
   const memory = seededProjectMemory(root);
   writeFileSync(memoryPath, memory);
@@ -132,9 +130,9 @@ describe('project-memory-posttool through run.cjs', () => {
     return root;
   }
 
-  function readPayload(root: string): string {
+  function readPayload(root: string, sessionId = 'project-memory-posttool-run-cjs'): string {
     return JSON.stringify({
-      session_id: 'project-memory-posttool-run-cjs',
+      session_id: sessionId,
       cwd: root,
       hook_event_name: 'PostToolUse',
       tool_name: 'Read',
@@ -171,14 +169,14 @@ describe('project-memory-posttool through run.cjs', () => {
     return result;
   }
 
-  function runDirect(root: string) {
+  function runDirect(root: string, env: Record<string, string> = {}, sessionId?: string) {
     const home = mkdtempSync(join(tmpdir(), 'project-memory-posttool-home-'));
     tempDirs.push(home);
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
       cwd: root,
       encoding: 'utf8',
-      input: readPayload(root),
-      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', HOME: home },
+      input: readPayload(root, sessionId),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', HOME: home, ...env },
       timeout: 30_000,
     });
     expect(result.status, result.stderr).toBe(0);
@@ -196,4 +194,103 @@ describe('project-memory-posttool through run.cjs', () => {
     runDirect(directRoot);
     expect(hotPathsAfter(directRoot)).toEqual(hotPathsAfter(wrappedRoot));
   }, 60_000);
+
+  // The switch and the marker of a session: OMC_JEV_LOG_DIR/off-record/<session id>, as setOffRecord writes it.
+  function jevDirOf(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'project-memory-posttool-jev-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  itWithDist('does not record a hot path in a session switched off-record', () => {
+    const root = makeProject();
+    const logDir = jevDirOf();
+    const sessionId = 'project-memory-posttool-off-record';
+    mkdirSync(join(logDir, 'off-record'), { recursive: true });
+    writeFileSync(join(logDir, 'off-record', sessionId), '');
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir }, sessionId);
+    expect(hotPathsAfter(root)).toEqual([]);
+  }, 60_000);
+
+  itWithDist('control: records a hot path in a session with the switch on and no marker', () => {
+    const root = makeProject();
+    const logDir = jevDirOf();
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir }, 'project-memory-posttool-on-record');
+    expect(hotPathsAfter(root)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+  }, 60_000);
+
+  itWithDist('does not record a hot path when the marker cannot be read', () => {
+    const root = makeProject();
+    // The state directory is a file, so the marker cannot be read: the session counts as off-record.
+    const logFile = join(jevDirOf(), 'jev-is-a-file');
+    writeFileSync(logFile, '');
+
+    runDirect(root, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile }, 'project-memory-posttool-unreadable');
+    expect(hotPathsAfter(root)).toEqual([]);
+  }, 60_000);
+});
+
+describe('project-memory-posttool answer deadline', () => {
+  // A plugin root whose learner takes delayMs and leaves a marker file when it is allowed to finish.
+  function runSlowHook(delayMs: number, env: Record<string, string>, toolName: string) {
+    const root = mkdtempSync(join(tmpdir(), 'project-memory-posttool-slow-'));
+    tempDirs.push(root);
+    for (const path of ['scripts/run.cjs', 'scripts/lib', 'scripts/project-memory-posttool.mjs', 'hooks/hooks.json']) {
+      cpSync(join(process.cwd(), path), join(root, path), { recursive: true });
+    }
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+    mkdirSync(join(root, 'dist', 'hooks', 'project-memory'), { recursive: true });
+    mkdirSync(join(root, 'dist', 'hooks', 'rules-injector'), { recursive: true });
+    writeFileSync(join(root, 'dist', 'hooks', 'project-memory', 'learner.js'), [
+      "import { writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      'export async function learnFromToolOutput(_tool, _input, _response, projectRoot) {',
+      `  await new Promise((resolve) => setTimeout(resolve, ${delayMs}));`,
+      "  writeFileSync(join(projectRoot, 'learned'), '');",
+      '}',
+    ].join('\n'));
+    writeFileSync(
+      join(root, 'dist', 'hooks', 'rules-injector', 'finder.js'),
+      'export function findProjectRoot(directory) { return directory; }',
+    );
+    const startedAt = Date.now();
+    const result = spawnSync(process.execPath, [join(root, 'scripts', 'run.cjs'), join(root, 'scripts', 'project-memory-posttool.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        cwd: root,
+        hook_event_name: 'PostToolUse',
+        tool_name: toolName,
+        tool_input: { file_path: join(root, 'package.json') },
+        tool_response: 'ok',
+      }),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_MEDIA_MEMORY: '', HOME: root, CLAUDE_PLUGIN_ROOT: root, ...env },
+      timeout: 25_000,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(result.error, result.error?.message).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    return { output: JSON.parse(result.stdout), stderr: result.stderr, elapsed, learned: existsSync(join(root, 'learned')) };
+  }
+
+  it.each<[string, Record<string, string>, string]>([
+    ['the media switch is off', {}, 'Read'],
+    ['the media switch is on and the tool is not Read', { OMC_MEDIA_MEMORY: '1' }, 'Bash'],
+  ])('answers continue after about 3 s when %s', (_case, env, toolName) => {
+    const result = runSlowHook(20_000, env, toolName);
+
+    expect(result.output, result.stderr).toEqual({ continue: true });
+    expect(result.elapsed).toBeGreaterThanOrEqual(2900);
+    expect(result.elapsed).toBeLessThan(8000);
+    expect(result.learned).toBe(false);
+  }, 30_000);
+
+  it('keeps the full limit for a Read with the media switch on', () => {
+    const result = runSlowHook(4000, { OMC_MEDIA_MEMORY: '1' }, 'Read');
+
+    expect(result.output, result.stderr).toEqual({ continue: true });
+    expect(result.learned, result.stderr).toBe(true);
+  }, 30_000);
 });

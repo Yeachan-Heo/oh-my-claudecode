@@ -13,7 +13,13 @@ import {
   startFallbackPoller,
 } from '../worker-commit-cadence.js';
 
-vi.mock('child_process', () => ({
+vi.mock('../git-worktree.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../git-worktree.js')>()),
+  untrustedWorktreeGit: vi.fn(() => undefined),
+}));
+
+vi.mock('child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('child_process')>()),
   exec: vi.fn((_cmd: string, _opts: unknown, cb?: (err: null) => void) => {
     if (typeof cb === 'function') cb(null);
   }),
@@ -33,8 +39,15 @@ function mkWorktree(): string {
   return dir;
 }
 
+/** A worktree whose .git is a file naming no existing registration. The real untrustedWorktreeGit refuses it; this suite passes only because it mocks that check. */
+function mkPollerWorktree(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-cadence-test-'));
+  writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent/omc-cadence-test\n');
+  return dir;
+}
+
 function readSettings(worktreePath: string): Record<string, unknown> {
-  const p = join(worktreePath, '.claude', 'settings.json');
+  const p = join(worktreePath, '.claude', 'settings.local.json');
   return JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>;
 }
 
@@ -53,7 +66,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     rmSync(worktreePath, { recursive: true, force: true });
   });
 
-  it('creates .claude/settings.json with correct Claude Code hook schema', async () => {
+  it('creates .claude/settings.local.json with correct Claude Code hook schema', async () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     const settings = readSettings(worktreePath);
@@ -129,7 +142,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     await installPostToolUseHook(worktreePath, 'writer');
 
     // settings.json should not have been created
-    expect(existsSync(join(worktreePath, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(worktreePath, '.claude', 'settings.local.json'))).toBe(false);
   });
 
   it('merges into existing settings.json without clobbering other keys', async () => {
@@ -137,7 +150,7 @@ describe('installPostToolUseHook – settings.json shape', () => {
     const claudeDir = join(worktreePath, '.claude');
     mkdirSync(claudeDir, { recursive: true });
     writeFileSync(
-      join(claudeDir, 'settings.json'),
+      join(claudeDir, 'settings.local.json'),
       JSON.stringify({ theme: 'dark', hooks: { PreToolUse: [] } }, null, 2),
       'utf-8',
     );
@@ -228,7 +241,7 @@ describe('startFallbackPoller – debounce', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -237,7 +250,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('returns a stop handle', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
     expect(handle).toHaveProperty('stop');
     expect(typeof handle.stop).toBe('function');
     handle.stop();
@@ -248,7 +261,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Write a file to trigger the watcher — but debounce has not fired yet
     writeFileSync(join(worktreePath, 'test.txt'), 'hello');
@@ -266,7 +279,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('stop() cancels pending debounce timer', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Simulate a debounce being scheduled by writing a file
     writeFileSync(join(worktreePath, 'a.txt'), 'data');
@@ -287,7 +300,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 500 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 500 });
 
     // Trigger debounce cycle
     vi.advanceTimersByTime(2000);
@@ -300,7 +313,7 @@ describe('startFallbackPoller – debounce', () => {
 
   it('uses default interval of 3000ms when no opts provided', () => {
     // Just verify it does not throw with default opts
-    const handle = startFallbackPoller(worktreePath, 'writer');
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath);
     handle.stop();
   });
 });
@@ -309,7 +322,7 @@ describe('startFallbackPoller – .git filter', () => {
   let worktreePath: string;
 
   beforeEach(() => {
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -324,7 +337,7 @@ describe('startFallbackPoller – .git filter', () => {
       execMock.mockClear();
       mkdirSync(join(worktreePath, '.github', 'workflows'), { recursive: true });
 
-      const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+      const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
       try {
         writeFileSync(join(worktreePath, file), 'edited');
         await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
@@ -339,9 +352,10 @@ describe('startFallbackPoller – .git filter', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
     try {
-      writeFileSync(join(worktreePath, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      const fs = await import('node:fs');
+      fs.utimesSync(join(worktreePath, '.git'), new Date(), new Date());
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(execMock).not.toHaveBeenCalled();
     } finally {
@@ -407,7 +421,7 @@ describe('hook command sentinel filename', () => {
     // Bug guard: previously the preamble interpolated `.${SENTINEL_FILENAME}`
     // which produced `..hook-paused` (two dots) and never matched the sentinel.
     expect(command).not.toContain('..hook-paused');
-    expect(command).toContain('[ -e .hook-paused ]');
+    expect(command).toContain('[ -e "$top/.hook-paused" ]');
   });
 
   it('contains a single occurrence of ".hook-paused" in the hook command', async () => {
@@ -465,14 +479,14 @@ describe('worker name validation (shell injection guard)', () => {
 
   it('startFallbackPoller throws on injectable name (synchronous)', () => {
     expect(() =>
-      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #"),
+      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #", worktreePath),
     ).toThrow(/Invalid worker name/);
   });
 
   it('accepts safe alphanumeric/dash/underscore names', async () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe('hook');
   });
 });
 
@@ -503,7 +517,7 @@ describe('uninstallCommitCadence durability', () => {
   it('retains generation ownership after malformed settings and removes it only after a durable retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     writeFileSync(settingsPath, '{ malformed settings', 'utf-8');
 
     await expect(uninstallCommitCadence(current)).rejects.toThrow();
@@ -517,7 +531,7 @@ describe('uninstallCommitCadence durability', () => {
   it('propagates non-ENOENT read errors and permits a later durable uninstall retry', async () => {
     const current = context();
     await installCommitCadence(current);
-    const settingsPath = join(worktreePath, '.claude', 'settings.json');
+    const settingsPath = join(worktreePath, '.claude', 'settings.local.json');
     rmSync(settingsPath);
     mkdirSync(settingsPath);
 
@@ -540,5 +554,199 @@ describe('uninstallCommitCadence durability', () => {
     const settings = readSettings(worktreePath);
     const postToolUse = (settings.hooks as Record<string, unknown>)['PostToolUse'] as Array<Record<string, unknown>>;
     expect(postToolUse).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. User PostToolUse hooks that share the auto-commit matcher survive
+// ---------------------------------------------------------------------------
+
+describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
+  let worktreePath: string;
+
+  const userGroup = {
+    matcher: 'Write|Edit|MultiEdit',
+    hooks: [{ type: 'command', command: 'npx prettier --write' }],
+  };
+
+  const postToolUseOf = (path: string): unknown[] =>
+    (readSettings(path).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+    mkdirSync(join(worktreePath, '.claude'), { recursive: true });
+    writeFileSync(
+      join(worktreePath, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { PostToolUse: [userGroup] } }),
+      'utf-8',
+    );
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('keeps the user hook when the auto-commit hook is installed', async () => {
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    expect(postToolUseOf(worktreePath)).toHaveLength(2);
+    expect(postToolUseOf(worktreePath)[0]).toEqual(userGroup);
+  });
+
+  it('keeps the user hook when the auto-commit hook is uninstalled', async () => {
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    await uninstallCommitCadence({
+      teamName: 'cadence-user-hooks', workerName: 'writer', worktreePath, agentType: 'claude', enabled: true,
+    });
+
+    expect(postToolUseOf(worktreePath)).toEqual([userGroup]);
+  });
+
+  it('drops a legacy auto-commit entry on install and keeps the user hook', async () => {
+    const legacyGroup = {
+      matcher: 'Write|Edit|MultiEdit',
+      hooks: [{ type: 'command', command: "sh -c 'old auto-commit by worker writer at now'" }],
+    };
+    writeFileSync(
+      join(worktreePath, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { PostToolUse: [userGroup, legacyGroup] } }),
+      'utf-8',
+    );
+
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    const postToolUse = postToolUseOf(worktreePath) as Array<{ hooks: Array<{ command: string }> }>;
+    expect(postToolUse).toHaveLength(2);
+    expect(postToolUse[0]).toEqual(userGroup);
+    expect(postToolUse[1].hooks[0].command).toContain('auto-commit by worker writer');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Ownership is keyed by the normalized worktree path
+// ---------------------------------------------------------------------------
+
+describe('cadence ownership keyed by the normalized worktree path', () => {
+  let worktreePath: string;
+
+  const ctx = (serviceGeneration: number, attemptId: string, path: string) => ({
+    teamName: 'cadence-alias', workerName: 'writer', worktreePath: path, agentType: 'claude' as const,
+    enabled: true, serviceGeneration, attemptId,
+  });
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('rejects a stale generation that installs through a trailing-slash alias', async () => {
+    await expect(installCommitCadence(ctx(7, '7:new', worktreePath))).resolves.toEqual({ method: 'hook' });
+    await expect(installCommitCadence(ctx(6, '6:stale', `${worktreePath}/`))).resolves.toEqual({ method: 'none' });
+  });
+
+  it('does not let a stale generation remove the newer hook through a path alias', async () => {
+    await installCommitCadence(ctx(7, '7:new', worktreePath));
+
+    await uninstallCommitCadence(ctx(6, '6:stale', `${worktreePath}/`));
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toHaveLength(1);
+  });
+
+  it('serializes an install and an uninstall that name the same worktree through an alias', async () => {
+    await Promise.all([
+      installCommitCadence(ctx(7, '7:new', worktreePath)),
+      uninstallCommitCadence(ctx(7, '7:new', `${worktreePath}/`)),
+    ]);
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. A stale uninstall cannot erase a newer install that lands during its read
+// ---------------------------------------------------------------------------
+
+describe('uninstallCommitCadence racing a newer install', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('keeps the newer generation hook and ownership when the stale uninstall read is still pending', async () => {
+    const stale = {
+      teamName: 'cadence-race', workerName: 'writer', worktreePath, agentType: 'claude' as const,
+      enabled: true, serviceGeneration: 7, attemptId: '7:old',
+    };
+    await installCommitCadence(stale);
+
+    let openGate!: () => void;
+    const gate = new Promise<void>((open) => { openGate = open; });
+    const gatedReadFile = (async (path: string, options: BufferEncoding) => {
+      await gate;
+      return readFileAsync(path, options);
+    }) as typeof readFileAsync;
+
+    const staleUninstall = uninstallCommitCadence(stale, { readFile: gatedReadFile, writeFile: writeFileAsync });
+    const newer = installCommitCadence({ ...stale, serviceGeneration: 8, attemptId: '8:new' });
+    // Keep the stale read pending while the newer install is already queued behind it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    openGate();
+    await Promise.all([staleUninstall, newer]);
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toHaveLength(1);
+    await expect(installCommitCadence({ ...stale, serviceGeneration: 6, attemptId: '6:older' }))
+      .resolves.toEqual({ method: 'none' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. A direct installPostToolUseHook waits behind an uninstall on the same worktree
+// ---------------------------------------------------------------------------
+
+describe('installPostToolUseHook serialized with uninstallCommitCadence', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('does not lose its hook when an uninstall reading the same settings resumes after it', async () => {
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    let openGate!: () => void;
+    const gate = new Promise<void>((open) => { openGate = open; });
+    const gatedReadFile = (async (path: string, options: BufferEncoding) => {
+      await gate;
+      return readFileAsync(path, options);
+    }) as typeof readFileAsync;
+
+    const uninstall = uninstallCommitCadence(
+      { teamName: 'cadence-direct', workerName: 'writer', worktreePath, agentType: 'claude', enabled: true },
+      { readFile: gatedReadFile, writeFile: writeFileAsync },
+    );
+    const install = installPostToolUseHook(worktreePath, 'writer');
+    // Without the queue, the direct install writes its hook while the uninstall is still reading.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    openGate();
+    await Promise.all([uninstall, install]);
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toHaveLength(1);
   });
 });

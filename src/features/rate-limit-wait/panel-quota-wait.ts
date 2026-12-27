@@ -103,7 +103,11 @@ export interface PanelTmux {
   listPanes(): PanePoint[] | null;
   capture(pane: PanePoint, lines: number): string | null;
   sendContinue(pane: PanePoint): ResumeDelivery;
-  /** Whether the provider still runs in the pane: false for a dead pane or a shell in the foreground, null when it cannot be told. */
+  /**
+   * Whether the provider still runs in the pane: false for a dead pane or a shell in the foreground, null when it cannot be told.
+   * On native Windows a shell counts as running the provider only when the provider is in the tree under its only child (see
+   * paneProviderRunning in tmux-detector.ts).
+   */
   providerRunning(pane: PanePoint): boolean | null;
   /**
    * What identifies the program that holds the pane's terminal now (its process group and start time), or null when it
@@ -568,6 +572,13 @@ export async function runPanelQuotaPass(
       const delivery = deps.sendContinue(pane);
       if (delivery === 'delivered') {
         entry.state = 'resumed';
+        // The key is already in the pane: the resumed state is saved now, so that a pass which ends early does not
+        // leave the intent on disk and make the next pass read this resume as unconfirmed.
+        try {
+          deps.persist?.(state);
+        } catch (error) {
+          deps.log(`pane ${key}: the resumed state could not be saved (${error instanceof Error ? error.message : String(error)}); the key was delivered and is not sent again`);
+        }
         deps.log(`pane ${key}: resumed after the quota reset (wait ${entry.waits} of ${max})`);
         deps.journal({ ts: new Date(now).toISOString(), point: 'team-panel', pane: key, result: 'resume', state: 'resumed', attempt: entry.waits });
       } else if (delivery === 'unconfirmed') {

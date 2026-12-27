@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -55,7 +55,7 @@ const isSessionId = (name: string): boolean => SESSION_ID_PATTERN.test(name);
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 function sessionsRoot(): string {
-  return join(getOmcRoot(process.cwd()), 'state', 'sessions');
+  return join(getOmcRoot(resolveSessionStateAnchor(process.cwd())), 'state', 'sessions');
 }
 
 function resultsDir(root: string, session: string): string {
@@ -178,6 +178,19 @@ function page(text: string, offset: number, limit: number): string {
     ? `[${end} of ${text.length} chars, next offset ${end}]`
     : `[${end} of ${text.length} chars]`;
   return `${text.slice(start, end)}\n\n${footer}`;
+}
+
+/**
+ * The saved report of one agent, as text, for another tool that takes a result as input (stored source). It is looked up as
+ * agent_result looks it up in the project of `projectRoot`, and returns the same error text when the report is not there or damaged. It also says whether the report was cut when it was saved.
+ */
+export function readStoredAgentReport(agentId: string, projectRoot: string): { text: string; truncated: boolean } | { error: string } {
+  if (!AGENT_ID_PATTERN.test(agentId)) return { error: 'agent id: 1 to 128 letters, digits, "_" or "-".' };
+  const located = locate(join(getOmcRoot(projectRoot), 'state', 'sessions'), agentId, undefined, process.env.CLAUDE_CODE_SESSION_ID);
+  if ('error' in located) return { error: located.error };
+  const read = readResult(located.file);
+  if ('error' in read) return { error: read.error };
+  return { text: read.record.text, truncated: read.record.truncated === true };
 }
 
 // One line per saved result, newest first: id, type, time and size, read from each file (a file that does not parse is named as such).

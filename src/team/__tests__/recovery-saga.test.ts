@@ -348,4 +348,44 @@ describe('recovery saga ordering and rollback contract', () => {
     });
     expect(reserved).toEqual(new Set(['1', '2']));
   });
+
+  it('reports reservationsWritten when spawnGatedPane fails after a task was requeued', async () => {
+    const order: string[] = [];
+    const deps = dependencies(order, {
+      spawnGatedPane: async () => { order.push('spawn'); return { ok: false, error: 'launch_metadata_incomplete' }; },
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({ outcome: 'failed', error: 'launch_metadata_incomplete', reservationsWritten: true });
+  });
+
+  it('reports reservationsWritten when the spawned pane id is blank after a task was requeued', async () => {
+    const order: string[] = [];
+    const deps = dependencies(order, {
+      spawnGatedPane: async () => { order.push('spawn'); return { ok: true, paneId: '   ', paneAttemptId: 'attempt-a', committed: false }; },
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', reservationsWritten: true });
+  });
+
+  it('reports reservationsWritten when persistActive throws after a task was requeued', async () => {
+    const order: string[] = [];
+    const deps = dependencies(order, {
+      persistActive: async () => { order.push('persist'); throw new Error('config write failed'); },
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({ outcome: 'failed', error: 'config_commit_failed', reservationsWritten: true });
+    expect(order).toContain('kill');
+  });
+
+  it('keeps reservationsWritten absent when spawnGatedPane fails before any task was requeued', async () => {
+    const order: string[] = [];
+    const deps = dependencies(order, {
+      listOwnedInProgressTasks: async () => [],
+      spawnGatedPane: async () => { order.push('spawn'); return { ok: false, error: 'launch_metadata_incomplete' }; },
+    });
+
+    const result = await runRecoverySaga(input, deps);
+    expect(result).toMatchObject({ outcome: 'failed', error: 'launch_metadata_incomplete' });
+    expect(result).not.toHaveProperty('reservationsWritten');
+  });
 });

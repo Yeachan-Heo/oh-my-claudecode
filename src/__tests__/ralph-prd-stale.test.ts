@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -332,6 +332,81 @@ describe('Ralph PRD Stale-State Detection & Reconciliation (#3669)', () => {
   });
 
   // ==========================================================================
+  it('does not follow a symlink inside the root that points outside it', () => {
+    const repo = join(testDir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(testDir, 'outside.txt'), 'TOPSECRET\n');
+    writeFileSync(join(repo, 'real.txt'), 'inside\n');
+    symlinkSync(join(testDir, 'outside.txt'), join(repo, 'escape.txt'));
+    symlinkSync('real.txt', join(repo, 'alias.txt'));
+
+    expect(runObservableCheck({ type: 'fileExists', path: 'escape.txt' }, repo)).toMatchObject({ passed: false });
+    expect(runObservableCheck({ type: 'fileContains', path: 'escape.txt', pattern: 'TOPSECRET' }, repo)).toMatchObject({ passed: false });
+    // A link that stays inside the root is still followed.
+    expect(runObservableCheck({ type: 'fileContains', path: 'alias.txt', pattern: 'inside' }, repo)).toMatchObject({ passed: true });
+  });
+
+  it('confines symlinked directories, reports dangling links as missing, and works under a symlinked root', () => {
+    const outside = join(testDir, 'outside');
+    const repo = join(testDir, 'repo');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'TOPSECRET\n');
+    writeFileSync(join(repo, 'real.txt'), 'inside\n');
+    symlinkSync(outside, join(repo, 'linkdir'));
+    symlinkSync(join(testDir, 'missing.txt'), join(repo, 'dangling.txt'));
+
+    // The directory link leaves the root, so the path through it is refused.
+    expect(runObservableCheck({ type: 'fileContains', path: 'linkdir/secret.txt', pattern: 'TOPSECRET' }, repo)).toMatchObject({ passed: false });
+    // A dangling link is reported as not found, not as an escape.
+    expect(runObservableCheck({ type: 'fileExists', path: 'dangling.txt' }, repo)).toMatchObject({ passed: false, detail: 'file not found: dangling.txt' });
+    // The root itself is reached through a symlink: its own files still pass.
+    const linkRoot = join(testDir, 'linkroot');
+    symlinkSync(repo, linkRoot);
+    expect(runObservableCheck({ type: 'fileContains', path: 'real.txt', pattern: 'inside' }, linkRoot)).toMatchObject({ passed: true });
+  });
+
+  it('gitGrep matches the pattern as a literal and refuses option-like refs', () => {
+    initGitRepo(testDir);
+    writeFileSync(join(testDir, 'a.ts'), 'export const [a, b] = [1, 2];\nconst y = arr0;\n');
+    gitCommitAll(testDir, 'literal');
+
+    expect(runObservableCheck({ type: 'gitGrep', ref: 'HEAD', pattern: 'const [a, b]' }, testDir)).toMatchObject({ passed: true });
+    expect(runObservableCheck({ type: 'gitGrep', ref: 'HEAD', pattern: 'arr[0]' }, testDir)).toMatchObject({ passed: false });
+    expect(runObservableCheck({ type: 'gitGrep', ref: '-v', pattern: 'NEVER_EXISTS_XYZ' }, testDir)).toMatchObject({ passed: false });
+    expect(runObservableCheck({ type: 'gitGrep', ref: '--no-index', pattern: 'const' }, testDir)).toMatchObject({ passed: false });
+    // The guard's own message, not git's usage error, shows the option-like ref was refused before git ran.
+    expect(runObservableCheck({ type: 'gitGrep', ref: '--output=x', pattern: 'const' }, testDir).detail).toContain("must not start with '-'");
+  });
+
+  it('flags a branch that exists only as a remote-tracking ref and is merged into HEAD', () => {
+    initGitRepo(testDir);
+    writeFileSync(join(testDir, 'a.txt'), 'a\n');
+    gitCommitAll(testDir, 'base');
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/feature/x', 'HEAD'], { cwd: testDir });
+
+    expect(writePrd(testDir, makePrd({ branchName: 'feature/x' }))).toBe(true);
+    const detection = detectStalePrd(testDir);
+    expect(detection?.stale).toBe(true);
+    expect(detection?.stalePointers.join(' ')).toContain('already merged');
+  });
+
+  it('judges a branch that exists both locally and on origin by the local ref', () => {
+    initGitRepo(testDir);
+    writeFileSync(join(testDir, 'a.txt'), 'a\n');
+    gitCommitAll(testDir, 'base');
+    // Local feature/both carries work that is not in HEAD; origin's ref points at the merged base.
+    execFileSync('git', ['checkout', '-q', '-b', 'feature/both'], { cwd: testDir });
+    writeFileSync(join(testDir, 'b.txt'), 'b\n');
+    gitCommitAll(testDir, 'unmerged work');
+    execFileSync('git', ['checkout', '-q', '-'], { cwd: testDir });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/feature/both', 'HEAD'], { cwd: testDir });
+
+    expect(writePrd(testDir, makePrd({ branchName: 'feature/both' }))).toBe(true);
+    const detection = detectStalePrd(testDir);
+    expect(detection?.stalePointers.join(' ')).not.toContain('already merged');
+  });
+
   // Normal Step 8 → no warning
   // ==========================================================================
 

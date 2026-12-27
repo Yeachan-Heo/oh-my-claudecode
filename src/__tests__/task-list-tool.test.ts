@@ -20,10 +20,12 @@ afterEach(() => {
   vi.resetModules();
 });
 
-const call = (args: Record<string, unknown>) => taskListTool.handler(args) as Promise<{
+type Reply = {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
-}>;
+};
+
+const call = (args: Record<string, unknown>) => taskListTool.handler(args) as Promise<Reply>;
 
 describe('task_list registration', () => {
   it('is not registered without OMC_TASK_LIST=1', async () => {
@@ -59,6 +61,38 @@ describe('task_list registration', () => {
     const registry = await loadRegistry('1');
     expect(registry.getEnabledTools('task-list').some((t) => t.name === 'task_list')).toBe(false);
     expect(registry.getEnabledTools('lsp').some((t) => t.name === 'task_list')).toBe(true);
+  });
+});
+
+// The gate of a task is in the schema and checked only with OMC_GRAPH_WAITS=1, which the server reads when it starts.
+describe('task_list gate field follows the switch of gate nodes', () => {
+  const SAVED_WAITS = process.env.OMC_GRAPH_WAITS;
+  const gated = [{ content: 'Wait', status: 'pending', gate: { type: 'timer', until: '2026-12-18T10:00:00.000Z' } }];
+  async function loadTool(waits: string | undefined) {
+    if (waits === undefined) delete process.env.OMC_GRAPH_WAITS;
+    else process.env.OMC_GRAPH_WAITS = waits;
+    vi.resetModules();
+    const tool = (await import('../tools/task-list-tools.js')).taskListTool;
+    return { ...tool, handler: (args: Record<string, unknown>) => tool.handler(args) as Promise<Reply> };
+  }
+  afterEach(() => {
+    if (SAVED_WAITS === undefined) delete process.env.OMC_GRAPH_WAITS;
+    else process.env.OMC_GRAPH_WAITS = SAVED_WAITS;
+  });
+
+  it('is not in the schema and does not refuse a list that carries one without the switch', async () => {
+    const tool = await loadTool(undefined);
+    expect(tool.schema.items.parse(gated)?.[0]).not.toHaveProperty('gate');
+    expect((await tool.handler({ items: gated })).isError).not.toBe(true);
+  });
+
+  it('is in the schema, and a gate that is not valid is refused with the gate named in the error', async () => {
+    const tool = await loadTool('1');
+    expect(tool.schema.items.parse(gated)?.[0]).toHaveProperty('gate');
+    const bad = await tool.handler({ items: [{ content: 'Run', status: 'pending', gate: { type: 'gh_run', id: 'abc' } }] });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain('gate');
+    expect((await tool.handler({ items: gated })).isError).not.toBe(true);
   });
 });
 

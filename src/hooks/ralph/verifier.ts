@@ -18,7 +18,7 @@ import { join } from 'path';
 import { resolveSessionStatePaths, ensureSessionStateDir, getOmcRoot } from '../../lib/worktree-paths.js';
 import { clearStateFileLocked, clearStateFileLockedIf, writeStateFileLocked, writeStateFileLockedCreateIf, writeStateFileLockedIf } from '../../lib/mode-state-io.js';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
-import { getPrdGoverningCriteriaRevision, readPrd, type UserStory } from './prd.js';
+import { getPrdGoverningCriteriaRevision, getStoryGoverningCriteriaRevision, readPrd, type UserStory } from './prd.js';
 import type { RalphCriticMode } from './loop.js';
 
 export interface VerificationState {
@@ -212,8 +212,9 @@ export function startVerification(
     story_id: currentStory?.id,
     critic_mode: getCriticMode(criticMode),
     request_id: createVerificationRequestId(),
-    criteria_revision: currentStory?.governingCriteriaRevision
-      ?? (() => {
+    criteria_revision: currentStory
+      ? currentStory.governingCriteriaRevision ?? getStoryGoverningCriteriaRevision(currentStory)
+      : (() => {
         const prd = readPrd(directory, sessionId);
         return prd ? getPrdGoverningCriteriaRevision(prd) : undefined;
       })(),
@@ -320,10 +321,10 @@ ${getVerificationAgentStep(state.critic_mode)}
    - Are there any obvious bugs or issues?
    - Does the code compile/run without errors?
    - Are tests passing (if applicable)?
-   - Return ONLY a concise review summary under 100 words with verdict, evidence highlights, files checked, and blockers. Do not paste long logs inline.
+   - Return ONLY a concise review summary under 100 words with verdict, evidence highlights, files checked, and blockers. If you approve, the summary must contain the exact approval tag \`${approvalTag}\` on its own line. Do not paste long logs inline.
 
 3. **Based on ${criticLabel}'s response:**
-   - If APPROVED: Output the exact correlated approval tag \`${approvalTag}\`, then run \`/oh-my-claudecode:cancel\` to cleanly exit
+   - If APPROVED: the approval tag \`${approvalTag}\` is in the reviewer's report. Do not output it yourself; run \`/oh-my-claudecode:cancel\` to cleanly exit
    - If REJECTED: Continue working on the identified issues
 
 </ralph-verification>
@@ -377,6 +378,9 @@ function extractApprovalAttribute(attributes: string, attributeName: string): st
 function stripInjectedApprovalExamples(text: string): string {
   return text
     .replace(/<ralph-verification>[\s\S]*?<\/ralph-verification>/gi, ' ')
+    // Fenced code blocks, as in Markdown: a backtick opener's info string has no backtick, a closer
+    // is at least as long as its opener, and an unclosed fence runs to the end of the text.
+    .replace(/^[ \t]*(?:(`{3,})(?=[^`\n]*$)[^\n]*\n[\s\S]*?(?:^[ \t]*\1`*[ \t]*$|(?![\s\S]))|(~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*$|(?![\s\S])))/gm, ' ')
     .replace(/`<(?:architect-approved|ralph-approved)\b[\s\S]*?<\/(?:architect-approved|ralph-approved)>`/gi, ' ');
 }
 
@@ -385,10 +389,11 @@ export function detectArchitectApproval(
   expected?: Pick<VerificationState, 'request_id' | 'story_id'>
 ): boolean {
   const sanitizedText = stripInjectedApprovalExamples(text);
-  const matches = sanitizedText.matchAll(/<(?:architect-approved|ralph-approved)\b([^>]*)>.*?VERIFIED_COMPLETE.*?<\/(?:architect-approved|ralph-approved)>/gis);
+  // The closing tag must repeat the opening tag name, and the body must be exactly VERIFIED_COMPLETE.
+  const matches = sanitizedText.matchAll(/<(architect-approved|ralph-approved)\b([^>]*)>\s*VERIFIED_COMPLETE\s*<\/\1>/gi);
 
   for (const match of matches) {
-    const attributes = match[1] ?? '';
+    const attributes = match[2] ?? '';
 
     if (!expected) {
       return true;
@@ -416,18 +421,23 @@ export function detectArchitectApproval(
   return false;
 }
 
+// A failure keyword preceded by a negation or a resolution word, with at most two words between
+// them on the same line and sentence ("No issues found", "zero bugs detected", "fixed the bug found"),
+// is not a rejection. A standalone 0 counts; a version such as v1.0 does not.
+const NEGATION_CONTEXT = String.raw`(?<!(?:\b(?:no|nothing|zero|none|without|fixed|resolved)\b|(?<![\w.-])0(?![\w-]|\.\d))(?:[^\S\n]+[^\s.;:!?,]+){0,2}[^\S\n]+)`;
+
 /**
  * Rejection wording the detector recognizes. Exported so the transcript
  * prefilter can be a superset by construction instead of re-listing the
  * patterns and drifting from them.
  */
 const REJECTION_PATTERNS: readonly RegExp[] = [
-  /(architect|critic|codex|reviewer).*?(rejected|found issues|not complete|incomplete)/i,
-  /issues? (found|identified|detected)/i,
+  new RegExp(`(architect|critic|codex|reviewer).*?(rejected|found issues|${NEGATION_CONTEXT}(not complete|incomplete))`, 'i'),
+  new RegExp(`${NEGATION_CONTEXT}issues? (found|identified|detected)`, 'i'),
   /not yet complete/i,
-  /missing.*?(implementation|feature|test)/i,
-  /bug.*?(found|detected|identified)/i,
-  /error.*?(found|detected|identified)/i
+  new RegExp(`${NEGATION_CONTEXT}missing.*?(implementation|feature|test)`, 'i'),
+  new RegExp(`${NEGATION_CONTEXT}bug.*?(found|detected|identified)`, 'i'),
+  new RegExp(`${NEGATION_CONTEXT}error.*?(found|detected|identified)`, 'i')
 ];
 
 /**

@@ -120,6 +120,22 @@ describe('Ralph verification flow', () => {
     expect(result.message).toContain('ask codex --agent-prompt critic');
   });
 
+  it('does not start architect verification for a PRD with no stories', async () => {
+    const sessionId = 'ralph-prd-no-stories';
+    writeRalphState(sessionId);
+    writePrd(testDir, {
+      project: 'Test',
+      branchName: 'ralph/test',
+      description: 'Test PRD',
+      userStories: [],
+    });
+
+    const result = await checkPersistentModes(sessionId, testDir);
+
+    expect(result).toMatchObject({ shouldBlock: true, mode: 'ralph' });
+    expect(result.message).not.toContain('VERIFICATION REQUIRED');
+  });
+
   it('completes Ralph only after reviewer-authored approval output is seen in messages.json', async () => {
     const sessionId = 'ralph-approved';
     const sessionDir = join(testDir, '.omc', 'state', 'sessions', sessionId);

@@ -68,6 +68,18 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     expect(no.filter((c) => R.isCheckRun(c)), 'wrongly accepted').toEqual([]);
   });
 
+  it('(1b) progress: N/M failed counts N failures, N/M passed counts M-N (a fraction is not read as a count of its last number)', () => {
+    expect([R.failureCount('50/100 failed'), R.failureCount('1/100 failed'), R.failureCount('5/100 tests failed')], 'failed fractions').toEqual([50, 1, 5]);
+    expect([R.failureCount('80/100 passed'), R.failureCount('70/100 passed'), R.failureCount('60/100 passed')], 'passed fractions').toEqual([20, 30, 40]);
+  });
+
+  it('(1c) an operator inside a quoted argument is not a pipe or a chain; a real pipe, chain or substitution still is', () => {
+    const yes = ['jest -t "a|b"', "pytest -k 'a|b'", "jest -t 'a&&b'", 'pytest -k "a;b"'];
+    const no = ['npm test -- --testNamePattern=a|b', 'jest --testPathPattern=a&&b', 'pytest "x" && echo ok', 'pytest "$(a && b)"', 'pytest a\\"b && rm "c"', 'pytest | "tee"', 'pytest;"echo"', 'jest & "x"'];
+    expect(yes.filter((c) => !R.isCheckRun(c)), 'quoted operator wrongly rejected').toEqual([]);
+    expect(no.filter((c) => R.isCheckRun(c)), 'real pipe or chain wrongly accepted').toEqual([]);
+  });
+
   it('(2) signature: the same despite edits (masking of hex, temporary paths, time, numbers); different commands give different ones', () => {
     const a1 = R.signature('command-a', 'failed /tmp/r-2026-11-14/x a3f9c2d81b7e4f6a 0.412 s: expected 3, got 5');
     const a2 = R.signature('command-b', 'failed /tmp/r-2026-11-14/y 16-hex 0.398 s: expected 3, got 4');

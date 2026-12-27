@@ -98,7 +98,7 @@ describe('pages of titles without ASCII letters or digits', () => {
   ])('keeps using %s for "%s"', (filename, title) => {
     savePage(filename, title);
 
-    expect(ingest(title, 'New content.')).toEqual({ created: [], updated: [filename], totalAffected: 1 });
+    expect(ingest(title, 'New content.')).toEqual({ created: [], updated: [filename], totalAffected: 1, unhashed: [], removed: [], missing: [] });
 
     const { content } = readPage(tempDir, filename)!;
     expect(content).toContain('Old content.');

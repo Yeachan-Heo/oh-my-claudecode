@@ -65,6 +65,7 @@ import { readSessionEndJob } from '../cleanup-manifest.js';
 import { getOMCConfig } from '../../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../../notifications/config.js';
 import { notify } from '../../../notifications/index.js';
+import { offRecordMarkedSync, setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 describe('processSessionEnd notification deduplication (issue #1440)', () => {
   let tmpDir: string;
@@ -239,6 +240,184 @@ describe('processSessionEnd notification deduplication (issue #1440)', () => {
       'https://hooks.slack.com/services/T000/B000/LEGACY',
       expect.objectContaining({ method: 'POST', body: expect.stringContaining('session-legacy-slack') }),
     );
+  });
+
+  describe('off-record session end (OMC_OFF_RECORD=1 with the session marker)', () => {
+    const SESSION = 'session-off-record-end';
+    let offTmpDir: string;
+
+    beforeEach(() => {
+      offTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-off-record-'));
+      vi.stubEnv('OMC_STATE_DIR', path.join(offTmpDir, 'state-root'));
+      vi.stubEnv('OMC_JEV_LOG_DIR', path.join(offTmpDir, 'jev-logs'));
+      vi.stubEnv('OMC_OFF_RECORD', '1');
+      vi.clearAllMocks();
+      fetchMock.mockResolvedValue({ ok: true });
+      vi.stubGlobal('fetch', fetchMock);
+    });
+
+    afterEach(() => {
+      fs.rmSync(offTmpDir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    });
+
+    function explicitSlackConfig() {
+      vi.mocked(getOMCConfig).mockReturnValue({
+        silentAutoUpdate: false,
+        stopHookCallbacks: { slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/OFF' } },
+        notifications: { enabled: true, events: { 'session-end': { enabled: true } }, slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/OFF' } },
+        notificationProfiles: undefined,
+      });
+      vi.mocked(buildConfigFromEnv).mockReturnValue(null);
+      vi.mocked(getNotificationConfig).mockReturnValue({
+        enabled: true,
+        events: { 'session-end': { enabled: true } },
+        slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/OFF' },
+      });
+      vi.mocked(getEnabledPlatforms).mockReturnValue(['slack']);
+    }
+
+    const LEGACY_URL = 'https://hooks.slack.com/services/T000/B000/LEGACY';
+    function legacySlackConfig() {
+      vi.mocked(getOMCConfig).mockReturnValue({
+        silentAutoUpdate: false,
+        stopHookCallbacks: { slack: { enabled: true, webhookUrl: LEGACY_URL } },
+        notifications: undefined,
+        notificationProfiles: undefined,
+      });
+      vi.mocked(buildConfigFromEnv).mockReturnValue(null);
+      vi.mocked(getNotificationConfig).mockReturnValue(null);
+      vi.mocked(getEnabledPlatforms).mockReturnValue([]);
+    }
+
+    it('runSessionEndCallbacks and runSessionEndNotifications send nothing for a marked session', async () => {
+      explicitSlackConfig();
+      setOffRecord({ sessionId: SESSION, offRecord: true });
+      expect(offRecordMarkedSync(SESSION)).toBe(true);
+
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+      await runSessionEndNotifications(offTmpDir, SESSION);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('control: the same session without the marker sends its notification', async () => {
+      explicitSlackConfig();
+
+      await runSessionEndNotifications(offTmpDir, SESSION);
+
+      expect(notify).toHaveBeenCalledWith('session-end', expect.objectContaining({ sessionId: SESSION }));
+    });
+
+    it('a marked session sends no legacy callback; the same session without the marker sends it', async () => {
+      vi.mocked(getOMCConfig).mockReturnValue({
+        silentAutoUpdate: false,
+        stopHookCallbacks: { slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/LEGACY' } },
+        notifications: undefined,
+        notificationProfiles: undefined,
+      });
+      vi.mocked(buildConfigFromEnv).mockReturnValue(null);
+      vi.mocked(getNotificationConfig).mockReturnValue(null);
+      vi.mocked(getEnabledPlatforms).mockReturnValue([]);
+      setOffRecord({ sessionId: SESSION, offRecord: true });
+
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      setOffRecord({ sessionId: SESSION, offRecord: false });
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://hooks.slack.com/services/T000/B000/LEGACY',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // The worker and the action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor
+    // OMC_JEV_LOG_DIR, so the deferred actions must read the off-record state from the durable payload.
+    async function endSession(sessionId: string, marked: boolean) {
+      if (marked) setOffRecord({ sessionId, offRecord: true });
+      await processSessionEnd({
+        session_id: sessionId,
+        transcript_path: transcriptPath,
+        cwd: offTmpDir,
+        permission_mode: 'default',
+        hook_event_name: 'SessionEnd',
+        reason: 'clear',
+      });
+      vi.stubEnv('OMC_OFF_RECORD', '');
+      vi.stubEnv('OMC_JEV_LOG_DIR', '');
+    }
+
+    it('sends no legacy callback from a child that lacks the switch, for a session that was off-record when it ended', async () => {
+      vi.mocked(getOMCConfig).mockReturnValue({
+        silentAutoUpdate: false,
+        stopHookCallbacks: { slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/LEGACY' } },
+        notifications: undefined,
+        notificationProfiles: undefined,
+      });
+      vi.mocked(buildConfigFromEnv).mockReturnValue(null);
+      vi.mocked(getNotificationConfig).mockReturnValue(null);
+      vi.mocked(getEnabledPlatforms).mockReturnValue([]);
+
+      await endSession(SESSION, true);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(readSessionEndJob(offTmpDir, SESSION)?.actions.callback.payload?.offRecord).toBe(true);
+    });
+
+    it('sends no notification from a child that lacks the switch, for a session that was off-record when it ended', async () => {
+      explicitSlackConfig();
+
+      await endSession(SESSION, true);
+      await runSessionEndNotifications(offTmpDir, SESSION);
+
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('control: a session that was on record when it ended still sends its notification from a child that lacks the switch', async () => {
+      explicitSlackConfig();
+
+      await endSession(SESSION, false);
+      await runSessionEndNotifications(offTmpDir, SESSION);
+
+      expect(notify).toHaveBeenCalledWith('session-end', expect.objectContaining({ sessionId: SESSION }));
+    });
+
+    it('control: a session that was on record when it ended still sends the legacy callback from a child that lacks the switch', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, false);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).toHaveBeenCalledWith(LEGACY_URL, expect.objectContaining({ method: 'POST' }));
+    });
+
+    it('a repeated end of a session switched off after its first end sends no legacy callback', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, false);
+      // The second end runs with the switch on and the session marked; the job of the first end must take that state.
+      vi.stubEnv('OMC_OFF_RECORD', '1');
+      await endSession(SESSION, true);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(readSessionEndJob(offTmpDir, SESSION)?.actions.callback.payload?.offRecord).toBe(true);
+    });
+
+    it('a repeated end of a session switched back on after its first end sends the legacy callback', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, true);
+      setOffRecord({ sessionId: SESSION, offRecord: false });
+      vi.stubEnv('OMC_OFF_RECORD', '1');
+      await endSession(SESSION, false);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).toHaveBeenCalledWith(LEGACY_URL, expect.objectContaining({ method: 'POST' }));
+    });
   });
 
   it('skips the legacy Slack callback when explicit notifications already send to Slack', async () => {

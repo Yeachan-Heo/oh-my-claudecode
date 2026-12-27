@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -116,7 +116,10 @@ const probeStandIn = (binDir: string, platform: 'darwin' | 'win32', log: string,
       ? `const real = require("node:child_process").spawnSync(${JSON.stringify(REAL_PS)}, args, { encoding: "utf8" }); process.stdout.write(real.stdout || ""); process.exit(real.status ?? 1);`
       : 'const named = /\\.Id\\b/.test(script); for (const id of ids) if (table[id]) process.stdout.write((named ? id + " " : "") + table[id] + "\\n");',
   ].join('\n');
-  writeFileSync(join(binDir, platform === 'darwin' ? 'ps' : 'powershell'), source, { mode: 0o755 });
+  // The Windows probe is found under SystemRoot, where the code runs the system PowerShell by its absolute path.
+  const file = platform === 'darwin' ? join(binDir, 'ps') : join(binDir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, source, { mode: 0o755 });
   return binDir;
 };
 // The calls of a probe stand-in, each the list of pids it was asked about.
@@ -351,7 +354,8 @@ describe('session slots', () => {
       writeFileSync(slotPath, JSON.stringify({ pid: owner, ts: Date.now(), start: named(owner) }), 'utf8');
       const preload = simulatedHostPreload(join(dir, `unreadable-${platform}.cjs`), platform, hidden);
       const log = join(dir, `unreadable-${platform}-probe.log`);
-      const path = probe ? `${probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true)}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
+      const bin = probe ? probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true) : '';
+      const path = probe ? `${bin}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
       const judge = [
         'const fs = require("node:fs");',
         `require(${JSON.stringify(preload)});`,
@@ -365,7 +369,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ live, pauseTake, markerStays, poolTake, slotStays: fs.existsSync(slotPath) }), "utf8");',
       ].join('\n');
       const report = join(dir, `unreadable-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path }, timeout: 30000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path, SystemRoot: bin || process.env.SystemRoot }, timeout: 30000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       if (probe) expect(probeCalls(log).flat(), 'the reader asked the probe of the platform about the holder').toContain(holder);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { live: number[]; pauseTake: string | null; markerStays: boolean; poolTake: string | null; slotStays: boolean };
@@ -431,7 +435,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ holders, taken }), "utf8");',
       ].join('\n');
       const report = join(dir, `batch-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }, timeout: 60000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, SystemRoot: bin }, timeout: 60000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { holders: number[]; taken: string | null };
       expect(outcome.holders, 'the live holders hold the pause, the recycled one holds nothing').toEqual([...holders].sort((a, b) => a - b));
@@ -939,6 +943,24 @@ describe('provider-task start and overlapping holders', () => {
     const returned = await waitForJson<number[]>(report, 10000, 'the reader reports the set it returned');
     expect(returned, 'the returned set names the holder of the fifo and the claim published during the read')
       .toEqual(expect.arrayContaining([holder.pid as number, claimer.pid as number]));
+  });
+  it('the Windows identity probe runs the system PowerShell by its absolute path, so a powershell planted in the cwd cannot run', () => {
+    // The probe is reached on win32 only when no procfs answers; a pid past pid_max has no /proc entry, so the probe runs.
+    const script = [
+      "Object.defineProperty(process, 'platform', { value: 'win32' });",
+      "const cp = require('node:child_process');",
+      'const calls = [];',
+      "cp.spawnSync = (cmd) => { calls.push(cmd); return { status: 0, stdout: '' }; };",
+      `const { startIdentities } = require(${JSON.stringify(SLOTS_LIB)});`,
+      'startIdentities([2000000000]);',
+      'process.stdout.write(JSON.stringify(calls));',
+    ].join('\n');
+    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+    expect(res.status, res.stderr).toBe(0);
+    const calls = JSON.parse(res.stdout) as string[];
+    expect(calls, 'one probe for the one pid').toHaveLength(1);
+    expect(win32.isAbsolute(calls[0]), `the probe is an absolute path, not the bare name: ${calls[0]}`).toBe(true);
+    expect(calls[0].toLowerCase(), 'the probe is the PowerShell executable').toMatch(/[\\/]powershell\.exe$/);
   });
   it('the read-only start check judges a slot identified by the platform probe by that identity', () => {
     // A slot file of a host without procfs carries a platform identity (ps on macOS); the start check must read it

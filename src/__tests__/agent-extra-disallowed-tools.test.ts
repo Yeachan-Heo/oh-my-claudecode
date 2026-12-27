@@ -205,6 +205,14 @@ describe('isPlainYamlToken', () => {
     ['U+0085', 'a\u0085model: opus'],
     ['U+2028', 'a\u2028model: opus'],
     ['U+2029', 'a\u2029model: opus'],
+    ['U+0000', 'a\u0000b'],
+    ['U+0007', 'a\u0007b'],
+    ['U+000B', 'a\u000Bb'],
+    ['U+001F', 'a\u001Fb'],
+    ['U+007F', 'a\u007Fb'],
+    ['U+0080', 'a\u0080b'],
+    ['U+009F', 'a\u009Fb'],
+    ['U+FFFE', 'a\uFFFEb'],
     ['a colon followed by a space', 'a: b'],
     ['a colon followed by a tab', 'a:\tb'],
     ['a trailing colon', 'a:'],
@@ -307,7 +315,7 @@ describe('applyExtraDisallowedToolsToMarkdown with unusual token values', () => 
   });
 
   test('every skipped token leaves every bundled agent file unchanged', () => {
-    const skipped = ['a: b', 'x #y', '*alias', '*', '!tag', '@x', '%x', '`x', '- x', '? x', '{x}', '[a]', '}', ']', '|', '>', '&a', 'null', '123', 'a\u2028b'];
+    const skipped = ['a: b', 'x #y', '*alias', '*', '!tag', '@x', '%x', '`x', '- x', '? x', '{x}', '[a]', '}', ']', '|', '>', '&a', 'null', '123', 'a\u2028b', 'a\u0007b'];
     for (const token of skipped) expect(isPlainYamlToken(token)).toBe(false);
     for (const agent of AGENTS) {
       const original = readFileSync(join(AGENTS_DIR, `${agent}.md`), 'utf-8');

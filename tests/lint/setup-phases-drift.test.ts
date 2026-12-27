@@ -64,6 +64,12 @@ function shippedSkills(): Set<string> {
   return names;
 }
 
+/** Retired names that ship no skill and no stub: they must not be shipped in any form. */
+const RETIRED_WITHOUT_SKILL = [
+  "ccg", "deep-dive", "learner", "mcp-setup", "merge-readiness", "omc-reference", "omc-teams", "sciomc",
+  "ultraqa", "ultrawork", "writer-memory", "ultrapilot", "swarm", "pipeline", "setup", "local-build-reminder",
+];
+
 /**
  * Names retired in 5.0.0, parsed from the canonical retired sentence in
  * docs/CLAUDE.md (kept identical to the shipped CLAUDE.md by the fable
@@ -92,7 +98,7 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     expect(skills.has("mcp-setup")).toBe(false);
     expect(skills.has("ultrawork")).toBe(false);
     expect(skills.has("omc-setup")).toBe(true);
-    for (const name of retired) {
+    for (const name of [...retired, ...RETIRED_WITHOUT_SKILL]) {
       expect(skills.has(name), `retired ${name} must not be shipped`).toBe(false);
     }
   });
@@ -486,6 +492,12 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("tells upgraders that the retired names are removed with no stub or alias", () => {
+    const welcome = readPhase("04-welcome.md");
+    expect(welcome).toContain("removed in 5.0.0 with no stub or alias:");
+    expect(welcome).not.toContain("and are not aliased:");
   });
 
   it("uses the installed plan and review skill names in the welcome text", () => {

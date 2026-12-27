@@ -305,10 +305,10 @@ describe('Python server selection', () => {
     expect(getServerForLanguage('go')).toBe(LSP_SERVERS.go);
   });
 
-  it('lists only the selected Python server', () => {
+  it('lists only the selected Python server', async () => {
     vi.stubEnv('OMC_PYTHON_LSP', 'basedpyright');
 
-    const pythonServers = getAllServers().filter(server => server.extensions.includes('.py'));
+    const pythonServers = (await getAllServers()).filter(server => server.extensions.includes('.py'));
     expect(pythonServers).toHaveLength(1);
     expect(pythonServers[0].command).toBe('basedpyright-langserver');
   });

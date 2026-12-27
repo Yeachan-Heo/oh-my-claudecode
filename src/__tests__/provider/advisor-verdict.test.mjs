@@ -7,10 +7,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADVISOR, ROLE_TEMPLATE, fakeAdvisorClaude, readRows, runAdvisor } from './_advisor-helpers.mjs';
 import { makeTmp } from './_helpers.mjs';
+import { repoState } from '../../../scripts/lib/finalize-receipts.mjs';
 
 // Each case starts several node processes; on a loaded machine that takes longer than the default limit.
 vi.setConfig({ testTimeout: 180000 });
@@ -49,6 +50,14 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     writeFileSync(join(wt, 'b.go'), 'const x = 2;\nconst y = 3;\n');
     return wt;
   };
+  // Commits the b.go change of worktree() and returns the base commit that change is diffed against.
+  const commitChange = (wt) => {
+    const g = (args) => spawnSync('git', ['-C', wt, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+    const base = g(['rev-parse', 'HEAD']).stdout.trim();
+    g(['add', 'b.go']);
+    g(['commit', '-q', '-m', 'change']);
+    return base;
+  };
   const mode = (wt, protocol, extra = {}) => ({ OMC_PROVIDER_ADVISOR_INPUT: '1', OMC_PROVIDER_ADVISOR_PROTOCOL: protocol, OMC_TEAM_WORKTREE_PATH: wt, ...extra });
 
   beforeAll(() => {
@@ -71,6 +80,26 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     const b = inputLib.buildInput({ env, question, planSection: 'TASK PLAN FROM THE LEAD:\nplan\n', context: '' });
     check(!b.prompt.includes('INPUT TOKEN') && b.meta.token === null, js({ token: b.meta.token, hasLine: b.prompt.includes('INPUT TOKEN') }));
   });
+  it('(W9) advisor-input.cjs: a base in a subdirectory of the repository: the diff covers the whole repository, and the .omc/state of the top level is left out', () => {
+    const repo = join(TMP, 'w9-repo');
+    mkdirSync(join(repo, 'packages', 'a'), { recursive: true });
+    mkdirSync(join(repo, 'packages', 'b'), { recursive: true });
+    mkdirSync(join(repo, '.omc', 'state'), { recursive: true });
+    const g = (args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    g(['init', '-q', '-b', 'main']);
+    writeFileSync(join(repo, 'packages', 'a', 'f.txt'), 'a\n');
+    writeFileSync(join(repo, 'packages', 'b', 'f.txt'), 'b\n');
+    writeFileSync(join(repo, '.omc', 'state', 'round.json'), '{}\n');
+    g(['add', '.']);
+    g(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'start']);
+    writeFileSync(join(repo, 'packages', 'b', 'f.txt'), 'b changed\n');
+    writeFileSync(join(repo, '.omc', 'state', 'round.json'), '{"round":2}\n');
+    const env = { OMC_TEAM_WORKTREE_PATH: join(repo, 'packages', 'a') };
+    const built = inputLib.buildInput({ env, question: 'DECISION: subdirectory base', planSection: 'TASK PLAN FROM THE LEAD:\nplan\n', context: '' });
+    check(built.prompt.includes('=== diff file packages/b/f.txt ==='), 'the change in packages/b is missing from the diff of a base in packages/a');
+    check(!built.prompt.includes('=== diff file .omc/state/round.json'), 'the .omc/state of the top level is in the diff');
+  });
+
   it('(W1) parser: a full final GO answer: the control line, the verdict, citations, the summary; state ok', () => {
     const p = w.parse(GO_FULL(TOKEN), { protocol: 'final', token: TOKEN });
     check(p.state === 'ok' && p.verdict === 'GO' && p.controlLine === true, js({ state: p.state, verdict: p.verdict, reason: p.reason }));
@@ -256,6 +285,34 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     check(r.stdin.includes('INPUT TOKEN') === false, 'a token appended without a protocol');
     check(!('verdict' in row) && !('token' in row) && !('token_ok' in row), js(Object.keys(row)));
   });
+  it('(W18) a final GO records the approval under the reviewed worktree, not the advisor process directory; with OMC_FINALIZE off it records nothing', () => {
+    const elsewhere = join(TMP, `process-dir-${++wtCount}`);
+    mkdirSync(elsewhere, { recursive: true });
+    const go = template('template-go18.txt', GO_FULL('@TOKEN@'));
+    const wt = worktree();
+    const diffBase = commitChange(wt);
+    const on = runAdvisor({ env: { ...base(), ...mode(wt, 'final', { FAKE_TEMPLATE: go, OMC_FINALIZE: '1', OMC_PROVIDER_ADVISOR_DIFF_BASE: diffBase }) }, argv: [TEMPLATE_QUESTION], fakeOut: join(TMP, `w${++n}`), cwd: elsewhere });
+    check(on.status === 0, js({ s: on.status, e: on.stderr, o: on.stdout?.slice(0, 200) }));
+    const receipt = join(repoState(wt, join(wt, '.omc')).dir, 'review.json');
+    check(existsSync(receipt), 'no approval receipt under the reviewed worktree');
+    check(JSON.parse(readFileSync(receipt, 'utf8')).verdict === 'APPROVE', js(readFileSync(receipt, 'utf8')));
+    check(!existsSync(join(elsewhere, '.omc')), 'the approval went to the advisor process directory');
+    const wtOff = worktree();
+    const offBase = commitChange(wtOff);
+    const off = runAdvisor({ env: { ...base(), ...mode(wtOff, 'final', { FAKE_TEMPLATE: go, OMC_PROVIDER_ADVISOR_DIFF_BASE: offBase }) }, argv: [TEMPLATE_QUESTION], fakeOut: join(TMP, `w${++n}`), cwd: elsewhere });
+    check(off.status === 0, js({ s: off.status, e: off.stderr }));
+    check(!existsSync(join(repoState(wtOff, join(wtOff, '.omc')).dir, 'review.json')), 'a receipt was written with OMC_FINALIZE off');
+  });
+  it('(W19) a final GO says on stderr why it is not recorded only with OMC_FINALIZE=1; with it off the answer goes out alone', () => {
+    const wt = worktree();
+    const go = template('template-go19.txt', GO_FULL('@TOKEN@'));
+    const off = advisor({ ...mode(wt, 'final'), FAKE_TEMPLATE: go });
+    check(off.status === 0 && off.stdout.includes('VERDICT: GO'), js({ s: off.status, o: off.stdout.slice(0, 80) }));
+    check(!off.stderr.includes('not recorded as an approval'), js(off.stderr));
+    const on = advisor({ ...mode(wt, 'final'), FAKE_TEMPLATE: go, OMC_FINALIZE: '1' });
+    check(on.stdout.includes('VERDICT: GO'), 'the answer does not go out with OMC_FINALIZE on');
+    check(on.stderr.includes('not recorded as an approval') && on.stderr.includes('manual review verdict'), js(on.stderr));
+  });
   it('(W17) static limits of the verdict module: no URL, no provider key, no model hard-coded, no spawns', () => {
     const code = readFileSync(require.resolve('../../../scripts/provider/lib/advisor-verdict.cjs'), 'utf8').split('\n').filter((l) => !l.startsWith('//')).join('\n');
     check(!/https?:\/\//.test(code), 'a URL in the verdict module');
@@ -263,5 +320,26 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     check(!/spawn/.test(code), 'a spawn in the verdict module (a pure module, no processes)');
     check(!/(opus|sonnet|fable)['"`]/i.test(code) || js(w.VERDICTS).includes('proceed'), 'a model hard-coded in the verdict module');
     check(ADVISOR.endsWith('provider-advisor.cjs'), 'the script path');
+  });
+  it('final GO passes only with stale false: an omitted, undefined or non-boolean stale state is STALE (code 3)', () => {
+    const go = w.parse(GO_FULL(TOKEN), { protocol: 'final', token: TOKEN });
+    const validation = w.validateCitations(go.citations, { 'a.go': [[1, 5]] });
+    for (const stale of [undefined, 'false', 0]) {
+      const r = w.decide({ protocol: 'final', parsed: go, validation, stale });
+      check(r.status === 'stale' && r.code === 3, `stale ${String(stale)}: ${js(r)}`);
+    }
+  });
+  it('final: a reply with two VERDICT lines (GO then STOP) is no advice, not GO (code 3)', () => {
+    const answer = [`TOKEN: ${TOKEN}`, 'VERDICT: GO', 'SOURCE: a.go:2', 'VERDICT: STOP', 'SOURCE: a.go:3', 'SUMMARY: mixed'].join('\n');
+    const parsed = w.parse(answer, { protocol: 'final', token: TOKEN });
+    check(parsed.state === 'none' && parsed.reason === 'multiple-verdicts', js({ state: parsed.state, reason: parsed.reason }));
+    const r = w.decide({ protocol: 'final', parsed, validation: w.validateCitations(parsed.citations, { 'a.go': [[1, 5]] }), stale: false });
+    check(r.status === 'no-advice' && r.code === 3, js(r));
+  });
+  it('plan: text on the ACCEPTANCE CRITERIA: line is kept as the first line of the criteria', () => {
+    const one = w.parse([`TOKEN: ${TOKEN}`, 'VERDICT: LGTM', 'ACCEPTANCE CRITERIA: all unit tests pass', 'SUMMARY: clean.'].join('\n'), { protocol: 'plan', token: TOKEN });
+    check(one.state === 'ok' && one.criteria === 'all unit tests pass', js({ state: one.state, criteria: one.criteria }));
+    const two = w.parse([`TOKEN: ${TOKEN}`, 'VERDICT: LGTM', 'ACCEPTANCE CRITERIA: all unit tests pass', '- no lint error', 'SUMMARY: clean.'].join('\n'), { protocol: 'plan', token: TOKEN });
+    check(two.criteria === 'all unit tests pass\n- no lint error', js(two.criteria));
   });
 });

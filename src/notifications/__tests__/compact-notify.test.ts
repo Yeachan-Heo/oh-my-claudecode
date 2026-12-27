@@ -5,7 +5,8 @@ import { join } from "path";
 import type { NotificationConfig } from "../types.js";
 
 const mockDispatchNotifications = vi.fn();
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatchNotifications(...args),
   sendDiscord: vi.fn(),
   sendDiscordBot: vi.fn(),
@@ -48,6 +49,7 @@ vi.mock("../session-registry.js", () => ({
 import { notify } from "../index.js";
 import { formatNotification } from "../formatter.js";
 import { processPreCompact, type PreCompactInput } from "../../hooks/pre-compact/index.js";
+import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
 
 const baseConfig: NotificationConfig = {
   enabled: true,
@@ -101,6 +103,7 @@ describe("compaction notification gating", () => {
       "compact-start",
       expect.objectContaining({ event: "compact-start", message: expect.stringContaining("compaction started") }),
       undefined,
+      new Set(["webhook"]),
     );
   });
 
@@ -158,6 +161,16 @@ describe("PreCompact compact-start dispatch", () => {
 
   it("spawns no notification child with the switch off, even at verbose verbosity", async () => {
     mockConfig = { ...baseConfig, verbosity: "verbose" };
+    await processPreCompact(input());
+    expect(mockBackgroundNotify).not.toHaveBeenCalled();
+  });
+
+  it("spawns no notification child for an off-record session, even with the switch on", async () => {
+    // Regression: PreCompact dispatched compact-start without the off-record gate that the bridge applies.
+    vi.stubEnv("OMC_NOTIFY_COMPACTION", "1");
+    vi.stubEnv("OMC_OFF_RECORD", "1");
+    vi.stubEnv("OMC_JEV_LOG_DIR", join(cwd, "jev-logs"));
+    setOffRecord({ sessionId: "s1", offRecord: true });
     await processPreCompact(input());
     expect(mockBackgroundNotify).not.toHaveBeenCalled();
   });

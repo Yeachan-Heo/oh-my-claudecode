@@ -184,7 +184,7 @@ function runGitBounded(
     Math.min(opts.timeoutMs ?? GIT_TIMEOUT_MS, remainingMs),
   );
   try {
-    return execFileSync(git, args, {
+    return execFileSync(git, ['-c', 'core.fsmonitor=false', ...args], {
       cwd,
       encoding: "utf-8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -223,7 +223,7 @@ function runGitStatus(
   // calls can never exceed the collector budget (issue #3663 B5/B8).
   let raw: string;
   try {
-    raw = execFileSync(git, args, {
+    raw = execFileSync(git, ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
       cwd,
       encoding: "utf-8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -251,7 +251,7 @@ function runGitStatus(
   const rows: string[] = [];
   let outputTruncated = false;
   const overflow: CategoryCounts = { tracked: 0, untracked: 0, ignored: 0 };
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (rows.length < MAX_EVIDENCE_ENTRIES) {

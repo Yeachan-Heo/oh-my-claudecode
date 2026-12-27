@@ -530,6 +530,123 @@ describe('state-tools', () => {
       expect(result.content[0].text).toContain(`"sessionId": "${sessionId}"`);
     });
 
+    it('keeps the prompt, counters and start time of ralph state on a partial update (D066-N1)', async () => {
+      const sessionId = 'state-write-keeps-ralph';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+      expect(startedAt).toEqual(expect.any(String));
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        current_phase: 'verify',
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.session_id).toBe(sessionId);
+      expect(stored.prompt).toBe('port the parser');
+      expect(stored.iteration).toBe(3);
+      expect(stored.current_phase).toBe('verify');
+      expect(stored.started_at).toBe(startedAt);
+    });
+
+    it('keeps the counter, prompt and start time when a ralph write names no active flag (D066-N1)', async () => {
+      const sessionId = 'state-write-partial-no-active';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        session_id: sessionId,
+        current_phase: 'verify',
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.active).toBe(true);
+      expect(stored.prompt).toBe('port the parser');
+      expect(stored.iteration).toBe(3);
+      expect(stored.current_phase).toBe('verify');
+      expect(stored.started_at).toBe(startedAt);
+    });
+
+    it('keeps started_at and counters when a ralph run is written inactive (D066-N1)', async () => {
+      const sessionId = 'state-write-inactive-keeps';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: false,
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.active).toBe(false);
+      expect(stored.started_at).toBe(startedAt);
+      expect(stored.iteration).toBe(3);
+      expect(stored.prompt).toBe('port the parser');
+    });
+
+    it('stamps started_at on the first active ralph write', async () => {
+      const sessionId = 'state-write-first-ralph-start';
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.started_at).toEqual(expect.any(String));
+      expect(Number.isNaN(Date.parse(written.started_at))).toBe(false);
+    });
+
+    it('does not inherit the started_at of a finished ralph run into a new run (1495)', async () => {
+      const sessionId = 'state-write-new-run-start';
+      await stateWriteTool.handler({ mode: 'ralph', active: true, started_at: '2026-12-20T09:00:00.000Z', session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', active: false, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', active: true, session_id: sessionId, workingDirectory: TEST_DIR });
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.started_at).toEqual(expect.any(String));
+      expect(written.started_at).not.toBe('2026-12-20T09:00:00.000Z');
+    });
+
+    it('does not carry the fields of a finished ralph run into a new run (1495)', async () => {
+      const sessionId = 'state-write-new-ralph-run';
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, iteration: 7, max_iterations: 9, prompt: 'old run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: false, completed_at: '2026-12-20T10:00:00.000Z' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, prompt: 'new run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.prompt).toBe('new run');
+      expect(written.iteration).toBeUndefined();
+      expect(written.completed_at).toBeUndefined();
+    });
+
     it('preserves Team resume fields during an intentional partial update', async () => {
       const sessionId = 'team-resume-proof';
       await withIsolatedStateDir(async () => {
@@ -1581,6 +1698,100 @@ describe('state-tools', () => {
       }
     });
   });
+
+    it('refuses a named pause that seeds plain autopilot state with a runtime run id', async () => {
+      const sessionId = 'pause-seeds-plain';
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json');
+      const workflowRunId = '11111111-1111-4111-8111-111111111111';
+
+      const missing = await stateWriteTool.handler({ mode: 'autopilot', active: false, state: { workflowRunId }, session_id: sessionId, workingDirectory: TEST_DIR });
+      expect(missing.isError).toBe(true);
+      expect(existsSync(statePath)).toBe(false);
+
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, session_id: sessionId, _meta: { sessionId } }));
+      const before = readFileSync(statePath);
+      const digestPause = await stateWriteTool.handler({
+        mode: 'autopilot',
+        active: false,
+        state: { workflowRunId, target_state_sha256: '0'.repeat(64) },
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+      expect(digestPause.isError).toBe(true);
+      expect(readFileSync(statePath)).toEqual(before);
+    });
+
+    it.skipIf(process.platform !== 'linux')('applies the named pause owner and active checks on the emergency path without a session id', async () => {
+      const sessionId = 'named-owner-no-session';
+      const statePath = join(TEST_DIR, '.omc', 'state', 'autopilot-state.json');
+      const configDir = mkdtempSync(join(tmpdir(), 'state-tools-claude-'));
+      const transcript = join(configDir, 'projects', `${sessionId}.jsonl`);
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, '');
+      const stat = lstatSync(transcript, { bigint: true });
+      const now = new Date().toISOString();
+      const descriptor = { descriptorVersion: 1, workflowName: 'release-flow', profileVersion: 1, stages: ['ralplan', 'execution'] };
+      const state = {
+        active: true,
+        mode: 'autopilot',
+        prompt: 'owned by a session',
+        phase: 'ralplan',
+        session_id: sessionId,
+        workflowRunId: '22222222-2222-4222-8222-222222222222',
+        workflow: { ...descriptor, profileHash: createHash('sha256').update('{"descriptorVersion":1,"profileVersion":1,"stages":["ralplan","execution"],"workflowName":"release-flow"}').digest('hex') },
+        pipelineTracking: {
+          stages: [{ id: 'ralplan', status: 'active', iterations: 0, startedAt: now }, { id: 'execution', status: 'pending', iterations: 0 }],
+          currentStageIndex: 0,
+          trackingRevision: 0,
+          activationBoundary: {
+            transcriptPath: transcript,
+            transcriptRoot: dirname(transcript),
+            transcriptBasename: `${sessionId}.jsonl`,
+            sessionId,
+            byteOffset: 0,
+            fileIdentity: { device: Number(stat.dev), inode: Number(stat.ino), size: Number(stat.size), mtimeNs: stat.mtimeNs.toString(), ctimeNs: stat.ctimeNs.toString(), contentSha256: createHash('sha256').update(readFileSync(transcript)).digest('hex') },
+          },
+          completionObservations: [],
+        },
+      };
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify(state));
+      const before = readFileSync(statePath);
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      try {
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+        process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+        const result = await stateWriteTool.handler({
+          mode: 'autopilot',
+          active: false,
+          state: { workflowRunId: state.workflowRunId },
+          workingDirectory: TEST_DIR,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('autopilot run changed before deactivation');
+        expect(readFileSync(statePath)).toEqual(before);
+
+        const inactiveStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json');
+        mkdirSync(dirname(inactiveStatePath), { recursive: true });
+        writeFileSync(inactiveStatePath, JSON.stringify({ ...state, active: false }));
+        const inactiveBefore = readFileSync(inactiveStatePath);
+        const inactive = await stateWriteTool.handler({
+          mode: 'autopilot',
+          active: false,
+          state: { workflowRunId: state.workflowRunId },
+          session_id: sessionId,
+          workingDirectory: TEST_DIR,
+        });
+        expect(inactive.isError).toBe(true);
+        expect(inactive.content[0].text).toContain('autopilot run changed before deactivation');
+        expect(readFileSync(inactiveStatePath)).toEqual(inactiveBefore);
+      } finally {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    });
 
     it('rejects an incomplete named state without flock and preserves its bytes', async () => {
       const sessionId = 'named-write-no-flock';
@@ -2839,6 +3050,64 @@ describe('state-tools', () => {
 
       expect(result.content[0].text).toContain('recovered session file');
       expect(existsSync(join(strandedDir, 'ralph-state.json'))).toBe(false);
+    });
+
+    it('clears the ralph session state recorded under another project root', async () => {
+      const sessionId = 'ralph-cross-root-cancel';
+      const projectRoot = join(TEST_DIR, 'ralph-project');
+      mkdirSync(projectRoot, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: projectRoot, stdio: 'pipe' });
+      const stateForProject = JSON.stringify({ active: true, session_id: sessionId, project_path: projectRoot }, null, 2);
+      const homeStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const projectStatePath = join(projectRoot, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const foreignSessionStatePath = join(projectRoot, '.omc', 'state', 'sessions', 'other-session', 'ralph-state.json');
+      for (const path of [homeStatePath, projectStatePath, foreignSessionStatePath]) {
+        mkdirSync(dirname(path), { recursive: true });
+      }
+      writeFileSync(homeStatePath, stateForProject);
+      writeFileSync(projectStatePath, stateForProject);
+      writeFileSync(foreignSessionStatePath, JSON.stringify({ active: true, session_id: 'other-session', project_path: projectRoot }));
+
+      const result = await stateClearTool.handler({
+        mode: 'ralph',
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      expect(result.isError, JSON.stringify(result)).toBeUndefined();
+      expect(existsSync(homeStatePath)).toBe(false);
+      expect(existsSync(projectStatePath)).toBe(false);
+      expect(existsSync(join(dirname(projectStatePath), 'cancel-signal-state.json'))).toBe(true);
+      expect(existsSync(foreignSessionStatePath)).toBe(true);
+    });
+
+    it('matches a symlinked project_path to the project it points at', async () => {
+      const sessionId = 'ralph-cross-root-symlink';
+      const projectRoot = join(TEST_DIR, 'ralph-real-project');
+      const linkRoot = join(TEST_DIR, 'ralph-link-project');
+      mkdirSync(projectRoot, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: projectRoot, stdio: 'pipe' });
+      symlinkSync(projectRoot, linkRoot);
+      const homeStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const projectStatePath = join(projectRoot, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(homeStatePath), { recursive: true });
+      mkdirSync(dirname(projectStatePath), { recursive: true });
+      writeFileSync(homeStatePath, JSON.stringify({ active: true, session_id: sessionId, project_path: linkRoot }, null, 2));
+      writeFileSync(projectStatePath, JSON.stringify({ active: true, session_id: sessionId, project_path: projectRoot }, null, 2));
+
+      const result = await stateClearTool.handler({ mode: 'ralph', session_id: sessionId, workingDirectory: TEST_DIR });
+
+      expect(result.isError, JSON.stringify(result)).toBeUndefined();
+      expect(existsSync(projectStatePath)).toBe(false);
+      expect(existsSync(homeStatePath)).toBe(false);
+    });
+
+    it('records the project root on a ralph state written without project_path', async () => {
+      const sessionId = 'ralph-project-path-stamp';
+      const written = await stateWriteTool.handler({ mode: 'ralph', active: true, session_id: sessionId, workingDirectory: TEST_DIR });
+      expect(written.isError).toBeFalsy();
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
     });
 
     it('should clear ralph stop-hook runtime artifacts with session-scoped cancel cleanup', async () => {

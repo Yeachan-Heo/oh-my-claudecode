@@ -8,7 +8,8 @@ import type { DevContainerContext } from '../devcontainer.js';
 
 vi.mock('../servers.js', () => ({
   getServerForFile: vi.fn(),
-  commandExists: vi.fn(() => true)
+  commandExists: vi.fn(() => true),
+  commandExistsAsync: vi.fn(async () => true)
 }));
 
 vi.mock('child_process', () => ({

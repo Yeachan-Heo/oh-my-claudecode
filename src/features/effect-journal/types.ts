@@ -5,7 +5,7 @@ export interface EffectReceipt {
   decision: EffectDecision;
   receipt_id: string | null;
   projection: Record<string, unknown> | null;
-  source: 'provider' | 'owner';
+  source: 'provider';
 }
 
 export interface EffectRecord {

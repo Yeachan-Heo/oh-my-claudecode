@@ -21,6 +21,7 @@ function fakeGh(views: Record<number, string>, listJson: string): GhRunner {
   };
 }
 
+
 describe('parseMapRef', () => {
   it('parses owner/repo#46, bare #46 with fallback, and rejects junk', () => {
     expect(parseMapRef('owner/repo#46')).toEqual({ repo: 'owner/repo', number: 46 });

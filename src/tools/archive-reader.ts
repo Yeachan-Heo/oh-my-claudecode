@@ -197,6 +197,7 @@ function archiveFormat(path: string): ArchiveFormat {
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
+  if (format === 'zip') return openZip(path);
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
   const limit = format === 'tar.gz' ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
@@ -212,14 +213,32 @@ export async function openArchive(path: string): Promise<OpenArchive> {
   }
   const handle = await open(path, 'r');
   try {
-    if (format === 'tar') {
-      const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
-      return { format, entries: await openTarEntries(source), close: () => handle.close() };
-    }
+    const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
+    return { format, entries: await openTarEntries(source), close: () => handle.close() };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+/**
+ * Opens a zip by its file name, whatever the extension: a .docx, .xlsx or .pptx file is a zip package too. The entries
+ * are read on demand, as in openArchive.
+ */
+export async function openZip(path: string): Promise<OpenArchive> {
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
+  if (info.size > MAX_ARCHIVE_BYTES) {
+    throw new Error(
+      `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
+    );
+  }
+  const handle = await open(path, 'r');
+  try {
     const entries = new Map<string, ArchiveEntry>();
     const records = await readZipDirectory(handle, info.size);
     for (const record of records) addZipEntry(entries, handle, record);
-    return { format, entries, close: () => handle.close() };
+    return { format: 'zip', entries, close: () => handle.close() };
   } catch (error) {
     await handle.close();
     throw error;
@@ -292,6 +311,30 @@ async function readExact(handle: FileHandle, position: number, length: number): 
   return buffer;
 }
 
+const ZIP64_END_RECORD_FIELDS_BYTES = 44;
+const ZIP64_END_RECORD_MIN_BYTES = 12 + ZIP64_END_RECORD_FIELDS_BYTES;
+/** How far before the locator the ZIP64 end record may start (its extensible data sector is capped here). */
+const ZIP64_END_RECORD_SEARCH_BYTES = 64 * 1024;
+
+/**
+ * The ZIP64 end record, and its physical offset, from the locator that follows it. The record ends where the locator
+ * begins; the size in its own header gives its start, so a prefix before a self-extracting archive is no obstacle.
+ */
+async function findZip64EndRecord(
+  handle: FileHandle,
+  locatorPosition: number,
+): Promise<{ start: number; record: Buffer }> {
+  const windowStart = Math.max(0, locatorPosition - ZIP64_END_RECORD_MIN_BYTES - ZIP64_END_RECORD_SEARCH_BYTES);
+  const window = await readExact(handle, windowStart, locatorPosition - windowStart);
+  for (let at = window.length - ZIP64_END_RECORD_MIN_BYTES; at >= 0; at--) {
+    if (window.readUInt32LE(at) !== ZIP64_END_OF_CENTRAL_DIRECTORY) continue;
+    const size = readUint64(window, at + 4);
+    if (size < ZIP64_END_RECORD_FIELDS_BYTES || windowStart + at + 12 + size !== locatorPosition) continue;
+    return { start: windowStart + at, record: window.subarray(at, at + ZIP64_END_RECORD_MIN_BYTES) };
+  }
+  throw invalidZip();
+}
+
 async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRecord[]> {
   // The end record is the last 22 bytes of the file, or earlier when a comment follows it (at most 65535 bytes).
   const tailLength = Math.min(size, 22 + ZIP_MAX_COMMENT_BYTES);
@@ -325,15 +368,17 @@ async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRe
   let centralOffset = centralOffset32;
   let centralEnd = endOffset;
   if (locator && hasLocator) {
-    // The ZIP64 end record sits before the locator, and the locator sits right before the 22-byte end record.
+    // The ZIP64 end record sits right before the locator. The locator stores its offset from the start of the archive,
+    // so an archive with a prepended prefix records an offset that is smaller than the physical one; the record is
+    // located from the end instead.
     const locatorDisk = locator.readUInt32LE(4);
-    const zip64EndOffset = readUint64(locator, 8);
+    const recordedOffset = readUint64(locator, 8);
     const totalDisks = locator.readUInt32LE(16);
     if (locatorDisk !== 0 || totalDisks !== 1) throw invalidZip();
-    const record = await readExact(handle, zip64EndOffset, 56);
+    const { start: zip64EndOffset, record } = await findZip64EndRecord(handle, endOffset - 20);
+    if (zip64EndOffset < recordedOffset) throw invalidZip();
     const recordSize = readUint64(record, 4);
-    if (record.readUInt32LE(0) !== ZIP64_END_OF_CENTRAL_DIRECTORY || recordSize < 44) throw invalidZip();
-    if (zip64EndOffset + 12 + recordSize !== endOffset - 20) throw invalidZip();
+    if (recordSize < 44) throw invalidZip();
     if (record.readUInt32LE(16) !== 0 || record.readUInt32LE(20) !== 0) throw invalidZip();
     const entriesOnDisk = readUint64(record, 24);
     entryCount = readUint64(record, 32);
@@ -420,6 +465,11 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
     throw new Error(`Archive entry is encrypted and cannot be read: ${shortName(record.name)}`);
   }
   if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.name);
+  // The method is checked before any of the data is read: a stub entry may advertise a compressed size near the
+  // archive limit, and allocating it only to refuse the method would waste the whole buffer.
+  if (record.method !== 0 && record.method !== 8) {
+    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${shortName(record.name)}`);
+  }
 
   const local = await readExact(handle, record.localOffset, 30);
   if (local.readUInt32LE(0) !== ZIP_LOCAL_FILE) throw invalidZip();
@@ -447,7 +497,9 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   }
   const dataStart = record.localOffset + 30 + nameLength + extraLength;
   // The size comes from the central directory, which the archive controls. The data must lie inside the file, and the
-  // buffer for it is capped, before anything is allocated.
+  // buffer for it is capped, before anything is allocated. A stored entry is checked for its stored size first, so a
+  // mismatched pair never allocates the advertised compressed size.
+  if (record.method === 0 && record.compressedSize !== record.size) throw sizeMismatch(record.name);
   const { size: fileSize } = await handle.stat();
   if (record.compressedSize > MAX_ARCHIVE_BYTES || dataStart + record.compressedSize > fileSize) throw invalidZip();
   const packed = await readExact(handle, dataStart, record.compressedSize);
@@ -456,9 +508,6 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
     if (record.compressedSize !== record.size) throw sizeMismatch(record.name);
     if (crc32(packed) !== record.crc32) throw crcMismatch(record.name);
     return packed;
-  }
-  if (record.method !== 8) {
-    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${shortName(record.name)}`);
   }
   const result = (await runInWorker(
     'inflate',

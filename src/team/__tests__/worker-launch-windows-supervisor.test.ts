@@ -211,7 +211,7 @@ if (-not [H]::CreateProcessW($app, (New-Object Text.StringBuilder $cmd), [IntPtr
       expect(await readFile(donePath, 'utf8')).toBe('done');
       expect(existsSync(canaryPath)).toBe(!libuvHonorsNoCwdSearch);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }, 65_000);
 

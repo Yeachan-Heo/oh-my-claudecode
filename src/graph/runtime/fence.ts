@@ -32,6 +32,7 @@ import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import {
   readOperationFileNoFollow,
+  removeOrphanedRollbackLinks,
   withContainedOperations,
 } from "./safe-fs.js";
 import { FenceError } from "./types.js";
@@ -187,6 +188,8 @@ export class FileOwnershipFence implements OwnershipFence {
         // any other concurrent takeover rather than racing it.
         return { outcome: "busy" };
       }
+      // A publication killed while persisting owner.epoch leaves its rollback link beside it (nlink 2).
+      removeOrphanedRollbackLinks(operations, epochFilePath);
       const ceiling = readSidecarCeiling(operations, epochFilePath);
       if (ceiling === Number.MAX_SAFE_INTEGER) {
         throw new Error("owner.epoch has no representable successor");

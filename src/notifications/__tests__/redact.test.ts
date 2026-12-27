@@ -78,6 +78,14 @@ describe('redactTokens', () => {
     expect(result).toContain('Bearer ****');
   });
 
+  it('redacts a Bot value in prose when a bracket or a comma sits between the header name and the value', () => {
+    for (const input of ["headers['Authorization'] = 'Bot abc123def456ghi789'", 'req.Header.Set("Authorization", "Bot abc123def456ghi789")']) {
+      const result = redactTokens(input, { prose: true });
+      expect(result).not.toContain('abc123def456ghi789');
+      expect(result).toContain('Bot ****');
+    }
+  });
+
   it('redacts Bot token values', () => {
     const input = 'Authorization: Bot MTIzNDU2Nzg5MDEy.abc.xyz123';
     const result = redactTokens(input);
@@ -328,6 +336,24 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
 
       it('does not let a backslash escape a line break', () => {
         expect(redactTokens(['PASSWORD="abc\\', 'TOKEN="canary"'].join('\n'))).toBe('PASSWORD="****\nTOKEN="****"');
+      });
+
+      it('masks the value after an operator with a blank before it (:=, =>, ==, ===)', () => {
+        expect(redactTokens('PASSWORD := abc')).toBe('PASSWORD := ****');
+        expect(redactTokens('PASSWORD => abc')).toBe('PASSWORD => ****');
+        expect(redactTokens('PASSWORD == abc')).toBe('PASSWORD == ****');
+        expect(redactTokens('PASSWORD === abc')).toBe('PASSWORD === ****');
+        expect(redactTokens('PASSWORD=> "abc def"')).toBe('PASSWORD=> "****"');
+      });
+
+      it('masks a value written as \\"value\\" inside a JSON string; an empty one stays as it is', () => {
+        expect(redactTokens('x {\\"password\\":\\"hunter2\\"} y')).toBe('x {\\"password\\":\\"****\\"} y');
+        expect(redactTokens('x {\\"password\\":\\"\\"} y')).toBe('x {\\"password\\":\\"\\"} y');
+      });
+
+      it('masks a value nested in two JSON strings (\\\\"value\\\\"); an empty one stays as it is', () => {
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"hunter2\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"****\\\\"} y');
+        expect(redactTokens('x {\\\\"password\\\\":\\\\"\\\\"} y')).toBe('x {\\\\"password\\\\":\\\\"\\\\"} y');
       });
     });
 

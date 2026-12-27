@@ -50,6 +50,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
     await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>();
   return {
     ...actual,
+    providerRunningInPane: vi.fn(() => true),
     capturePaneContent: mocks.capturePaneContent,
     sendToPane: mocks.sendToPane,
   };
@@ -115,9 +116,10 @@ beforeEach(() => {
   saved = process.env[SWITCH];
   vi.clearAllMocks();
   rmSync(LOG_FILE, { force: true });
-  mocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
+  mocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
   mocks.herdrSendPrompt.mockResolvedValue(undefined);
-  mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+  mocks.isHerdrWorkerAlive.mockResolvedValue(true);
+  mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
   mocks.sendToPane.mockReturnValue(true);
   mocks.tmuxExec.mockReset();
   mocks.tmuxExec.mockReturnValue("");
@@ -318,12 +320,13 @@ describe("injection paths write the masked preview to the log", () => {
   });
 
   const slackMessage = (text: string): string =>
-    JSON.stringify({ type: "events_api", envelope_id: "E1", payload: { event: { type: "message", text } } });
+    JSON.stringify({ type: "events_api", envelope_id: "E1", payload: { event: { type: "message", user: "U_OWNER", text } } });
   const processSlack = async (text: string, config: ReplyListenerDaemonConfig): Promise<boolean> => {
     const connection = new SlackConnectionStateTracker();
     connection.onAuthenticated();
     const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
-    const result = await processSlackSocketMessage(slackMessage(text), connection, "%5", config, state, new RateLimiter(10));
+    const authorized = { ...config, authorizedSlackUserIds: ["U_OWNER"] };
+    const result = await processSlackSocketMessage(slackMessage(text), connection, "%5", authorized, state, new RateLimiter(10));
     return result.injected;
   };
 

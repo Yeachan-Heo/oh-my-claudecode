@@ -123,4 +123,18 @@ describe('isValidFilePath', () => {
       expect(isValidFilePath('src/*.ts')).toBe(false);
     });
   });
+
+  describe('option injection', () => {
+    it('rejects a path that starts with a double dash so it is not read as a tool option', () => {
+      expect(isValidFilePath('--config=/tmp/evil.js')).toBe(false);
+    });
+
+    it('rejects a path that starts with a single dash', () => {
+      expect(isValidFilePath('-file.ts')).toBe(false);
+    });
+
+    it('accepts a relative path that has a dash after the first character', () => {
+      expect(isValidFilePath('src/-file.ts')).toBe(true);
+    });
+  });
 });

@@ -7,57 +7,62 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { ensureWikiDir } from '../storage.js';
-import { onSessionEnd, onSessionStart } from '../session-hooks.js';
+import { execFileSync } from 'child_process';
+import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
+import { ensureWikiDir, getWikiDir } from '../storage.js';
+import { onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
-import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
 
-describe('Wiki Session Hooks', () => {
-  let tempDir: string;
-  let configDir: string;
-  let originalClaudeConfigDir: string | undefined;
-  let originalHome: string | undefined;
-  let originalUserProfile: string | undefined;
+describe('Wiki session start notice for note conflicts', () => {
+  const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
+  const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
+  let root: string;
+  let originalCwd: string;
+  let originalGuard: string | undefined;
 
   beforeEach(async () => {
-    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-session-hooks-'));
-    originalHome = process.env.HOME;
-    originalUserProfile = process.env.USERPROFILE;
-    process.env.HOME = tempDir;
-    process.env.USERPROFILE = tempDir;
-    configDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-session-config-'));
-    originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = configDir;
+    originalCwd = process.cwd();
+    originalGuard = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    root = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-session-notes-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
   });
 
   afterEach(async () => {
-    if (originalClaudeConfigDir === undefined) {
-      delete process.env.CLAUDE_CONFIG_DIR;
-    } else {
-      process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
-    }
-
-    await fsp.rm(tempDir, { recursive: true, force: true });
-    await fsp.rm(configDir, { recursive: true, force: true });
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
-    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = originalUserProfile;
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    if (originalGuard === undefined) delete process.env.OMC_MEMORY_GUARD;
+    else process.env.OMC_MEMORY_GUARD = originalGuard;
+    await fsp.rm(root, { recursive: true, force: true });
   });
 
-  it('respects autoCapture=false from the active CLAUDE_CONFIG_DIR', () => {
-    fs.writeFileSync(
-      path.join(configDir, '.omc-config.json'),
-      JSON.stringify({ wiki: { autoCapture: false } }),
-    );
+  it('reports a conflict between two notes when the wiki directory does not exist', async () => {
+    // The note handler refuses to write without a project memory file, so the test writes one first.
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await addProjectNote(root, 'deploy', DEPLOY_SCHEDULE);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await addProjectNote(root, 'deploy', DEPLOY_PLAN);
+    expect(fs.existsSync(getWikiDir(root))).toBe(false);
 
-    const wikiDir = ensureWikiDir(tempDir);
+    expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
 
-    expect(onSessionEnd({ cwd: tempDir, session_id: 'session-12345678' })).toEqual({ continue: true });
+  it('reports a conflict between two notes in the repository root when the session starts from a subdirectory', async () => {
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await addProjectNote(root, 'deploy', DEPLOY_SCHEDULE);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await addProjectNote(root, 'deploy', DEPLOY_PLAN);
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
 
-    const wikiEntries = fs.readdirSync(wikiDir);
-    expect(wikiEntries.filter(entry => entry.startsWith('session-log-'))).toHaveLength(0);
-    expect(fs.existsSync(path.join(wikiDir, 'log.md'))).toBe(false);
+    expect(onSessionStart({ cwd: sub }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
   });
 });
 
@@ -143,6 +148,26 @@ describe('feedProjectMemory (environment.md)', () => {
 
     const env = readPage(tempDir, 'environment.md');
     expect(env!.content).toContain('**Frameworks:** React, Express');
+  });
+
+  it('creates environment.md from the repository root project-memory when the session starts from a subdirectory', () => {
+    const root = fs.realpathSync(tempDir);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    ensureWikiDir(root);
+    writeProjectMemory({
+      lastScanned: '2026-01-01T00:00:00.000Z',
+      projectRoot: root,
+      techStack: { languages: ['TypeScript'] },
+    });
+    const sub = path.join(root, 'src');
+    fs.mkdirSync(sub);
+
+    onSessionStart({ cwd: sub });
+
+    const env = readPage(root, 'environment.md');
+    expect(env).not.toBeNull();
+    expect(env!.content).toContain('**Languages:** TypeScript');
   });
 
   it('updates environment.md when project-memory is newer', () => {

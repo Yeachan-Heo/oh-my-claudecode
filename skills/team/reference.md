@@ -102,6 +102,20 @@ User-friendly aliases normalize via `normalizeDelegationRole()` — e.g. `review
 - **provider** — `"claude" | "codex" | "gemini" | "antigravity" | "grok" | "cursor"`. Omitted → defaults to `claude`.
 - **model** — tier name (`"HIGH" | "MEDIUM" | "LOW"`) or an explicit model ID. Tiers resolve through `routing.tierModels`.
 - **agent** — optional Claude agent name (e.g. `"critic"`, `"executor"`). Only honored when the resolved provider is `claude`.
+- **account** — id of a `team.accounts` entry. Only `codex` roles accept it. The worker of that role gets `CODEX_HOME` set to the account's `key.dir`; other roles never get it. An unknown id or a provider without a CLI home variable fails validation and names the `account` field.
+
+### CLI accounts (`team.accounts`)
+
+```jsonc
+{
+  "team": {
+    "accounts": [{ "id": "codex-2", "type": "cli", "key": { "dir": "/home/me/.codex-2" } }],
+    "roleRouting": { "critic": { "provider": "codex", "account": "codex-2" } },
+  },
+}
+```
+
+Each entry takes exactly `id`, `type` (`"cli"`), and `key.dir`. `dir` must be an absolute path; `~` is not expanded. Ids are unique and use letters, digits, `_` or `-`. Only the user config (`~/.config/claude-omc/config.jsonc`) may define `team.accounts`; a `team.accounts` key in the project file `.claude/omc.jsonc` fails with an error. A role in either file may name an account defined in the user config.
 
 `orchestrator` is pinned to `claude`; only `model` is user-configurable. Any other key on `orchestrator` is rejected by the validator.
 
@@ -221,6 +235,10 @@ Before blocking or falling back on Windows:
 2. Treat a successful psmux-backed `tmux -V` as tmux available.
 3. If psmux/tmux is available, continue the normal Team flow; do not emit WSL-required guidance.
 4. Only when no tmux-compatible binary is available, tell the user to install psmux for native Windows support or use WSL2 as an alternative.
+
+## Run cost limit
+
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
 
 ## Communication Patterns
 
@@ -345,18 +363,16 @@ This is especially useful when the task scope is unclear and benefits from exter
 
 ## Team + Ralph Composition
 
-When the user invokes `/team ralph`, says "team ralph", or combines both keywords, team mode wraps itself in Ralph's persistence loop. This provides:
+When the user invokes `/team ralph`, team mode wraps itself in Ralph's persistence loop. This provides:
 
 - **Team orchestration** -- multi-agent staged pipeline with specialized agents per stage
 - **Ralph persistence** -- retry on failure, architect verification before completion, iteration tracking
 
 ### Activation
 
-Team+Ralph activates when:
+`/team ralph "task"` or `/oh-my-claudecode:team ralph "task"` itself turns on the composition. A `MAGIC KEYWORD: RALPH` hook message is not required: the quoted form produces none, and an unquoted task may produce one. The lead writes both linked states as described under [State Linkage](#state-linkage).
 
-1. User invokes `/team ralph "task"` or `/oh-my-claudecode:team ralph "task"`
-2. Keyword detector finds both `team` and `ralph` in the prompt
-3. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
+Team itself is explicit-only: the keyword detector never starts it from the word "team" in a prompt.
 
 ### State Linkage
 

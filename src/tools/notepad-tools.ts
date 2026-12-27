@@ -23,6 +23,11 @@ import {
   formatFullNotepad,
   DEFAULT_CONFIG,
 } from '../hooks/notepad/index.js';
+import { guardLine, judgeMemoryWrite } from '../lib/memory-guard/guard.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { guardWikiRoot } from './wiki-root.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { ToolDefinition } from './types.js';
 
 const SECTION_NAMES: [string, ...string[]] = ['all', 'priority', 'working', 'manual'];
@@ -132,7 +137,8 @@ export const notepadWritePriorityTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const result = setPriorityContext(root, content);
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const result = setPriorityContext(root, maskForStorage(content));
 
       if (!result.success) {
         return {
@@ -144,7 +150,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
         };
       }
 
-      let response = `Successfully wrote to Priority Context (${content.length} chars)`;
+      let response = `Successfully wrote to Priority Context (${content.length} chars)${guardLine(decision)}`;
       if (result.warning) {
         response += `\n\n**Warning:** ${result.warning}`;
       }
@@ -189,7 +195,8 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const success = addWorkingMemoryEntry(root, content);
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const success = addWorkingMemoryEntry(root, maskForStorage(content));
 
       if (!success) {
         return {
@@ -204,7 +211,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully added entry to Working Memory (${content.length} chars)`
+          text: `Successfully added entry to Working Memory (${content.length} chars)${guardLine(decision)}`
         }]
       };
     } catch (error) {
@@ -227,7 +234,7 @@ export const notepadWriteManualTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'notepad_write_manual',
-  description: 'Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
+  description: '[DEPRECATED: use Claude Code auto memory or a manual edit of the notepad file] Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
   schema: {
     content: z.string().max(4000).describe('Content to add as a new entry'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
@@ -241,7 +248,8 @@ export const notepadWriteManualTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const success = addManualEntry(root, content);
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const success = addManualEntry(root, maskForStorage(content));
 
       if (!success) {
         return {
@@ -256,7 +264,7 @@ export const notepadWriteManualTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully added entry to MANUAL section (${content.length} chars)`
+          text: `Successfully added entry to MANUAL section (${content.length} chars)${guardLine(decision)}`
         }]
       };
     } catch (error) {
