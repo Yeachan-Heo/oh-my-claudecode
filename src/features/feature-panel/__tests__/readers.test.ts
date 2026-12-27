@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { autoMemoryDir, autoMemoryProjectOf } from '../../../../scripts/lib/auto-memory-store.mjs';
+// @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { writeDisciplineConfig } from '../../../../scripts/lib/discipline.mjs';
 import { loadSecretsHelper } from '../../../notifications/secrets-helper.js';
 import type { ConfigRead } from '../config-store.js';

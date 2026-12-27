@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
 import { missingNeeds, type NeedContext } from '../needs.js';
 import type {
@@ -644,7 +645,7 @@ describe('second sources, and the variable of a command', () => {
     expect(view.note).toContain('Also on through another variable');
   });
 
-  it('OMC_HOMEASSISTANT=0 does not turn Home Assistant off while the list names it, and disable is refused naming the variable', async () => {
+  it('OMC_HOMEASSISTANT=0 does not turn Home Assistant off while the list names it: nothing is written and the feature stays on', async () => {
     userSettings({ OMC_HOMEASSISTANT: '0', OMC_ENABLE_TOOLS: 'homeassistant' });
     const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     const before = settingsText();
@@ -653,13 +654,12 @@ describe('second sources, and the variable of a command', () => {
     expect(view.note).toContain('OMC_ENABLE_TOOLS');
 
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-notify' }, to: 'off', expected: view.revision }]);
-    expect(result.status).toBe('refused');
-    expect(result.message).toContain('still on');
-    expect(result.message).toContain('OMC_ENABLE_TOOLS');
+    expect(result.status).toBe('unchanged');
     expect(settingsText()).toBe(before);
+    expect(viewIn(deps, 'ha-notify').state).toBe('on');
   });
 
-  it('a tool group that OMC_HOMEASSISTANT=1 switches on is refused when disabled, and the note names that variable alone', async () => {
+  it('a tool group that only OMC_HOMEASSISTANT=1 switches on: its own list has nothing to remove, and the note names that variable alone', async () => {
     userSettings({ OMC_HOMEASSISTANT: '1' });
     const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
     const view = viewIn(deps, 'ha-group');
@@ -669,9 +669,33 @@ describe('second sources, and the variable of a command', () => {
 
     const before = settingsText();
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-group' }, to: 'off', expected: view.revision }]);
-    expect(result.status).toBe('refused');
-    expect(result.message).toContain('OMC_HOMEASSISTANT');
+    expect(result.status).toBe('unchanged');
     expect(settingsText()).toBe(before);
+    expect(viewIn(deps, 'ha-group').state).toBe('on');
+  });
+
+  it('disabling a switch that is on writes it off, and the feature stays on through another variable', async () => {
+    userSettings({ OMC_HOMEASSISTANT: '1', OMC_ENABLE_TOOLS: 'homeassistant' });
+    const deps = depsOf([group('ha-group'), channel('ha-notify')], reading('off'));
+    const view = viewIn(deps, 'ha-notify');
+    expect(view.state).toBe('on');
+
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'ha-notify' }, to: 'off', expected: view.revision }]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(settingsText())).toEqual({ env: { OMC_HOMEASSISTANT: '0', OMC_ENABLE_TOOLS: 'homeassistant' } });
+    const after = viewIn(deps, 'ha-notify');
+    expect(after.state).toBe('on');
+    expect(after.note).toContain('OMC_ENABLE_TOOLS');
+  });
+
+  it('on the real registry, the tool group follows OMC_HOMEASSISTANT=1 alone, and a channel list does not switch it on', () => {
+    const toolGroup = (env: NodeJS.ProcessEnv) =>
+      viewOf(
+        loadPanelWith({ registry: REGISTRY, env, cwd: project, home, adapters: adaptersWith(commandAdapter().adapter) }),
+        'tools-homeassistant',
+      );
+    expect(toolGroup({ OMC_HOMEASSISTANT: '1' })).toMatchObject({ state: 'on' });
+    expect(toolGroup({ OMC_CHANNEL_SOURCES: 'homeassistant' })).toMatchObject({ state: 'off' });
   });
 
   it('a list in OMC_CHANNEL_SOURCES does not switch the tool group on, and it does switch the channel on', () => {

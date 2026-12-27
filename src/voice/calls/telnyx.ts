@@ -136,23 +136,23 @@ export async function handleTelnyxWebhook(
   if (event.eventType === 'call.answered' && (record.state === 'initiated' || record.state === 'ringing')) {
     deps.manager.setState(callId, 'answered');
     // The answer is acknowledged at once; the line follows over the call control API when the turn ends.
-    void deps.manager.startTurn(callId, null).then(() => speakTurn(deps, callId, event.callControlId));
+    void deps.manager.startTurn(callId, null).then(() => speakTurn(deps, callId));
   } else if (event.eventType === 'call.hangup') {
-    deps.manager.setState(callId, 'completed');
+    deps.manager.setState(callId, 'completed', { hungUp: true });
   }
   return { status: 200 };
 }
 
 /** Speaks the finished line of the call's turn once, or hangs the leg up and marks the call failed when the turn failed. */
-async function speakTurn(deps: TelnyxWebhookDeps, callId: string, callControlId: string): Promise<void> {
+async function speakTurn(deps: TelnyxWebhookDeps, callId: string): Promise<void> {
   const turn = await deps.manager.takeTurn(callId);
   try {
     if (turn.state === 'failed') throw new Error(turn.error);
     if (turn.state === 'ready' && turn.spoken !== '') await deps.manager.sayOnCall(callId, turn.spoken);
   } catch (error) {
-    // The leg is up but cannot carry the call: hang it up so it is not billed in silence, then mark it failed.
-    await deps.provider.hangup({ callId, providerCallId: callControlId }).catch(() => undefined);
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}` });
+    // Telnyx keeps the call connected, and billed, until it is told to hang up. If this fails, end_call can try again.
+    await deps.manager.end(callId).catch(() => undefined);
   }
 }
 

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { appendLedgerEntry, readLedger, VERIFICATION_VERDICTS } from './ledger.js';
+import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
+import { appendLedgerEntry, readLedgerRows, VERIFICATION_VERDICTS } from './ledger.js';
 
 const cell = z.string().min(1).refine(
   (value) => value === value.trim() && !/[\t\r\n]/.test(value) && !/^[=+\-@]/.test(value),
@@ -121,8 +122,16 @@ export async function appendVerificationReceipt(
 /** Read history, including stale receipts. Call isVerificationReceiptFresh before using a receipt. */
 export async function readVerificationReceipts(ledgerPath: string): Promise<VerificationReceipt[]> {
   const receipts: VerificationReceipt[] = [];
-  for (const entry of await readLedger(ledgerPath)) {
+  const rows = await withFileLock(lockPathFor(ledgerPath), () => readLedgerRows(ledgerPath),
+    { timeoutMs: 30_000, retryDelayMs: 25, staleLockMs: 30_000 });
+  for (const cells of rows) {
+    const [ts, kind, ref, sha, verdict, evidence, verifier] = cells;
+    const entry = {
+      ts: ts?.trim(), kind: kind?.trim(), ref, sha,
+      verdict: verdict?.trim(), evidence: evidence ?? '', verifier,
+    };
     if (entry.kind !== RECEIPT_KIND && !entry.evidence.startsWith(EVIDENCE_PREFIX)) continue;
+    if (cells.length !== 7) throw new Error('malformed verification receipt row');
     if (entry.kind !== RECEIPT_KIND || !entry.evidence.startsWith(EVIDENCE_PREFIX)) {
       throw new Error('conflicting verification receipt evidence');
     }

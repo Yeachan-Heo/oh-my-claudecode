@@ -149,7 +149,7 @@ export async function handlePlivoWebhook(
   }
   const turn = await deps.manager.takeTurn(callId, deps.waitMs ?? WEBHOOK_WAIT_MS);
   if (turn.state === 'failed') {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}` });
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}`, hungUp: true });
     return xml('<Response><Hangup/></Response>');
   }
   if (turn.state === 'running') {

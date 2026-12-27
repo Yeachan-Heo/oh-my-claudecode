@@ -87,6 +87,15 @@ describe('omc memory import --from claude-auto and watch roots', () => {
     expect((await readAllPages(project))).toHaveLength(0);
   });
 
+  it.each(['--source', '--all'])('refuses a link into the current directory with %s when autoMemoryDirectory is unset', async (mode) => {
+    const link = join(claudeDir, 'projects', 'launched', 'memory');
+    mkdirSync(join(claudeDir, 'projects', 'launched'), { recursive: true });
+    symlinkSync(join(process.cwd(), 'src'), link);
+    const options = mode === '--all' ? { project, all: true } : { project, source: link };
+    expect(await memoryImportFromCommand('claude-auto', options)).toBe(mode === '--all' ? 0 : 1);
+    expect(errored.join('\n')).toContain('outside');
+  });
+
   it('imports the Markdown files of the watch roots without changing them, skipping hidden, linked and oversized files', async () => {
     const root = tempDir('omc-watch-root-');
     writeText(join(root, 'a.md'), '---\nname: a\n---\nAlpha from the watched folder.\n');

@@ -93,7 +93,11 @@ export function autoMemoryDirOf(projectRoot: string): string {
 export function checkAutoMemorySource(source: string): string {
   const real = realOrNull(source);
   if (real === null || !statSync(real).isDirectory()) throw new Error(`source is not a directory: ${source}`);
-  const roots = [realOrNull(claudeProjectsDir()), realOrNull(autoMemoryDirectorySetting() ?? '')].filter((root): root is string => root !== null);
+  // realpath('') is the current directory, so an unset setting must not become a root.
+  const setting = autoMemoryDirectorySetting();
+  const roots = [claudeProjectsDir(), ...(setting === null ? [] : [setting])]
+    .map(realOrNull)
+    .filter((root): root is string => root !== null);
   const inside = roots.some((root) => real === root || real.startsWith(`${root}${sep}`));
   if (!inside) throw new Error(`source is outside the projects directory and the autoMemoryDirectory: ${source}`);
   return real;

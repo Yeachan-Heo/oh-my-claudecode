@@ -138,6 +138,22 @@ describe('omc features', () => {
   });
 
   const output = (): string => [...stdout, ...stderr].join('\n');
+  /** The env object of settings.json now. */
+  const settingsEnv = (): Record<string, unknown> =>
+    (JSON.parse(readFileSync(settings, 'utf8')) as { env?: Record<string, unknown> }).env ?? {};
+  /** The items of a comma list in settings.json now. */
+  const itemsIn = (name: string): string[] =>
+    String(settingsEnv()[name] ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item !== '');
+  /** The state of a feature as `list --json` shows it now. */
+  async function stateNow(id: string): Promise<string | undefined> {
+    stdout = [];
+    await run('list', '--json');
+    const features = (JSON.parse(stdout.join('\n')) as { features: Array<{ id: string; state: string }> }).features;
+    return features.find((feature) => feature.id === id)?.state;
+  }
 
   /**
    * The preview of a change (effects and what is missing) is printed before applyChangesWith saves it: the log call of the
@@ -234,7 +250,7 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(0);
       expectPreviewBeforeSave();
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '1' } });
-      expect(stdout.join('\n')).toContain('telegram: on.');
+      expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM=1.');
       expect(hasControlCharacters(output())).toBe(false);
     });
 
@@ -247,7 +263,7 @@ describe('omc features', () => {
       await run('disable', 'telegram');
       expect(exitCodeNow()).toBe(0);
       expectPreviewBeforeSave();
-      expect(stdout.join('\n')).toContain('telegram: off.');
+      expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM=0.');
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
     });
 
@@ -260,7 +276,7 @@ describe('omc features', () => {
       await run('reset', 'telegram');
       expect(exitCodeNow()).toBe(0);
       expectPreviewBeforeSave();
-      expect(stdout.join('\n')).toContain('telegram: reset to its default.');
+      expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM removed.');
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: {} });
     });
 
@@ -307,15 +323,15 @@ describe('omc features', () => {
     });
   });
 
-  describe('a saved change that another source still decides', () => {
-    it('reports a saved disable that the shell still decides, names the shell and the variable, and exits 0', async () => {
+  describe('a change that another source still keeps', () => {
+    it('reports a saved disable that the shell still keeps on, names the shell and the variable, and exits 0', async () => {
       process.env.OMC_TELEGRAM = '1';
       await run('disable', 'telegram');
       expect(exitCodeNow()).toBe(0);
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
       const text = stdout.join('\n');
-      expect(text).toContain('saved to settings.json, but the shell still decides it: on (OMC_TELEGRAM)');
-      expect(text).toContain('omc commands use the shell value');
+      expect(text).toContain('saved to settings.json: OMC_TELEGRAM=0.');
+      expect(text).toContain('OMC_TELEGRAM=1 (the shell): change it there.');
     });
 
     it('reports an enable of a tool group that OMC_DISABLE_TOOLS names in the shell, and exits 0', async () => {
@@ -323,15 +339,418 @@ describe('omc features', () => {
       await run('enable', 'tools-telegram');
       expect(exitCodeNow()).toBe(0);
       const text = stdout.join('\n');
-      expect(text).toContain('saved to settings.json, but the shell still decides it: off');
-      expect(text).toContain('Turned off by OMC_DISABLE_TOOLS.');
+      expect(text).toContain('saved to settings.json: telegram added to OMC_ENABLE_TOOLS.');
+      expect(text).toContain('telegram in OMC_DISABLE_TOOLS (the shell): change it there.');
     });
 
     it('says nothing when the saved value is the one that decides', async () => {
       await run('enable', 'telegram');
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).not.toContain('still decides it');
+      expect(stdout.join('\n')).not.toContain('because of');
     });
+  });
+
+  describe('Home Assistant: the tool group and the channel, both on', () => {
+    const TOOL_GROUP = 'tools-homeassistant';
+    const CHANNEL = 'homeassistant';
+
+    /** The state of a feature as `list --json` shows it now. */
+    async function stateOfNow(id: string): Promise<string | undefined> {
+      stdout = [];
+      await run('list', '--json');
+      const features = (JSON.parse(stdout.join('\n')) as { features: Array<{ id: string; state: string }> }).features;
+      return features.find((feature) => feature.id === id)?.state;
+    }
+    /** The env object of settings.json now. */
+    const envNow = (): Record<string, unknown> =>
+      (JSON.parse(readFileSync(settings, 'utf8')) as { env?: Record<string, unknown> }).env ?? {};
+    const listedItems = (): string[] =>
+      String(envNow().OMC_ENABLE_TOOLS ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item !== '');
+    /** Turns both on: the group names the item in OMC_ENABLE_TOOLS, the channel sets OMC_HOMEASSISTANT=1. */
+    async function enableBoth(): Promise<void> {
+      await run('enable', TOOL_GROUP);
+      await run('enable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      stdout = [];
+    }
+
+    it('disabling the group first and then the channel turns both off, and both values are off in the file', async () => {
+      await enableBoth();
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('OMC_HOMEASSISTANT=1 (settings.json): run omc features disable homeassistant.');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+
+      stdout = [];
+      await run('disable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBe('0');
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('disabling the channel first and then the group turns both off, and both values are off in the file', async () => {
+      await enableBoth();
+      await run('disable', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('is still on because of:');
+      expect(output()).toContain('OMC_ENABLE_TOOLS');
+      expect(await stateOfNow(CHANNEL)).toBe('on');
+
+      stdout = [];
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBe('0');
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('resetting the channel first and then the group removes both values', async () => {
+      await enableBoth();
+      await run('reset', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('is still on because of:');
+      expect(await stateOfNow(CHANNEL)).toBe('on');
+
+      stdout = [];
+      await run('reset', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('resetting the group first and then the channel removes both values', async () => {
+      await enableBoth();
+      await run('reset', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('is still on because of:');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+
+      stdout = [];
+      await run('reset', CHANNEL);
+      expect(exitCodeNow()).toBe(0);
+      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
+      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
+      expect(listedItems()).not.toContain('homeassistant');
+    });
+
+    it('disabling the group while only OMC_HOMEASSISTANT=1 keeps it on writes nothing and does not say it was saved', async () => {
+      await run('enable', CHANNEL);
+      stdout = [];
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      const text = output();
+      expect(text).toContain('nothing to change in settings.json.');
+      expect(text).toContain('OMC_HOMEASSISTANT=1 (settings.json): run omc features disable homeassistant.');
+      expect(text).not.toContain('saved to settings.json');
+      expect(envNow().OMC_ENABLE_TOOLS).toBeUndefined();
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+    });
+  });
+
+  describe('a change, the state after it, and what keeps the state', () => {
+    interface Row {
+      name: string;
+      run: 'enable' | 'disable' | 'reset';
+      feature: string;
+      /** Variables set in the shell, in the project settings file, and in settings.json before the change. */
+      shell?: Record<string, string>;
+      project?: Record<string, string>;
+      settings?: Record<string, string>;
+      /** Values that settings.json must hold after the change. */
+      env?: Record<string, string>;
+      /** Variables that settings.json must not hold after the change. */
+      absentEnv?: string[];
+      /** The items of a list that settings.json must hold after the change, exactly. */
+      items?: Record<string, string[]>;
+      /** The states that `list --json` may show after the change. */
+      state: string[];
+      /** Phrases the report must contain. */
+      says: string[];
+      /** Phrases the report must not contain. */
+      absent: string[];
+    }
+
+    const CHANNEL = 'homeassistant';
+    const GROUP = 'tools-homeassistant';
+    const ROWS: Row[] = [
+      {
+        name: 'channel: disabled with nothing else on, the report names only what was written',
+        run: 'disable',
+        feature: CHANNEL,
+        settings: { OMC_HOMEASSISTANT: '1' },
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['off'],
+        says: ['saved to settings.json: OMC_HOMEASSISTANT=0.'],
+        absent: ['because of'],
+      },
+      {
+        name: 'channel: the list in settings.json keeps it on, and the report names the group command',
+        run: 'disable',
+        feature: CHANNEL,
+        settings: { OMC_HOMEASSISTANT: '1', OMC_ENABLE_TOOLS: 'homeassistant' },
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['on'],
+        says: [
+          'saved to settings.json: OMC_HOMEASSISTANT=0.',
+          'homeassistant in OMC_ENABLE_TOOLS (settings.json): run omc features disable tools-homeassistant.',
+        ],
+        absent: ['the shell', 'a project settings file'],
+      },
+      {
+        name: 'channel: the shell sets its switch, so the file value written off does not turn it off',
+        run: 'disable',
+        feature: CHANNEL,
+        shell: { OMC_HOMEASSISTANT: '1' },
+        settings: { OMC_HOMEASSISTANT: '1' },
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['on'],
+        says: ['saved to settings.json: OMC_HOMEASSISTANT=0.', 'OMC_HOMEASSISTANT=1 (the shell): change it there.'],
+        absent: ['run omc features disable'],
+      },
+      {
+        name: 'channel: the project file sets its switch',
+        run: 'disable',
+        feature: CHANNEL,
+        project: { OMC_HOMEASSISTANT: '1' },
+        settings: {},
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['on'],
+        says: ['OMC_HOMEASSISTANT=1 (a project settings file): change it there.'],
+        absent: ['the shell'],
+      },
+      {
+        name: 'channel: the shell lists it, and settings.json holds the switch on',
+        run: 'disable',
+        feature: CHANNEL,
+        shell: { OMC_ENABLE_TOOLS: 'homeassistant' },
+        settings: { OMC_HOMEASSISTANT: '1' },
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['on'],
+        says: ['homeassistant in OMC_ENABLE_TOOLS (the shell): change it there.'],
+        absent: ['run omc features disable'],
+      },
+      {
+        name: 'channel: the shell sets the switch to 0, and settings.json lists it: the list keeps it on',
+        run: 'disable',
+        feature: CHANNEL,
+        shell: { OMC_HOMEASSISTANT: '0' },
+        settings: { OMC_HOMEASSISTANT: '1', OMC_ENABLE_TOOLS: 'homeassistant' },
+        env: { OMC_HOMEASSISTANT: '0' },
+        state: ['on'],
+        says: ['homeassistant in OMC_ENABLE_TOOLS (settings.json): run omc features disable tools-homeassistant.'],
+        absent: ['the shell'],
+      },
+      {
+        name: 'channel: reset removes its switch, and the list in settings.json keeps it on',
+        run: 'reset',
+        feature: CHANNEL,
+        settings: { OMC_HOMEASSISTANT: '1', OMC_ENABLE_TOOLS: 'homeassistant' },
+        absentEnv: ['OMC_HOMEASSISTANT'],
+        state: ['on'],
+        says: ['saved to settings.json: OMC_HOMEASSISTANT removed.', 'run omc features disable tools-homeassistant.'],
+        absent: ['the shell'],
+      },
+      {
+        name: 'group: disabled, its item is removed and nothing keeps it on',
+        run: 'disable',
+        feature: GROUP,
+        settings: { OMC_ENABLE_TOOLS: 'homeassistant' },
+        items: { OMC_ENABLE_TOOLS: [] },
+        state: ['off', 'not set'],
+        says: ['saved to settings.json: OMC_ENABLE_TOOLS removed.'],
+        absent: ['because of'],
+      },
+      {
+        name: 'group: the switch in settings.json keeps it on, and the report names the channel command',
+        run: 'disable',
+        feature: GROUP,
+        settings: { OMC_ENABLE_TOOLS: 'homeassistant', OMC_HOMEASSISTANT: '1' },
+        items: { OMC_ENABLE_TOOLS: [] },
+        state: ['on'],
+        says: [
+          'saved to settings.json: OMC_ENABLE_TOOLS removed.',
+          'OMC_HOMEASSISTANT=1 (settings.json): run omc features disable homeassistant.',
+        ],
+        absent: ['the shell'],
+      },
+      {
+        name: 'group: the shell lists it, and settings.json holds the switch on: nothing to remove in the file',
+        run: 'disable',
+        feature: GROUP,
+        shell: { OMC_ENABLE_TOOLS: 'homeassistant' },
+        settings: { OMC_HOMEASSISTANT: '1' },
+        state: ['on'],
+        says: [
+          'nothing to change in settings.json.',
+          'homeassistant in OMC_ENABLE_TOOLS (the shell): change it there.',
+          'OMC_HOMEASSISTANT=1 (settings.json): run omc features disable homeassistant.',
+        ],
+        absent: ['saved to settings.json'],
+      },
+      {
+        name: 'group: the project file lists it',
+        run: 'disable',
+        feature: GROUP,
+        project: { OMC_ENABLE_TOOLS: 'homeassistant' },
+        settings: { OMC_HOMEASSISTANT: '1' },
+        state: ['on'],
+        says: ['homeassistant in OMC_ENABLE_TOOLS (a project settings file): change it there.'],
+        absent: ['the shell'],
+      },
+      {
+        name: 'group: the shell sets the switch to 0, so the list in settings.json alone does not keep it on',
+        run: 'disable',
+        feature: GROUP,
+        shell: { OMC_HOMEASSISTANT: '0' },
+        settings: { OMC_ENABLE_TOOLS: 'homeassistant' },
+        items: { OMC_ENABLE_TOOLS: [] },
+        state: ['off', 'not set'],
+        says: ['saved to settings.json: OMC_ENABLE_TOOLS removed.'],
+        absent: ['because of'],
+      },
+      {
+        name: 'group: reset removes the item, and the switch in settings.json keeps it on',
+        run: 'reset',
+        feature: GROUP,
+        settings: { OMC_ENABLE_TOOLS: 'homeassistant', OMC_HOMEASSISTANT: '1' },
+        items: { OMC_ENABLE_TOOLS: [] },
+        state: ['on'],
+        says: ['saved to settings.json: OMC_ENABLE_TOOLS removed.', 'OMC_HOMEASSISTANT=1 (settings.json)'],
+        absent: [],
+      },
+      {
+        name: 'group: enabled while the shell disables it: the item is written, and the shell says what keeps it off',
+        run: 'enable',
+        feature: GROUP,
+        shell: { OMC_DISABLE_TOOLS: 'homeassistant' },
+        items: { OMC_ENABLE_TOOLS: ['homeassistant'] },
+        state: ['off'],
+        says: [
+          'saved to settings.json: homeassistant added to OMC_ENABLE_TOOLS.',
+          'is still off because of:',
+          'homeassistant in OMC_DISABLE_TOOLS (the shell): change it there.',
+        ],
+        absent: [],
+      },
+      {
+        name: 'channel-inbox: reset puts the default item back, and the report names the list only',
+        run: 'reset',
+        feature: 'channel-inbox',
+        settings: { OMC_CHANNEL_SOURCES: 'email' },
+        items: { OMC_CHANNEL_SOURCES: ['email', 'inbox'] },
+        state: ['on'],
+        says: ['saved to settings.json: inbox added to OMC_CHANNEL_SOURCES.'],
+        absent: ['because of'],
+      },
+      {
+        name: 'channel-inbox: reset of a variable that holds an empty list removes the variable',
+        run: 'reset',
+        feature: 'channel-inbox',
+        settings: { OMC_CHANNEL_SOURCES: '' },
+        absentEnv: ['OMC_CHANNEL_SOURCES'],
+        state: ['on'],
+        says: ['saved to settings.json: OMC_CHANNEL_SOURCES removed.'],
+        absent: ['because of'],
+      },
+      {
+        name: 'channel-inbox: reset of a list that already holds the default item changes nothing',
+        run: 'reset',
+        feature: 'channel-inbox',
+        settings: { OMC_CHANNEL_SOURCES: 'inbox,email' },
+        items: { OMC_CHANNEL_SOURCES: ['inbox', 'email'] },
+        state: ['on'],
+        says: ['nothing to change in settings.json.'],
+        absent: ['because of', 'saved to settings.json'],
+      },
+      {
+        name: 'plan-reminder: reset with the shell at 0 keeps it off, and the report names the shell',
+        run: 'reset',
+        feature: 'plan-reminder',
+        shell: { OMC_PLAN_REMINDER: '0' },
+        settings: {},
+        state: ['off'],
+        says: [
+          'nothing to change in settings.json.',
+          'plan-reminder is still off because of:',
+          'OMC_PLAN_REMINDER=0 (the shell): change it there.',
+        ],
+        absent: [],
+      },
+      {
+        name: 'plan-reminder: reset with the shell at 1 leaves it on, its default, and names no keeper',
+        run: 'reset',
+        feature: 'plan-reminder',
+        shell: { OMC_PLAN_REMINDER: '1' },
+        settings: {},
+        state: ['on'],
+        says: ['nothing to change in settings.json.'],
+        absent: ['because of'],
+      },
+    ];
+
+    for (const row of ROWS) {
+      it(row.name, async () => {
+        writeFileSync(settings, JSON.stringify({ env: row.settings ?? {} }));
+        if (row.project !== undefined) {
+          mkdirSync(join(home, '.claude'), { recursive: true });
+          writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: row.project }));
+        }
+        Object.assign(process.env, row.shell ?? {});
+
+        await run(row.run, row.feature);
+        expect(exitCodeNow()).toBe(0);
+
+        expect(settingsEnv()).toMatchObject(row.env ?? {});
+        for (const name of row.absentEnv ?? []) expect(settingsEnv()).not.toHaveProperty(name);
+        for (const [name, items] of Object.entries(row.items ?? {})) expect(itemsIn(name)).toEqual(items);
+
+        const text = output();
+        for (const phrase of row.says) expect(text).toContain(phrase);
+        for (const phrase of row.absent) expect(text).not.toContain(phrase);
+        expect(row.state).toContain(await stateNow(row.feature));
+      });
+    }
+
+    it('a value the registry does not know in the shell is named without its value when the change is off, and is never printed', async () => {
+      process.env.OMC_PLAN_REMINDER = TOKEN;
+      await run('disable', 'plan-reminder', '--force');
+      expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
+      expect(output()).toContain('OMC_PLAN_REMINDER (the shell): change it there.');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    it('a value the registry does not know in a project settings file is named without its value, and is never printed', async () => {
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_PLAN_REMINDER: TOKEN } }));
+      await run('disable', 'plan-reminder', '--force');
+      expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
+      expect(output()).toContain('OMC_PLAN_REMINDER (a project settings file): change it there.');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    // cost-forecast has a default that depends on the HUD, which the panel does not read: a reset gives no second part.
+    for (const shellValue of ['0', '1']) {
+      it(`resetting a depends default with the shell at ${shellValue} gives no second part, and nothing is written`, async () => {
+        process.env.OMC_COST_FORECAST = shellValue;
+        await run('reset', 'cost-forecast');
+        expect(exitCodeNow()).toBe(0);
+        expect(output()).toContain('nothing to change in settings.json.');
+        expect(output()).not.toContain('because of');
+        expect(output()).not.toContain('the state is');
+        expect(existsSync(settings)).toBe(false);
+      });
+    }
   });
 
   describe('changes', () => {
@@ -340,21 +759,21 @@ describe('omc features', () => {
       stdout = [];
       await run('disable', 'telegram');
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain('telegram: off.');
+      expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM=0.');
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
     });
 
     it('enable on a fresh install writes the switch, and the same change again is reported as already on', async () => {
       await run('enable', first.id);
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain(`${first.id}: on.`);
+      expect(stdout.join('\n')).toContain(`saved to settings.json: ${first.env}=${first.on}.`);
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { [first.env]: first.on } });
 
       const bytes = readFileSync(settings, 'utf8');
       stdout = [];
       await run('enable', first.id);
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain(`${first.id}: already on`);
+      expect(stdout.join('\n')).toContain('nothing to change in settings.json.');
       expect(readFileSync(settings, 'utf8')).toBe(bytes);
     });
 
@@ -380,7 +799,7 @@ describe('omc features', () => {
       stdout = [];
       await run('reset', 'telegram');
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain('telegram: reset to its default.');
+      expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM removed.');
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: {} });
     });
 

@@ -215,7 +215,7 @@ export async function handleTwilioWebhook(
     turn = await deps.manager.takeTurn(callId, waitMs);
   }
   if (turn.state === 'failed') {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}` });
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}`, hungUp: true });
     return xml(hangupTwiml());
   }
   if (turn.state === 'running') {
