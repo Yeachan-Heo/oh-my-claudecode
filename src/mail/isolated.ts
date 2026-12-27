@@ -73,10 +73,16 @@ export async function runIsolated(input: { key: string; prompt: string; outDir: 
 /** One isolated claude run: the prompt goes to stdin, the reply is its stdout. Shared with the voice calls. */
 export function claudeReply(prompt: string): Promise<string> {
   return new Promise((resolve, reject) => {
+    // The prompt carries text from outside, so the owner's CLAUDE.md files stay out: the reply must not repeat them.
     const child = execFile(
       'claude',
       [...CLAUDE_ARGS],
-      { encoding: 'utf8', maxBuffer: MAX_REPLY_BYTES, timeout: RUN_TIMEOUT_MS, env: { ...process.env, DISABLE_OMC: '1' } },
+      {
+        encoding: 'utf8',
+        maxBuffer: MAX_REPLY_BYTES,
+        timeout: RUN_TIMEOUT_MS,
+        env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
+      },
       (error, stdout, stderr) => {
         if (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') {

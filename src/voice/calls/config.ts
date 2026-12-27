@@ -5,7 +5,7 @@
  * never written to the file. A missing file means the `mock` provider, which places no real calls.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 export const CALL_PROVIDERS = ['mock', 'twilio', 'telnyx', 'plivo'] as const;
@@ -43,6 +43,8 @@ export interface CallsConfig {
   fastModel: string;
   /** Twilio transcription provider of a fast call, such as Google. Unset: the provider's default. */
   fastTranscriptionProvider?: string;
+  /** Absolute path of a text file with the owner's standing instructions for every fast call. Read at each call start. Unset: none. */
+  fastInstructionsFile?: string;
   /** A call with no answer for this long is marked failed:stale. */
   staleCallReaperSeconds: number;
   /** Model of the realtime voice session. */
@@ -122,6 +124,7 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
     defaultMode: defaultMode as CallMode,
     fastModel: optionalString(raw, 'fastModel') ?? DEFAULTS.fastModel,
     fastTranscriptionProvider: optionalString(raw, 'fastTranscriptionProvider'),
+    fastInstructionsFile: optionalAbsolutePath(raw, 'fastInstructionsFile'),
     staleCallReaperSeconds: stale as number,
     realtimeModel: optionalString(raw, 'realtimeModel') ?? DEFAULTS.realtimeModel,
     consultModel: optionalString(raw, 'consultModel') ?? DEFAULTS.consultModel,
@@ -132,6 +135,12 @@ function optionalString(raw: Record<string, unknown>, key: string): string | und
   const value = raw[key];
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || value.length === 0) throw new Error(`calls.json ${key} must be a non-empty string`);
+  return value;
+}
+
+function optionalAbsolutePath(raw: Record<string, unknown>, key: string): string | undefined {
+  const value = optionalString(raw, key);
+  if (value !== undefined && !isAbsolute(value)) throw new Error(`calls.json ${key} must be an absolute path`);
   return value;
 }
 

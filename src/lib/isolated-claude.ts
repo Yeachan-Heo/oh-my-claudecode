@@ -3,7 +3,8 @@
  * session. Used where a background step turns outside text into a document (meeting notes), so the model that reads
  * that text cannot call tools or MCP servers. Each run starts in a directory made for that run (mode 0700, removed
  * when the process exits) and loads only user settings: no project or local settings, so no hooks from a directory
- * the caller does not own. This is not a sandbox: user settings and CLAUDE.md files in parent directories still load.
+ * the caller does not own. This is not a sandbox: user settings still load, but no CLAUDE.md files do
+ * (CLAUDE_CODE_DISABLE_CLAUDE_MDS=1).
  * The text it reads goes in the untrusted-content envelope (frameUntrusted).
  */
 
@@ -64,9 +65,10 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
     const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
     let child: ChildProcessWithoutNullStreams;
     try {
+      // The text comes from outside, so the owner's CLAUDE.md files stay out: the answer must not repeat them.
       child = spawn('claude', args, {
         cwd: dir,
-        env: { ...process.env, DISABLE_OMC: '1' },
+        env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {

@@ -39,6 +39,8 @@ export interface FastAgent {
 }
 export interface FastAgentOptions {
   task: string;
+  /** The owner's standing instructions for the call. They go in the first message on stdin, never in argv. */
+  instructions?: string;
   policy: Exclude<CallPolicy, 'none'>;
   model: string;
   firstTextMs?: number; // default 10_000
@@ -293,7 +295,9 @@ class FastSession implements FastAgent {
   private readonly listeners: Array<(reason: string) => void> = [];
   private readonly firstTextMs: number;
   private readonly resultMs: number;
+  /** The task and the instructions wait here until the first turn is written, then they are dropped. */
   private task: string | undefined;
+  private instructions: string | undefined;
   private stderr = '';
   private exited = false;
   private closed = false;
@@ -306,6 +310,7 @@ class FastSession implements FastAgent {
     options: FastAgentOptions,
   ) {
     this.task = options.task;
+    this.instructions = options.instructions;
     this.firstTextMs = options.firstTextMs ?? DEFAULT_FIRST_TEXT_MS;
     this.resultMs = options.resultMs ?? DEFAULT_RESULT_MS;
     createInterface({ input: child.stdout }).on('line', (line) => this.onLine(line));
@@ -356,8 +361,9 @@ class FastSession implements FastAgent {
     if (exchange === undefined) return;
     this.current = exchange;
     exchange.writtenAt = Date.now();
-    const text = turnText(exchange.input, this.task);
+    const text = turnText(exchange.input, this.task, this.instructions);
     this.task = undefined;
+    this.instructions = undefined;
     this.child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })}\n`);
     this.arm(this.firstTextMs);
   }
@@ -478,9 +484,13 @@ class FastSession implements FastAgent {
   }
 }
 
-/** The brief of one turn. The task goes in the first message only. The callee's words go inside the envelope. */
-function turnText(input: FastTurnInput, task: string | undefined): string {
+/**
+ * The brief of one turn. The owner's instructions and the task go in the first message only. The callee's words go inside
+ * the envelope.
+ */
+function turnText(input: FastTurnInput, task: string | undefined, instructions: string | undefined): string {
   const lines: string[] = [];
+  if (instructions !== undefined) lines.push("The owner's standing instructions for this call. Follow them.", instructions);
   if (task !== undefined) lines.push(`Task: ${task}`);
   if (input.notes.length > 0) lines.push('Owner notes:', ...input.notes.map((note) => `- ${note}`));
   if (input.ownerLines.length > 0) {
@@ -498,7 +508,7 @@ function turnText(input: FastTurnInput, task: string | undefined): string {
   return lines.join('\n');
 }
 
-/** The rules stay in the system prompt, which is in argv. The task and the callee's words never go there. */
+/** The rules stay in the system prompt, which is in argv. The task, the owner's instructions and the callee's words never go there. */
 function systemPrompt(policy: FastAgentOptions['policy']): string {
   return [
     'You speak for the owner on a phone call. Each message you get is the next turn of that call.',

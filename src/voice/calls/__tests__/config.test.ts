@@ -45,6 +45,16 @@ describe('calls.json', () => {
     expect(() => readCallsConfig(file)).toThrow(/fastModel must be a non-empty string/);
   });
 
+  it('has no fast instructions file by default, takes an absolute path from the file, and refuses a relative one by name', () => {
+    write({});
+    expect(readCallsConfig(file).fastInstructionsFile).toBeUndefined();
+    const absolute = join(root, 'instrukcje.txt');
+    write({ fastInstructionsFile: absolute });
+    expect(readCallsConfig(file).fastInstructionsFile).toBe(absolute);
+    write({ fastInstructionsFile: 'instrukcje.txt' });
+    expect(() => readCallsConfig(file)).toThrow(/fastInstructionsFile must be an absolute path/);
+  });
+
   it('requires a public https base for a real provider and drops a trailing slash', () => {
     write({ provider: 'twilio', accountId: 'AC1', from: '+48500000000' });
     expect(() => readCallsConfig(file)).toThrow(/publicBaseUrl is required/);

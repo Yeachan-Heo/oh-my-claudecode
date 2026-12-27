@@ -3,7 +3,7 @@
  * writer and the local receiver that the providers call back. The receiver starts on the first call that needs it and
  * lives as long as the MCP server process. Provider secrets are read from the environment by name and never logged.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
 import { startIngress, type IngressOptions, type IngressRoute, type IngressServer } from '../../ingress/http.js';
@@ -93,7 +93,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
           authToken: requiredSecret(env, 'OMC_TWILIO_AUTH_TOKEN', 'twilio'),
           publicBaseUrl: config.publicBaseUrl ?? '',
           model: config.fastModel,
-          startAgent: options.startFast ?? startFastAgent,
+          startAgent: withFastInstructions(config, options.startFast ?? startFastAgent),
         })
       : undefined;
   const deliver = options.deliver ?? herdrDeliver;
@@ -163,6 +163,43 @@ function twilioUpgrade(relay: Relay, media: Upgrade): Upgrade {
 
 async function herdrDeliver(pane: string, text: string): Promise<void> {
   await herdrSendPrompt(pane, text);
+}
+
+/** The longest instructions file that is read. A longer one fails the call start. */
+const FAST_INSTRUCTIONS_MAX_BYTES = 16 * 1024;
+
+/**
+ * With fastInstructionsFile set, each fast call start reads the file and passes its text to the start. Without the key the start
+ * is passed on as it is.
+ */
+function withFastInstructions(config: CallsConfig, start: StartFastAgent): StartFastAgent {
+  const file = config.fastInstructionsFile;
+  if (file === undefined) return start;
+  return (options) => start({ ...options, instructions: readFastInstructions(file) });
+}
+
+/** Reads the owner's instructions file. Its text is never put in an error: only the key, the path and the reason are. */
+function readFastInstructions(file: string): string {
+  const named = `calls.json fastInstructionsFile ${file}`;
+  let size: number;
+  try {
+    size = statSync(file).size;
+  } catch (error) {
+    throw new Error(`${named} cannot be read: ${errorCode(error)}`);
+  }
+  if (size > FAST_INSTRUCTIONS_MAX_BYTES) throw new Error(`${named} is larger than 16 KB`);
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new Error(`${named} cannot be read: ${errorCode(error)}`);
+  }
+  if (text.trim() === '') throw new Error(`${named} is empty`);
+  return text;
+}
+
+function errorCode(error: unknown): string {
+  return (error as NodeJS.ErrnoException).code ?? 'read failed';
 }
 
 function requiredSecret(env: NodeJS.ProcessEnv, name: string, provider: string): string {

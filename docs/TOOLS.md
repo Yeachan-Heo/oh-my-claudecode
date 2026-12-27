@@ -2616,6 +2616,7 @@ Keys added for the modes:
 
 - `defaultMode`: `classic`, `realtime` or `fast`. Default `classic`.
 - `fastModel`: the model of the `claude` session of a fast call. Default `haiku`.
+- `fastInstructionsFile`: absolute path of a text file (up to 16 KB) with your standing instructions for every fast call: who the agent is, how it talks, what it must not say. It is read when a call starts and goes to Claude with the first message. If the file is missing, empty or too large, the call runs as `classic` and the result gives the reason. Not set by default.
 - `fastTranscriptionProvider`: the transcription provider that Twilio uses on a fast call, such as `Google`. Unset: Twilio's default.
 
 #### Fast mode
@@ -2628,7 +2629,7 @@ Keys added for the modes:
 - With the policy `none` no `claude` process starts. The agent stays silent, the callee's words are recorded, and `speak_to_user` still speaks the owner's line.
 - `continue_call` is refused on a fast call. Use `speak_to_user` for an owner line, or `steer_call` for a note.
 - If `claude` is not on the PATH and the policy is not `none`, the call is refused before it is placed. Another start error makes the call `classic` from the start, and the result gives the reason.
-- Where the data goes: the callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude. Twilio speaks the owner's lines. The `claude` session of a fast call does not load CLAUDE.md files or auto memory.
+- Where the data goes: the callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude. Twilio speaks the owner's lines. The `claude` sessions of fast and classic calls do not load CLAUDE.md files or auto memory.
 - The report of a call that began in `fast` has a `Turns` line: the number of turns, then, when a turn sent text, the median and the 95th percentile of the time to the first text sent to Twilio. Each time runs from the start of the turn, when the callee's line reaches the call. It does not include the speech recognition or the voice of the provider, and the report says so. A call that moved to `classic` also has a `Fallback` line with the time and the reason. Reports of `classic` and `realtime` calls have neither line.
 - A change to calls.json takes effect after the MCP server is restarted: the server reads the file on its first `voice_call` action and keeps it.
 - Fast mode has not yet been tried on a live call. The tests do not cover the signature of the WebSocket address with a live Twilio, the start flags and input format of the real `claude`, whether the last line is spoken before a hang-up, or speech recognition in Polish.

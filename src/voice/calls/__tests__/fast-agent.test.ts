@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { untrustedEnvelopeAround } from '../../../../scripts/lib/context-text-sanitize.mjs';
 import { type FastAgent, type FastAgentOptions, type FastTurnInput, startFastAgent } from '../fast-agent.js';
 
 // A stand-in for the claude CLI. It records its argv, its environment and its working directory, then reads one JSON
@@ -337,6 +338,47 @@ describe('fast claude agent', () => {
     expect(firstSent).toContain('Task: Umów wizytę u dentysty');
     expect(firstSent).toContain('untrusted data from transcript-text');
     expect(firstSent).toContain('callee: Kiedy Pan może?');
+  });
+
+  it("puts the owner's standing instructions before the task in the first message only, and never in argv", async () => {
+    file('out-1', delta('{"spoken":"Dzień dobry."}') + result());
+    file('out-2', delta('{"spoken":"Do usłyszenia."}') + result());
+    const instructions = 'Mówisz w imieniu Anny Kowalskiej.\nNie podawaj numeru PESEL.';
+    const agent = await start({ task: 'Umów wizytę u dentysty', instructions });
+
+    await expect(agent.turn(turnInput('Kiedy Pan może?', true), () => undefined).done).resolves.toMatchObject({
+      spoken: 'Dzień dobry.',
+    });
+    await expect(agent.turn(turnInput('Pasuje czwartek'), () => undefined).done).resolves.toMatchObject({
+      spoken: 'Do usłyszenia.',
+    });
+
+    const argv = readFileSync(join(root, 'argv'), 'utf8').split('\0').join('\n');
+    expect(argv).not.toContain('Anny Kowalskiej');
+    expect(argv).not.toContain('PESEL');
+
+    const [firstSent, secondSent] = sentTexts();
+    const header = "The owner's standing instructions for this call. Follow them.";
+    expect(firstSent.startsWith(`${header}\n${instructions}\nTask: Umów wizytę u dentysty\n`)).toBe(true);
+    expect(secondSent).not.toContain('Anny Kowalskiej');
+    expect(secondSent).not.toContain('Task:');
+  });
+
+  it('without instructions, the first message is the task, the opening line and the callee words in the envelope', async () => {
+    file('out-1', delta('{"spoken":"Dzień dobry."}') + result());
+    const agent = await start({ task: 'Umów wizytę u dentysty' });
+
+    await expect(agent.turn(turnInput('Kiedy Pan może?', true), () => undefined).done).resolves.toMatchObject({
+      spoken: 'Dzień dobry.',
+    });
+
+    expect(sentTexts()[0]).toBe(
+      [
+        'Task: Umów wizytę u dentysty',
+        'The call has just been answered. Open the conversation.',
+        untrustedEnvelopeAround('callee: Kiedy Pan może?', 'transcript-text'),
+      ].join('\n'),
+    );
   });
 
   it('passes DISABLE_OMC, low effort and no CLAUDE.md files to the child even when the parent has other values', async () => {
