@@ -117,7 +117,10 @@ describe('workspace-only session history', () => {
         }
         throw Object.assign(new Error('not a repository'), { status: 128, stderr: 'fatal: not a git repository' });
       }
-      if (args[0] === 'ls-files') return '100644\0';
+      if (args[0] === 'ls-files') {
+        if (args.some(arg => arg.startsWith('--format'))) throw new Error('unknown option `format`');
+        return `100644 ${'a'.repeat(40)} 0\t160000 notes.md\0`;
+      }
       if (args.includes('--show-superproject-working-tree')) return '';
       if (args.includes('--git-common-dir')) return join(main, '.git');
       throw new Error('Fixture has no remote');
@@ -352,7 +355,7 @@ describe('workspace-only session history', () => {
     vi.mocked(execFileSync).mockImplementation(((command: unknown, args: string[], options: { cwd?: string }) => {
       if (args[0] !== 'ls-files') return git(command as never, args as never, options as never);
       if (kind === 'unknown') throw new Error('Cannot inspect index');
-      return '100644\0' + '160000\0';
+      return `100644 ${'a'.repeat(40)} 0\tREADME.md\x00160000 ${'b'.repeat(40)} 0\tvendor/lib\0`;
     }) as typeof execFileSync);
     const state = join(active, '.omc', 'state');
     const event = { t: 0, agent: 'a', event: 'agent_start', task: query };

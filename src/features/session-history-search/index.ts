@@ -226,11 +226,12 @@ function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
 // Without a reliable index, only an explicit row cwd establishes ownership.
 function canInferArtifactOwner(projectRoot: string): boolean {
   try {
-    const modes = execFileSync('git', ['ls-files', '-z', '--format=%(objectmode)'], {
+    // ls-files --format needs Git 2.38; --stage starts each record with the mode on every version.
+    const index = execFileSync('git', ['ls-files', '-z', '--stage'], {
       cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true, timeout: 5000, maxBuffer: 256 * 1024 * 1024,
     });
-    return !modes.includes('160000\0');
+    return !/(?:^|\0)160000 /.test(index);
   } catch {
     return false;
   }
