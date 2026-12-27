@@ -180,6 +180,10 @@ function defaultHappyPath(repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'rev-parse' && args[1] === 'HEAD',
     (_args, cwd) => `${cwd?.endsWith('merger') ? mergerHead : leaderTip}\n`,
   );
+  on(
+    (args) => args.includes('rev-parse') && args[args.length - 1] === 'hooks/post-merge',
+    () => join(repoRoot, '.git', 'hooks', 'post-merge'),
+  );
   // git fetch — succeed silently.
   on(
     (args) => args[0] === 'fetch',

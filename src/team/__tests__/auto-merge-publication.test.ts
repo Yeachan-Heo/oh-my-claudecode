@@ -527,6 +527,38 @@ describe('auto-merge publication', () => {
     expect(existsSync(join(repoRoot, '.githooks/pre-merge-commit'))).toBe(false);
   });
 
+  it('refuses the merge when the candidate hook path lookup fails', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', 'exit 0');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
+    const shimDir = join(repoRoot, '..', 'shim-bin');
+    mkdirSync(shimDir);
+    writeFileSync(join(shimDir, 'git'), [
+      '#!/bin/sh',
+      `real_git=${JSON.stringify(realGit)}`,
+      'if [ "$1" = "rev-parse" ]; then',
+      '  for arg in "$@"; do',
+      '    if [ "$arg" = "hooks/pre-merge-commit" ]; then',
+      '      echo "simulated git rev-parse failure" >&2',
+      '      exit 1',
+      '    fi',
+      '  done',
+      'fi',
+      'exec "$real_git" "$@"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('PATH', `${shimDir}:${process.env.PATH ?? ''}`);
+    vi.stubEnv('GIT_EXEC_PATH', shimDir);
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('publishes a ref-only post-merge hook commit to the leader branch', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');

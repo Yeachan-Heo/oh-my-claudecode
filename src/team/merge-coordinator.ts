@@ -14,7 +14,7 @@ import {
   readFileSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
@@ -403,9 +403,13 @@ export function mergeWorkerBranch(
       }
 
       if (target.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
-      const postMerge = execFileSync('git', [...mergeConfig, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-merge'], {
+      const postMergeRaw = execFileSync('git', [...mergeConfig, 'rev-parse', '--git-path', 'hooks/post-merge'], {
         cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
       }).trim();
+      if (!postMergeRaw || postMergeRaw.includes('\n')) {
+        throw new Error('Failed to resolve git hooks path for post-merge');
+      }
+      const postMerge = resolve(repoRoot, postMergeRaw);
       if (existsSync(postMerge)) {
         // Only publication runs post-merge. Forward other hooks by resolving
         // them from the candidate tree at hook time so versioned hooksPath
@@ -420,7 +424,10 @@ export function mergeWorkerBranch(
           writeFileSync(wrapper, [
             '#!/bin/sh',
             `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
-            `hook=$(git rev-parse --path-format=absolute --git-path ${shellQuote(`hooks/${name}`)} 2>/dev/null) || exit 0`,
+            `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve candidate hook ${name}" >&2; exit 1; }`,
+            `case "$hook" in ''|*'`,
+            `'*) echo "omc: unusable candidate hook path for ${name}: $hook" >&2; exit 1 ;; esac`,
+            `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
             executableCheck,
             'exec "$hook" "$@"',
             '',
