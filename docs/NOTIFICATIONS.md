@@ -359,10 +359,11 @@ export OMC_WHATSAPP_HOME_CHANNEL="15551234567@s.whatsapp.net"  # a JID or a grou
 
 Behaviour:
 
-- Pairing: when the session has no credentials, Baileys reports a pairing code. OMC writes it as text to `qr.txt` in
-  the auth directory (file mode 0600; the directory is created with 0700 and an existing one keeps its mode) and logs
-  the path, never the code. The file is removed when the connection opens. The code is text, not an image: render it
-  with a QR tool, for example `qrencode -t ANSIUTF8 < qr.txt`, and scan it in WhatsApp under Linked devices.
+- Pairing: when the session has no credentials, Baileys reports a pairing code. OMC draws it as a QR code of text blocks
+  in `pairing-qr.txt` in the auth directory (file mode 0600; the directory is created with 0700 and an existing one keeps
+  its mode) and logs the path, never the code. Print the file in a terminal and scan it in WhatsApp under Linked devices.
+  The file is removed when the connection opens or closes. WhatsApp closes the connection after a scan; OMC opens the next
+  one at once.
   Baileys' terminal QR output is no longer used.
 - Inbound: text messages from one-to-one chats go to the listener (phone-number, privacy-identifier and hosted addresses).
   Only one-to-one chats are received: group, status, broadcast and newsletter messages are dropped, so a group set as the

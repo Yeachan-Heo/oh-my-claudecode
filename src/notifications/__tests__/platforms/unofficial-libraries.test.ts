@@ -32,6 +32,8 @@ afterAll(() => {
 });
 
 const noop = (): void => undefined;
+/** Stands in for the QR drawing, so a test sees which code was drawn. */
+const drawQr = async (data: string): Promise<string> => `drawn:${data}`;
 
 describe("whatsapp inbound mapping", () => {
   it("maps a text message from another account and strips the device suffix from the sender", () => {
@@ -91,7 +93,7 @@ interface FakeBaileys {
   sent: Array<{ jid: string; content: { text: string } }>;
 }
 
-function fakeBaileys(options: { autoOpen?: boolean } = {}): FakeBaileys {
+function fakeBaileys(options: { autoOpen?: boolean; saveCreds?: () => Promise<void> } = {}): FakeBaileys {
   const sockets: FakeSocket[] = [];
   const sent: FakeBaileys["sent"] = [];
   const module: BaileysModule = {
@@ -124,8 +126,8 @@ function fakeBaileys(options: { autoOpen?: boolean } = {}): FakeBaileys {
       sockets.push(socket);
       return socket;
     },
-    useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => undefined }),
-    DisconnectReason: { loggedOut: 401 },
+    useMultiFileAuthState: async () => ({ state: {}, saveCreds: options.saveCreds ?? (async () => undefined) }),
+    DisconnectReason: { loggedOut: 401, restartRequired: 515 },
   };
   return { module, sockets, sent };
 }
@@ -166,7 +168,7 @@ describe("whatsapp over Baileys (fake module)", () => {
     expect(socket.ended).toBe(1);
   });
 
-  it("writes the pairing code as owner-only text, logs its path, removes it when the connection opens and closes the socket on abort", async () => {
+  it("draws the pairing code to an owner-only file, logs its path, removes it when the connection opens and closes the socket on abort", async () => {
     const authDir = join(dir, "wa-qr");
     const fake = fakeBaileys();
     const logs: string[] = [];
@@ -177,12 +179,14 @@ describe("whatsapp over Baileys (fake module)", () => {
       signal: controller.signal,
       log: (message) => logs.push(message),
       loadModule: async () => fake.module,
+      renderQr: drawQr,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     const socket = fake.sockets[0];
-    const file = join(authDir, "qr.txt");
+    const file = join(authDir, "pairing-qr.txt");
     socket.emit("connection.update", { qr: "2@pairing-ref" });
-    expect(readFileSync(file, "utf-8")).toBe("2@pairing-ref");
+    await vi.waitFor(() => expect(existsSync(file)).toBe(true));
+    expect(readFileSync(file, "utf-8")).toBe("drawn:2@pairing-ref");
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(statSync(authDir).mode & 0o777).toBe(0o700);
     expect(logs.some((line) => line.includes(file))).toBe(true);
@@ -510,8 +514,8 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
     const fake = fakeZca();
     const seen: { file?: string; fileMode?: number; dirMode?: number } = {};
     fake.afterQr = () => {
-      seen.file = readFileSync(join(authDir, "qr.png"), "utf-8");
-      seen.fileMode = statSync(join(authDir, "qr.png")).mode & 0o777;
+      seen.file = readFileSync(join(authDir, "pairing-qr.png"), "utf-8");
+      seen.fileMode = statSync(join(authDir, "pairing-qr.png")).mode & 0o777;
       seen.dirMode = statSync(authDir).mode & 0o777;
     };
     const logs: string[] = [];
@@ -529,9 +533,9 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
     expect(seen.file).toBe("fake-qr-png");
     expect(seen.fileMode).toBe(0o600);
     expect(seen.dirMode).toBe(0o700);
-    expect(logs.some((line) => line.includes(join(authDir, "qr.png")))).toBe(true);
+    expect(logs.some((line) => line.includes(join(authDir, "pairing-qr.png")))).toBe(true);
     expect(logs.some((line) => line.includes(QR_IMAGE))).toBe(false);
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
   });
 
   it("asks for a new code when the first one expires and pairs with the second", async () => {
@@ -596,13 +600,103 @@ describe("whatsapp chats, reconnect pause and pairing file", () => {
       signal: controller.signal,
       log: noop,
       loadModule: async () => fake.module,
+      renderQr: drawQr,
     });
     await tick();
     fake.sockets[0].emit("connection.update", { qr: "2@pairing-ref" });
-    expect(existsSync(join(authDir, "qr.txt"))).toBe(true);
+    await vi.waitFor(() => expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(true));
     controller.abort();
-    expect(existsSync(join(authDir, "qr.txt"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(false);
     await run;
+  });
+
+  it("does not write a code whose drawing ends after the pairing was stopped", async () => {
+    const authDir = join(dir, "wa-qr-late");
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    let finishDrawing: (text: string) => void = noop;
+    const run = runWhatsAppInbound({
+      settings: { authDir, homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+      renderQr: () => new Promise((resolve) => (finishDrawing = resolve)),
+    });
+    await tick();
+    fake.sockets[0].emit("connection.update", { qr: "2@pairing-ref" });
+    controller.abort();
+    finishDrawing("late");
+    await run;
+    await tick();
+    expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(false);
+  });
+
+  it("opens the next socket at once after a scan, and pauses when the restart request repeats", async () => {
+    const authDir = join(dir, "wa-restart");
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir, homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+      renderQr: drawQr,
+    });
+    await tick();
+    const restart = { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } };
+    fake.sockets[0].emit("connection.update", { qr: "2@pairing-ref" });
+    await vi.waitFor(() => expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(true));
+    fake.sockets[0].emit("connection.update", restart);
+    await vi.waitFor(() => expect(fake.sockets).toHaveLength(2));
+    expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(false);
+    expect(logs.some((line) => line.includes("reconnecting in"))).toBe(false);
+    fake.sockets[1].emit("connection.update", restart);
+    await vi.waitFor(() => expect(logs.some((line) => line.includes("reconnecting in 1 s"))).toBe(true));
+    controller.abort();
+    await run;
+  });
+
+  it("reports a failed credential write instead of leaving the rejection unhandled", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const warn = vi.spyOn(console, "warn").mockImplementation(noop);
+    const saveCreds = async (): Promise<void> => {
+      throw new Error("disk full");
+    };
+    try {
+      const fake = fakeBaileys({ saveCreds });
+      const logs: string[] = [];
+      const controller = new AbortController();
+      const run = runWhatsAppInbound({
+        settings: { authDir: join(dir, "wa-creds"), homeChannel: undefined },
+        onMessage: noop,
+        signal: controller.signal,
+        log: (message) => logs.push(message),
+        loadModule: async () => fake.module,
+      });
+      await tick();
+      fake.sockets[0].emit("creds.update", {});
+      await vi.waitFor(() => expect(logs.some((line) => line.includes("disk full"))).toBe(true));
+      controller.abort();
+      await run;
+
+      const sender = fakeBaileys({ saveCreds });
+      const env = { OMC_WHATSAPP_AUTH_DIR: dir, OMC_WHATSAPP_HOME_CHANNEL: "15550001@s.whatsapp.net" };
+      const sending = sendWhatsApp({ event: "session-stop", sessionId: "s", message: "done" } as never, env, async () => sender.module);
+      await vi.waitFor(() => expect(sender.sockets[0]?.listeners.has("connection.update")).toBe(true));
+      sender.sockets[0].emit("creds.update", {});
+      sender.sockets[0].emit("connection.update", { connection: "open" });
+      expect(await sending).toEqual({ platform: "whatsapp", success: true });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+      await tick();
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+      warn.mockRestore();
+    }
   });
 
   it("does not wait out the reconnect pause when aborted during it", async () => {
@@ -666,7 +760,7 @@ describe("zalo personal pairing stops", () => {
     });
     await expect(run).rejects.toThrow("pairing aborted");
     expect(logs.some((line) => line.includes("declined"))).toBe(true);
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
     expect(existsSync(join(authDir, "credentials.json"))).toBe(false);
   });
 
@@ -682,9 +776,9 @@ describe("zalo personal pairing stops", () => {
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(existsSync(join(authDir, "qr.png"))).toBe(true);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(true);
     controller.abort();
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
     void run;
   });
 });
@@ -762,7 +856,7 @@ describe("zalo personal pairing stops at any point (scripted zca-js)", () => {
     const aborts = fake.aborts;
     fake.emit(0, { image: QR_IMAGE });
     expect(fake.aborts).toBe(aborts + 1);
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
     await expect(run).resolves.toBeUndefined();
   });
 
@@ -779,16 +873,16 @@ describe("zalo personal pairing stops at any point (scripted zca-js)", () => {
     });
     await wait(20);
     fake.emit(0, { image: QR_IMAGE });
-    expect(existsSync(join(authDir, "qr.png"))).toBe(true);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(true);
     fake.emit(1);
     expect(fake.retries).toBe(1);
     controller.abort();
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
     expect(await finishesWithin(run, 500)).toBe(true);
     const aborts = fake.aborts;
     fake.emit(0, { image: QR_IMAGE });
     expect(fake.aborts).toBe(aborts + 1);
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
   });
 
   it("ends the run without error when the abort rejects the pending pairing", async () => {
@@ -807,7 +901,7 @@ describe("zalo personal pairing stops at any point (scripted zca-js)", () => {
     controller.abort();
     expect(fake.aborts).toBe(1);
     await expect(run).resolves.toBeUndefined();
-    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
   });
 });
 

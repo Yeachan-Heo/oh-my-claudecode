@@ -350,11 +350,42 @@ function changesBetween(before: Map<string, string>, after: Map<string, string>)
   return changes.sort();
 }
 
+const REMOVE_RETRY_ATTEMPTS = 25;
+const REMOVE_RETRY_DELAY_MS = 150;
+const TRANSIENT_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'ENOENT']);
+
+interface RemoveSandboxOptions {
+  remove?: (path: string) => void;
+  sleep?: (ms: number) => void;
+}
+
+function waitSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Detached hook children (e.g. session-end) can still write under the sandbox after
+// spawnSync returns, racing rmSync. Retry transient removal errors instead of failing the run.
+function removeSandbox(base: string, options: RemoveSandboxOptions = {}): void {
+  const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const sleep = options.sleep ?? waitSync;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      remove(base);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = code !== undefined && TRANSIENT_REMOVE_CODES.has(code);
+      if (!transient || attempt >= REMOVE_RETRY_ATTEMPTS) throw error;
+      sleep(REMOVE_RETRY_DELAY_MS);
+    }
+  }
+}
+
 // Fresh sandbox built from scratch: no inherited environment except the explicit PATH.
 // The path is the same for every run of a scenario: hooks hash absolute paths (session-end scopeKey).
 function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome {
   const base = join(realpathSync(tmpdir()), `omc-parity-${process.pid}-${scenario.id}`);
-  rmSync(base, { recursive: true, force: true });
+  removeSandbox(base);
   mkdirSync(base);
   try {
     const home = join(base, 'home');
@@ -408,7 +439,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       changes: changesBetween(before, after),
     };
   } finally {
-    rmSync(base, { recursive: true, force: true });
+    removeSandbox(base);
   }
 }
 
@@ -490,5 +521,67 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
 
   it.each([...STATIC_STDIN_ONLY])('%s: first await in main reads stdin (static)', (script) => {
     expect(firstAwaitInMain(script)).toMatch(/^(readStdin|readSessionEndFrame)$/);
+  });
+});
+
+const errnoError = (code: string): NodeJS.ErrnoException => Object.assign(new Error(code), { code });
+
+describe('removeSandbox cleanup retries', () => {
+  it.each([...TRANSIENT_REMOVE_CODES])('retries %s until removal succeeds', (code) => {
+    const failures = [errnoError(code), errnoError(code)];
+    let attempts = 0;
+    const delays: number[] = [];
+    removeSandbox('/sandbox', {
+      remove: () => {
+        attempts++;
+        const failure = failures.shift();
+        if (failure) throw failure;
+      },
+      sleep: (ms) => delays.push(ms),
+    });
+    expect(attempts).toBe(3);
+    expect(delays).toEqual([REMOVE_RETRY_DELAY_MS, REMOVE_RETRY_DELAY_MS]);
+  });
+
+  it('throws the last transient error after exhausting all attempts', () => {
+    const error = errnoError('ENOTEMPTY');
+    let attempts = 0;
+    const delays: number[] = [];
+    let thrown: unknown;
+    try {
+      removeSandbox('/sandbox', {
+        remove: () => {
+          attempts++;
+          throw error;
+        },
+        sleep: (ms) => delays.push(ms),
+      });
+    } catch (caught) {
+      thrown = caught;
+    }
+    expect(attempts).toBe(REMOVE_RETRY_ATTEMPTS);
+    expect(delays).toHaveLength(REMOVE_RETRY_ATTEMPTS - 1);
+    expect(thrown).toBe(error);
+  });
+
+  it('propagates non-transient errors immediately without retrying', () => {
+    const error = errnoError('EACCES');
+    let attempts = 0;
+    const delays: number[] = [];
+    let thrown: unknown;
+    try {
+      removeSandbox('/sandbox', {
+        remove: () => {
+          attempts++;
+          throw error;
+        },
+        sleep: (ms) => delays.push(ms),
+      });
+    } catch (caught) {
+      thrown = caught;
+    }
+    expect(attempts).toBe(1);
+    expect(delays).toEqual([]);
+    expect(thrown).toBe(error);
   });
 });

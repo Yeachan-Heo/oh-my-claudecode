@@ -1,8 +1,8 @@
 /**
  * WhatsApp adapter over Baileys, an unofficial multi-device client. It is optional: the package is an optionalDependency
  * and is loaded only when OMC_WHATSAPP=1. The session is stored under OMC_WHATSAPP_AUTH_DIR (default: the OMC state
- * directory). A session without credentials pairs by QR code: Baileys reports the code as text, it is written to qr.txt
- * in that directory (owner-only) and the log names the path; the file is removed when the connection opens. Inbound:
+ * directory). A session without credentials pairs by QR code: the code is drawn with text blocks to pairing-qr.txt in
+ * that directory (owner-only) and the log names the path; the file is removed when the connection opens or closes. Inbound:
  * text messages from one-to-one chats, handed to the listener, whose sender gate and pairing decide who gets an answer.
  * Group, status, broadcast and newsletter messages are dropped: their author is not someone who wrote to the bot, and a
  * pairing code must not be sent for that author.
@@ -17,16 +17,17 @@
  * IPC between the send and the listener; the limit is documented in docs/NOTIFICATIONS.md.
  */
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { removePairingQr, writePairingQr } from "./pairing-qr.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import { WHATSAPP_NOT_ACCEPTED, whatsAppBanRiskAccepted } from "../whatsapp-consent.js";
 
 const OPEN_TIMEOUT_MS = 30_000;
-const QR_FILE = "qr.txt";
+const QR_FILE = "pairing-qr.txt";
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
 /** Longest text sent in one WhatsApp message; longer text is sent as several messages. */
@@ -48,7 +49,7 @@ export function whatsAppSettings(env: NodeJS.ProcessEnv = process.env): WhatsApp
 export interface BaileysModule {
   makeWASocket(options: Record<string, unknown>): BaileysSocket;
   useMultiFileAuthState(folder: string): Promise<{ state: unknown; saveCreds: () => Promise<void> }>;
-  DisconnectReason: { loggedOut: number };
+  DisconnectReason: { loggedOut: number; restartRequired: number };
 }
 
 export interface BaileysSocket {
@@ -129,11 +130,25 @@ function closeSocket(socket: BaileysSocket): void {
   socket.end();
 }
 
-/** Writes the pairing code as owner-only text and logs its path. The code itself is never logged. */
-function writeQrCode(authDir: string, file: string, qr: string, log: (message: string) => void): void {
-  mkdirSync(authDir, { recursive: true, mode: 0o700 });
-  writeFileSync(file, qr, { mode: 0o600 });
-  log(`WhatsApp: scan the QR code in ${file} (Linked devices in the WhatsApp app) to pair this session`);
+const QR_PACKAGE = "qrcode-terminal";
+
+/** Draws a QR code with text blocks, so that it can be scanned from any terminal that prints the file. */
+async function renderQrText(data: string): Promise<string> {
+  const { default: qr } = (await import(QR_PACKAGE)) as {
+    default: { generate(input: string, options: { small: boolean }, callback: (text: string) => void): void };
+  };
+  return new Promise((resolve) => qr.generate(data, { small: true }, resolve));
+}
+
+/** Runs the credential writes in order. A failed write is reported: a rejection nobody handles would end the process. */
+function credentialWriter(saveCreds: () => Promise<void>, onError: (error: unknown) => void) {
+  let pending = Promise.resolve();
+  return {
+    save: (): void => {
+      pending = pending.then(saveCreds).catch(onError);
+    },
+    settled: (): Promise<void> => pending,
+  };
 }
 
 /** Resolves after `ms`, or at once when the signal aborts. */
@@ -156,25 +171,47 @@ async function connectOnce(
   onMessage: InboundHandler,
   signal: AbortSignal,
   log: (message: string) => void,
+  renderQr: (data: string) => Promise<string>,
 ): Promise<ConnectionEnd> {
   const { state, saveCreds } = await baileys.useMultiFileAuthState(settings.authDir);
   const socket = baileys.makeWASocket({ auth: state });
   const qrFile = join(settings.authDir, QR_FILE);
-  return new Promise<ConnectionEnd>((resolve) => {
+  const credentials = credentialWriter(saveCreds, (error) => log(`ERROR: WhatsApp credentials were not saved: ${String(error)}`));
+  let qrLogged = false;
+  // The code that waits for a scan. A drawing that ends after the code was replaced, scanned or stopped is not written.
+  let waiting: string | undefined;
+  const showQr = async (qr: string): Promise<void> => {
+    waiting = qr;
+    try {
+      const drawn = await renderQr(qr);
+      if (waiting !== qr) return;
+      writePairingQr(qrFile, drawn);
+      if (!qrLogged) log(`WhatsApp is not paired: print ${qrFile} in a terminal and scan the QR code with WhatsApp (Linked devices)`);
+      qrLogged = true;
+    } catch (error) {
+      log(`ERROR: WhatsApp pairing QR code failed: ${String(error)}`);
+    }
+  };
+  const dropQr = (): void => {
+    waiting = undefined;
+    removePairingQr(qrFile);
+  };
+  const end = await new Promise<ConnectionEnd>((resolve) => {
     let opened = false;
-    const finish = (end: ConnectionEnd) => {
+    const finish = (result: ConnectionEnd) => {
       signal.removeEventListener("abort", onAbort);
+      dropQr();
       closeSocket(socket);
-      resolve(end);
+      resolve(result);
     };
     const onAbort = () => finish({ opened });
-    socket.ev.on("creds.update", () => void saveCreds());
+    socket.ev.on("creds.update", credentials.save);
     socket.ev.on("connection.update", (update) => {
       const status = update as ConnectionUpdate;
-      if (typeof status.qr === "string") writeQrCode(settings.authDir, qrFile, status.qr, log);
+      if (typeof status.qr === "string") void showQr(status.qr);
       if (status.connection === "open") {
         opened = true;
-        rmSync(qrFile, { force: true });
+        dropQr();
       }
       if (status.connection === "close") {
         finish({ opened, statusCode: status.lastDisconnect?.error?.output?.statusCode });
@@ -191,11 +228,15 @@ async function connectOnce(
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
   });
+  // The next socket reads the credentials from disk, so the writes of this one finish first.
+  await credentials.settled();
+  return end;
 }
 
 /**
  * Keeps the Baileys session connected until the signal aborts or WhatsApp logs the session out. A close with any other
- * code reconnects after a pause that doubles with each failed connection; a logout is not retried.
+ * code reconnects after a pause that doubles with each failed connection; a logout is not retried. Baileys closes the
+ * socket after a scan and expects a new one at once, so the first of such closes in a row has no pause.
  */
 export async function runWhatsAppInbound(options: {
   settings: WhatsAppSettings;
@@ -203,28 +244,32 @@ export async function runWhatsAppInbound(options: {
   signal: AbortSignal;
   log: (message: string) => void;
   loadModule?: () => Promise<BaileysModule>;
+  renderQr?: (data: string) => Promise<string>;
 }): Promise<void> {
   const { settings, onMessage, signal, log } = options;
   const baileys = await (options.loadModule ?? loadBaileys)();
   mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
   // Synchronous on abort: the daemon exits right after an abort, so the finally below may not run.
-  signal.addEventListener("abort", () => rmSync(join(settings.authDir, QR_FILE), { force: true }), { once: true });
+  signal.addEventListener("abort", () => removePairingQr(join(settings.authDir, QR_FILE)), { once: true });
   let failures = 0;
+  let restarted = false;
   try {
     while (!signal.aborted) {
-      const end = await connectOnce(baileys, settings, onMessage, signal, log);
+      const end = await connectOnce(baileys, settings, onMessage, signal, log, options.renderQr ?? renderQrText);
       if (end.opened) failures = 0;
       if (signal.aborted) return;
       if (end.statusCode === baileys.DisconnectReason.loggedOut) {
         log("ERROR: WhatsApp session was logged out; not reconnecting. Delete the session files in OMC_WHATSAPP_AUTH_DIR and restart to pair again");
         return;
       }
+      restarted = end.statusCode === baileys.DisconnectReason.restartRequired && !restarted;
+      if (restarted) continue;
       const delay = whatsAppReconnectDelay(failures++);
       log(`WARN: WhatsApp connection closed (status ${end.statusCode ?? "unknown"}); reconnecting in ${delay / 1000} s`);
       await pause(delay, signal);
     }
   } finally {
-    rmSync(join(settings.authDir, QR_FILE), { force: true });
+    removePairingQr(join(settings.authDir, QR_FILE));
   }
 }
 
@@ -268,13 +313,16 @@ export async function sendWhatsApp(
   let socket: BaileysSocket | undefined;
   try {
     const baileys = await loadModule();
-    const { state, saveCreds } = await baileys.useMultiFileAuthState(join(settings.authDir));
+    const { state, saveCreds } = await baileys.useMultiFileAuthState(settings.authDir);
+    // The message may still go out when a write fails, so the failure does not change the result: a resend would repeat it.
+    const credentials = credentialWriter(saveCreds, (error) => console.warn(`[notifications] WhatsApp credentials were not saved: ${String(error)}`));
     socket = baileys.makeWASocket({ auth: state });
-    socket.ev.on("creds.update", () => void saveCreds());
+    socket.ev.on("creds.update", credentials.save);
     await whenOpen(socket, OPEN_TIMEOUT_MS);
     for (const part of splitForWhatsApp(payload.message)) {
       await socket.sendMessage(settings.homeChannel, { text: part });
     }
+    await credentials.settled();
     return { platform: "whatsapp", success: true };
   } catch (error) {
     return { platform: "whatsapp", success: false, error: `WhatsApp send failed: ${String(error)}` };
