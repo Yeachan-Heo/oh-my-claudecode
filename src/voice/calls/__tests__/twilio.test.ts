@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CallManager, CallStore, MockProvider, type CallRecord } from '../core.js';
 import { consultTurn } from '../turn.js';
 import { TwilioProvider, gatherTwiml, handleTwilioWebhook, mediaUrl, verifyTwilioSignature, xmlEscape } from '../twilio.js';
@@ -176,6 +176,36 @@ describe('Twilio classic voice', () => {
     expect(calls.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual([
       'agent:Linia 1', 'callee:tak', 'agent:Linia 2', 'callee:tak', 'agent:Linia 3',
     ]);
+  });
+
+  it('keeps the latest 64 responses and forgets the oldest one', async () => {
+    const deps = { manager, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' };
+    const params = { CallSid: 'CA1', CallStatus: 'in-progress' };
+    const send = (n: number) => {
+      const target = `/voice/twilio?callId=call-1&delivery=${n}`;
+      return handleTwilioWebhook(deps, { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, params) } }, params);
+    };
+    // Every response names a fresh delivery address, so an equal body is a replayed one.
+    const bodies: Array<string | undefined> = [];
+    for (let n = 0; n <= 64; n += 1) bodies.push((await send(n)).body);
+    const lines = manager.get('call-1').transcript.length;
+    expect((await send(1)).body).toBe(bodies[1]);
+    expect((await send(64)).body).toBe(bodies[64]);
+    expect((await send(0)).body).not.toBe(bodies[0]);
+    expect(manager.get('call-1').transcript).toHaveLength(lines);
+  });
+
+  it('answers a retried delivery again after the first attempt threw', async () => {
+    const deps = { manager, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' };
+    const params = { CallSid: 'CA1', CallStatus: 'in-progress' };
+    const target = '/voice/twilio?callId=call-1';
+    const send = () => handleTwilioWebhook(deps, { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, params) } }, params);
+    const record = manager.get('call-1');
+    // The first read is the webhook's own check; the second one starts the turn.
+    const get = vi.spyOn(manager, 'get').mockReturnValueOnce(record).mockImplementationOnce(() => { throw new Error('store is busy'); });
+    await expect(send()).rejects.toThrow('store is busy');
+    get.mockRestore();
+    expect((await send()).body).toContain('<Say>Witam</Say>');
   });
 
   it('listens without speaking when the policy is none', async () => {

@@ -47,6 +47,14 @@ describe('pr-watch store', () => {
     expect(listRecords(root)).toEqual([]);
   });
 
+  it('lists the records when a waiter file is empty or half-written', () => {
+    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', nowMs: 1 }, root);
+    writeFileSync(join(root, 'waiter-s1.json'), '');
+    writeFileSync(join(root, 'waiter-s2.json'), '{"pid":');
+    expect(listRecords(root).map((r) => r.number)).toEqual([12]);
+    expect(claimPending('/w/app', 's1', root)).toEqual([]);
+  });
+
   it('ignores the wake waiter file that shares the directory', () => {
     addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', nowMs: 1 }, root);
     writeFileSync(join(root, 'waiter-s1.json'), JSON.stringify({ pid: 1, startMs: 1, lastWakeMs: 0 }));

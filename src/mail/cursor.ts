@@ -50,16 +50,21 @@ export function mailKey(account: string, uidValidity: number, uid: number): stri
 export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor | undefined, account: string): PollPlan {
   const uidValidity = envelopes.reduce((value, envelope) => Math.max(value, envelope.uidValidity ?? 0), 0);
   const newest = envelopes.reduce((value, envelope) => Math.max(value, envelope.id), 0);
-  if (stored === undefined || stored.uidValidity !== uidValidity) {
+  // An empty listing names no UIDVALIDITY, so it says nothing about a change.
+  if (stored !== undefined && envelopes.length === 0) return { base: stored, fresh: [] };
+  // A first poll of an empty mailbox stores 0 and 0; the first mail then names the UIDVALIDITY and is new.
+  const wasEmpty = stored?.uidValidity === 0 && stored.lastUid === 0;
+  if (stored === undefined || (stored.uidValidity !== uidValidity && !wasEmpty)) {
     return { base: { uidValidity, lastUid: newest, seen: [] }, fresh: [] };
   }
-  const { lastUid, seen } = stored;
+  const base = stored.uidValidity === uidValidity ? stored : { ...stored, uidValidity };
+  const { lastUid, seen } = base;
   const fresh = envelopes
     .filter((envelope) => envelope.id > lastUid)
     .map((envelope) => ({ uid: envelope.id, key: mailKey(account, uidValidity, envelope.id), envelope }))
     .filter((item) => !seen.includes(item.key))
     .sort((a, b) => a.uid - b.uid);
-  return { base: stored, fresh };
+  return { base, fresh };
 }
 
 /** The cursor after one mail is handled. A key without a UID (a push delivery) moves the seen list only. */

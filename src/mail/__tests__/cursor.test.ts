@@ -25,6 +25,22 @@ describe('planPoll', () => {
     expect(plan.base).toEqual({ uidValidity: 8, lastUid: 11, seen: [] });
   });
 
+  it('keeps the cursor and its deferred mail when the listing is empty, then delivers the next mail', () => {
+    const stored: MailCursor = { uidValidity: 7, lastUid: 3, seen: [], deferred: [{ uid: 3, key: 'k3', since: 1 }] };
+    const empty = planPoll([], stored, ACCOUNT);
+    expect(empty.base).toBe(stored);
+    expect(empty.fresh).toEqual([]);
+    expect(planPoll([envelope(4)], empty.base, ACCOUNT).fresh.map((item) => item.uid)).toEqual([4]);
+  });
+
+  it('delivers the first mail of a mailbox that was empty on the first poll', () => {
+    const first = planPoll([], undefined, ACCOUNT);
+    expect(first.base).toEqual({ uidValidity: 0, lastUid: 0, seen: [] });
+    const next = planPoll([envelope(1)], first.base, ACCOUNT);
+    expect(next.base).toEqual({ uidValidity: 7, lastUid: 0, seen: [] });
+    expect(next.fresh.map((item) => item.key)).toEqual([mailKey(ACCOUNT, 7, 1)]);
+  });
+
   it('returns only the envelopes above the cursor, oldest first', () => {
     const stored: MailCursor = { uidValidity: 7, lastUid: 3, seen: [] };
     const plan = planPoll([envelope(5), envelope(2), envelope(4), envelope(3)], stored, ACCOUNT);
