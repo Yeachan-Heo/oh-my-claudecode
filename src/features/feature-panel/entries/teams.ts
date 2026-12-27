@@ -1346,6 +1346,21 @@ const settings: SettingEntry[] = [
   },
   {
     kind: 'option',
+    name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
+    feature: 'team-runtime',
+    title: 'Leader hint: skip dead providers',
+    summary: 'In the leader\'s hint, a worker with a dead provider is not alive, even when its pane is open.',
+    switch: { kind: 'env', env: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+  },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_READY_TIMEOUT_MS',
+    feature: 'team-runtime',
+  },
+  {
+    kind: 'option',
     name: 'OMC_TEAM_SERVER_DISABLE_AUTOSTART',
     feature: 'team-runtime',
     title: 'Disable the team MCP server',
@@ -1369,6 +1384,16 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_START_SUBMIT_TIMEOUT_MS',
     feature: 'team-runtime',
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAM_PHASE_STRICT_FAILURES',
+    feature: 'team-runtime',
+    title: 'Strict failure rules for team phase',
+    summary: 'Fail the team once no task is pending, blocked or running and no failed task has retries left.',
+    switch: { kind: 'env', env: 'OMC_TEAM_PHASE_STRICT_FAILURES', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
   },
   {
     kind: 'option',
@@ -1464,16 +1489,8 @@ const settings: SettingEntry[] = [
 // Names the code reads that the panel does not offer as switches: set for a child process, a test seam, or read by no production path.
 const internal: GroupFile['internal'] = [
   {
-    name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
-    reason: 'Read only by checkLeaderStaleness, which only the deprecated maybeNudgeLeader calls; no production path calls them.',
-  },
-  {
-    name: 'OMC_TEAM_PHASE_STRICT_FAILURES',
-    reason: 'Read by inferPhase, whose only production caller passes no task metadata, so the strict rules change no phase.',
-  },
-  {
     name: 'OMC_TEAM_SKIP_READY_WAIT',
-    reason: 'Read only by scaleUp, which no production path calls.',
+    reason: 'Retired: read only by the deprecated scaleUp, which no command starts. OMC_TEAM_READY_TIMEOUT_MS sets the length of its readiness wait; it does not skip the wait.',
   },
   {
     name: 'OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD',
