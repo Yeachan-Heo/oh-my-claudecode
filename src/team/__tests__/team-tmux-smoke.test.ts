@@ -14,7 +14,7 @@ import { readTeamConfig } from '../monitor.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { observeProcessIdentity } from '../team-owner-epoch.js';
 import type { TeamEvent } from '../types.js';
-import { observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady } from '../tmux-session.js';
+import { createTeamSession, observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady, TeamSessionCreationError } from '../tmux-session.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { isTmuxAvailable, tmuxCmdAsync } from '../../cli/tmux-utils.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
@@ -308,6 +308,25 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await rm(runRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     if (leftovers.length > 0) throw new Error(`smoke cleanup left live resources:\n${leftovers.join('\n')}`);
   });
+
+  it('expires the private server after post-start identity capture fails', async () => {
+    // Fail only the explicit socket probe. Let the installed tmux choose
+    // between the delayed reset and the legacy bootstrap session.
+    await writeExecutable(join(binDir, 'tmux'), [
+      '#!/bin/sh',
+      'case " $* " in *" -S "*" display-message -p #{socket_path}"*) exit 1 ;; esac',
+      `export PATH=${shellQuote(savedEnv.get('PATH') ?? '')}`,
+      'exec tmux "$@"',
+    ]);
+
+    const result = await createTeamSession('expiry', 0, cwd).catch((error: unknown) => error);
+    expect.assert(result instanceof TeamSessionCreationError);
+    expect(result.message).toBe('tmux_creation_cleanup_unverified:tmux_server_identity_unavailable');
+    const socket = result.creationEvidence?.socketPath;
+    expect.assert(socket, 'Missing private tmux socket');
+    expect(await socketRefusesConnections(socket)).toBe(false);
+    await waitFor('private server to expire', () => socketRefusesConnections(socket), refused => refused, 22_000);
+  }, 30_000);
 
   it.runIf(STOP_SCENARIO)('fails the start at a first-run screen without sending it a key', async () => {
     const startedAt = Date.now();
