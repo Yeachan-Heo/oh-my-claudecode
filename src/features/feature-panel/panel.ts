@@ -13,7 +13,7 @@ import { ADAPTERS } from './adapters/index.js';
 import { readConfigKey, removeConfigKey, setConfigKey, type ConfigRead, type ConfigValue } from './config-store.js';
 import { GROUPS } from './groups.js';
 import { missingNeeds, type NeedContext } from './needs.js';
-import { REGISTRY, variableOf } from './registry.js';
+import { loadedBySettings, REGISTRY, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
 import type {
@@ -193,6 +193,33 @@ const PROJECT_NOTE = 'omc commands do not read the project settings file; they r
 function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): Resolved {
   if (surface !== 'both' || resolved.source !== 'project') return resolved;
   return { ...resolved, note: resolved.note === undefined ? PROJECT_NOTE : `${resolved.note} ${PROJECT_NOTE}` };
+}
+
+/**
+ * The variable of an env need of a `both` feature that only settings.json or a project file meets, and that omc does not load. The
+ * session sees it; a plain shell does not, so the omc commands do not either.
+ */
+function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
+  if (feature.surface !== 'both') return undefined;
+  for (const need of feature.needs) {
+    if (need.kind !== 'env') continue;
+    const met = need.anyOf
+      .map((name) => ({ name, found: ctx.layers.lookup(name) }))
+      .filter(({ found }) => found !== undefined && typeof found.value === 'string' && found.value !== '');
+    // A shell value reaches the omc commands too, so the need is met for them.
+    if (met.some(({ found }) => found?.source === 'shell')) continue;
+    const unloaded = met.find(({ name }) => !loadedBySettings(ctx.deps.registry, name));
+    if (unloaded !== undefined) return unloaded.name;
+  }
+  return undefined;
+}
+
+/** Adds the note of `unloadedNameOf` to the switch of a `both` feature. */
+function withUnloadedNote(feature: FeatureEntry, ctx: Ctx, resolved: Resolved): Resolved {
+  const name = unloadedNameOf(feature, ctx);
+  if (name === undefined) return resolved;
+  const note = `Commands in a plain shell do not see ${name}; set it in the shell too.`;
+  return { ...resolved, note: resolved.note === undefined ? note : `${resolved.note} ${note}` };
 }
 
 /** The state of a switch as the panel shows it. `revision` is what a change must still find in the user settings. */
@@ -461,14 +488,21 @@ function buildPanel(deps: PanelDeps): Built {
     return {
       feature,
       ctx: featureCtx,
-      resolved: withProjectNote(feature.surface, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+      resolved: withUnloadedNote(
+        feature,
+        featureCtx,
+        withProjectNote(feature.surface, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+      ),
     };
   });
-  const needsOf = (featureCtx: Ctx): NeedContext => ({
+  const needsOf = (feature: FeatureEntry, featureCtx: Ctx): NeedContext => ({
     cwd: deps.cwd,
     valueOf(name) {
       const found = featureCtx.layers.lookup(name);
-      return found !== undefined && typeof found.value === 'string' ? found.value : undefined;
+      if (found === undefined || typeof found.value !== 'string') return undefined;
+      // A command-line feature reads only the shell and the switches that omc loads: a value of another setting in settings.json is not seen.
+      if (found.source === 'settings' && feature.surface === 'cli' && !loadedBySettings(deps.registry, name)) return undefined;
+      return found.value;
     },
     processEnv: deps.env,
     featureOn: (id) => pairs.some((pair) => pair.feature.id === id && pair.resolved.state === 'on'),
@@ -483,7 +517,7 @@ function buildPanel(deps: PanelDeps): Built {
       title: feature.title,
       summary: feature.summary,
       group: feature.group,
-      missing: missingNeeds(feature.needs, needsOf(featureCtx)),
+      missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
       appliesAfter: appliesAfterOf(feature),
       settings: settings.map((setting) => settingViewOf(setting, featureCtx, feature.surface)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],

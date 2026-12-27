@@ -32,6 +32,18 @@ export function variableOf(sw: Switch): string | undefined {
   }
 }
 
+/**
+ * Whether omc may load the variable from settings.json: a switch or a setting of a command-line or both feature. The loader checks
+ * the value itself; this only names the variables that a command reads from the file.
+ */
+export function loadedBySettings(registry: Registry, name: string): boolean {
+  const cliOrBoth = (id: string): boolean => registry.features.some((feature) => feature.id === id && feature.surface !== 'session');
+  return (
+    registry.features.some((feature) => feature.surface !== 'session' && variableOf(feature.switch) === name) ||
+    registry.settings.some((setting) => setting.kind === 'option' && setting.name === name && cliOrBoth(setting.feature))
+  );
+}
+
 /** The name two switches must not share. A list item shares its variable with the other items, so it is named with its item. */
 function claimKey(sw: Switch): string | undefined {
   const name = variableOf(sw);

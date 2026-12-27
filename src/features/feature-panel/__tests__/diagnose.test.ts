@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getRuntimePackageRoot } from '../../../installer/index.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
-import { defaultDeps } from '../panel.js';
+import { defaultDeps, loadPanelWith } from '../panel.js';
 import { FEATURE_REGISTRY } from '../registry.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
 
@@ -478,6 +478,36 @@ describe('diagnoseFeatureWith', () => {
     const session = feature({ id: 'session-needs', needs: [{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([session]) }), 'session-needs', ctxWith());
     expect(problems(findings)).toEqual([]);
+  });
+
+  it('gives the same missing variables as the panel for a command-line feature', async () => {
+    userSettings({ env: { OMC_TEST_KEY: 'secret-value-parity-61b0', OMC_TEST_LOADED: '1' } });
+    const loader = feature({ id: 'loader', surface: 'cli', switch: { kind: 'env', env: 'OMC_TEST_LOADED', on: '1', off: '0' } });
+    const cli = feature({
+      id: 'cli-parity',
+      surface: 'cli',
+      needs: [
+        { kind: 'env', anyOf: ['OMC_TEST_KEY'] },
+        { kind: 'env', anyOf: ['OMC_TEST_LOADED'] },
+        { kind: 'env', anyOf: ['OMC_TEST_UNSET'] },
+      ],
+    });
+    const deps = depsWith({ registry: registryOf([loader, cli]) });
+    const missing = loadPanelWith(deps).features.find((view) => view.id === 'cli-parity')?.missing;
+    const findings = await diagnoseFeatureWith(deps, 'cli-parity', ctxWith());
+    expect(missing).toEqual(['Set OMC_TEST_KEY.', 'Set OMC_TEST_UNSET.']);
+    expect(problems(findings).map((finding) => finding.message)).toEqual(missing);
+  });
+
+  it('shows the note of a both feature whose need only settings.json meets, as an ok line without the value', async () => {
+    userSettings({ env: { OMC_TEST_KEY: 'secret-value-both-9e4d' } });
+    const both = feature({ id: 'both-note', surface: 'both', needs: [{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([both]) }), 'both-note', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'ok', message: 'Commands in a plain shell do not see OMC_TEST_KEY; set it in the shell too.' }),
+    );
+    expect(JSON.stringify(findings)).not.toContain('secret-value-both-9e4d');
   });
 
   it('reports a settings file that is not valid JSON, without its text', async () => {
