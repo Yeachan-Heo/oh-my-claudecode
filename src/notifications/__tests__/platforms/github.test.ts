@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
 import { claimDelivery, openClaimStore } from "../../delivery-claims.js";
@@ -453,6 +453,30 @@ describe("GitHub channel: replies and failures", () => {
       expect(body.length).toBeLessThan(65_536);
       expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(REPLY_SEGMENT_BYTES);
     }
+  });
+
+  it("finishes the same answer after a restart that interrupted its segments", async () => {
+    const channel = join(options.stateRoot, "channels", "github", "omcbot");
+    const snapshot = join(fx.dir, "poll-at-first-post.json");
+    const gh = join(fx.bin, "gh-snapshot");
+    // Keeps the poll state as it was on disk when the first segment was posted.
+    writeFileSync(gh, `#!/bin/sh\ncase "$*" in *POST*) [ -f '${snapshot}' ] || cp '${join(channel, "poll.json")}' '${snapshot}' ;; esac\nexec '${options.ghCommand}' "$@"\n`);
+    chmodSync(gh, 0o755);
+    const first = "a".repeat(REPLY_SEGMENT_BYTES) + "b".repeat(REPLY_SEGMENT_BYTES) + "end";
+    fx.setAnswer(first);
+    await pollGithubOnce({ ...options, ghCommand: gh });
+    expect(fx.posts()).toHaveLength(3);
+
+    // The process stopped after the first segment was confirmed.
+    copyFileSync(snapshot, join(channel, "poll.json"));
+    const claims = Object.entries(JSON.parse(readFileSync(join(channel, "claims.json"), "utf8")) as Record<string, string>);
+    writeFileSync(join(channel, "claims.json"), JSON.stringify(Object.fromEntries(claims.filter(([key]) => key.endsWith(":reply:0")))));
+    fx.setAnswer("another, shorter answer");
+
+    expect(await pollGithubOnce(options)).toMatchObject([{ outcome: "answered", segments: 3 }]);
+    expect(fx.claudeCalls()).toHaveLength(1);
+    expect(fx.posts().slice(3)).toEqual(["b".repeat(REPLY_SEGMENT_BYTES), "end"]);
+    expect(JSON.parse(readFileSync(join(channel, "poll.json"), "utf8"))).toMatchObject({ answers: {} });
   });
 
   it("does not send a comment again after its POST was refused, and records the refusal", async () => {

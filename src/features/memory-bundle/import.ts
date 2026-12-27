@@ -26,7 +26,7 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, sha256 } from './bundle.js';
+import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, versionOf } from './bundle.js';
 import {
   collectElements,
   directiveBundleId,
@@ -110,11 +110,12 @@ function withLocalRecall(frontmatter: WikiPageFrontmatter, live: WikiPageFrontma
 /** What an import did to one element. */
 type Outcome = 'created' | 'updated' | 'unchanged';
 
-/** An element an import created or wrote, with the digest of the text it wrote. */
+/** An element an import created or wrote, with the version it wrote. */
 interface JournalEntry {
   kind: string;
   id: string;
-  sha: string;
+  /** The body and meta it wrote, so a local change to either is noticed. */
+  version: string;
   /** The skill location of a skill entry: the file a prune removes. */
   location?: string;
 }
@@ -436,26 +437,26 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
 }
 
 /**
- * The digest of every element the project holds now, by key: what a prune compares with the journal. The text is not masked, so a secret
+ * The version of every element the project holds now, by key: what a prune compares with the journal. The element is not masked, so a secret
  * or a private block added after the import counts as a change.
  */
-async function localDigests(projectRoot: string): Promise<Map<string, string>> {
-  const digests = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), sha256(element.body));
-  return digests;
+async function localVersions(projectRoot: string): Promise<Map<string, string>> {
+  const versions = new Map<string, string>();
+  for (const element of await collectElements(projectRoot, { events: false, masked: false })) versions.set(keyOf(element), versionOf(element));
+  return versions;
 }
 
 /**
- * Removes the stale elements an import created. An element whose text changed since that import is spared. Returns how many were
+ * Removes the stale elements an import created. An element whose text or metadata changed since that import is spared. Returns how many were
  * removed and the keys that were spared.
  */
 async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
-  const digests = await localDigests(projectRoot);
+  const versions = await localVersions(projectRoot);
   const spared = new Set<string>();
   const removable = stale.filter((entry) => {
-    const digest = digests.get(keyOf(entry));
-    if (digest === undefined) return false;
-    if (digest !== entry.sha) {
+    const version = versions.get(keyOf(entry));
+    if (version === undefined) return false;
+    if (version !== entry.version) {
       spared.add(keyOf(entry));
       return false;
     }
@@ -575,7 +576,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const unchanged = results.length - written;
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
 
-  // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the digest it wrote.
+  // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the version it wrote.
   const journal = readJournal(omcRoot);
   const owned = new Map((journal[bundleId] ?? []).map((entry) => [keyOf(entry), entry] as const));
   for (const element of elements) {
@@ -586,7 +587,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
       owned.set(key, {
         kind: element.kind,
         id: element.id,
-        sha: sha256(element.body),
+        version: versionOf(element),
         ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
       });
     }

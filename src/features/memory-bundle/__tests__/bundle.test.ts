@@ -455,6 +455,30 @@ describe('omc memory export, lint and import', () => {
     expect((await readAllPages(dest)).find((entry) => entry.filename === 'alpha.md')?.content).toBe('Edited here\n');
   });
 
+  it('spares elements whose metadata alone changed locally when a later prune finds them gone from the bundle', async () => {
+    await fixtureProject(src);
+    await writeProjectMemory(src, [note('kept')], [{ timestamp: 5, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' }]);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-spare-meta-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    const page = (await readAllPages(dest)).find((entry) => entry.filename === 'alpha.md')!;
+    writePage(dest, { ...page, frontmatter: { ...page.frontmatter, tags: ['mine'] } });
+    const memory = (await loadProjectMemory(dest))!;
+    memory.userDirectives[0].priority = 'high';
+    await saveProjectMemory(dest, memory);
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(deletePage(src, 'beta.md')).toBeTruthy();
+    await writeProjectMemory(src, [note('kept')], []);
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect((await readAllPages(dest)).map((entry) => [entry.filename, entry.frontmatter.tags])).toEqual([['alpha.md', ['mine']]]);
+    expect((await loadProjectMemory(dest))?.userDirectives.map((entry) => entry.priority)).toEqual(['high']);
+  });
+
   it('prunes only the pages the import created, and keeps a page the import only overwrote', async () => {
     await fixtureProject(src);
     const bundle = join(target, 'B');

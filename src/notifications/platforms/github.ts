@@ -139,6 +139,8 @@ interface PollState {
   cursor: string | null;
   /** Keys of the requests already decided, oldest first */
   seen: string[];
+  /** Generated answers whose request is not decided yet, by request key: a restart posts the rest of the same answer */
+  answers: Record<string, string>;
 }
 
 /**
@@ -226,6 +228,7 @@ function readPollState(path: string): PollState | null {
     connectedAt: parsed.connectedAt,
     cursor: typeof parsed.cursor === "string" ? parsed.cursor : null,
     seen: Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === "string") : [],
+    answers: Object.fromEntries(Object.entries(parsed.answers ?? {}).filter(([, text]) => typeof text === "string")),
   };
 }
 
@@ -412,22 +415,32 @@ async function answer(
   claims: ClaimStore,
   sessionsFile: string,
   request: Request,
+  answers: Map<string, string>,
+  save: () => void,
 ): Promise<ChannelDecision> {
   const base = { routeKey: request.routeKey, key: request.key };
-  // A reply or an error comment whose send was started: an earlier poll posted it and stopped before it saved the key.
-  // A second run would post a different answer beside the first, so the request is closed without a run.
-  // A claim with no send started posted nothing, so that request is run again.
+  // An answer that an interrupted poll began to post is finished, not generated again: its sent segments are not repeated.
+  const stored = answers.get(request.key);
+  // Without a stored answer, a reply or an error comment whose send was started was posted by an earlier poll that stopped
+  // before it saved the key. A second run would post a different answer beside the first, so the request is closed without
+  // a run. A claim with no send started posted nothing, so that request is run again.
   const sendStarted = (key: string): boolean => (claimStatus(claims, key) ?? "claimed") !== "claimed";
-  if (sendStarted(`${request.key}:reply:0`) || sendStarted(`${request.key}:error`)) {
+  if (stored === undefined && (sendStarted(`${request.key}:reply:0`) || sendStarted(`${request.key}:error`))) {
     return { ...base, outcome: "already_answered" };
   }
 
-  const run = await runWithAttempts(options, request, sessionsFile);
+  const run: Attempted = stored === undefined
+    ? await runWithAttempts(options, request, sessionsFile)
+    : { ok: true, stdout: stored, attempts: 0 };
   if (!run.ok) {
     const errorComment = postOnce(options, claims, `${request.key}:error`, request, ERROR_COMMENT);
     return { ...base, outcome: "failed", attempts: run.attempts, error: run.error, errorComment };
   }
 
+  if (stored === undefined) {
+    answers.set(request.key, run.stdout);
+    save();
+  }
   const segments = splitReply(run.stdout);
   for (const [index, segment] of segments.entries()) {
     // Stops at the first segment whose outcome is unknown: the rest would follow a comment that may not have landed.
@@ -446,6 +459,8 @@ async function decide(
   claims: ClaimStore,
   sessionsFile: string,
   request: Request,
+  answers: Map<string, string>,
+  save: () => void,
 ): Promise<ChannelDecision> {
   const base = { routeKey: request.routeKey, key: request.key };
   if (request.skip !== null) return { ...base, outcome: "skipped", reason: request.skip };
@@ -454,7 +469,7 @@ async function decide(
   }
   if (!request.explicit) return { ...base, outcome: "skipped", reason: "not_addressed" };
   if (!isAllowed(options, request.sender)) return { ...base, outcome: "skipped", reason: "sender_not_allowed" };
-  return answer(options, claims, sessionsFile, request);
+  return answer(options, claims, sessionsFile, request, answers, save);
 }
 
 /**
@@ -487,8 +502,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
   const connectedAt = stored?.connectedAt ?? started;
   const cursor = stored?.cursor ?? null;
   const seen = new Set(stored?.seen ?? []);
+  const answers = new Map(Object.entries(stored?.answers ?? {}));
   const save = (next: string | null): void => {
-    const state: PollState = { connectedAt, cursor: next, seen: [...seen].slice(-SEEN_LIMIT) };
+    const state: PollState = { connectedAt, cursor: next, seen: [...seen].slice(-SEEN_LIMIT), answers: Object.fromEntries(answers) };
     atomicWriteJsonSync(statePath, state);
   };
   // The connect time is on record before the first query, so a failed first poll does not move it.
@@ -506,8 +522,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
     // The bot's own comments are never requests. A lane request its own account made is not dropped: it is decided as skipped.
     if (request.sender.toLowerCase() === account && request.skip === null) return;
     throwIfStopped(options);
-    decisions.push(await decide(options, claims, sessionsFile, request));
+    decisions.push(await decide(options, claims, sessionsFile, request, answers, () => save(cursor)));
     seen.add(request.key);
+    answers.delete(request.key);
     save(cursor);
   };
 
@@ -542,6 +559,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
     }
   }
 
+  // A failed thread stays unread and is read again when it is listed next, so its stored answer is kept until then. Without
+  // one, an answer that is still stored has no request left.
+  if (!decisions.some((decision) => decision.outcome === "thread_failed")) answers.clear();
   save(started);
   return decisions;
 }
