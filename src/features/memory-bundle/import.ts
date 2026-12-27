@@ -597,6 +597,9 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     const digest = after.get(key);
     // A key with no version after the write (shared by two elements, or gone) is not journaled: the journal claims only files it can tell apart.
     if (!adopt || typeof digest !== 'string') continue;
+    // A skill is journaled only when the file on disk is the bundle's element: the same text and the same location. A key can name another file
+    // (an own `a--b-2.md` holds the id of a bundle's `a--b.md`), and a journaled entry for that file would make a prune remove it.
+    if (element.kind === 'skill' && digest !== versionOf(element)) continue;
     owned.set(key, {
       kind: element.kind,
       id: element.id,

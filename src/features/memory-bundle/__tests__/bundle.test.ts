@@ -571,6 +571,7 @@ describe('omc memory export, lint and import', () => {
   });
 
   it('spares both skill files that share one id when one was edited here and both leave the source', async () => {
+    writePage(src, pageOf('keep.md', 'stays\n'));
     writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
     writeText(join(src, '.omc', 'skills', 'a--b.md'), '# same\n');
     const bundle = join(target, 'B');
@@ -588,6 +589,7 @@ describe('omc memory export, lint and import', () => {
   });
 
   it('spares a journaled skill once a second file with the same id appears here', async () => {
+    writePage(src, pageOf('keep.md', 'stays\n'));
     writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
@@ -605,6 +607,7 @@ describe('omc memory export, lint and import', () => {
   });
 
   it('keeps a local skill file and an imported one that share an id, when the imported one is edited and the bundle drops it', async () => {
+    writePage(src, pageOf('keep.md', 'stays\n'));
     writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# same\n');
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
@@ -620,6 +623,46 @@ describe('omc memory export, lint and import', () => {
     expect(logged.join('\n')).toContain('removed 0');
     expect(readFileSync(join(dest, '.omc', 'skills', 'a', 'b.md'), 'utf8')).toBe('# edited here\n');
     expect(readFileSync(join(dest, '.omc', 'skills', 'a--b.md'), 'utf8')).toBe('# same\n');
+  });
+
+  it('does not journal an imported skill whose id an own file of the target holds, so a prune spares the file edited here', async () => {
+    writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# ab\n');
+    writeText(join(src, '.omc', 'skills', 'a--b.md'), '# dash\n');
+    writePage(src, pageOf('keep.md', 'stays\n'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-own-two-');
+    writeText(join(dest, '.omc', 'skills', 'a--b-2.md'), '# own\n');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(dest, '.omc', 'skills', 'a--b.md'), '# edited here\n');
+
+    rmSync(join(src, '.omc', 'skills', 'a--b.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a--b.md'), 'utf8')).toBe('# edited here\n');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a--b-2.md'), 'utf8')).toBe('# own\n');
+  });
+
+  it('prunes a skill the import updated, when nobody changed it after the update', async () => {
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), '# first\n');
+    writePage(src, pageOf('keep.md', 'stays\n'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-updated-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), '# second\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'deploy.md'), 'utf8')).toBe('# second\n');
+
+    rmSync(join(src, '.omc', 'skills', 'deploy.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy.md'))).toBe(false);
   });
 
   it('prunes the pages of every earlier import of one bundle, not only those of the last import', async () => {
