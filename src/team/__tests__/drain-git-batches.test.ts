@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import fs, { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, type PathLike, type StatSyncOptions } from 'node:fs';
+import fs, { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type PathLike, type StatSyncOptions } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,6 +84,40 @@ describe('Team drain Git batch recovery', () => {
       expect(existsSync(leftover)).toBe(true);
       expect(statSync(join(scratch, 'refs/heads/seq.lock'), { bigint: true }).ino)
         .toBe(statSync(lock, { bigint: true }).ino);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the first cancellation time when a recovery retry runs out of budget', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-drain-cancel-'));
+    try {
+      const scratch = join(root, 'omc-drain-PROBE');
+      const sha = git(config.repoRoot, 'rev-parse', 'HEAD');
+      mkdirSync(join(root, 'refs/heads'), { recursive: true });
+      mkdirSync(scratch);
+      writeFileSync(join(root, 'commondir'), '.');
+      const cancel = join(scratch, 'transaction-1.cancel');
+      writeFileSync(join(scratch, 'transaction-1.writer'), '');
+      writeFileSync(join(scratch, 'transaction-1.pending'), `${'0'.repeat(40)} ${sha} refs/heads/seq\n`);
+      writeFileSync(cancel, '');
+      const now = Date.now() / 1000;
+      utimesSync(cancel, now - 60, now - 60);
+      // The cancelled writer rolled back; another writer holds the ref now.
+      const foreign = join(root, 'refs/heads/seq.lock');
+      writeFileSync(foreign, sha);
+      utimesSync(foreign, now - 30, now - 30);
+
+      const expired = { pins: 0, exhausted: false };
+      captureBatches(scratch, 'refs/heads/leader', Date.now(), expired, true);
+      expect(expired.exhausted).toBe(true);
+      captureBatches(scratch, 'refs/heads/leader', Date.now() + 5000, { pins: 0, exhausted: false }, true);
+      releaseRefPins(scratch, Date.now() + 5000);
+
+      // Both markers are consumed only when the retry really finished the batch.
+      expect(existsSync(join(scratch, 'transaction-1.pending'))).toBe(false);
+      expect(existsSync(cancel)).toBe(false);
+      expect(existsSync(foreign)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

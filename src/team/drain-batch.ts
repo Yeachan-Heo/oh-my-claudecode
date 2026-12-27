@@ -211,7 +211,8 @@ export function captureBatches(scratch: string, leader: string, deadline: number
       // Cancel the handoff so the hook rejects and Git rolls back. Keep the
       // metadata when cancellation interrupts capture so timeout cleanup can
       // account for every remaining lock before releasing the reservation.
-      try { writeFileSync(cancelPath, ''); } catch { /* The timer still terminates Git. */ }
+      // Create the marker only once: its time separates this batch's locks from later writers' locks.
+      try { writeFileSync(cancelPath, '', { flag: 'wx' }); } catch { /* Already cancelled, or the timer still terminates Git. */ }
       if (!(error instanceof DrainTimeout)) {
         try { unlinkSync(pending); } catch { /* Never remove a lock by name alone. */ }
       }
