@@ -665,24 +665,24 @@ describe('omc features', () => {
         absent: ['because of', 'saved to settings.json'],
       },
       {
-        name: 'alias-resolver: reset with the shell at 0 keeps it off, and the report names the shell',
+        name: 'plan-reminder: reset with the shell at 0 keeps it off, and the report names the shell',
         run: 'reset',
-        feature: 'alias-resolver',
-        shell: { OMC_ALIAS_RESOLVER_ENABLED: '0' },
+        feature: 'plan-reminder',
+        shell: { OMC_PLAN_REMINDER: '0' },
         settings: {},
         state: ['off'],
         says: [
           'nothing to change in settings.json.',
-          'alias-resolver is still off because of:',
-          'OMC_ALIAS_RESOLVER_ENABLED=0 (the shell): change it there.',
+          'plan-reminder is still off because of:',
+          'OMC_PLAN_REMINDER=0 (the shell): change it there.',
         ],
         absent: [],
       },
       {
-        name: 'alias-resolver: reset with the shell at 1 leaves it on, its default, and names no keeper',
+        name: 'plan-reminder: reset with the shell at 1 leaves it on, its default, and names no keeper',
         run: 'reset',
-        feature: 'alias-resolver',
-        shell: { OMC_ALIAS_RESOLVER_ENABLED: '1' },
+        feature: 'plan-reminder',
+        shell: { OMC_PLAN_REMINDER: '1' },
         settings: {},
         state: ['on'],
         says: ['nothing to change in settings.json.'],
@@ -710,6 +710,38 @@ describe('omc features', () => {
         for (const phrase of row.says) expect(text).toContain(phrase);
         for (const phrase of row.absent) expect(text).not.toContain(phrase);
         expect(row.state).toContain(await stateNow(row.feature));
+      });
+    }
+
+    it('a value the registry does not know in the shell is named without its value when the change is off, and is never printed', async () => {
+      process.env.OMC_PLAN_REMINDER = TOKEN;
+      await run('disable', 'plan-reminder', '--force');
+      expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
+      expect(output()).toContain('OMC_PLAN_REMINDER (the shell): change it there.');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    it('a value the registry does not know in a project settings file is named without its value, and is never printed', async () => {
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_PLAN_REMINDER: TOKEN } }));
+      await run('disable', 'plan-reminder', '--force');
+      expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
+      expect(output()).toContain('OMC_PLAN_REMINDER (a project settings file): change it there.');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    // cost-forecast has a default that depends on the HUD, which the panel does not read: a reset gives no second part.
+    for (const shellValue of ['0', '1']) {
+      it(`resetting a depends default with the shell at ${shellValue} gives no second part, and nothing is written`, async () => {
+        process.env.OMC_COST_FORECAST = shellValue;
+        await run('reset', 'cost-forecast');
+        expect(exitCodeNow()).toBe(0);
+        expect(output()).toContain('nothing to change in settings.json.');
+        expect(output()).not.toContain('because of');
+        expect(output()).not.toContain('the state is');
+        expect(existsSync(settings)).toBe(false);
       });
     }
   });
