@@ -26,7 +26,7 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, sha256 } from './bundle.js';
+import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, versionOf } from './bundle.js';
 import {
   collectElements,
   directiveBundleId,
@@ -436,17 +436,18 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
 }
 
 /**
- * The digest of every element the project holds now, by key: what a prune compares with the journal. The text is not masked, so a secret
- * or a private block added after the import counts as a change.
+ * The version of every element the project holds now, by key: what a prune compares with the journal. The version covers the meta as well
+ * as the body, so a changed recall, priority or tag counts as a change. The text is not masked, so a secret or a private block added after
+ * the import counts as a change too.
  */
 async function localDigests(projectRoot: string): Promise<Map<string, string>> {
   const digests = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), sha256(element.body));
+  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), versionOf(element));
   return digests;
 }
 
 /**
- * Removes the stale elements an import created. An element whose text changed since that import is spared. Returns how many were
+ * Removes the stale elements an import created. An element whose version changed since that import is spared. Returns how many were
  * removed and the keys that were spared.
  */
 async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
@@ -554,6 +555,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const outcome = new Map<string, Outcome>();
   const kept: KeptLocal[] = [];
+  // The digests before the writes: the journal adopts a page only when nobody changed it since this import last wrote it.
+  const before = dryRun ? new Map<string, string>() : await localDigests(projectRoot);
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
@@ -574,22 +577,26 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const written = results.filter((value) => value !== 'unchanged').length;
   const unchanged = results.length - written;
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
+  // The digests after the writes, read back from the project, so the journal records what is on disk and not the bundle's text.
+  const after = await localDigests(projectRoot);
 
-  // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the digest it wrote.
+  // The journal keeps the elements this import created, and the ones it wrote over an element it had written before and that nobody changed
+  // since. An element the import left as it was, or that someone changed before this import, keeps the entry it had.
   const journal = readJournal(omcRoot);
   const owned = new Map((journal[bundleId] ?? []).map((entry) => [keyOf(entry), entry] as const));
   for (const element of elements) {
     if (!PRUNABLE.has(element.kind)) continue;
     const key = keyOf(element);
     const how = outcome.get(key);
-    if (how === 'created' || (how !== undefined && owned.has(key))) {
-      owned.set(key, {
-        kind: element.kind,
-        id: element.id,
-        sha: sha256(element.body),
-        ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
-      });
-    }
+    const adopt = how === 'created' || (how === 'updated' && owned.has(key) && owned.get(key)?.sha === before.get(key));
+    const digest = after.get(key);
+    if (!adopt || digest === undefined) continue;
+    owned.set(key, {
+      kind: element.kind,
+      id: element.id,
+      sha: digest,
+      ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
+    });
   }
 
   let removed: number | null = null;
