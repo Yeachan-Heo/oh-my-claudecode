@@ -34,7 +34,6 @@ export const THINKING_PART_TYPES = [
 
 /**
  * Model patterns that support extended thinking
- * Aligns with think-mode/switcher.ts patterns
  * @deprecated no replacement; removal in the next major
  */
 export const THINKING_MODEL_PATTERNS = [

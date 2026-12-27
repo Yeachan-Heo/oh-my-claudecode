@@ -130,32 +130,6 @@ export {
 } from './bridge.js';
 
 export {
-  // Think Mode
-  createThinkModeHook,
-  detectThinkKeyword,
-  detectUltrathinkKeyword,
-  extractPromptText as extractThinkPromptText,
-  removeCodeBlocks as removeThinkCodeBlocks,
-  getHighVariant,
-  isAlreadyHighVariant,
-  getThinkingConfig,
-  getClaudeThinkingConfig,
-  clearThinkModeState,
-  getThinkModeState,
-  isThinkModeActive,
-  processThinkMode,
-  shouldActivateThinkMode,
-  shouldActivateUltrathink,
-  THINKING_CONFIGS,
-  type ThinkModeState,
-  type ModelRef,
-  type MessageWithModel,
-  type ThinkModeInput,
-  type ClaudeThinkingConfig,
-  type ThinkingConfig
-} from './think-mode/index.js';
-
-export {
   // Rules Injector
   createRulesInjectorHook,
   getRulesForPath,
@@ -425,19 +399,6 @@ export {
   type NonInteractiveEnvConfig,
   type ShellHook
 } from './non-interactive-env/index.js';
-
-export {
-  // Agent Usage Reminder
-  createAgentUsageReminderHook,
-  loadAgentUsageState,
-  saveAgentUsageState,
-  clearAgentUsageState,
-  TARGET_TOOLS,
-  AGENT_TOOLS,
-  REMINDER_MESSAGE,
-  type AgentUsageState
-} from './agent-usage-reminder/index.js';
-
 
 export {
   // Persistent Mode (Unified Stop Handler)
