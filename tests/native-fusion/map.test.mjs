@@ -101,6 +101,20 @@ test('map helper refuses malformed playbook IDs', () => {
   }
 });
 
+test('matching explicit owner dispatches work and selects help without dispatch', () => {
+  const args = '--playbook feature implement the endpoint';
+  const work = invoke(args, { intent: 'work', owner: 'execute' });
+  assert.equal(work.owner, 'execute');
+  assert.deepEqual(work.dispatch, { skill: 'oh-my-claudecode:execute', args });
+  const help = invoke(args, { owner: 'execute' });
+  assert.equal(help.owner, 'execute');
+  assert.equal(help.dispatch, null);
+  const planArgs = '--playbook multi-phase-plan plan the release';
+  assert.deepEqual(invoke(planArgs, { intent: 'work', owner: 'plan' }).dispatch,
+    { skill: 'oh-my-claudecode:omc-plan', args: planArgs });
+  assert.equal(invoke(planArgs, { owner: 'plan' }).dispatch, null);
+});
+
 test('map rejects control characters in invocation arguments', () => {
   const work = { intent: 'work' };
   for (const control of ['\u0001', '\u000b', '\u007f']) {
