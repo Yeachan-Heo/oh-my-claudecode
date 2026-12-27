@@ -469,6 +469,50 @@ function resolveHeadChain(writer: string, common: string): string[] | undefined 
   }
 }
 
+// Follow a symbolic ref under refs/ in the shared store. Returns the chain
+// including the named ref and its targets; empty for a direct or missing ref
+// (the literal lock is the only one), undefined when the chain cannot be verified.
+function resolveRefChain(name: string, common: string): string[] | undefined {
+  if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return undefined;
+  const path = checkoutFile(common, name);
+  if (!path) return undefined;
+  const data = readRefFile(path);
+  if (data.kind === 'error') return undefined;
+  if (data.kind === 'missing') return [];
+  let content = data.kind === 'content' ? data.content : '';
+  let nextTarget = data.kind === 'target' ? data.target : undefined;
+  if (nextTarget === undefined && !content.trim().startsWith('ref:')) return [];
+  const chain: string[] = [name];
+  const seen = new Set<string>([name]);
+  for (;;) {
+    let target: string;
+    if (nextTarget !== undefined) {
+      target = nextTarget;
+      nextTarget = undefined;
+    } else {
+      const trimmed = content.trim();
+      if (!trimmed.startsWith('ref:')) return chain;
+      if (!/^ref:\s+/.test(trimmed)) return undefined;
+      target = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    }
+    if (!target.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(target)) return undefined;
+    if (seen.has(target) || chain.length > MAX_HEAD_SYMLINKS) return undefined;
+    seen.add(target);
+    chain.push(target);
+    const ref = checkoutFile(common, target);
+    if (!ref) return undefined;
+    const refData = readRefFile(ref);
+    if (refData.kind === 'missing') return chain;
+    if (refData.kind === 'error') return undefined;
+    if (refData.kind === 'target') {
+      nextTarget = refData.target;
+      content = '';
+    } else {
+      content = refData.content;
+    }
+  }
+}
+
 function resolveRevision(pid: number, globalArgs: string[], revision: string, deadline: number): string | undefined {
   const timeout = Math.min(500, Math.floor(deadline - Date.now()));
   if (timeout <= 0) return undefined;
@@ -678,6 +722,42 @@ export function captureActiveGitLocks(
       else pin(pid, name, '', openOnly || !proven);
     }
   };
+  const captureRefHead = (pid: number, invocation: GitInvocation, target: string, openOnly: boolean) => {
+    if (Date.now() >= deadline) return;
+    const context = childHeadContext(pid, invocation);
+    if (!context) return;
+    const headChain = resolveHeadChain(context.writer, common);
+    if (!headChain || headChain.length === 0 || headChain[headChain.length - 1] !== target) return;
+    const headLock = checkoutFile(context.writer, 'HEAD.lock');
+    if (!headLock) return;
+    pinLock(pid, headLock, join(scratch, context.pseudoPrefix + 'HEAD-pin'), '', openOnly);
+  };
+  const captureRef = (
+    pid: number, invocation: GitInvocation, name: string, expectedOid: string, noDeref: boolean, openOnly = false,
+  ) => {
+    if (Date.now() >= deadline) return;
+    if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
+    const chain = noDeref ? [] : resolveRefChain(name, common);
+    if (!chain) return;
+    if (chain.length === 0) {
+      const lock = checkoutFile(common, name + '.lock');
+      const proven = expectedOid !== '' && lock !== undefined && ownsLock(pid, lock, expectedOid, openOnly) !== undefined;
+      pin(pid, name, expectedOid, openOnly);
+      if (proven) captureRefHead(pid, invocation, name, openOnly);
+      return;
+    }
+    // Symbolic ref locks are created along the chain in order. The final lock
+    // holds the OID; claim the empty intermediate locks only after proving it.
+    const last = chain[chain.length - 1];
+    const lastLock = checkoutFile(common, last + '.lock');
+    const proven = expectedOid !== '' && lastLock !== undefined && ownsLock(pid, lastLock, expectedOid, openOnly) !== undefined;
+    for (const refName of chain) {
+      if (Date.now() >= deadline) return;
+      if (refName === last) pin(pid, refName, expectedOid, openOnly);
+      else pin(pid, refName, '', openOnly || !proven);
+    }
+    if (proven) captureRefHead(pid, invocation, last, openOnly);
+  };
   for (const pid of pids) {
     if (Date.now() >= deadline) return;
     let argv: string[];
@@ -717,7 +797,7 @@ export function captureActiveGitLocks(
             if (name === 'HEAD') {
               captureHead(pid, invocation, expected, noDeref || Boolean(transaction.noDeref), transaction !== prepared);
             } else {
-              pin(pid, name, expected, transaction !== prepared);
+              captureRef(pid, invocation, name, expected, noDeref || Boolean(transaction.noDeref), transaction !== prepared);
             }
           }
         }
@@ -741,21 +821,28 @@ export function captureActiveGitLocks(
       continue;
     }
     if (value === '' || /^0+$/.test(value)) {
-      pin(pid, name, '');
+      captureRef(pid, invocation, name, '', noDeref);
     } else if (/^[0-9a-fA-F]{40,64}$/.test(value)) {
-      pin(pid, name, value.toLowerCase());
+      captureRef(pid, invocation, name, value.toLowerCase(), noDeref);
     } else {
       if (Date.now() >= deadline) continue;
       if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) continue;
-      const lock = checkoutFile(common, name + '.lock');
-      if (!lock || !lstatSync(lock, { throwIfNoEntry: false })?.isFile()) continue;
-      const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
-      if (sameFile(lock, target)) continue;
+      const chain = noDeref ? [] : resolveRefChain(name, common);
+      if (!chain) continue;
+      const refs = chain.length > 0 ? chain : [name];
+      if (!refs.some(ref => {
+        const lock = checkoutFile(common, ref + '.lock');
+        return lock !== undefined && lstatSync(lock, { throwIfNoEntry: false })?.isFile();
+      })) continue;
+      const last = refs[refs.length - 1];
+      const lastLock = checkoutFile(common, last + '.lock');
+      const target = join(scratch, last === leaderRef ? 'leader-pin' : last + '.lock');
+      if (lastLock && sameFile(lastLock, target)) continue;
       const key = lookupKey(pid, invocation);
       if (!key) continue;
       const cacheKey = `revision:${key}\0${value}`;
       const resolved = cachedLookup(resolvedCache, cacheKey, () => resolveRevision(pid, invocation.globalArgs, value, deadline));
-      if (resolved) pin(pid, name, resolved);
+      if (resolved) captureRef(pid, invocation, name, resolved, noDeref);
     }
   }
 }

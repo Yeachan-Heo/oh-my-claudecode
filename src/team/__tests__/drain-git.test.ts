@@ -4,7 +4,7 @@ import childProcess, { spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
@@ -702,4 +702,60 @@ describe('Team drain Git operations', () => {
     process.platform === 'win32' ? 90_000 : 30_000,
   );
 
+  it.skipIf(process.platform !== 'linux')('recovers an interrupted final leader checkout without leaving untracked residue', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const worker = fixture.workers[0];
+    await fixture.commitFile(worker.name, '.gitattributes', 'z-slow.bin filter=slow\n');
+    await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
+    const sha = await fixture.commitFile(worker.name, 'z-slow.bin', 'pending work\n');
+    writeFileSync(join(repoRoot, 'notes.txt'), 'leader notes\n');
+    const filter = join(repoRoot, '..', 'leader-slow-filter');
+    const pidFile = join(repoRoot, '..', 'leader-slow.pids');
+    writeFileSync(filter, [
+      '#!/bin/sh',
+      'cat',
+      'if [ "$PWD" -ef "$OMC_TEST_LEADER" ]; then',
+      '  grep -q "^first" a-first.txt || exit 1',
+      '  [ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef "$OMC_TEST_LEADER" ] || exit 1',
+      '  trap \'[ /proc/$PPID/cwd -ef "$OMC_TEST_LEADER" ] && kill -CONT "$PPID"\' EXIT',
+      '  kill -STOP "$PPID" || exit 1',
+      '  trap "" TERM',
+      '  touch "$OMC_TEST_PID_FILE.started"',
+      '  sleep 5',
+      '  touch "$OMC_TEST_PID_FILE.finished"',
+      'fi',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('OMC_TEST_LEADER', repoRoot);
+    vi.stubEnv('OMC_TEST_FILTER', filter);
+    vi.stubEnv('OMC_TEST_PID_FILE', pidFile);
+    git(repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_FILTER"');
+
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }],
+    });
+    expect(existsSync(pidFile + '.started')).toBe(true);
+    expect(existsSync(pidFile + '.finished')).toBe(false);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'a-first.txt'))).toBe(false);
+    expect(readFileSync(join(repoRoot, 'notes.txt'), 'utf8')).toBe('leader notes\n');
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# test repo\n');
+    const saved = readdirSync(dirname(repoRoot)).filter(name => name.startsWith(basename(repoRoot) + '-interrupted-'));
+    expect(saved).toHaveLength(1);
+    expect(readFileSync(join(dirname(repoRoot), saved[0], 'a-first.txt'), 'utf8').trim()).toBe('first');
+
+    git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+    config.drainTimeoutMs = 10_000;
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(base);
+    expect(readFileSync(join(repoRoot, 'a-first.txt'), 'utf8')).toBe('first\n');
+    expect(readFileSync(join(repoRoot, 'notes.txt'), 'utf8')).toBe('leader notes\n');
+  }, 30000);
 });

@@ -15,9 +15,9 @@ import {
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
@@ -44,6 +44,11 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | 
       // Leave the journal and private index intact for the next restart.
       throw new Error('Cannot verify interrupted checkout index');
     }
+  }
+  const leaderJournal = join(scratch, 'leader-checkout.json');
+  if (existsSync(leaderJournal) &&
+      !recoverLeaderCheckout(leaderJournal, activeMerger ? 100 : 5000, deadline)) {
+    throw new Error('Cannot verify interrupted leader checkout');
   }
   renameSync(join(scratch, 'index'), join(dir, 'index'));
 }
@@ -191,6 +196,109 @@ function recoverCheckout(scratch: string, merger: string, base: string, candidat
   if (files.error || files.status !== 0) return false;
   const tracked = new Set(files.stdout.split('\0'));
   setAsideCheckout(merger, candidates.filter(name => !tracked.has(name)), deadline);
+  return true;
+}
+
+function checkoutQueryEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[key];
+  return { ...env, ...overrides };
+}
+
+function leaderTrackedPaths(worktree: string, base: string, candidates: string[], timeout: number, deadline: number): Set<string> | undefined {
+  const query = Buffer.byteLength(candidates.join('\0')) + candidates.length * 3 < 24_000
+    ? ['--literal-pathspecs', 'ls-files', '-z', '--', ...candidates]
+    : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, '--'];
+  const files = spawnSync('git', ['-c', 'core.fsmonitor=false', ...query], {
+    cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
+    timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+  });
+  if (files.error || files.status !== 0) return undefined;
+  return new Set(files.stdout.split('\0'));
+}
+
+function leaderExpectedBlobs(worktree: string, commit: string, candidates: string[], timeout: number, deadline: number): Map<string, string> | undefined {
+  const blobs = new Map<string, string>();
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = 0;
+  for (const name of candidates) {
+    const size = Buffer.byteLength(name) + 1;
+    if (chunk.length > 0 && bytes + size > 20_000) {
+      chunks.push(chunk);
+      chunk = [];
+      bytes = 0;
+    }
+    chunk.push(name);
+    bytes += size;
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  for (const names of chunks) {
+    const result = spawnSync('git', ['--literal-pathspecs', 'ls-tree', '-r', '-z', commit, '--', ...names], {
+      cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
+      timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+    });
+    if (result.error || result.status !== 0) return undefined;
+    for (const entry of result.stdout.split('\0')) {
+      if (!entry) continue;
+      const tab = entry.indexOf('\t');
+      if (tab === -1) continue;
+      const meta = entry.slice(0, tab).split(' ');
+      if (meta.length < 3 || meta[1] !== 'blob') continue;
+      blobs.set(entry.slice(tab + 1), meta[2].toLowerCase());
+    }
+  }
+  return blobs;
+}
+
+function gitBlobOid(content: Buffer, oidLength: number): string {
+  return createHash(oidLength === 64 ? 'sha256' : 'sha1')
+    .update(`blob ${content.length}\0`)
+    .update(content)
+    .digest('hex');
+}
+
+// Recover an interrupted fast-forward checkout in the leader worktree. Only
+// files that were absent before that checkout, are untracked in the leader
+// index, and match the interrupted merge commit's blob are moved aside.
+function recoverLeaderCheckout(journal: string, timeout: number, deadline: number): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(journal, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object') return false;
+  const { worktree, base, commit, candidates } = parsed as Record<string, unknown>;
+  if (typeof worktree !== 'string' || !worktree || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/i.test(base) ||
+      typeof commit !== 'string' || !/^[0-9a-f]{40,64}$/i.test(commit) ||
+      !Array.isArray(candidates) || candidates.some(name => typeof name !== 'string' || !name)) return false;
+  if (!lstatSync(worktree, { throwIfNoEntry: false })?.isDirectory()) return true;
+  const names = candidates as string[];
+  const tracked = leaderTrackedPaths(worktree, base, names, timeout, deadline);
+  if (!tracked) return false;
+  const untracked = names.filter(name => !tracked.has(name));
+  if (untracked.length === 0) return true;
+  const blobs = leaderExpectedBlobs(worktree, commit, untracked, timeout, deadline);
+  if (!blobs) return false;
+  const proven: string[] = [];
+  for (const name of untracked) {
+    remaining(deadline);
+    const oid = blobs.get(name);
+    if (!oid) continue;
+    const path = checkoutFile(worktree, name);
+    if (!path) continue;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() && !stat?.isSymbolicLink()) continue;
+    let content: Buffer;
+    try {
+      content = stat.isSymbolicLink() ? Buffer.from(readlinkSync(path), 'utf8') : readFileSync(path);
+    } catch {
+      continue;
+    }
+    if (gitBlobOid(content, oid.length) === oid) proven.push(name);
+  }
+  setAsideCheckout(worktree, proven, deadline);
   return true;
 }
 
@@ -554,23 +662,40 @@ exec git "$@"`;
         clearInterval(batches);
       }
     };
+    const replaceableAdditions = (root: string) => additions.filter(name => {
+      if (Date.now() >= deadline) throw new DrainTimeout();
+      const path = checkoutFile(root, name);
+      if (!path) return false;
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      // Git can replace a tree containing directories only, but not user files.
+      return !stat || (stat.isDirectory() && emptyDirectoryTree(path));
+    });
+    const journaled = async (name: string, payload: unknown) => {
+      const journal = join(indexDir, name);
+      writeFileSync(journal + '.tmp', JSON.stringify(payload));
+      renameSync(journal + '.tmp', journal);
+      try {
+        return await invoke();
+      } finally {
+        if (!expired) unlinkSync(journal);
+      }
+    };
     if (args[0] === 'merge' && args[1] === '--no-ff') {
-      const replaceable = additions.filter(name => {
-        if (Date.now() >= deadline) throw new DrainTimeout();
-        const path = checkoutFile(cwd, name);
-        if (!path) return false;
-        const stat = lstatSync(path, { throwIfNoEntry: false });
-        // Git can replace a tree containing directories only, but not user files.
-        return !stat || (stat.isDirectory() && emptyDirectoryTree(path));
-      });
-      if (replaceable.length) {
-        const journal = join(indexDir, 'checkout.json');
-        writeFileSync(journal + '.tmp', JSON.stringify({ base: checkoutBase, candidates: replaceable }));
-        renameSync(journal + '.tmp', journal);
-        try {
-          return await invoke();
-        } finally {
-          if (!expired) unlinkSync(journal);
+      const replaceable = replaceableAdditions(cwd);
+      if (replaceable.length) return journaled('checkout.json', { base: checkoutBase, candidates: replaceable });
+    }
+    if (args[0] === 'merge' && args[1] === '--ff-only' && cwd !== mergerPath &&
+        /^[0-9a-f]{40,64}$/i.test(checkoutBase)) {
+      const commit = args.at(-1);
+      if (commit && /^[0-9a-f]{40,64}$/i.test(commit)) {
+        const replaceable = replaceableAdditions(cwd);
+        if (replaceable.length) {
+          return journaled('leader-checkout.json', {
+            worktree: cwd,
+            base: checkoutBase,
+            commit: commit.toLowerCase(),
+            candidates: replaceable,
+          });
         }
       }
     }

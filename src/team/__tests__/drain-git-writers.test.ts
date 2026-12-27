@@ -878,4 +878,51 @@ describe('Team drain Git helper writers', () => {
     git(repoRoot, 'update-ref', 'HEAD', newSha);
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(newSha);
   }, 10000);
+  it.skipIf(process.platform !== 'linux')('reclaims locks for a non-HEAD symbolic ref chain after a killed update-ref', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'alias-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const aliasRef = 'refs/heads/alias-target';
+    git(repoRoot, 'symbolic-ref', aliasRef, leaderRef);
+    const oldSha = git(repoRoot, 'rev-parse', leaderRef);
+    const newSha = git(repoRoot, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'alias target');
+    const altHooks = join(repoRoot, 'alias-hooks');
+    mkdirSync(altHooks);
+    const validator = join(altHooks, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('REAL_GIT', execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('ALT_HOOKS', altHooks);
+    vi.stubEnv('MAIN_DIR', repoRoot);
+    vi.stubEnv('ALIAS_REF', aliasRef);
+    vi.stubEnv('ALIAS_SHA', newSha);
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'exec "$REAL_GIT" -C "$MAIN_DIR" -c core.hooksPath="$ALT_HOOKS" update-ref "$ALIAS_REF" "$ALIAS_SHA"',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(validator + '.ready')).toBe(true);
+      expect(existsSync(join(common, aliasRef + '.lock'))).toBe(true);
+      expect(existsSync(join(common, leaderRef + '.lock'))).toBe(true);
+      expect(existsSync(join(common, 'HEAD.lock'))).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(join(common, aliasRef + '.lock'))).toBe(false);
+    expect(existsSync(join(common, leaderRef + '.lock'))).toBe(false);
+    expect(existsSync(join(common, 'HEAD.lock'))).toBe(false);
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(oldSha);
+    git(repoRoot, 'update-ref', aliasRef, newSha);
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(newSha);
+  }, 10000);
 });
