@@ -6,7 +6,7 @@ import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } fr
 import { readTunerState, setTunerMode } from '../../src/features/tuner/state.js';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { SCHEMA_VERSION } from '../../src/hooks/project-memory/constants.js';
-import { saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
+import { loadProjectMemory, saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../src/hooks/project-memory/types.js';
 
 const script = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
@@ -105,16 +105,26 @@ describe('SessionStart hooks: offline tuner', () => {
     });
     const message = 'From now on use spaces, not tabs.';
     writeTranscript(box, 'tuner-run', [{ role: 'user', text: message, ts: new Date(now - HOUR).toISOString() }]);
+    // The answer proposes the correction, so the run's last write is the saved proposal.
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: message }));
 
     const result = startSession('tuner-run');
 
     expect(result.status).toBe(0);
-    // The run is a detached child. Its model call in the fake log is the proof that it ran; the wait ends on that call.
+    // The run is a detached child: wait until its model call is logged and its last write (the proposal) is saved, so
+    // the child has finished writing before afterEach removes the sandbox.
     const deadline = Date.now() + 25_000;
-    while (!readCalls(box).some((call) => call.prompt.includes(message)) && Date.now() < deadline) {
+    let called = false;
+    let proposalSaved = false;
+    while (Date.now() < deadline) {
+      called = readCalls(box).some((call) => call.prompt.includes(message));
+      const directive = (await loadProjectMemory(box.project))?.userDirectives.find((d) => d.id === 'dir-tabs');
+      proposalSaved = directive?.provisional?.text === 'Use spaces';
+      if (called && proposalSaved) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    expect(readCalls(box).some((call) => call.prompt.includes(message))).toBe(true);
+    expect(called).toBe(true);
+    expect(proposalSaved).toBe(true);
   }, 30_000);
 
   it('with the tuner off, a session start shows the directive without the provisional marker and records no run', async () => {
