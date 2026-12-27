@@ -152,7 +152,7 @@ interface WorkerEntry {
   publicationBlocker?: string;
 }
 
-type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string> };
+type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string>; checkoutRequired?: boolean };
 
 interface WorkerTips {
   workerSha: string;
@@ -524,7 +524,7 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
 
 /** Outcome of moving the leader branch. Only `advanced` moves it. */
 type LeaderAdvance =
-  | { status: 'advanced'; rejectedHookTip?: string }
+  | { status: 'advanced'; rejectedHookTip?: string; checkoutRequired?: boolean }
   | { status: 'moved' }
   | { status: 'blocked'; worktreePath?: string; detail: string };
 
@@ -553,13 +553,48 @@ function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
   }
 }
 
+function hookConfigOverrides(cwd: string, settings: string[]): string[] {
+  if (settings.length === 0) return [];
+  const effective = new Map<string, string[]>();
+  try {
+    for (const entry of gitOutput(cwd, 'config', '--null', '--list').split('\0').filter(Boolean)) {
+      const newline = entry.indexOf('\n');
+      const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
+      const value = newline < 0 ? '' : entry.slice(newline + 1);
+      const values = effective.get(key) ?? [];
+      values.push(value);
+      effective.set(key, values);
+    }
+  } catch {
+    return settings;
+  }
+  const grouped = new Map<string, { settings: string[]; values: string[] }>();
+  for (const setting of settings) {
+    const separator = setting.indexOf('=');
+    const key = (separator < 0 ? setting : setting.slice(0, separator)).toLowerCase();
+    const value = separator < 0 ? '' : setting.slice(separator + 1);
+    const group = grouped.get(key) ?? { settings: [], values: [] };
+    group.settings.push(setting);
+    group.values.push(value);
+    grouped.set(key, group);
+  }
+  const overrides: string[] = [];
+  for (const [key, group] of grouped) {
+    const current = effective.get(key) ?? [];
+    if (current.length === group.values.length && current.every((value, index) => value === group.values[index])) continue;
+    overrides.push(...group.settings);
+  }
+  return overrides;
+}
+
 /**
  * Run the leader's post-merge hook once. Git's `hook run` supplies the hook
  * environment and configuration; older Git falls back to executing the
- * resolved hook directly.
+ * resolved hook directly. Settings the published tree already has are not
+ * replayed, so a hook can change repository config before its child Git commands.
  */
 function runPostMergeHook(cwd: string, settings: string[]): void {
-  const configArgs = settings.flatMap(setting => ['-c', setting]);
+  const configArgs = hookConfigOverrides(cwd, settings).flatMap(setting => ['-c', setting]);
   if (supportsGitHookCommand(cwd, configArgs)) {
     try {
       execFileSync('git', [...configArgs, 'hook', 'run', 'post-merge', '--', '0'], {
@@ -678,7 +713,10 @@ function advanceLeader(
   };
   // Read the ref again right before the update: a reset during the merge must not be carried forward.
   if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
-  if (leaderWt) return fastForwardLeaderWorktree(leaderWt, leaderBranch, leaderSha, mergeCommit);
+  if (leaderWt) {
+    const landed = fastForwardLeaderWorktree(leaderWt, leaderBranch, leaderSha, mergeCommit);
+    return landed.status === 'advanced' ? { status: 'advanced', checkoutRequired: true } : landed;
+  }
 
   // Without a leader checkout, run post-merge against the candidate tree and
   // publish its valid result in the same compare-and-swap. The hook sees the
@@ -713,11 +751,11 @@ function advanceLeader(
   }
   if (currentTip !== leaderSha) return { status: 'moved' };
   const advanced: LeaderAdvance = rejectedHookTip === undefined
-    ? { status: 'advanced' }
-    : { status: 'advanced', rejectedHookTip };
+    ? { status: 'advanced', checkoutRequired: false }
+    : { status: 'advanced', rejectedHookTip, checkoutRequired: false };
   if (leaderWtAfter) {
     const landed = fastForwardLeaderWorktree(leaderWtAfter, leaderBranch, leaderSha, finalTip, true);
-    return landed.status === 'advanced' ? advanced : landed;
+    return landed.status === 'advanced' ? { ...advanced, checkoutRequired: true } : landed;
   }
   try {
     gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, finalTip, leaderSha);
@@ -828,9 +866,11 @@ export async function startMergeOrchestrator(
       const pending = saved.pendingFanOut;
       if (pending?.leaderBranch === leaderBranchName && pending.instanceId === config.instanceId) {
         for (const [name, tips] of Object.entries(pending.workers)) {
-          if (tips && [tips.leaderSha, tips.workerSha, tips.candidate, ...Object.values(tips.receiverBases ?? {})].every(
-            sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
-          )) pendingFanOut.set(name, tips);
+          if (tips
+            && (tips.checkoutRequired === undefined || typeof tips.checkoutRequired === 'boolean')
+            && [tips.leaderSha, tips.workerSha, tips.candidate, ...Object.values(tips.receiverBases ?? {})].every(
+              sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
+            )) pendingFanOut.set(name, tips);
         }
       }
     } catch {
@@ -908,8 +948,8 @@ export async function startMergeOrchestrator(
     return receiverBases;
   }
 
-  function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string): void {
-    pendingFanOut.set(workerName, { ...tips, candidate, receiverBases: collectReceiverBases(workerName) });
+  function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string, checkoutRequired: boolean): void {
+    pendingFanOut.set(workerName, { ...tips, candidate, receiverBases: collectReceiverBases(workerName), checkoutRequired });
     persistState();
   }
 
@@ -1207,6 +1247,11 @@ export async function startMergeOrchestrator(
       entry.baseSha = current.workerSha;
     } else if (!retrying) {
       await fanOutRebase(entry.workerName);
+      const currentPending = pendingFanOut.get(entry.workerName);
+      if (currentPending && Object.keys(currentPending.receiverBases ?? {}).length === 0) {
+        pendingFanOut.delete(entry.workerName);
+        persistState();
+      }
     }
     return undefined;
   }
@@ -1267,13 +1312,15 @@ export async function startMergeOrchestrator(
         // Resume before idle/integrated checks can skip the already published worker.
         const pending = pendingFanOut.get(entry.workerName);
         if (pending && !draining) {
-          let leaderWt: string | undefined;
-          try {
-            leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
-          } catch {
-            return 'publication-blocked';
+          if (pending.checkoutRequired !== false) {
+            let leaderWt: string | undefined;
+            try {
+              leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+            } catch {
+              return 'publication-blocked';
+            }
+            if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           }
-          if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           const result = await finishPublication(entry, pending, pending.candidate);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
           // A blocked receiver must not prevent publication of newer sender work.
@@ -1417,6 +1464,7 @@ export async function startMergeOrchestrator(
         }
         entry.leaderBlockedKey = undefined;
         entry.baseSha = undefined;
+        rememberPendingFanOut(entry.workerName, tips, candidate, landed.checkoutRequired !== false);
         if (landed.rejectedHookTip) {
           const reason = `Post-merge hook produced ${landed.rejectedHookTip}, which does not retain leader ${tips.leaderSha} ` +
             `and worker ${tips.workerSha} history; published the plain merge ${candidate} instead.`;
@@ -1433,7 +1481,6 @@ export async function startMergeOrchestrator(
         try {
           leaderWtAfterPublish = leaderWorktreePath(config.repoRoot, leaderBranchName);
         } catch (err) {
-          rememberPendingFanOut(entry.workerName, tips, candidate);
           return reportBlocked(entry, gitErrorText(err));
         }
         const checkedOut = leaderWtAfterPublish
@@ -1441,7 +1488,6 @@ export async function startMergeOrchestrator(
           : undefined;
         if ((leaderWtBefore && leaderWtAfterPublish !== leaderWtBefore)
           || (leaderWtAfterPublish !== undefined && checkedOut !== leaderBranchName)) {
-          rememberPendingFanOut(entry.workerName, tips, candidate);
           const where = leaderWtAfterPublish ?? leaderWtBefore ?? config.repoRoot;
           const branch = checkedOut ?? gitOutput(where, 'branch', '--show-current');
           const head = gitOutput(where, 'rev-parse', 'HEAD');

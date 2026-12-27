@@ -97,6 +97,27 @@ describe('auto-merge publication', () => {
     expect(git(repoRoot, 'show', 'HEAD:README.md')).toBe('leader\n' + base + 'new worker');
   });
 
+  it('preserves repository config changed by a ref-only post-merge hook', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'counter.txt', '0\n');
+    configureSigning();
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    installGitHook('post-merge', [
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git config --local commit.gpgsign true',
+      'git commit -m "hook signed counter"',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'log', '-1', '--format=%s', `refs/heads/${leaderBranch}`)).toBe('hook signed counter');
+    expect(git(repoRoot, 'log', '-1', '--format=%G?', `refs/heads/${leaderBranch}`)).toBe('G');
+  });
+
   it('signs detached candidates using the leader branch signing configuration', async () => {
     const { repoRoot } = config;
     const policy = leaderPolicy();
@@ -152,6 +173,11 @@ describe('auto-merge publication', () => {
       await handle.registerWorker(receiver.name);
       await handle.registerWorker(worker.name);
     }
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, receiver.branch)).toBe(1);
+    expect(events().filter(event => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(0);
+    const saved = JSON.parse(readFileSync(join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'auto-merge-state.json'), 'utf8'));
+    expect(saved.pendingFanOut.workers[worker.name].checkoutRequired).toBe(true);
     git(repoRoot, 'checkout', leaderBranch);
     if (!restart) {
       writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');

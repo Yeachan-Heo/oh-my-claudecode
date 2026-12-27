@@ -420,6 +420,112 @@ describe('auto-merge post-merge hooks', () => {
     expect(readFileSync(hook + '.calls', 'utf8')).toBe('call\n');
   });
 
+  it.each([false, true])('resumes ref-only pending fan-out after a failed leader checkout lookup (restart: %s)', async restart => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    git(repoRoot, 'checkout', '--detach');
+    config.instanceId = 'same-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'launch';
+    let handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    const leaderWt1 = join(repoRoot, '..', 'pending-wt1');
+    const leaderWt2 = join(repoRoot, '..', 'pending-wt2');
+    const once = join(repoRoot, 'fixture-hooks', 'pending-once');
+    const hook = installGitHook('reference-transaction', [
+      '[ "$1" = committed ] || exit 0',
+      'while read old new ref; do',
+      `  [ "$ref" = "refs/heads/${leaderBranch}" ] || continue`,
+      `  [ -f "${once}" ] && exit 0`,
+      `  touch "${once}"`,
+      `  git worktree add -q --force "${leaderWt1}" "${leaderBranch}" || exit 0`,
+      `  git worktree add -q --force "${leaderWt2}" "${leaderBranch}" || exit 0`,
+      'done',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(existsSync(leaderWt1)).toBe(true);
+    expect(existsSync(leaderWt2)).toBe(true);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'publication_blocked', worker: worker.name }));
+    const saved = JSON.parse(readFileSync(join(repoRoot, '.omc', 'state', 'team', fixture.teamName, 'auto-merge-state.json'), 'utf8'));
+    expect(saved.pendingFanOut.workers[worker.name].checkoutRequired).toBe(false);
+    rmSync(hook);
+    git(repoRoot, 'worktree', 'remove', '--force', leaderWt1);
+    git(repoRoot, 'worktree', 'remove', '--force', leaderWt2);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('');
+
+    if (restart) {
+      await drain(handle);
+      config.serviceGeneration = 2;
+      config.serviceAttemptId = 'recovery';
+      handle = await start();
+      await handle.registerWorker(receiver.name);
+      await handle.registerWorker(worker.name);
+    }
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'next');
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'rebase_succeeded', worker: receiver.name }));
+    expect(ancestryStatus(next)).toBe(0);
+  });
+
+  it('resumes ref-only pending fan-out after a publication completion failure across restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker, receiver] = fixture.workers;
+    git(repoRoot, 'checkout', '--detach');
+    config.instanceId = 'same-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'launch';
+    let handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    const marker = join(repoRoot, '.git', 'published-once');
+    installGitHook('reference-transaction', [
+      '[ "$1" = committed ] || exit 0',
+      'while read old new ref; do',
+      `  [ "$ref" = "refs/heads/${leaderBranch}" ] && touch "${marker}"`,
+      'done',
+    ].join('\n'));
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
+    const shimDir = join(repoRoot, '..', 'rev-parse-shim');
+    mkdirSync(shimDir);
+    writeFileSync(join(shimDir, 'git'), [
+      '#!/bin/sh',
+      `real_git=${JSON.stringify(realGit)}`,
+      `if [ -f "${marker}" ] && [ "$1" = rev-parse ] && [ "$2" = "refs/heads/${leaderBranch}" ]; then`,
+      `  rm -f "${marker}"`,
+      '  echo "simulated publication read failure" >&2',
+      '  exit 1',
+      'fi',
+      'exec "$real_git" "$@"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const originalPath = process.env.PATH;
+    vi.stubEnv('PATH', `${shimDir}:${originalPath ?? ''}`);
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', reason: expect.stringContaining('git_check_failed') }));
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha, receiver.branch)).toBe(1);
+    vi.stubEnv('PATH', originalPath ?? '');
+
+    await drain(handle);
+    config.serviceGeneration = 2;
+    config.serviceAttemptId = 'recovery';
+    handle = await start();
+    await handle.registerWorker(receiver.name);
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'rebase_succeeded', worker: receiver.name }));
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded', worker: worker.name }));
+  });
+
   it('publishes an amended hook merge after a lock clears and the leader gains a checkout', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');
