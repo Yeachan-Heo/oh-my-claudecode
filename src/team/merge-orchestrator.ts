@@ -57,7 +57,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -288,16 +288,6 @@ function gitOutput(cwd: string, ...args: string[]): string {
     stdio: 'pipe',
     windowsHide: true,
   }).trim();
-}
-
-function gitNulPaths(cwd: string, ...args: string[]): string[] {
-  const output = execFileSync('git', [...args, '-z'], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  });
-  return output.split('\0').filter(Boolean);
 }
 
 function isDetachedHead(cwd: string): boolean {
@@ -627,6 +617,244 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
   }
 }
 
+interface IndexEntryState {
+  mode: string;
+  sha: string;
+  stage: number;
+}
+
+interface WorktreeFileState {
+  exists: boolean;
+  kind?: 'file' | 'symlink' | 'other';
+  mode?: string;
+  blob?: string;
+}
+
+interface LeaderPathState {
+  preIndex: IndexEntryState[];
+  preWorktree: WorktreeFileState;
+  candidateIndex: IndexEntryState[];
+  candidateWorktree: WorktreeFileState;
+  matchedCandidate: boolean;
+}
+
+interface LeaderCheckoutState {
+  fileMode: boolean;
+  paths: Map<string, LeaderPathState>;
+}
+
+function sortIndexEntries(entries: IndexEntryState[]): IndexEntryState[] {
+  return [...entries].sort((a, b) => a.stage - b.stage || a.mode.localeCompare(b.mode) || a.sha.localeCompare(b.sha));
+}
+
+function sameIndexEntries(a: IndexEntryState[], b: IndexEntryState[]): boolean {
+  return a.length === b.length && a.every((entry, index) =>
+    entry.mode === b[index].mode && entry.sha === b[index].sha && entry.stage === b[index].stage);
+}
+
+function sameWorktreeFileState(a: WorktreeFileState, b: WorktreeFileState, fileMode: boolean): boolean {
+  if (!a.exists && !b.exists) return true;
+  if (!a.exists || !b.exists || a.kind !== b.kind) return false;
+  if (a.kind === 'other') return false;
+  if (a.blob !== b.blob) return false;
+  if (a.kind === 'file' && fileMode) return a.mode === b.mode;
+  return true;
+}
+
+function candidateWorktreeFileState(mode: string, sha: string): WorktreeFileState {
+  if (mode === '000000' || /^0+$/.test(sha)) return { exists: false };
+  if (mode === '100644' || mode === '100755') return { exists: true, kind: 'file', mode, blob: sha };
+  if (mode === '120000') return { exists: true, kind: 'symlink', mode: '120000', blob: sha };
+  return { exists: true, kind: 'other' };
+}
+
+function readWorktreeFileState(cwd: string, path: string): WorktreeFileState {
+  const absolute = join(cwd, path);
+  let stats: ReturnType<typeof lstatSync>;
+  try {
+    stats = lstatSync(absolute);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { exists: false };
+    if (code === 'ENOTDIR') return { exists: true, kind: 'other' };
+    throw err;
+  }
+  if (stats.isSymbolicLink()) {
+    const blob = execFileSync('git', ['hash-object', '--stdin'], {
+      cwd,
+      input: readlinkSync(absolute),
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim();
+    return { exists: true, kind: 'symlink', mode: '120000', blob };
+  }
+  if (stats.isFile()) {
+    const blob = gitOutput(cwd, 'hash-object', `--path=${path}`, '--', path);
+    return { exists: true, kind: 'file', mode: (stats.mode & 0o100) ? '100755' : '100644', blob };
+  }
+  return { exists: true, kind: 'other' };
+}
+
+function readIndexEntries(cwd: string, paths: string[]): Map<string, IndexEntryState[]> {
+  const entries = new Map<string, IndexEntryState[]>();
+  if (paths.length === 0) return entries;
+  const output = execFileSync('git', [
+    'ls-files', '--stage', '-z', '--', ...paths.map(path => `:(literal)${path}`),
+  ], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  for (const record of output.split('\0')) {
+    if (!record) continue;
+    const tab = record.indexOf('\t');
+    const fields = tab < 0 ? [] : record.slice(0, tab).split(' ');
+    const path = tab < 0 ? '' : record.slice(tab + 1);
+    const stage = fields.length === 3 ? Number(fields[2]) : NaN;
+    if (!path || fields.length !== 3 || !fields[0] || !fields[1] || !Number.isInteger(stage)) {
+      throw new Error(`Unexpected git ls-files entry: ${record}`);
+    }
+    const list = entries.get(path) ?? [];
+    list.push({ mode: fields[0], sha: fields[1], stage });
+    entries.set(path, list);
+  }
+  for (const [path, list] of entries) entries.set(path, sortIndexEntries(list));
+  return entries;
+}
+
+function captureLeaderCheckout(leaderWt: string, leaderSha: string, mergeCommit: string): LeaderCheckoutState {
+  const output = execFileSync('git', [
+    'diff-tree', '-r', '--raw', '-z', '--no-renames', '--no-abbrev', '--no-commit-id', leaderSha, mergeCommit,
+  ], {
+    cwd: leaderWt,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  const parts = output.split('\0');
+  const changes = new Map<string, { mode: string; sha: string }>();
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const header = parts[i];
+    const path = parts[i + 1];
+    if (!header.startsWith(':')) throw new Error(`Unexpected git diff-tree entry: ${header}`);
+    const fields = header.slice(1).split(' ');
+    if (fields.length < 5 || !fields[1] || !fields[3]) throw new Error(`Unexpected git diff-tree header: ${header}`);
+    changes.set(path, { mode: fields[1], sha: fields[3] });
+  }
+  let fileMode = true;
+  try {
+    fileMode = gitOutput(leaderWt, 'config', '--bool', '--get', 'core.filemode') !== 'false';
+  } catch (err) {
+    if ((err as { status?: number }).status !== 1) throw err;
+  }
+  const indexEntries = readIndexEntries(leaderWt, [...changes.keys()]);
+  const paths = new Map<string, LeaderPathState>();
+  for (const [path, change] of changes) {
+    const deleted = change.mode === '000000' || /^0+$/.test(change.sha);
+    const candidateIndex = deleted ? [] : [{ mode: change.mode, sha: change.sha, stage: 0 }];
+    const candidateWorktree = candidateWorktreeFileState(change.mode, change.sha);
+    const preWorktree = readWorktreeFileState(leaderWt, path);
+    paths.set(path, {
+      preIndex: indexEntries.get(path) ?? [],
+      preWorktree,
+      candidateIndex,
+      candidateWorktree,
+      matchedCandidate: sameWorktreeFileState(preWorktree, candidateWorktree, fileMode),
+    });
+  }
+  return { fileMode, paths };
+}
+
+function canRestorePreWorktreeFromIndex(before: LeaderPathState): boolean {
+  if (before.preIndex.length !== 1 || before.preIndex[0].stage !== 0) return false;
+  const entry = before.preIndex[0];
+  if (!before.preWorktree.blob || entry.sha !== before.preWorktree.blob) return false;
+  if (before.preWorktree.kind === 'file') return entry.mode === '100644' || entry.mode === '100755';
+  if (before.preWorktree.kind === 'symlink') return entry.mode === '120000';
+  return false;
+}
+
+function rollbackLeaderCheckout(leaderWt: string, snapshot: LeaderCheckoutState): string[] {
+  const paths = [...snapshot.paths.keys()];
+  const postIndex = readIndexEntries(leaderWt, paths);
+  const indexRestores: Array<{ path: string; entries: IndexEntryState[] }> = [];
+  const removePaths: string[] = [];
+  const checkoutPaths: string[] = [];
+  const blockedPaths = new Set<string>();
+  for (const [path, before] of snapshot.paths) {
+    const afterIndex = postIndex.get(path) ?? [];
+    let indexAction: 'none' | 'restore' | 'blocked' = 'none';
+    if (!sameIndexEntries(afterIndex, before.preIndex)) {
+      indexAction = sameIndexEntries(afterIndex, before.candidateIndex) ? 'restore' : 'blocked';
+    }
+    let worktreeAction: 'none' | 'remove' | 'checkout' | 'blocked' = indexAction === 'blocked' ? 'blocked' : 'none';
+    if (worktreeAction !== 'blocked') {
+      let afterWorktree: WorktreeFileState | undefined;
+      try {
+        afterWorktree = readWorktreeFileState(leaderWt, path);
+      } catch {
+        worktreeAction = 'blocked';
+      }
+      if (afterWorktree && sameWorktreeFileState(afterWorktree, before.preWorktree, snapshot.fileMode)) {
+        worktreeAction = 'none';
+      } else if (afterWorktree && !before.matchedCandidate
+        && sameWorktreeFileState(afterWorktree, before.candidateWorktree, snapshot.fileMode)) {
+        worktreeAction = !before.preWorktree.exists
+          ? 'remove'
+          : canRestorePreWorktreeFromIndex(before) ? 'checkout' : 'blocked';
+      } else {
+        worktreeAction = 'blocked';
+      }
+    }
+    if (indexAction === 'restore') indexRestores.push({ path, entries: before.preIndex });
+    if (worktreeAction === 'remove') removePaths.push(path);
+    if (worktreeAction === 'checkout') checkoutPaths.push(path);
+    if (indexAction === 'blocked' || worktreeAction === 'blocked') blockedPaths.add(path);
+  }
+
+  if (indexRestores.length > 0) {
+    const zeroSha = '0'.repeat(40);
+    const removals = indexRestores.map(({ path }) => `0 ${zeroSha} 0\t${path}\0`).join('');
+    execFileSync('git', ['update-index', '-z', '--index-info'], {
+      cwd: leaderWt,
+      input: removals,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const additions = indexRestores.flatMap(({ path, entries }) =>
+      entries.map(entry => `${entry.mode} ${entry.sha} ${entry.stage}\t${path}\0`)).join('');
+    if (additions) {
+      execFileSync('git', ['update-index', '-z', '--index-info'], {
+        cwd: leaderWt,
+        input: additions,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    }
+  }
+  for (const path of removePaths) rmSync(join(leaderWt, path), { force: true });
+  for (const path of checkoutPaths) {
+    execFileSync('git', ['checkout-index', '--force', '--', path], {
+      cwd: leaderWt,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    const before = snapshot.paths.get(path);
+    if (before && snapshot.fileMode && before.preWorktree.kind === 'file' && before.preWorktree.mode) {
+      const absolute = join(leaderWt, path);
+      const current = (lstatSync(absolute).mode & 0o100) ? '100755' : '100644';
+      if (current !== before.preWorktree.mode) {
+        chmodSync(absolute, before.preWorktree.mode === '100755' ? 0o755 : 0o644);
+      }
+    }
+  }
+  return [...blockedPaths];
+}
+
 /**
  * Fast-forward an existing leader checkout from `leaderSha` to `mergeCommit`.
  * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
@@ -643,9 +871,19 @@ function fastForwardLeaderWorktree(
   suppressHooks = false,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
+  let snapshot: LeaderCheckoutState | undefined;
   try {
     const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
+    try {
+      snapshot = captureLeaderCheckout(leaderWt, leaderSha, mergeCommit);
+    } catch (err) {
+      return {
+        status: 'blocked',
+        worktreePath: leaderWt,
+        detail: `Could not record the leader checkout state before merging; nothing was changed.\n${gitErrorText(err)}`,
+      };
+    }
     const hookArgs: string[] = [];
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();
@@ -653,32 +891,27 @@ function fastForwardLeaderWorktree(
     }
     gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
-    // Git can write the candidate before locking the ref. Undo only that exact
-    // checkout, using a two-tree merge so Git still protects concurrent edits.
-    try {
-      gitOutput(leaderWt, 'diff', '--cached', '--quiet', mergeCommit, '--');
-      gitOutput(leaderWt, 'diff', '--quiet', '--');
-      if (gitOutput(leaderWt, 'branch', '--show-current') === leaderBranch && gitOutput(leaderWt, 'rev-parse', 'HEAD') === leaderSha) {
-        // Never overwrite a removed path that a hook or concurrent process recreated
-        // (even as an ignored file): it is untracked in the candidate index.
-        // Also treat an untracked ancestor of a restored path as a collision.
-        const restored = gitNulPaths(leaderWt, 'diff-tree', '-r', '--diff-filter=A', '--name-only', '--no-renames', mergeCommit, leaderSha);
-        const untracked = [
-          ...gitNulPaths(leaderWt, 'ls-files', '--others', '--exclude-standard'),
-          ...gitNulPaths(leaderWt, 'ls-files', '--others', '--ignored', '--exclude-standard'),
-        ];
-        const collides = restored.some(path => untracked.some(other =>
-          other === path || other.startsWith(`${path}/`) || path.startsWith(`${other}/`)));
-        if (!collides) gitOutput(leaderWt, 'read-tree', '-m', '-u', mergeCommit, leaderSha);
+    // Git can write the candidate before locking the ref. Undo only the paths and
+    // index entries this attempt changed, leaving every earlier state as it was.
+    let rollbackNote: string | undefined;
+    if (snapshot) {
+      try {
+        if (gitOutput(leaderWt, 'branch', '--show-current') === leaderBranch && gitOutput(leaderWt, 'rev-parse', 'HEAD') === leaderSha) {
+          const blocked = rollbackLeaderCheckout(leaderWt, snapshot);
+          if (blocked.length > 0) {
+            rollbackNote = `Could not restore ${blocked.join(', ')} in the leader checkout because it changed while the fast-forward ran; left it untouched. Inspect ${leaderWt} before retrying.`;
+          }
+        }
+      } catch (rollbackErr) {
+        rollbackNote = `Could not roll back the leader checkout at ${leaderWt}; inspect it before retrying: ${gitErrorText(rollbackErr)}`;
       }
-    } catch {
-      // A mismatch or refused rollback leaves the original publication error actionable.
     }
-    const detail = gitErrorText(err);
+    const mergeError = gitErrorText(err);
+    const detail = `${mergeError}${rollbackNote ? `\n${rollbackNote}` : ''}`;
     return {
       status: 'blocked',
       worktreePath: leaderWt,
-      detail: /local changes|would be overwritten|untracked|commit your changes/i.test(detail)
+      detail: /local changes|would be overwritten|untracked|commit your changes/i.test(mergeError)
         ? `Commit or set aside your tracked changes.\n${detail}`
         : detail,
     };
