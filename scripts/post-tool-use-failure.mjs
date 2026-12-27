@@ -9,6 +9,7 @@ import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { isBackgroundCall } from './lib/background-call.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
@@ -329,13 +330,11 @@ function exitAfterAgentPoolTimeout() {
 const OP_MASK_READ_BUDGET_MS = 1_500;
 
 // Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the reservation of a failed
-// background call is dropped, so the call holds no slot. The rule for a background call is the one of isBackgroundCandidate, checked before the
-// import. Fail-open.
+// background call is dropped, so the call holds no slot. Which calls count is decided by background-call.mjs. Fail-open.
 async function releaseBackgroundLimitReservation(payload) {
   const toolName = payload.tool_name || payload.toolName || '';
   const toolInput = payload.tool_input || payload.toolInput || {};
-  const candidate = (toolName === 'Bash' || toolName === 'PowerShell') ? toolInput.run_in_background === true : (toolName === 'Agent' || toolName === 'Task') && toolInput.run_in_background !== false;
-  if (!candidate || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
+  if (!isBackgroundCall(toolName, toolInput, payload) || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
   try {
     const lib = await import(new URL('./lib/background-limit.mjs', import.meta.url).href);
     lib.releaseBackgroundReservation({
