@@ -636,7 +636,7 @@ const file: GroupFile = {
       name: 'OMC_MEDIA_ASK_REMOTE',
       feature: 'media-understanding',
       title: 'Hold back remote speech for media',
-      summary: 'Holds back a remote speech URL for media reading only; voice notes and meetings still send audio.',
+      summary: 'Holds a remote speech URL back from the media hook and media_read only; other audio still goes there.',
       switch: { kind: 'env', env: 'OMC_MEDIA_ASK_REMOTE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
