@@ -440,15 +440,19 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
  * as the body, so a changed recall, priority or tag counts as a change. The text is not masked, so a secret or a private block added after
  * the import counts as a change too.
  */
-async function localDigests(projectRoot: string): Promise<Map<string, string>> {
-  const digests = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), versionOf(element));
+async function localDigests(projectRoot: string): Promise<Map<string, string | null>> {
+  const digests = new Map<string, string | null>();
+  for (const element of await collectElements(projectRoot, { events: false, masked: false })) {
+    const key = keyOf(element);
+    // Two elements with one key (skill files `a/b.md` and `a--b.md` both give `omc--skills--a--b`) get no version: neither can be told apart.
+    digests.set(key, digests.has(key) ? null : versionOf(element));
+  }
   return digests;
 }
 
 /**
- * Removes the stale elements an import created. An element whose version changed since that import is spared. Returns how many were
- * removed and the keys that were spared.
+ * Removes the stale elements an import created. An element whose version changed since that import, or whose key two elements share, is
+ * spared. Returns how many were removed and the keys that were spared.
  */
 async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
   const digests = await localDigests(projectRoot);
@@ -456,6 +460,7 @@ async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): 
   const removable = stale.filter((entry) => {
     const digest = digests.get(keyOf(entry));
     if (digest === undefined) return false;
+    // `null`, a key that two elements share, never matches: neither file is removed.
     if (digest !== entry.sha) {
       spared.add(keyOf(entry));
       return false;
@@ -556,7 +561,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const outcome = new Map<string, Outcome>();
   const kept: KeptLocal[] = [];
   // The digests before the writes: the journal adopts a page only when nobody changed it since this import last wrote it.
-  const before = dryRun ? new Map<string, string>() : await localDigests(projectRoot);
+  const before = dryRun ? new Map<string, string | null>() : await localDigests(projectRoot);
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
@@ -590,7 +595,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     const how = outcome.get(key);
     const adopt = how === 'created' || (how === 'updated' && owned.has(key) && owned.get(key)?.sha === before.get(key));
     const digest = after.get(key);
-    if (!adopt || digest === undefined) continue;
+    // A key with no version after the write (shared by two elements, or gone) is not journaled: the journal claims only files it can tell apart.
+    if (!adopt || typeof digest !== 'string') continue;
     owned.set(key, {
       kind: element.kind,
       id: element.id,
