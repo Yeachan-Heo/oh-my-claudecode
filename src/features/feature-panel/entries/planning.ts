@@ -276,13 +276,7 @@ const file: GroupFile = {
       summary: 'Allow the intent phase of ralplan, which the default flow never enters.',
       switch: { kind: 'env', env: 'OMC_RALPLAN_INTENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'In the intent phase, a Stop is blocked as in planning, up to 30 times. Plugin only.',
-        },
-      ],
+      effects: [],
       surface: 'session',
       needs: [],
       docs: 'skills/ralplan/SKILL.md',
