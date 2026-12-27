@@ -19,6 +19,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
@@ -31,7 +32,7 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import { isActivePage, pageFileExists, renderIndex } from '../hooks/wiki/storage.js';
 import { pageStaleLines, staleSourceChecker, type SourceCheck } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
@@ -69,6 +70,11 @@ interface QueryRow {
   score: number;
   /** Detail lines under the file line: the snippet, or the preview and citation of the memory index. */
   lines: string[];
+}
+
+/** A wiki title holds a credential when the storage masking changes it. A title is a name, so it is refused, not masked. */
+function titleHoldsCredential(title: string): boolean {
+  return maskForStorage(title) !== title;
 }
 
 /** `**Check:**` lines for a page's file sources that changed or are gone; `check` is the checker of the calling tool. */
@@ -178,6 +184,25 @@ export const wikiIngestTool: ToolDefinition<{
   },
   handler: async (args: WikiIngestToolArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
+      // The tags, sources and aliases go into the page as they are, so each is read by the same rule as the title.
+      if ([...args.tags, ...(args.sources ?? []), ...(args.aliases ?? [])].some(titleHoldsCredential)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: a tag, a source or an alias holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -196,7 +221,7 @@ export const wikiIngestTool: ToolDefinition<{
       const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
-        text: args.content,
+        text: maskForStorage(args.content),
         tags: args.tags,
         category: args.category,
         aliases: args.aliases,
@@ -204,7 +229,7 @@ export const wikiIngestTool: ToolDefinition<{
       }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags,
         category: args.category as WikiCategory,
         sources: args.sources,
@@ -542,6 +567,15 @@ export const wikiAddTool: ToolDefinition<{
   },
   handler: async (args: WikiAddArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error adding wiki page: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -556,7 +590,7 @@ export const wikiAddTool: ToolDefinition<{
       const slug = resolvePageFilename(root, args.title);
 
       // Guard: reject if page already exists — use wiki_ingest to merge
-      if (readPage(root, slug)) {
+      if (pageFileExists(root, slug)) {
         return {
           content: [{
             type: 'text' as const,
@@ -570,7 +604,7 @@ export const wikiAddTool: ToolDefinition<{
       const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
-        text: args.content,
+        text: maskForStorage(args.content),
         tags: args.tags || [],
         category: args.category || 'reference',
         aliases: args.aliases,
@@ -578,7 +612,7 @@ export const wikiAddTool: ToolDefinition<{
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags || [],
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,

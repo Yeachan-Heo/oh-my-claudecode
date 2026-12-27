@@ -199,12 +199,14 @@ vi.mock('../../cli/tmux-utils.js', () => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   removeWorkerContainer: (await importOriginal<typeof import('../model-contract.js')>()).removeWorkerContainer,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,

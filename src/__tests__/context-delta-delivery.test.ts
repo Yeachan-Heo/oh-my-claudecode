@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir, homedir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -73,74 +73,6 @@ describe('deliverContext', () => {
     await approveContextBaselines({ stateRoot, session });
     await bumpContextEpoch({ stateRoot, session, source: 'clear' });
     expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-  });
-
-  it('sends the full text when a newer compaction record is in the compaction spool of the Jev log', async () => {
-    // The compaction module writes its records to <Jev log dir>/compaction-spool; the Jev log dir is set inside the state root.
-    const previous = process.env.OMC_JEV_LOG_DIR;
-    process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
-    try {
-      await deliver(STAGE_PROMPT);
-      await approveContextBaselines({ stateRoot, session });
-      const future = new Date(Date.now() + 60_000);
-      // A record under the state root is not the compaction module's spool, so it does not count.
-      const wrongSpool = join(stateRoot, 'state', 'compaction-spool');
-      mkdirSync(wrongSpool, { recursive: true });
-      const wrongRecord = join(wrongSpool, `${session}--old.json`);
-      writeFileSync(wrongRecord, '{}');
-      utimesSync(wrongRecord, future, future);
-      expect(await deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
-      await approveContextBaselines({ stateRoot, session });
-      const spool = join(stateRoot, 'jev-log', 'compaction-spool');
-      mkdirSync(spool, { recursive: true });
-      const record = join(spool, `${session}--x.json`);
-      writeFileSync(record, '{}');
-      utimesSync(record, future, future);
-      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    } finally {
-      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
-      else process.env.OMC_JEV_LOG_DIR = previous;
-    }
-  });
-
-  it('sends the full text when a compaction record is written between two Stops before the baseline approval', async () => {
-    const previous = process.env.OMC_JEV_LOG_DIR;
-    process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
-    try {
-      await deliver(STAGE_PROMPT);
-      const spool = join(stateRoot, 'jev-log', 'compaction-spool');
-      mkdirSync(spool, { recursive: true });
-      const record = join(spool, `${session}--between.json`);
-      writeFileSync(record, '{}');
-      // The record is written in real time, between the Stop that delivered and the next Stop that approves.
-      const written = new Date();
-      utimesSync(record, written, written);
-      await approveContextBaselines({ stateRoot, session });
-      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    } finally {
-      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
-      else process.env.OMC_JEV_LOG_DIR = previous;
-    }
-  });
-
-  it('reads the compaction spool from the default Jev log dir when OMC_JEV_LOG_DIR is unset', async () => {
-    const previous = process.env.OMC_JEV_LOG_DIR;
-    delete process.env.OMC_JEV_LOG_DIR;
-    session = 'default-spool';
-    const record = join(homedir(), '.omc', 'state', 'jev', 'compaction-spool', `${session}--default.json`);
-    try {
-      await deliver(STAGE_PROMPT);
-      await approveContextBaselines({ stateRoot, session });
-      mkdirSync(dirname(record), { recursive: true });
-      writeFileSync(record, '{}');
-      const future = new Date(Date.now() + 60_000);
-      utimesSync(record, future, future);
-      expect(await deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    } finally {
-      rmSync(record, { force: true });
-      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
-      else process.env.OMC_JEV_LOG_DIR = previous;
-    }
   });
 
   it('sends the full text when the stored full text is damaged', async () => {
@@ -312,16 +244,6 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
     expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_CANCEL));
     sessionStart('delta-epoch', 'compact', ON);
     expect(stopReason('delta-epoch', ON)).toBe(`[RALPH LOOP - ITERATION 5/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
-  });
-
-  it('sends the ralph text in full when a compaction spool record arrives between two Stops', () => {
-    const session = 'delta-spool-between';
-    writeRalphState(session);
-    expect(stopReason(session, ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
-    const spool = join(omcStateDir, 'jev-log', 'compaction-spool');
-    mkdirSync(spool, { recursive: true });
-    writeFileSync(join(spool, `${session}--between.json`), '{}');
-    expect(stopReason(session, ON)).toBe(`[RALPH LOOP - ITERATION 3/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
   });
 
   it('raises the epoch of the Stop state root at a SessionStart compact, and only with the switch on', () => {

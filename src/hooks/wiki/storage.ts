@@ -18,6 +18,7 @@ import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync 
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
@@ -410,6 +411,14 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export function pageFileExists(root: string, filename: string): boolean {
+  const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
+  const filePath = safeWikiPath(wikiDir, filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
@@ -477,6 +486,16 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
+  enqueuePublish(root, [{
+    project: root,
+    key: page.filename,
+    kind: 'wiki',
+    title: page.frontmatter.title,
+    body: page.content,
+    tags: page.frontmatter.tags,
+    sources: page.frontmatter.sources,
+    created: page.frontmatter.created,
+  }]);
 }
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */

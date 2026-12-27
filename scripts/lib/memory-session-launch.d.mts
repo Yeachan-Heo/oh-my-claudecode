@@ -13,5 +13,5 @@ export function startMemoryBackupInBackground(
   options: SessionLaunchOptions & { projectRoot: string; omcRoot: string; now?: number },
 ): boolean;
 
-/** Starts the import of the watch roots when OMC_MEMORY_WATCH_ROOTS is set. */
+/** Starts the import of the watch roots when OMC_MEMORY_WATCH_IMPORT=1 and OMC_MEMORY_WATCH_ROOTS is set. */
 export function startWatchRootsInBackground(options: SessionLaunchOptions & { directory: string }): boolean;

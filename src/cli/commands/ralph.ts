@@ -42,7 +42,7 @@ import {
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
-import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
+import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
@@ -162,6 +162,12 @@ Examples:
       }
       if ((options.verify ?? []).length > MAX_VERIFY_COMMANDS) {
         console.error(`ralph afk refused: at most ${MAX_VERIFY_COMMANDS} --verify commands are allowed (got ${options.verify.length})`);
+        process.exitCode = 1;
+        return;
+      }
+      const rejectedVerify = (options.verify ?? []).filter((command) => afkFeedbackCommands([command]).length === 0);
+      if (rejectedVerify.length > 0) {
+        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.join('; ')}`);
         process.exitCode = 1;
         return;
       }
@@ -393,7 +399,24 @@ Examples:
         process.exitCode = 1;
         return;
       }
-      const { commands: feedbackCommands } = resolveFeedbackCommands(directory);
+      const { commands: declaredFeedback, prdError } = resolveFeedbackCommands(directory);
+      if (prdError) {
+        report(`launch refused — ${prdError}`);
+        process.exitCode = 1;
+        return;
+      }
+      const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
+      if (rejectedFeedback.length > 0) {
+        report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.join('; ')}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (declaredFeedback.length > MAX_VERIFY_COMMANDS) {
+        report(`launch refused — at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
+        process.exitCode = 1;
+        return;
+      }
+      const feedbackCommands = afkFeedbackCommands(declaredFeedback);
       const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
       if (!composed.written) {
         report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);
@@ -401,6 +424,7 @@ Examples:
         return;
       }
       process.env.OMC_SESSION_ID = sessionId;
+      process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(feedbackCommands);
       const argv = ralphAfkArgv(mapRunTaskPrompt(executablePlan, composed.stories), [], sessionId);
       const child = defaultSpawnFn('claude', argv, { cwd: directory }) as { pid?: number; on?: (event: string, listener: (error: Error) => void) => void };
       if (typeof child.on === 'function') {
@@ -805,18 +829,27 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
 
     // When there are no feedback commands, current is empty; diff still evaluates properly.
     const diff = diffAgainstBaseline(gateBaseline, current);
-    // A timeout already present in the baseline is environment noise, like a
-    // baseline failure; a new one means the gate could not run at all.
-    const newlyTimedOut = timedOutCommands.filter((command) => !gateBaseline?.commands[command]?.timedOut);
+    // A timed-out command means the gate could not run it, even when the baseline recorded the same timeout.
     const closeoutBlocked = closeout.required && !closeout.satisfied;
     const closeoutNote = closeoutBlocked
       ? 'the PRD is complete but no closeout record matches its criteria revision; run `omc ralph closeout --deslop completed|skipped` before Step 7.6'
       : null;
+    // The deslop record is written before Step 7.6, so only a successful final
+    // verification ends the run and releases the sibling ralph state.
+    const deactivateAfterSuccessfulVerification = () => {
+      // A command that could not run proves nothing, so the state is released only when at least one command ran.
+      const ranAny = Object.values(current).some((entry) => !entry.unrunnable);
+      if (sessionId && closeout.required && closeout.satisfied && ranAny) {
+        deactivateRalphStateForCloseout(closeoutPath(stateRoot, sessionId), sessionId, now);
+      }
+    };
     // When no feedback commands exist, still emit JSON with closeout judgment.
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
       console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, reusedCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
-      return diff.newSignatures.length > 0 || newlyTimedOut.length > 0 || closeoutBlocked ? 1 : 0;
+      const failed = diff.newSignatures.length > 0 || timedOutCommands.length > 0 || closeoutBlocked;
+      if (!failed) deactivateAfterSuccessfulVerification();
+      return failed ? 1 : 0;
     }
     for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${command}" from ${cachePath} (same HEAD and tree)`);
     // Report no commands case only when not outputting JSON (JSON case is above).
@@ -828,14 +861,15 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         return 1;
       } else {
         console.log(message);
+        deactivateAfterSuccessfulVerification();
         return 0;
       }
     }
 
-    if (newlyTimedOut.length > 0) {
+    if (timedOutCommands.length > 0) {
       const budgetSeconds = Math.round((options.timeoutMs ?? DEFAULT_FEEDBACK_TIMEOUT_MS) / 1000);
-      console.log(`ralph verify: ${newlyTimedOut.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
-      for (const command of newlyTimedOut) console.log(`  timed out: ${command}`);
+      console.log(`ralph verify: ${timedOutCommands.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
+      for (const command of timedOutCommands) console.log(`  timed out: ${command}`);
       console.log('  raise the budget with --timeout <seconds> or OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
       const otherNew = diff.newSignatures.filter((signature) => !signature.endsWith(': <command timed out>'));
       if (otherNew.length > 0 && gateBaseline) {
@@ -858,6 +892,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         console.log(`ralph verify: ${closeoutNote}`);
         return 1;
       }
+      if (diff.newSignatures.length === 0) deactivateAfterSuccessfulVerification();
       return 0;
     }
     if (diff.newSignatures.length > 0) {
@@ -871,6 +906,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       console.log(`ralph verify: ${stillUnrunnable.length} feedback command(s) remain unrunnable; no comparison was possible`);
       for (const command of stillUnrunnable) console.log(`  unavailable: ${command}`);
       if (closeoutNote) console.log(`ralph verify: ${closeoutNote}`);
+      if (!closeoutBlocked) deactivateAfterSuccessfulVerification();
       return closeoutBlocked ? 1 : 0;
     }
     const note = diff.resolvedSignatures.length > 0 ? ` (${diff.resolvedSignatures.length} baseline failure(s) resolved)` : '';
@@ -878,6 +914,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       console.log(`ralph verify: ${closeoutNote}`);
       return 1;
     }
+    deactivateAfterSuccessfulVerification();
     console.log(`ralph verify: clean vs baseline${note}${closeout.required ? ' + closeout recorded' : ''}`);
     return 0;
   };

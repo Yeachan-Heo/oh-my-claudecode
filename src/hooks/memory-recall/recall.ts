@@ -12,7 +12,7 @@ import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
-import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
+import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -34,6 +34,11 @@ export interface RecallInput {
   env?: NodeJS.ProcessEnv;
   now?: number;
   /**
+   * The synchronous part of the async hook, which runs on every prompt beside the worker: approved items, reminders and
+   * the external source only. No wiki search, judge, reranker or hint, so it finishes at once.
+   */
+  deterministic?: boolean;
+  /**
    * Epoch ms after which the caller has given up. No judge call starts after it, and a result computed after it
    * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
    */
@@ -49,10 +54,10 @@ export interface RecallResult {
 }
 
 /** Approved items with at least this many shared words are injected. */
-const MIN_HIT = 1;
+export const MIN_HIT = 1;
 /** An approved hit with this many shared words is strong: the wiki search does not run. */
 const STRONG_HIT = 2;
-const MAX_ITEMS = 3;
+export const MAX_ITEMS = 3;
 const SEARCH_LIMIT = 5;
 const PREVIEW_CHARS = 220;
 const HINT_WINDOW_MS = 10 * 60 * 1000;
@@ -69,6 +74,8 @@ interface FreeHit {
   id: string;
   title: string;
   text: string;
+  /** The same window cut from the page after redactSecrets: the only text sent to the judge and the reranker. */
+  judgeText: string;
   /** Only a page with `recall: true` may have its text sent to the judge or the reranker or put in the context. */
   recall: boolean;
 }
@@ -79,7 +86,14 @@ interface Reminder {
   apply: () => void;
 }
 
-function dedupedRecently(state: RecallState, id: string): boolean {
+/** The ids that memory utility attenuated (OMC_MEMORY_UTILITY=1): left out of automatic recall, never deleted. */
+export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+  return new Set(
+    utilityEnabled(env) ? [...utilityEffects(root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+  );
+}
+
+export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
@@ -159,7 +173,8 @@ async function freeHits(root: string, query: string, now: number, literals: read
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal });
+    // The search masks each preview before its window is cut, so a secret cut at the window start is still masked.
+    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal, mask: redactSecrets });
   } catch {
     return [];
   }
@@ -172,10 +187,13 @@ async function freeHits(root: string, query: string, now: number, literals: read
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;
     const maskedContent = maskMemoryText(page.content, literals);
+    // The judge and the reranker get a window cut from the whole page after redactSecrets, so a secret the cut would split is masked.
+    const redactedContent = redactSecrets(maskedContent);
     hits.push({
       id: match.doc.id,
       title: maskMemoryText(match.doc.title, literals),
       text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
+      judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
     });
   }
@@ -197,7 +215,7 @@ async function judgeFreeHits(
   mask: (text: string) => string,
 ): Promise<{ items: MemoryItem[]; verdicts: Array<{ id: string; verdict: string }>; summarized: FreeHit[] }> {
   if (judge && judgeOpen) {
-    const previews = hits.map(hit => hit.text);
+    const previews = hits.map(hit => hit.judgeText);
     if (judge.mode === 'summarize') {
       const answer = await summarizeHits(judge, query, previews, timeoutMs, mask);
       noteJudge(state, answer.ok ? null : answer.reason, now);
@@ -234,14 +252,13 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
   const words = userPromptWords(prompt);
   if (words === null || isNoRecallTurn(prompt, env)) return { mode, context: null };
+  const deterministic = input.deterministic === true;
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
-  const attenuated = new Set(
-    utilityEnabled(env) ? [...utilityEffects(input.utilityRoot)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
-  );
+  const attenuated = attenuatedIds(input.utilityRoot, env);
   const allCandidates = (await loadApprovedCandidates(input.root, now)).map(candidate => ({
     ...candidate,
     title: mask(candidate.title),
@@ -265,8 +282,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.candidate.id, text: hit.candidate.text }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
-  const judge = judgeConfigFrom(env);
-  const rerank = rerankConfigFrom(env);
+  const judge = deterministic ? null : judgeConfigFrom(env);
+  const rerank = deterministic ? null : rerankConfigFrom(env);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -278,7 +295,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const externalSearch = mode === 'on' && pastOK && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.root, query, env, mask).catch(() => null)
     : null;
-  if (pastOK && !strong) {
+  if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
     const freeFound = (await freeHits(input.root, query, now, secrets.literals, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
@@ -296,7 +313,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
         }
         if (!judge && approvedItems.length === 0) pointers = freeFound.map(hit => ({ id: mask(hit.id), title: hit.title }));
       } else if (judgeable.length > 0) {
-        const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.text), timeoutMs);
+        const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.judgeText), timeoutMs);
         if (scores.ok) {
           freeItems = judgeable
             .filter((_, index) => scores.scores[index] >= rerank.threshold)
@@ -362,7 +379,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && pastOK && seenReadyBefore && hintTimeout > 0) {
     const fresh = candidates.find(candidate => seenBefore[candidate.id] !== candidate.sha256);
     if (fresh && hintAllowed(state, now)) {
-      const answer = await hintFor(judge, query, cpSlice(fresh.text, 500), hintTimeout);
+      const answer = await hintFor(judge, query, cpSlice(redactSecrets(fresh.text), 500), hintTimeout);
       noteJudge(state, answer.ok ? null : answer.reason, now);
       if (answer.ok && answer.changes && answer.sentence.trim() !== '') {
         hint = hintBlock(mask(answer.sentence));

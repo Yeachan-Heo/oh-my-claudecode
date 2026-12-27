@@ -53,18 +53,18 @@ describe("cachedPresenceSensor", () => {
     const base: PresenceSensor = {
       screenLock: () => {
         locks += 1;
-        return { state: "locked" };
+        return locked;
       },
       presenceCommandOk: () => false,
     };
-    const sensor = cachedPresenceSensor(base, () => clock);
+    const cached = cachedPresenceSensor(base, () => clock);
 
-    expect(sensor.screenLock()).toEqual({ state: "locked" });
-    expect(sensor.screenLock()).toEqual({ state: "locked" });
+    expect(cached.screenLock()).toEqual(locked);
+    expect(cached.screenLock()).toEqual(locked);
     expect(locks).toBe(1);
 
     clock = 5000;
-    sensor.screenLock();
+    cached.screenLock();
     expect(locks).toBe(2);
   });
 });

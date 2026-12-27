@@ -17,6 +17,8 @@ interface Rig {
   modelSend(event: Record<string, unknown>): void;
   twilioSend(event: Record<string, unknown>): void;
   start(record: CallRecord): Promise<void>;
+  hangUpTwilio(): void;
+  modelClosed(): boolean;
   close(): Promise<void>;
 }
 
@@ -31,17 +33,29 @@ async function waitUntil(check: () => boolean): Promise<void> {
   if (!check()) throw new Error('condition not reached');
 }
 
+/** Holds the session connection until `gate` resolves, so a test can end the media stream while the session connects. */
+function gatedConnect(gate: Promise<void>) {
+  return async (url: string, headers: Record<string, string>): Promise<WsConnection> => {
+    await gate;
+    return connectWebSocket(url, headers);
+  };
+}
+
 async function startRig(root: string, consult: (question: string) => Promise<string>, connect?: RealtimeSettings['connect']): Promise<Rig> {
   const modelMessages: Array<Record<string, unknown>> = [];
   const modelAuthorization: string[] = [];
   const twilioMessages: Array<Record<string, unknown>> = [];
   let modelSide: WsConnection | undefined;
   let twilioSide: WsConnection | undefined;
+  let modelClosed = false;
 
   const modelServer = createServer();
   modelServer.on('upgrade', (request, socket, head) => {
     modelAuthorization.push(String(request.headers.authorization));
     modelSide = acceptWebSocket(request, socket, head);
+    modelSide?.on('close', () => {
+      modelClosed = true;
+    });
     modelSide?.on('message', (text: string) => {
       const event = JSON.parse(text) as Record<string, unknown>;
       modelMessages.push(event);
@@ -78,6 +92,12 @@ async function startRig(root: string, consult: (question: string) => Promise<str
     },
     twilioSend(event) {
       twilioSide?.send(JSON.stringify(event));
+    },
+    hangUpTwilio() {
+      twilioSide?.close();
+    },
+    modelClosed() {
+      return modelClosed;
     },
     async start(record) {
       twilioSide = await connectWebSocket(`ws://127.0.0.1:${mediaPort}/voice/media/${record.streamSecret}`);
@@ -176,34 +196,59 @@ describe('realtime voice bridge', () => {
     expect(calls).toEqual(['close']);
   });
 
-  it('refuses agent_consult when the call policy is none', async () => {
+  it('refuses the media stream of a realtime call with policy none, so no session opens', async () => {
     rig = await startRig(root, async () => 'nie powinno się pojawić');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
+    await expect(rig.start(record)).rejects.toThrow();
+    expect(rig.modelMessages).toEqual([]);
+    expect(rig.manager.get(record.callId).state).toBe('initiated');
+  });
+
+  it('a consult that throws gives the session an error output, and the call goes on', async () => {
+    rig = await startRig(root, async () => {
+      throw new Error('model unavailable');
+    });
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'safe-read-only' });
     await rig.start(record);
+    // The session socket exists once the model has received session.start; only then can the test send from the model side.
     await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'session.start') ?? false);
+    await waitUntil(() => rig?.manager.get(record.callId).state === 'answered');
     rig.modelSend({
       type: 'response.event',
+      event_id: 'e2',
+      delegation_id: 'd2',
       event: {
         type: 'response.output_item.done',
         item: { type: 'function_call', name: 'agent_consult', call_id: 'call_2', arguments: '{"question":"Ile?"}' },
       },
     });
-    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'response.item.create') ?? false);
-    const result = rig.modelMessages.find((event) => event.type === 'response.item.create') as { item: { output: string } };
-    expect(JSON.parse(result.item.output)).toEqual({ error: 'agent_consult is refused: the call policy is none' });
+    // The session gets the error as the tool output and is asked to answer: the second response.create comes after that.
+    await waitUntil(() => (rig?.modelMessages.filter((event) => event.type === 'response.create').length ?? 0) >= 2);
+    const result = rig.modelMessages.find((event) => event.type === 'response.item.create') as { item: { call_id: string; output: string } };
+    expect(result.item.call_id).toBe('call_2');
+    expect(JSON.parse(result.item.output)).toEqual({ error: 'model unavailable' });
+    expect(rig.manager.get(record.callId).state).toBe('answered');
   });
 
-  it('keeps the session silent when the policy is none: no turn is asked for and no audio goes either way', async () => {
+  it('refuses agent_consult when the call policy is none', async () => {
     rig = await startRig(root, async () => 'nie powinno się pojawić');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });
-    await rig.start(record);
-    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'session.start') ?? false);
+    await expect(rig.manager.consult(record.callId, 'Ile?')).rejects.toThrow('agent_consult is refused: the call policy is none');
+  });
 
-    rig.twilioSend({ event: 'media', media: { payload: Buffer.alloc(160, 0xff).toString('base64') } });
-    rig.modelSend({ type: 'session.output_audio.delta', delta: Buffer.alloc(480 * 2).toString('base64') });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(rig.modelMessages.map((event) => event.type)).toEqual(['session.start']);
-    expect(rig.twilioMessages.filter((event) => event.event === 'media')).toEqual([]);
+  it('closes the session that finishes connecting after the media stream has ended', async () => {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    rig = await startRig(root, async () => 'x', gatedConnect(gate));
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'safe-read-only' });
+    await rig.start(record);
+    rig.hangUpTwilio();
+    await waitUntil(() => rig?.manager.get(record.callId).state === 'completed');
+    openGate();
+    await waitUntil(() => rig?.modelClosed() ?? false);
+    expect(rig.modelMessages.some((event) => event.type === 'session.start')).toBe(false);
   });
 
   it('closes the media socket for a path with no open realtime call', async () => {

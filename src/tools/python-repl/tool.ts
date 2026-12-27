@@ -6,7 +6,7 @@
  *
  * Actions:
  * - execute: Run Python code in the persistent environment
- * - interrupt: Send interrupt to running code with signal escalation
+ * - interrupt: Stop running code; the session state is kept, signals only escalate
  * - reset: Clear the execution namespace
  * - get_state: Get memory usage and variable list
  *
@@ -15,6 +15,7 @@
 
 import { z } from 'zod';
 import type {
+  BridgeMeta,
   PythonReplInput,
   ExecuteResult,
   StateResult,
@@ -275,6 +276,17 @@ function formatResetResult(result: ResetResult, sessionId: string): string {
   return lines.join('\n');
 }
 
+/** The detail of a cancelled call that never took the session: its code was not run. */
+const CANCELLED_BEFORE_RUN = 'The task was cancelled before its code ran: nothing was executed in this session.';
+/** The detail of a cancelled execute: its bridge was stopped, so the session's variables are gone. */
+const CANCELLED_WHILE_RUNNING =
+  'The task was cancelled while its code ran. The bridge of this session was stopped, so its variables are lost; ' +
+  'the next execute starts a new bridge.';
+
+function formatCancelledResult(sessionId: string, detail: string): string {
+  return ['=== Python REPL Cancelled ===', `Session: ${sessionId}`, 'Status: cancelled', '', detail].join('\n');
+}
+
 /**
  * Format interrupt result into a readable string.
  */
@@ -296,7 +308,12 @@ function formatInterruptResult(
   }
   lines.push('');
 
-  lines.push('=== Execution Interrupted ===');
+  if (result.status === 'interrupted' || result.status === 'force_killed') {
+    lines.push('=== Execution Interrupted ===');
+  }
+  if (result.status === 'force_killed') {
+    lines.push('The bridge was stopped: the variables of this session are lost. The next execute starts a new bridge.');
+  }
 
   return lines.join('\n');
 }
@@ -520,43 +537,45 @@ async function handleGetState(sessionId: string, socketPath: string): Promise<st
 }
 
 /**
- * Handle the 'interrupt' action - stop running code with signal escalation.
+ * Handle the 'interrupt' action. The bridge stops the running execute and keeps the session
+ * namespace. Signal escalation is only for a bridge that does not answer or code that does not
+ * stop within the grace period (for example a long C call).
  */
 async function handleInterrupt(
   sessionId: string,
   socketPath: string,
   gracePeriodMs: number = 5000
 ): Promise<string> {
-  // First try graceful interrupt via socket
+  let result: InterruptResult | null = null;
   try {
-    const result = await sendSocketRequest<InterruptResult>(
+    result = await sendSocketRequest<InterruptResult>(
       socketPath,
       'interrupt',
       {},
       Math.min(gracePeriodMs, 5000)
     );
-
-    return formatInterruptResult(
-      {
-        ...result,
-        status: result.status || 'interrupted',
-        terminatedBy: 'graceful',
-      },
-      sessionId
-    );
   } catch {
-    // Graceful interrupt failed - escalate with signals
-    const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+    result = null;
+  }
 
+  if (result && result.status !== 'still_running') {
     return formatInterruptResult(
-      {
-        status: 'force_killed',
-        terminatedBy: escalationResult.terminatedBy,
-        terminationTimeMs: escalationResult.terminationTimeMs,
-      },
+      result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result,
       sessionId
     );
   }
+
+  // Graceful interrupt failed - escalate with signals
+  const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+
+  return formatInterruptResult(
+    {
+      status: 'force_killed',
+      terminatedBy: escalationResult.terminatedBy,
+      terminationTimeMs: escalationResult.terminationTimeMs,
+    },
+    sessionId
+  );
 }
 
 // =============================================================================
@@ -578,7 +597,12 @@ async function handleInterrupt(
  * });
  * ```
  */
-export async function pythonReplHandler(input: PythonReplInput): Promise<string> {
+export async function pythonReplHandler(
+  input: PythonReplInput,
+  options: { signal?: AbortSignal } = {},
+): Promise<string> {
+  // Aborted when the MCP task that runs this call is cancelled.
+  const { signal } = options;
   // Step 1: Validate input with Zod
   const parseResult = pythonReplSchema.safeParse(input);
   if (!parseResult.success) {
@@ -650,15 +674,22 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
   // Step 4: Acquire session lock
   const lock = new SessionLock(sessionId);
   try {
-    await lock.acquire(queueTimeout);
+    await lock.acquire(queueTimeout, signal);
   } catch (error) {
+    // A cancelled call that waits for the lock gives up its place in the queue: its code never runs.
+    if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
     if (error instanceof LockTimeoutError) {
       return formatLockTimeoutError(error, sessionId);
     }
     return formatGeneralError(error as Error, sessionId, action);
   }
 
+  // The bridge stop a cancel starts for this call's execute. The lock is released only after it has finished.
+  let stopping: Promise<unknown> | undefined;
   try {
+    // A call cancelled after it took the lock neither starts a bridge nor runs its code.
+    if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
+
     // Reset on a session without a bridge has nothing to clear: report that instead of spawning one.
     if (action === 'reset' && !(await findLiveBridge(sessionId))) {
       return [
@@ -671,7 +702,7 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
     }
 
     // Step 5: Ensure bridge is running
-    let meta;
+    let meta: BridgeMeta;
     try {
       meta = await ensureBridge(sessionId, projectDir);
     } catch (error) {
@@ -688,7 +719,15 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
 
     // Step 6: Dispatch to action handler
     switch (action) {
-      case 'execute':
+      case 'execute': {
+        if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
+        // Only this call's own execute is stopped by a cancel. The stop starts here, not in the task store, so it
+        // never reaches the code of another call. It is added right before the request, so no other request is in between.
+        // A cancel stops the bridge itself: an interrupt request that arrives before the code runs is answered idle.
+        const stopBridge = (): void => {
+          stopping = killBridgeWithEscalation(sessionId).catch(() => undefined);
+        };
+        signal?.addEventListener('abort', stopBridge, { once: true });
         try {
           return await handleExecute(
             sessionId,
@@ -698,10 +737,13 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
             executionLabel
           );
         } catch (error) {
+          if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_WHILE_RUNNING);
           // On connection error, try respawning the bridge once
           if (error instanceof SocketConnectionError) {
             try {
               meta = await spawnBridgeServer(sessionId, projectDir);
+              // A cancel during the respawn must not send the code to the new bridge.
+              if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
               return await handleExecute(
                 sessionId,
                 meta.socketPath,
@@ -719,7 +761,10 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
             }
           }
           return formatGeneralError(error as Error, sessionId, action);
+        } finally {
+          signal?.removeEventListener('abort', stopBridge);
         }
+      }
 
       case 'reset':
         return await handleReset(sessionId, meta.socketPath);
@@ -748,7 +793,9 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
         ].join('\n');
     }
   } finally {
-    // Step 7: Always release lock
+    // Step 7: Always release lock. After a cancel, that waits for the bridge stop to finish, including signal escalation
+    // and removal of the old bridge's socket, so the next call never binds a new bridge to a path still being cleaned up.
+    if (stopping) await stopping;
     await lock.release();
   }
 }
@@ -768,8 +815,8 @@ export const pythonReplTool = {
     'Actions: execute (run code), interrupt (stop execution), reset (clear state), get_state (view memory/variables). ' +
     PYTHON_REPL_SANDBOX_BOUNDARY,
   schema: pythonReplSchema.shape,
-  handler: async (args: unknown) => {
-    const output = await pythonReplHandler(args as PythonReplInput);
+  handler: async (args: unknown, options?: { signal?: AbortSignal }) => {
+    const output = await pythonReplHandler(args as PythonReplInput, options);
     return {
       content: [{ type: 'text' as const, text: output }],
     };

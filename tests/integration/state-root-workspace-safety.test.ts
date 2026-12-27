@@ -115,3 +115,21 @@ describe('state-root: workspace marker safety in the inline fallback', () => {
     }
   });
 });
+
+describe('state-root: projectRootOf from a subdirectory of a repository', () => {
+  it('returns the repository root as text, not an object', async () => {
+    const { projectRootOf } = await import('../../scripts/lib/state-root.mjs');
+    const { execFileSync } = await import('node:child_process');
+    const { realpathSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'state-root-repo-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const sub = join(repo, 'src', 'deep');
+      mkdirSync(sub, { recursive: true });
+      expect(projectRootOf(sub)).toBe(repo);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

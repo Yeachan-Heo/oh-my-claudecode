@@ -1,0 +1,64 @@
+
+   > NX   Running target build for project p0
+   > NX   Running target build for project p1
+   > NX   Running target build for project p2
+   > NX   Running target build for project p3
+   > NX   Running target build for project p4
+   > NX   Running target build for project p5
+   > NX   Running target build for project p6
+   > NX   Running target build for project p7
+   > NX   Running target build for project p8
+   > NX   Running target build for project p9
+   > NX   Running target build for project p10
+   > NX   Running target build for project p11
+   > NX   Running target build for project p12
+   > NX   Running target build for project p13
+   > NX   Running target build for project p14
+   > NX   Running target build for project p15
+   > NX   Running target build for project p16
+   > NX   Running target build for project p17
+   > NX   Running target build for project p18
+   > NX   Running target build for project p19
+   > NX   Running target build for project p20
+   > NX   Running target build for project p21
+   > NX   Running target build for project p22
+   > NX   Running target build for project p23
+   > NX   Running target build for project p24
+   > NX   Running target build for project p25
+   > NX   Running target build for project p26
+   > NX   Running target build for project p27
+   > NX   Running target build for project p28
+   > NX   Running target build for project p29
+   > NX   View logs at /tmp/.nx/runs/0000
+   > NX   View logs at /tmp/.nx/runs/0001
+   > NX   View logs at /tmp/.nx/runs/0002
+   > NX   View logs at /tmp/.nx/runs/0003
+   > NX   View logs at /tmp/.nx/runs/0004
+   > NX   View logs at /tmp/.nx/runs/0005
+   > NX   View logs at /tmp/.nx/runs/0006
+   > NX   View logs at /tmp/.nx/runs/0007
+   > NX   View logs at /tmp/.nx/runs/0008
+   > NX   View logs at /tmp/.nx/runs/0009
+   > NX   View logs at /tmp/.nx/runs/0010
+   > NX   View logs at /tmp/.nx/runs/0011
+   > NX   View logs at /tmp/.nx/runs/0012
+   > NX   View logs at /tmp/.nx/runs/0013
+   > NX   View logs at /tmp/.nx/runs/0014
+   > NX   View logs at /tmp/.nx/runs/0015
+   > NX   View logs at /tmp/.nx/runs/0016
+   > NX   View logs at /tmp/.nx/runs/0017
+   > NX   View logs at /tmp/.nx/runs/0018
+   > NX   View logs at /tmp/.nx/runs/0019
+   > NX   View logs at /tmp/.nx/runs/0020
+   > NX   View logs at /tmp/.nx/runs/0021
+   > NX   View logs at /tmp/.nx/runs/0022
+   > NX   View logs at /tmp/.nx/runs/0023
+   > NX   View logs at /tmp/.nx/runs/0024
+   > NX   View logs at /tmp/.nx/runs/0025
+   > NX   View logs at /tmp/.nx/runs/0026
+   > NX   View logs at /tmp/.nx/runs/0027
+   > NX   View logs at /tmp/.nx/runs/0028
+   > NX   View logs at /tmp/.nx/runs/0029
+———————————————————————————————————————
+Compiled successfully.
+Output: dist/apps/app

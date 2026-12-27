@@ -13,7 +13,7 @@ const config: MsgraphReceiverConfig = {
 
 function batch(id: string): string {
   return JSON.stringify({
-    value: [{ id, resource: "users/USER-1/onlineMeetings('M')/transcripts('T')", changeType: 'created', clientState: 'state-1' }],
+    value: [{ id, resource: 'communications/onlineMeetings/M/transcripts/T', changeType: 'created', clientState: 'state-1' }],
   });
 }
 
@@ -26,7 +26,7 @@ describe('receiver answers 5xx when a notification cannot be taken', () => {
         throw new Error('disk full');
       }
     });
-    const receiver = await startReceiver({ config, onNotification, onLifecycle: vi.fn() });
+    const receiver = await startReceiver({ config, onNotification });
     try {
       const url = `http://127.0.0.1:${receiver.port}/msgraph`;
       const headers = { 'Content-Type': 'application/json' };

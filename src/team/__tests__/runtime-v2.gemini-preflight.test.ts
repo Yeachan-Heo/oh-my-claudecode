@@ -88,6 +88,7 @@ vi.mock('../tmux-session.js', async importOriginal => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
@@ -95,6 +96,7 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,

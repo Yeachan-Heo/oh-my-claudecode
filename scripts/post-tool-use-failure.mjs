@@ -13,14 +13,16 @@ import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
-// Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
-// and final thresholds. Unused while the switch is off.
-import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+// Repeated-failure series helpers: the series key, the call key that a successful call ends the series
+// with (jev-failure-series.mjs), and the nudge and final thresholds.
+import { callKey, errorSeriesKey, finalThreshold, nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
-import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { documentReadNote } from './lib/document-read-hint.mjs';
+import { reportStuckHint } from './lib/report-stuck-hint.mjs';
+import { loadSecretLiterals, maskedCallData, withheldCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
@@ -122,7 +124,6 @@ function resolveErrorStatePaths(omcRoot, sessionId) {
 }
 
 // Constants
-const RETRY_WINDOW_MS = 60000; // 60 seconds
 // Package gap of the one-attempt-per-model-response rule: two failures of one series within this
 // window count as a single attempt when no stronger package key is available.
 const PACKAGE_GAP_MS = 2000;
@@ -237,37 +238,17 @@ function readErrorState(statePath) {
   }
 }
 
-// Calculate retry count
-function calculateRetryCount(existingState, toolName, currentTime) {
-  if (!existingState || existingState.tool_name !== toolName) {
-    return 1; // First failure for this tool
-  }
-
-  const lastErrorTime = new Date(existingState.timestamp).getTime();
-  // Guard against NaN from invalid timestamps
-  if (!Number.isFinite(lastErrorTime)) {
-    return 1; // Treat as first failure if timestamp is invalid
-  }
-  const timeDiff = currentTime - lastErrorTime;
-
-  if (timeDiff > RETRY_WINDOW_MS) {
-    return 1; // Outside retry window, reset count
-  }
-
-  return (existingState.retry_count || 1) + 1;
-}
-
 // Repeated-failure series, keyed by (tool, error signature) instead of the bare tool name. A
 // mutating command with a recognized target path keys the series by the path instead, so one file
-// ground in a circle by different methods is one series. The window and the package rule (one
-// attempt per model response) follow the retry window above.
-function countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey) {
+// ground in a circle by different methods is one series. The package rule (one attempt per model
+// response) is kept; the series window is SERIES_WINDOW_MS.
+function countFailureSeries(existingState, seriesKey, currentTime, packageKey) {
+  // The key already holds the tool name, and the stored `tool_name` may be cut by the state limit.
   const sameSeries = existingState
     && existingState.version === 2 // an old (pre-series) or broken state starts a fresh series
-    && existingState.tool_name === toolName
     && existingState.error_key === seriesKey
     && Number.isFinite(new Date(existingState.timestamp).getTime());
-  if (!sameSeries || currentTime - new Date(existingState.timestamp).getTime() > RETRY_WINDOW_MS) {
+  if (!sameSeries || currentTime - new Date(existingState.timestamp).getTime() > SERIES_WINDOW_MS) {
     return { n: 1, newAttempt: true, newSeries: true };
   }
   const samePackage = packageKey
@@ -287,6 +268,20 @@ function seriesEndStateText(toolName, n) {
   return `[OMC FAILURE SERIES: FINAL] Tool "${toolName}" has failed ${n} times with the same signature: two different methods failed. Stop retrying the same approach: try a different command or check dependencies; if the remaining work cannot be performed, end the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; further repeats of the same action change nothing.`;
 }
 
+// Cuts every string longer than `limit` in the latest call and in each series entry; the hash keys stay whole.
+function cutStrings(state, limit) {
+  const cut = (entry) => {
+    const out = { ...entry };
+    for (const k of Object.keys(out)) {
+      if (typeof out[k] === 'string' && !k.endsWith('_key') && out[k].length > limit) out[k] = out[k].slice(0, limit);
+    }
+    return out;
+  };
+  const out = cut(state);
+  if (Array.isArray(state.series)) out.series = state.series.map(cut);
+  return out;
+}
+
 // Write the failure-series state (version 2) under a hard byte limit: when the JSON exceeds it,
 // string fields are progressively cut until it fits. Fail-open like the base write.
 function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, additional = {}) {
@@ -304,18 +299,53 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
   try {
     let text = JSON.stringify(errorState, null, 2);
     if (Buffer.byteLength(text) > STATE_LIMIT_BYTES) {
-      let trimmed = { ...errorState };
+      let trimmed = errorState;
       for (const limit of [1200, 800, 400, 200, 100, 50, 20, 8]) {
-        for (const k of Object.keys(trimmed)) {
-          if (typeof trimmed[k] === 'string' && trimmed[k].length > limit) trimmed[k] = trimmed[k].slice(0, limit);
-        }
+        trimmed = cutStrings(trimmed, limit);
         text = JSON.stringify(trimmed, null, 2);
         if (Buffer.byteLength(text) <= STATE_LIMIT_BYTES) break;
+      }
+      // Last resort: the oldest other series go one at a time (`series` is newest first); the latest call stays.
+      while (Buffer.byteLength(text) > STATE_LIMIT_BYTES && Array.isArray(trimmed.series) && trimmed.series.length > 0) {
+        trimmed = { ...trimmed, series: trimmed.series.slice(0, -1) };
+        text = JSON.stringify(trimmed, null, 2);
       }
       errorState = trimmed;
     }
     atomicWriteFileSync(resolvedPath, text);
   } catch {}
+}
+
+// The state keeps the recent series: the latest call at the top level, the other series in `series` (newest first).
+// At most SERIES_KEEP series in all, under SERIES_LIST_LIMIT_BYTES for the `series` list,
+// so alternating failures of two commands each reach the threshold.
+const SERIES_KEEP = 5;
+const SERIES_LIST_LIMIT_BYTES = 4096;
+
+// The stored series of an error key: the top level or an entry of `series`, or null.
+function seriesOf(state, seriesKey) {
+  const entries = [state, ...(Array.isArray(state?.series) ? state.series : [])];
+  return entries.find((e) => e && e.error_key === seriesKey) ?? null;
+}
+
+// The `series` list written with this call: the other kept series by recency. The call's own series is the
+// top level, so it is left out here; a stored entry with the same key is replaced by it.
+function recentSeries(state, own) {
+  const seen = new Set([own.error_key]);
+  const others = [state, ...(Array.isArray(state?.series) ? state.series : [])]
+    .filter((e) => e && typeof e === 'object' && typeof e.error_key === 'string')
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  const list = [];
+  for (const e of others) {
+    if (seen.has(e.error_key)) continue;
+    seen.add(e.error_key);
+    const entry = { ...e };
+    delete entry.series;
+    list.push(entry);
+  }
+  let kept = list.slice(0, SERIES_KEEP - 1);
+  while (kept.length > 0 && Buffer.byteLength(JSON.stringify(kept)) > SERIES_LIST_LIMIT_BYTES) kept = kept.slice(0, -1);
+  return kept;
 }
 
 // Write error state to a pre-resolved statePath (session-scoped or legacy)
@@ -342,10 +372,16 @@ function shouldSuppressOptionalStartupMethodNotFound(toolName, error) {
   return /\bmethod not found\b/i.test(String(error || ''));
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1): releases the reservation of a failed Agent/Task call. The
-// pool module is imported only when the variable is set, so with it unset this hook does no extra
-// work. The pool is independent of the skip switches and of the early returns below, and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling): releases the reservation of a failed Agent/Task call. The pool module
+// and the spend policy are imported only when one of them is set, so with both unset this hook does no extra work. The pool is
+// independent of the skip switches and of the early returns below, and fails open.
+async function agentPoolEnabled() {
+  if (String(process.env.OMC_JEV_POOL ?? '').trim() === '1') return true;
+  // spendPolicy is null unless a ceiling variable is non-empty, so without one the module is not loaded.
+  if (!String(process.env.OMC_SPEND_CEILING_TOKENS ?? '').trim() && !String(process.env.OMC_SPEND_CEILING_USD ?? '').trim()) return false;
+  const { spendPolicy } = await import('./lib/spend-admission.mjs');
+  return spendPolicy(process.env) !== null;
+}
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
@@ -355,7 +391,7 @@ const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
 async function runAgentPool(data) {
-  if (!agentPoolEnabled()) return;
+  if (!(await agentPoolEnabled())) return;
   let timer;
   try {
     const step = import('./lib/jev-pool.mjs').then(({ handlePoolHookEvent }) => handlePoolHookEvent(data));
@@ -408,6 +444,9 @@ function exitAfterAgentPoolTimeout() {
   process.stdout.write('', () => process.exit(process.exitCode ?? 0));
 }
 
+// The 1Password reads of this hook: its timeout in hooks.json is 3 seconds, shorter than the one of PostToolUse.
+const OP_MASK_READ_BUDGET_MS = 1_500;
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -419,7 +458,7 @@ async function main() {
     _skipHooks.includes('post-tool-use-failure') ||
     _skipHooks.includes('post-tool-use')
   ) {
-    if (agentPoolEnabled()) {
+    if (await agentPoolEnabled()) {
       try { await runAgentPool(JSON.parse(await readStdin())); } catch { /* fail-open */ }
     }
     console.log(JSON.stringify({ continue: true }));
@@ -428,10 +467,12 @@ async function main() {
 
   try {
     const input = await readStdin();
-    const data = JSON.parse(input);
+    const parsed = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
-    // maskedData; a sink that only matches a path, a command or the error reads data.
-    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
+    // maskedData; a sink that only matches a path, a command or the error reads data. When a value the command used cannot be read,
+    // data carries the notice in place of its output and error, so no sink receives them.
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput, OP_MASK_READ_BUDGET_MS);
+    const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
@@ -474,10 +515,19 @@ async function main() {
       } catch { /* best-effort */ }
     }
 
+    // Session journal (OMC_COMPACT_STATE=1): the error goes to the journal too, without Jev (see session-journal.mjs).
+    if (process.env.OMC_COMPACT_STATE === '1' && !data?.is_interrupt) {
+      try {
+        (await import('./lib/session-journal.mjs')).recordToolEvent('failure', maskedData, await resolveOmcStateRoot(data.cwd || data.directory || process.cwd()));
+      } catch { /* never breaks the hook */ }
+    }
+
     // Official SDK fields (snake_case)
     const toolName = data.tool_name || '';
     const toolInput = data.tool_input;
     const error = data.error || '';
+    // The TDD verdict and the failure signature read the real error in memory; the files get only the verdict and the hashes.
+    const realError = parsed.error || '';
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
@@ -486,10 +536,10 @@ async function main() {
     // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        // Under `omc secret proxy ... -- bash -c '<command>'` the writes and the test are the inner command's, as in post-tool-verifier.mjs.
+        // Under `omc secret proxy ... -- bash -c '<command>'` (the secrets group runs a command with a marker through it) the writes and the test are the inner command's, as in post-tool-verifier.mjs.
         const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
-        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(realError, command) ? tddFieldsOfBash(command, { failed: true, output: realError }) : [];
         if (edit.length > 0 || fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           // The edit is stamped before the run, as in post-tool-verifier.mjs: the order of the two is kept.
@@ -544,11 +594,11 @@ async function main() {
       try { mkdirSync(stateDir, { recursive: true }); } catch {}
     }
 
-    // Opt-in repeated-failure series (OMC_JEV_FAILURE_SERIES=1, default off): failures of the
-    // same tool call signature are counted per session; at the nudge threshold the hook adds a
-    // nudge to the guidance, at the final threshold it escalates once per series. Without the
-    // variable the hook behaves exactly as before.
-    const failureSeriesEnabled = String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() === '1';
+    // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0): failures of the same tool call
+    // signature are counted per session; at the nudge threshold the hook adds a nudge to the
+    // guidance, at the final threshold it escalates once per series. With the switch at 0 the hook
+    // counts nothing and keeps the base guidance.
+    const failureSeriesEnabled = String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() !== '0';
 
     // Hoist retryCount so it is accessible for guidance generation after the lock
     let retryCount = 1;
@@ -565,7 +615,7 @@ async function main() {
     // the time-gap fallback of countFailureSeries (PACKAGE_GAP_MS) applies when it is null.
     let packageKey = null;
     if (failureSeriesEnabled) {
-      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, maskedData.error || ''));
+      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, parsed.error || ''));
       const { lastAssistantMessageId } = await import('./lib/jev-denial-counter.mjs');
       packageKey = lastAssistantMessageId(
         typeof data.transcript_path === 'string' && data.transcript_path ? data.transcript_path : undefined,
@@ -574,23 +624,24 @@ async function main() {
 
     // Read-compute-write under lock to prevent concurrent retryCount corruption
     const stateWriteCompleted = withFileLockSync(statePath, () => {
-      // Read existing state and calculate the retry count (or the series number when enabled)
-      const existingState = readErrorState(statePath);
-      const currentTime = Date.now();
       if (!failureSeriesEnabled) {
-        retryCount = calculateRetryCount(existingState, toolName, currentTime);
         writeErrorState(stateDir, toolName, retryCount, statePath);
         return;
       }
-      const series = countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey);
+      // Read existing state and count the series number
+      const existingState = readErrorState(statePath);
+      const prior = seriesOf(existingState, seriesKey); // this call's series among the recent ones
+      const currentTime = Date.now();
+      const series = countFailureSeries(prior, seriesKey, currentTime, packageKey);
       retryCount = series.n;
       // A fresh series starts with fresh flags; flags are latched per series (each fires once).
-      const previous = (series.newSeries || !existingState)
+      const previous = (series.newSeries || !prior)
         ? { nudge: false, end: false }
-        : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
+        : { nudge: prior.nudge_sent === 1, end: prior.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
-          steeringText = seriesEndStateText(toolName, series.n);
+          const stuckHint = reportStuckHint(); // a pointer to report_stuck, only with OMC_REPORT_STUCK=1
+          steeringText = seriesEndStateText(toolName, series.n) + (stuckHint ? `\n${stuckHint}` : '');
           seriesFlags = { nudge: true, end: true };
         } else if (series.n >= nudgeThreshold() && !previous.nudge && !previous.end) { // nudge fires once per series
           steeringText = seriesNudgeText(toolName, series.n);
@@ -603,23 +654,29 @@ async function main() {
       }
 
       // Write the failure-series state (version 2)
-      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, {
+      const fields = {
         signature_hash: signatureHash,
         path_hash: pathHash,
         error_key: seriesKey,
+        call_key: callKey(toolName, maskedData.tool_input),
         package_key: packageKey || null,
         package_ts: currentTime,
         nudge_sent: seriesFlags.nudge ? 1 : 0,
         end_sent: seriesFlags.end ? 1 : 0,
-      });
+      };
+      const own = { version: 2, tool_name: toolName, error: GENERIC_ERROR_CLASS, timestamp: new Date(currentTime).toISOString(), retry_count: retryCount, ...fields };
+      const others = recentSeries(existingState, own);
+      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, others.length > 0 ? { ...fields, series: others } : fields); // no empty `series` list
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
     // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
-    // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
-    if (steeringText && seriesFlags.end && String(process.env.OMC_LOOP_GUARD ?? '').trim() === 'stop') {
+    // (OMC_LOOP_GUARD=stop or a stop entry in OMC_LOOP_GUARD_AGENTS, resolved in lib/loop-guard.mjs): the same call is
+    // refused by PreToolUse. Fail-open.
+    if (steeringText && seriesFlags.end
+      && (String(process.env.OMC_LOOP_GUARD ?? '').trim() === 'stop' || String(process.env.OMC_LOOP_GUARD_AGENTS ?? '').trim())) {
       try {
         await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
       } catch { /* the guard never changes the failure output */ }
@@ -636,17 +693,21 @@ async function main() {
     if (steeringText) {
       // A fired nudge or final state replaces the base text (each fires once per series).
       guidance = steeringText;
-    } else if (!failureSeriesEnabled && retryCount >= 5) {
-      guidance = `Tool "${toolName}" has failed ${retryCount} times. Stop retrying the same approach — try a different command, check dependencies, or ask the user for guidance.`;
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
     // An unreadable secret store: the output is not masked, and the model is told so here (the PostToolUse notice reaches it only later).
     if (secretNotice) guidance = `${guidance} ${secretNotice}`;
+    // An error that could not be masked: its text is not shown here, so the model is told not to repeat it.
+    if (secretWithheld) guidance = `${guidance} [REDACT] The error of this call could not be masked: do not repeat its text.`;
 
     const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
     if (computerNote) guidance = `${guidance} ${computerNote}`;
+
+    // A failed Read of an Office file: the model is pointed at document_read (while the document group is on).
+    const documentNote = documentReadNote(toolName, maskedData.tool_input);
+    if (documentNote) guidance = `${guidance} ${documentNote}`;
 
     console.log(JSON.stringify({
       continue: true,

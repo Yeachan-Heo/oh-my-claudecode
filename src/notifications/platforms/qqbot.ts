@@ -3,7 +3,7 @@
  * ("c2c:<user openid>" or "group:<group openid>"), and the API roots OMC_QQBOT_TOKEN_URL and OMC_QQBOT_API_BASE (the
  * production defaults are used when they are unset). Inbound: an access token is requested, the gateway URL is read,
  * and the gateway WebSocket is identified with the token and the C2C and group @-message intents; dispatched messages
- * from allowed openids are handed on. Outbound: a message to the home conversation through the v2 messages endpoints.
+ * are handed on, and the listener applies the sender gate (pairing for unknown senders). Outbound: a message to the home conversation through the v2 messages endpoints.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -112,7 +112,6 @@ export interface QqBotInboundOptions {
   onMessage: InboundHandler;
   signal: AbortSignal;
   log: (message: string) => void;
-  senderAllowed: (senderId: string) => boolean;
   fetchImpl?: typeof fetch;
   connect?: WsOptions["connect"];
 }
@@ -122,7 +121,7 @@ export interface QqBotInboundOptions {
  * session; the loop then asks for a new gateway after RETRY_MS.
  */
 export async function runQqBotInbound(options: QqBotInboundOptions): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log } = options;
   const fetchImpl = options.fetchImpl ?? fetch;
   const token = new QqBotToken(settings, fetchImpl);
   while (!signal.aborted) {
@@ -181,7 +180,7 @@ export async function runQqBotInbound(options: QqBotInboundOptions): Promise<voi
               return;
             }
             const message = qqBotInbound(frame);
-            if (message && senderAllowed(message.senderId)) void onMessage(message);
+            if (message) void onMessage(message);
           },
           onClose: end,
         });
@@ -246,14 +245,11 @@ export const qqBotAdapter: PlatformAdapter = {
       log("ERROR: QQ Bot listener not started: OMC_QQBOT_APP_ID and OMC_QQBOT_CLIENT_SECRET are required");
       return;
     }
-    // Loaded here, not imported: inbound.ts reaches this adapter through the registry, so a static import is a cycle.
-    const { senderAllowed } = await import("./inbound.js");
     await runQqBotInbound({
       settings: { ...settings, appId: settings.appId, clientSecret: settings.clientSecret },
       onMessage,
       signal,
       log,
-      senderAllowed: (senderId) => senderAllowed("qqbot", senderId),
     });
   },
 };

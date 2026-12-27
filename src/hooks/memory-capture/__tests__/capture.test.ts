@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { captureMemoryCandidates } from '../capture.js';
 import { appendInboxRows, inboxPathOf, readInbox, writeInbox } from '../inbox.js';
-import { readTranscriptLines } from '../transcript.js';
+import { MAX_READ_BYTES, readTranscriptLines } from '../transcript.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 
@@ -204,6 +204,7 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     writeFileSync(file, lines.join(''));
     try {
       const chunk = readTranscriptLines(file, 0, 150);
+      expect(chunk.capped).toBe(true);
       expect(chunk.lines.length).toBeGreaterThan(0);
       expect(chunk.lines.length).toBeLessThan(10);
       for (const line of chunk.lines) expect(() => JSON.parse(line)).not.toThrow();
@@ -212,6 +213,43 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('fails closed when a capped transcript backlog can hide an off-record command', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [
+        userLine('omc: off-record'),
+        assistantLine('x'.repeat(MAX_READ_BYTES + 1024)),
+        userLine('Remember: private fact'),
+        userLine('omc: on-record'),
+      ]);
+
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+
+      appendFileSync(transcript, userLine('zapamiętaj public fact'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj public fact']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('reads legacy memory-capture state and writes the session-scoped file', async () => {
+    const legacy = join(getOmcRoot(project), 'state', 'memory-capture.json');
+    mkdirSync(dirname(legacy), { recursive: true });
+    const first = userLine('zapamiętaj old fact');
+    const legacyOffset = Buffer.byteLength(first);
+    writeFileSync(legacy, JSON.stringify({ offset: legacyOffset, skip: 0, turns: 0, offRecord: false }));
+    writeTranscript(transcript, [first, userLine('zapamiętaj new fact')]);
+
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj new fact']);
+    const sessionState = join(getOmcRoot(project), 'state', 'sessions', 'sess-1', 'memory-capture.json');
+    expect(existsSync(sessionState)).toBe(true);
+    expect(JSON.parse(readFileSync(sessionState, 'utf-8')).offset).toBeGreaterThan(legacyOffset);
+    expect(JSON.parse(readFileSync(legacy, 'utf-8')).offset).toBe(legacyOffset);
   });
 
   it('writes nothing while the switch is off', async () => {

@@ -207,7 +207,7 @@ function applyRalphRalplanGate(matches, text, ralplanOff) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -2399,6 +2399,10 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited).
+    if (process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId)) {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('keyword-detector', { sessionId: data.session_id || data.sessionId, projectPath: directory, prompt: process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input) }), () => {});
+    }
 
     // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
     if (process.env.OMC_WISHLIST === '1') {

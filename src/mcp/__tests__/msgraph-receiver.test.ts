@@ -55,9 +55,8 @@ afterEach(async () => {
 
 async function start(overrides: Partial<MsgraphReceiverConfig> = {}) {
   const onNotification = vi.fn();
-  const onLifecycle = vi.fn();
-  receiver = await startReceiver({ config: receiverConfig(overrides), onNotification, onLifecycle });
-  return { port: receiver.port, onNotification, onLifecycle };
+  receiver = await startReceiver({ config: receiverConfig(overrides), onNotification });
+  return { port: receiver.port, onNotification };
 }
 
 describe('msgraph receiver response codes', () => {
@@ -140,17 +139,6 @@ describe('msgraph receiver response codes', () => {
     await post({ changeType: 'updated' });
     expect(onNotification).toHaveBeenCalledTimes(5);
     expect(new Set(onNotification.mock.calls.map(([item]) => item.id)).size).toBe(5);
-  });
-
-  it('passes every lifecycle notification on, and checks its clientState', async () => {
-    const { port, onNotification, onLifecycle } = await start();
-    const body = (clientState: string) =>
-      JSON.stringify({ value: [{ subscriptionId: 'sub-1', clientState, lifecycleEvent: 'reauthorizationRequired' }] });
-    expect(await call(port, 'POST', '/msgraph', body('wrong'))).toMatchObject({ status: 403 });
-    expect(await call(port, 'POST', '/msgraph', body(CLIENT_STATE))).toMatchObject({ status: 202 });
-    expect(await call(port, 'POST', '/msgraph', body(CLIENT_STATE))).toMatchObject({ status: 202 });
-    expect(onLifecycle.mock.calls).toEqual(Array(2).fill([{ subscriptionId: 'sub-1', lifecycleEvent: 'reauthorizationRequired' }]));
-    expect(onNotification).not.toHaveBeenCalled();
   });
 
   it('answers 404 on another path and 413 for a body over the limit', async () => {

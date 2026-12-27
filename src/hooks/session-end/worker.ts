@@ -8,6 +8,7 @@ import { chatAdapterEnvironment } from '../../notifications/platforms/registry.j
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
+import { deliveryEnvironmentKeys } from '../../notifications/config.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 const WORKER_ARG = '--omc-session-end-worker';
@@ -24,7 +25,7 @@ export function workerEnvironment(): NodeJS.ProcessEnv {
   // (hosts.yml lives in %AppData%\GitHub CLI); without them every
   // worker-spawned session sees gh as unauthenticated.
   // OMC_TEMP_CLEANUP and OMC_ATTENTION are read by the foreground cleanup (session-end/index.ts); action-runner.ts passes them on to that action only.
-  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_SECRETS_HELPER', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env)];
+  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_SECRETS_HELPER', 'OMC_SECRETS_OP', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env), ...deliveryEnvironmentKeys(process.env)];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // without it worker-spawned sessions exit "Not logged in" immediately.
   const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
@@ -38,7 +39,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
     return true;
   } catch { return false; }
 }
-export async function executeSessionEndAction(name: SessionEndActionName, payload: SessionEndWorkerPayload, deadlineAt: number, authority?: SessionEndActionAuthority): Promise<void> {
+export async function executeSessionEndAction(name: SessionEndActionName, payload: SessionEndWorkerPayload, authority?: SessionEndActionAuthority): Promise<void> {
   const legacy = await import('./index.js');
   const manifest = readSessionEndJob(payload.directory, payload.sessionId);
   const input = manifest?.actions['foreground-cleanup'].payload.input;
@@ -58,7 +59,8 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   const routing = current?.actions.notification.payload;
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   if (routing?.openClawEnabled === true) process.env.OMC_OPENCLAW = '1';
-  if (name === 'wiki-capture') { const intent = current?.actions['wiki-capture'].payload; const { commitWikiSessionEndCaptureIntent } = await import('../wiki/session-hooks.js'); if (!await commitWikiSessionEndCaptureIntent(intent as unknown as Parameters<typeof commitWikiSessionEndCaptureIntent>[0], { deadlineAt: Math.min(deadlineAt, Date.now() + 9_000) })) throw new Error('wiki-capture-incomplete'); return; }
+  // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
+  if (name === 'wiki-capture') return;
   if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
   if (name === 'python-cleanup') return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined);
   if (name === 'reply-cleanup') return legacy.cleanupSessionReplies(payload.sessionId);
@@ -210,7 +212,7 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       const heartbeatTimer = setInterval(() => { const renewedLease = renewSessionEndLease(payload.directory, payload.sessionId, nonce, generation, deadlineAt); if (!renewedLease?.owner) leaseLost = true; else generation = renewedLease.owner.leaseGeneration; }, 250);
       heartbeatTimer.unref();
       const authority: SessionEndActionAuthority = { jobId: owned.jobId, actionName: name, attempt: action.attempts, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce };
-      const result = await runSessionEndAction({ directory: payload.directory, sessionId: payload.sessionId, job: owned, actionName: name, action, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce, deadlineAt: actionDeadline }, () => executeSessionEndAction(name, payload, actionDeadline, authority));
+      const result = await runSessionEndAction({ directory: payload.directory, sessionId: payload.sessionId, job: owned, actionName: name, action, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce, deadlineAt: actionDeadline }, () => executeSessionEndAction(name, payload, authority));
       clearInterval(heartbeatTimer);
       stopWatchdog();
       if (leaseLost) { exitReason = `lease-lost-during-${name}`; break; }

@@ -124,7 +124,7 @@ async function handle(
     try {
       onMessage(message);
     } catch (error) {
-      log(`ERROR: ${route.path} message could not be stored: ${String(error)}`);
+      log(`ERROR: ${route.path} message could not be handled: ${String(error)}`);
       return respond(response, 500);
     }
     seen.markSeen(key, now);

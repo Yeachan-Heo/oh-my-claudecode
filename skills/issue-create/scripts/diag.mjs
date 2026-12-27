@@ -56,7 +56,11 @@ const FULL_HEX_DIGEST = /\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/;
 const GITHUB_BLOB_COMMIT = /(github\.com\/[\w.-]+\/[\w.-]+\/blob\/)(?:[0-9a-f]{40}|[0-9a-f]{64})(?=\/[\w.])/g;
 
 function defaultRun(command, args) {
-  const result = spawnSync(command, args, { encoding: 'utf-8', timeout: 5000, windowsHide: true });
+  const options = { encoding: 'utf-8', timeout: 5000, windowsHide: true };
+  // An npm install of Claude Code on Windows is claude.cmd, which only cmd.exe starts. The words of the command line are fixed by the caller.
+  const result = process.platform === 'win32'
+    ? spawnSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', [command, ...args].join(' ')], { ...options, windowsVerbatimArguments: true })
+    : spawnSync(command, args, options);
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`exit ${result.status}`);
   return result.stdout;

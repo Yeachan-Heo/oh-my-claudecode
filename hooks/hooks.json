@@ -104,34 +104,6 @@
             ]
           }
         ]
-      },
-      {
-        "matcher": "init",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 30,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-init.mjs"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "maintenance",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 60,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-maintenance.mjs"
-            ]
-          }
-        ]
       }
     ],
     "PreToolUse": [
@@ -325,7 +297,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
+            "timeout": 30,
             "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -597,15 +569,6 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 10,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
-            ]
-          },
-          {
-            "type": "command",
-            "command": "node",
             "timeout": 130,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -620,6 +583,15 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
             ]
           },
           {

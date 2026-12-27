@@ -119,7 +119,7 @@ describe('getGitStatusCounts', () => {
     getGitStatusCounts('/tmp');
     expect(mockedExecFileSync).toHaveBeenCalledWith(
       'git',
-      ['--no-optional-locks', 'status', '--porcelain', '-b'],
+      ['-c', 'core.fsmonitor=false', '--no-optional-locks', 'status', '--porcelain', '-b'],
       expect.objectContaining({ cwd: '/tmp', windowsHide: true }),
     );
   });

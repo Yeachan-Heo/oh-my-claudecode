@@ -7,15 +7,15 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import type { CallManager, CallProvider, CallRecord, CallTarget } from './core.js';
+import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 import { xmlEscape } from './twilio.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
-/**
- * Plivo hangs up when it runs out of instructions, so the answer ends with a wait that keeps the call open for later lines.
- * The length is Plivo's default limit for a whole call. Never add silence="true": Plivo then ends the wait at the first pause.
- */
-const HOLD = '<Wait length="14400"/>';
+/** How long the answer XML keeps the call open. The owner's later lines reach the live call over the REST API.
+ *  Without silence="true", which makes Plivo end the wait as soon as the line is quiet. */
+const KEEP_ALIVE_SECONDS = 14400;
+/** Seconds the call waits while its turn runs. A redirect then asks the answer URL again. Plivo's default wait is 1 s. */
+const POLL_WAIT_SECONDS = 1;
 
 /** The V3 signature for one request. `params` is the form body of a POST; a GET has none. */
 export function plivoSignature(
@@ -114,12 +114,16 @@ export interface PlivoWebhookDeps {
   authToken: string;
   publicBaseUrl: string;
   language: string;
+  /** How long the webhook waits for its turn before it answers with a wait. Defaults to WEBHOOK_WAIT_MS. */
+  waitMs?: number;
 }
 
 /**
- * The answer webhook. A bad signature is refused with 403. The first answer binds the call UUID, and the answer XML speaks
- * the opening line and holds the call open. A repeated answer only holds it open. The hangup callback ends the record: a call
- * that Plivo reports as anything but completed, such as busy or timeout, has failed.
+ * The answer webhook. A bad signature is refused with 403. The first answer binds the call UUID and starts the opening turn.
+ * The answer XML waits for the turn for the webhook wait: a finished line is spoken in it, and a turn still running holds the
+ * call with a wait and a redirect back to this address. A repeated request starts no second turn and speaks a finished line at
+ * most once. The hangup callback ends the record: a call that Plivo reports as anything but completed, such as busy or
+ * timeout, has failed.
  */
 export async function handlePlivoWebhook(
   deps: PlivoWebhookDeps,
@@ -148,19 +152,24 @@ export async function handlePlivoWebhook(
     return { status: 200 };
   }
   if (record.state === 'completed' || record.state === 'failed') return xml('<Response><Hangup/></Response>');
-  const callUuid = params.CallUUID;
-  let spoken = '';
-  try {
-    if (record.state === 'initiated' || record.state === 'ringing') {
-      deps.manager.setState(callId, 'answered', { providerCallId: callUuid });
-      spoken = await deps.manager.hear(callId, null);
-    }
-  } catch (error) {
-    deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}`, hungUp: true });
+  if (record.state === 'initiated' || record.state === 'ringing') {
+    deps.manager.setState(callId, 'answered', { providerCallId: params.CallUUID });
+    void deps.manager.startTurn(callId, null);
+  }
+  const turn = await deps.manager.takeTurn(callId, deps.waitMs ?? WEBHOOK_WAIT_MS);
+  if (turn.state === 'failed') {
+    deps.manager.setState(callId, 'failed', { failure: `turn: ${turn.error}`, hungUp: true });
     return xml('<Response><Hangup/></Response>');
   }
+  if (turn.state === 'running') {
+    // The turn runs past the webhook wait: the call waits, and this answer URL is asked again.
+    const action = `${deps.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(callId)}`;
+    return xml(`<Response><Wait length="${POLL_WAIT_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect></Response>`);
+  }
+  const spoken = turn.state === 'ready' ? turn.spoken : '';
   const speak = spoken === '' ? '' : `<Speak language="${xmlEscape(deps.language)}">${xmlEscape(spoken)}</Speak>`;
-  return xml(`<Response>${speak}${HOLD}</Response>`);
+  // Without an element that waits, Plivo ends the call once the answer XML is played.
+  return xml(`<Response>${speak}<Wait length="${KEEP_ALIVE_SECONDS}"/></Response>`);
 }
 
 function xml(body: string): IngressResult {
@@ -169,8 +178,4 @@ function xml(body: string): IngressResult {
 
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

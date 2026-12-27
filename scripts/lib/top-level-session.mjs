@@ -6,7 +6,7 @@ const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-su
 
 /**
  * A top-level session: neither a subagent, a team worker nor a headless run, so the one the user reads. Shared by the SessionStart
- * and the Stop hooks: the startup extras (the star request, the queued import pointer, the branch note) and the per-branch note
+ * and the Stop hooks: the startup extras (the queued import pointer, the branch note) and the per-branch note
  * write run only for it, so no other run takes, clears or writes them.
  *
  * @param {object} data - The hook input

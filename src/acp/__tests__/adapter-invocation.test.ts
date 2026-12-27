@@ -159,7 +159,7 @@ describe('adapter quoting errors inside existing error handling', () => {
   it('reports a cmd.exe quoting failure from probeAdapter as failed: instead of rejecting', async () => {
     await expect(
       withPlatform('win32', () =>
-        probeAdapter({ command: 'C:\\tools\\fake.cmd', args: ['bad\narg'], envAllow: [] }),
+        probeAdapter({ command: 'C:\\tools\\fake.cmd', args: ['bad\narg'], envAllow: [], origin: 'user' }),
       ),
     ).resolves.toMatch(/^failed: .*cannot pass through cmd\.exe/);
   });
@@ -168,7 +168,7 @@ describe('adapter quoting errors inside existing error handling', () => {
     await expect(
       withPlatform('win32', () =>
         AcpConnection.open({
-          spec: { command: 'C:\\tools\\fake.cmd', args: ['bad\narg'], envAllow: [] },
+          spec: { command: 'C:\\tools\\fake.cmd', args: ['bad\narg'], envAllow: [], origin: 'user' },
           cwd: process.cwd(),
           onUpdate: () => undefined,
           permission: { policy: 'deny', nonInteractiveDeny: true, interactive: false },

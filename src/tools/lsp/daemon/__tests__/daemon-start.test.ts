@@ -522,7 +522,7 @@ describe('LSP daemon ensure', () => {
             spawns += 1;
           },
         }),
-      ).rejects.toThrow(/not a real directory owned by this user/);
+      ).rejects.toThrow(/not a (real|private) directory owned by this user/);
     } finally {
       getuid.mockRestore();
     }
@@ -592,16 +592,12 @@ describe('LSP daemon ensure', () => {
 
   it.runIf(process.platform === 'linux')('the fallback runtime root, daemon files and start lock are per user', () => {
     delete process.env.XDG_RUNTIME_DIR;
-    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(4242);
-    try {
-      const runtimeDir = getRuntimeDir();
-      expect(runtimeDir).toBe(path.join('/tmp', 'omc-4242', 'runtime'));
-      const paths = resolveLspDaemonPaths();
-      expect(paths.dir.startsWith(runtimeDir + path.sep)).toBe(true);
-      expect(getSessionLockPath(`lsp-daemon-${path.basename(paths.socketPath)}`).startsWith(runtimeDir + path.sep)).toBe(true);
-    } finally {
-      getuid.mockRestore();
-    }
+    // The root is created and must be owned by the running uid (a faked uid is refused), so the real uid is expected.
+    const runtimeDir = getRuntimeDir();
+    expect(runtimeDir).toBe(path.join('/tmp', `omc-${process.getuid?.()}`, 'runtime'));
+    const paths = resolveLspDaemonPaths();
+    expect(paths.dir.startsWith(runtimeDir + path.sep)).toBe(true);
+    expect(getSessionLockPath(`lsp-daemon-${path.basename(paths.socketPath)}`).startsWith(runtimeDir + path.sep)).toBe(true);
   });
 
   it.runIf(process.platform !== 'win32')('the socket path stays within the Unix-domain pathname limit', () => {

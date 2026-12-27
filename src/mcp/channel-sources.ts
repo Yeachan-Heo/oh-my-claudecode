@@ -28,6 +28,8 @@ export interface ChannelSourceContext {
   readonly signal: AbortSignal;
   /** Gates the event, stores it when the source is durable, and sends it. Resolves to false when the gate drops it. */
   emit(event: ChannelEvent): Promise<boolean>;
+  /** Whether the sender gate admits this sender for this source. A source checks it before it writes anything for a sender. */
+  admits?(sender: string): boolean;
   registerTool(tool: ChannelToolDefinition): void;
 }
 
@@ -40,12 +42,19 @@ export interface ChannelSourceOptions {
   durable?: boolean;
   /** Events without a sender pass the gate. Use it for sources that only write local data. */
   trusted?: boolean;
+  /**
+   * Directory of the source's state: the singleton lease (`<name>.lease`) and the pending events of a durable source.
+   * Omitted, the lease is state/channel/<name>.lease under the OMC root and the pending events are in state/channel/<name>.
+   */
+  stateDir?: () => string;
   /** Takes back the reply data of a pending event before the event is sent again. */
   restoreReply?: (chatId: string, reply: unknown) => void;
 }
 
-export interface RegisteredChannelSource extends Required<Omit<ChannelSourceOptions, 'restoreReply'>> {
-  restoreReply?: ChannelSourceOptions['restoreReply'];
+type OptionalSourceOption = 'stateDir' | 'restoreReply';
+
+export interface RegisteredChannelSource
+  extends Required<Omit<ChannelSourceOptions, OptionalSourceOption>>, Pick<ChannelSourceOptions, OptionalSourceOption> {
   name: string;
   factory: ChannelSourceFactory;
 }
@@ -69,6 +78,7 @@ export function registerChannelSource(
     singleton: options.singleton ?? false,
     durable: options.durable ?? false,
     trusted: options.trusted ?? false,
+    stateDir: options.stateDir,
     restoreReply: options.restoreReply,
   });
 }

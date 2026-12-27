@@ -1,6 +1,6 @@
 /**
  * Stub Home Assistant server for tests: the REST API (bearer auth, states, services) and the WebSocket API
- * (auth handshake, subscribe_events, ping/pong, state_changed events) on one plain HTTP port on 127.0.0.1.
+ * (auth handshake, subscribe_events after auth, ping/pong, state_changed events) on one plain HTTP port on 127.0.0.1.
  * It stands in for a real instance; nothing here talks to one.
  */
 import { createHash } from 'node:crypto';
@@ -40,6 +40,8 @@ export interface HomeassistantStub {
   states: StubState[];
   /** WebSocket connections accepted so far. */
   readonly connections: number;
+  /** Subscriptions accepted so far, on any connection. A subscription is accepted only after auth, for state_changed. */
+  readonly subscribed: number;
   /** Sends a state_changed event to every connection that subscribed. */
   emitStateChanged(data: StubStateChange): void;
   /** Destroys every open WebSocket connection. */
@@ -52,6 +54,7 @@ export async function startHomeassistantStub(token: string): Promise<Homeassista
   const messages: Array<Record<string, unknown>> = [];
   const sockets = new Set<Subscriber>();
   let accepted = 0;
+  let subscribed = 0;
 
   const stub: HomeassistantStub = {
     httpUrl: '',
@@ -61,9 +64,12 @@ export async function startHomeassistantStub(token: string): Promise<Homeassista
     get connections() {
       return accepted;
     },
+    get subscribed() {
+      return subscribed;
+    },
     emitStateChanged(data) {
       for (const subscriber of sockets) {
-        if (subscriber.subscribeId !== undefined) {
+        if (subscriber.subscribeId !== undefined && subscriber.eventType === 'state_changed') {
           subscriber.send({
             id: subscriber.subscribeId,
             type: 'event',
@@ -125,7 +131,9 @@ export async function startHomeassistantStub(token: string): Promise<Homeassista
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
     accepted += 1;
-    const subscriber = new Subscriber(socket, token, messages);
+    const subscriber = new Subscriber(socket, token, messages, () => {
+      subscribed += 1;
+    });
     sockets.add(subscriber);
     socket.on('data', (chunk: Buffer) => subscriber.receive(chunk));
     const forget = (): void => {
@@ -151,12 +159,15 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
 /** One accepted WebSocket connection: frames in, frames out, and the auth and subscribe steps. */
 class Subscriber {
   subscribeId: number | undefined;
+  eventType: string | undefined;
+  private authenticated = false;
   private buffer = Buffer.alloc(0);
 
   constructor(
     readonly socket: Duplex,
     private readonly token: string,
     private readonly messages: Array<Record<string, unknown>>,
+    private readonly onSubscribed: () => void,
   ) {}
 
   send(payload: Record<string, unknown>): void {
@@ -176,16 +187,31 @@ class Subscriber {
     switch (message.type) {
       case 'auth':
         if (message.access_token === this.token) {
+          this.authenticated = true;
           this.send({ type: 'auth_ok', ha_version: '2026.1.0' });
         } else {
           this.send({ type: 'auth_invalid', message: 'Invalid access token or password' });
           this.socket.end();
         }
         break;
-      case 'subscribe_events':
-        this.subscribeId = message.id as number;
-        this.send({ id: message.id, type: 'result', success: true, result: null });
+      case 'subscribe_events': {
+        // As Home Assistant does: a subscription needs a finished auth, and this stub serves only state_changed.
+        const accepted = this.authenticated && message.event_type === 'state_changed';
+        if (accepted) {
+          this.subscribeId = message.id as number;
+          this.eventType = 'state_changed';
+          this.onSubscribed();
+          this.send({ id: message.id, type: 'result', success: true, result: null });
+        } else {
+          this.send({
+            id: message.id,
+            type: 'result',
+            success: false,
+            error: { code: 'invalid_format', message: 'subscribe_events needs auth and event_type state_changed' },
+          });
+        }
         break;
+      }
       case 'ping':
         this.send({ id: message.id, type: 'pong' });
         break;

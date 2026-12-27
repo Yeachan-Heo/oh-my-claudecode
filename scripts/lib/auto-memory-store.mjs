@@ -6,9 +6,10 @@
 // projectMemoryRootOf follows resolveProjectMemoryRoot (src/hooks/project-memory/root.ts): a git or workspace directory keeps
 // its own path, any other directory uses the nearest project marker, or itself when there is none.
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { getOmcConfigDir } from './config-dir.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -48,9 +49,111 @@ export function projectMemoryRootOf(cwd) {
   }
 }
 
-export function autoMemoryDir(omcRoot, memoryRoot) {
-  const hash = createHash('sha256').update(realPathOf(memoryRoot)).digest('hex').slice(0, 16);
-  return join(omcRoot, 'auto-memory', `${basename(resolve(memoryRoot)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`);
+// The project of the autonomous memory: its store, its day mark, its lease and its consent. A git checkout, its linked worktrees and its
+// subdirectories are one project, named by the primary checkout (the parent of the common git directory). The files are read without
+// spawning git. Outside git the project is projectMemoryRootOf(cwd).
+export function autoMemoryProjectOf(cwd) {
+  const start = resolve(cwd);
+  for (let current = start; ;) {
+    const entry = join(current, '.git');
+    if (existsSync(entry)) return primaryCheckoutOf(entry, current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return projectMemoryRootOf(start);
+}
+
+function primaryCheckoutOf(entry, checkout) {
+  try {
+    let gitDir = entry;
+    if (statSync(entry).isFile()) {
+      const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(entry, 'utf8'));
+      if (!pointer) return checkout;
+      gitDir = resolve(checkout, pointer[1].trim());
+      // A linked worktree names the common git directory in the commondir file of its own git directory.
+      try {
+        gitDir = resolve(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim());
+      } catch {
+        // Not a linked worktree: the git directory is the one the pointer names.
+      }
+    }
+    return basename(gitDir) === '.git' ? dirname(gitDir) : checkout;
+  } catch {
+    return checkout;
+  }
+}
+
+// The name of a project directory: its basename and a hash of its real path, so two projects with one name stay apart.
+function projectNameOf(project) {
+  const hash = createHash('sha256').update(realPathOf(project)).digest('hex').slice(0, 16);
+  return `${basename(resolve(project)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`;
+}
+
+// The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf.
+export function autoMemoryDir(omcRoot, project) {
+  return join(omcRoot, 'auto-memory', projectNameOf(project));
+}
+
+// The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.
+// Only `consent on` (the user's yes in omc-setup) writes an entry, and `consent off` removes it.
+const CONSENT_FILE = 'auto-memory-consent.json';
+const consentFile = () => join(getOmcConfigDir(), CONSENT_FILE);
+
+function readConsent() {
+  try {
+    const value = JSON.parse(readFileSync(consentFile(), 'utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+export function setConsent(cwd, on) {
+  const entries = readConsent();
+  const name = projectNameOf(autoMemoryProjectOf(cwd));
+  if (on) entries[name] = true;
+  else delete entries[name];
+  mkdirSync(dirname(consentFile()), { recursive: true });
+  atomicWriteFileSync(consentFile(), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+// The switch of the autonomous memory for the project of `cwd`. OMC_AUTO_MEMORY=0 or false turns it off for every project. OMC_AUTO_MEMORY=1
+// turns it on for every project (an explicit setting of the environment, not an answer for one project). Without the variable it is on
+// only for a project the user said yes to. Without either nothing starts and no transcript is read.
+export function autoMemoryEnabled(env = process.env, cwd = process.cwd()) {
+  if (env.OMC_AUTO_MEMORY === '0' || env.OMC_AUTO_MEMORY === 'false') return false;
+  if (env.OMC_AUTO_MEMORY === '1') return true;
+  return readConsent()[projectNameOf(autoMemoryProjectOf(cwd))] === true;
+}
+
+// The local calendar day of `now` as YYYY-MM-DD. A session start runs the rebuild at most once per day and project.
+function localDay(now) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+const LAST_START = 'last-start.json';
+
+export function startedToday(dir, now = Date.now()) {
+  try {
+    return JSON.parse(readFileSync(join(dir, LAST_START), 'utf8')).day === localDay(now);
+  } catch {
+    return false;
+  }
+}
+
+export function markStartedToday(dir, now = Date.now()) {
+  atomicWriteFileSync(join(dir, LAST_START), `${JSON.stringify({ day: localDay(now) })}\n`);
+}
+
+// The number of skill drafts of the store that wait for approval (skills/*.md). They are inactive until promoted.
+export function draftCount(dir) {
+  try {
+    return readdirSync(join(dir, 'skills')).filter((name) => name.endsWith('.md')).length;
+  } catch {
+    return 0;
+  }
 }
 
 // The summary text of the store, or '' when there is none.

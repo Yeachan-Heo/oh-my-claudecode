@@ -266,6 +266,7 @@ describe("Raft routing", () => {
     mentionPatterns: [],
     historyLimit: 50,
     maxInjectChars: 4000,
+    visibleReplies: "auto",
   };
 
   it("sends a wake to the route pane only when the bridge sender is allowed", async () => {

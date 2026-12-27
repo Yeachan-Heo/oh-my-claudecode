@@ -28,5 +28,5 @@ export async function removePrWatch(
   root: string = prWatchRoot(),
 ): Promise<boolean> {
   const pr = await resolvePrRef(ref, runner, cwd);
-  return removeWatch(pr.owner, pr.repo, pr.number, root);
+  return removeWatch(pr, root);
 }

@@ -13,6 +13,8 @@ import { colors } from '../utils/formatting.js';
 import { getSkillsDir, listBuiltinSkillNames } from '../../features/builtin-skills/skills.js';
 import { inspectUnifiedMcpRegistrySync } from '../../installer/mcp-registry.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
+import { evaluatePolicyState } from '../../policy/state.js';
+import type { PolicyFinding } from '../../policy/types.js';
 
 function hasActiveOmcPluginForDiagnostics(): boolean {
   if (process.env.CLAUDE_PLUGIN_ROOT?.trim()) return true;
@@ -59,6 +61,8 @@ export interface ConflictReport {
   windowsUnsafePluginHooks: { pluginRoot: string; event: string; command: string }[];
   mcpRegistrySync: ReturnType<typeof inspectUnifiedMcpRegistrySync>;
   workspaceMarker: WorkspaceMarkerStatus;
+  /** The findings of .omc/policy.jsonc, present only when OMC_POLICY=1. `missing` names a directory with no policy file, so nothing was checked; `error` names a policy file that cannot be read. */
+  policy?: { findings: PolicyFinding[]; missing?: boolean; error?: string };
   hasConflicts: boolean;
 }
 
@@ -669,6 +673,16 @@ export function checkWorkspaceMarker(): WorkspaceMarkerStatus {
   return { markerRoot, stateDirEnvSet, stateDirEnvValue, precedenceConflict };
 }
 
+/** The findings of the policy file of the working directory; a file that cannot be read is reported as `error`, and a directory without one as `missing`. */
+function policyForReport(): NonNullable<ConflictReport['policy']> {
+  try {
+    const state = evaluatePolicyState(process.cwd());
+    return state === null ? { findings: [], missing: true } : { findings: state.findings };
+  } catch (error) {
+    return { findings: [], error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * Run complete conflict check
  */
@@ -681,10 +695,13 @@ export function runConflictCheck(): ConflictReport {
   const windowsUnsafePluginHooks = checkWindowsUnsafePluginHooks();
   const mcpRegistrySync = inspectUnifiedMcpRegistrySync();
   const workspaceMarker = checkWorkspaceMarker();
+  // Policy findings join the report only when OMC_POLICY is 1; they are then conflicts like the others.
+  const policy = process.env.OMC_POLICY === '1' ? policyForReport() : undefined;
 
   // Determine if there are actual conflicts
   const hasConflicts =
     hookConflicts.some(h => !h.isOmc) || // Non-OMC hooks present
+    (policy !== undefined && (policy.findings.length > 0 || policy.error !== undefined)) || // The policy file has findings or cannot be read
     legacySkills.length > 0 || // Legacy skills colliding with plugin
     envFlags.disableOmc || // OMC is disabled
     envFlags.skipHooks.length > 0 || // Hooks are being skipped
@@ -707,6 +724,7 @@ export function runConflictCheck(): ConflictReport {
     windowsUnsafePluginHooks,
     mcpRegistrySync,
     workspaceMarker,
+    ...(policy === undefined ? {} : { policy }),
     hasConflicts
   };
 }
@@ -896,6 +914,24 @@ export function formatReport(report: ConflictReport, json: boolean): string {
     lines.push(`    ${colors.gray('If you intended .omc-workspace to anchor state, unset OMC_STATE_DIR.')}`);
   }
   lines.push('');
+
+  // Policy findings (OMC_POLICY=1)
+  if (report.policy) {
+    lines.push(colors.bold('📋 Policy (.omc/policy.jsonc)'));
+    lines.push('');
+    if (report.policy.error) {
+      lines.push(`  ${colors.red('✗')} ${report.policy.error}`);
+    } else if (report.policy.missing) {
+      lines.push(`  ${colors.blue('ℹ')} No .omc/policy.jsonc in this directory, so nothing was checked`);
+    } else if (report.policy.findings.length === 0) {
+      lines.push(`  ${colors.green('✓')} No policy findings`);
+    } else {
+      for (const finding of report.policy.findings) {
+        lines.push(`  ${colors.yellow('⚠')} ${finding.checkId} ${finding.ocPath}: ${finding.message}`);
+      }
+    }
+    lines.push('');
+  }
 
   // Summary
   lines.push(colors.gray('━'.repeat(60)));

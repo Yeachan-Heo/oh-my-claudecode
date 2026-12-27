@@ -14,6 +14,7 @@ import { nostrAdapter } from "./nostr.js";
 import { qqBotAdapter } from "./qqbot.js";
 import { ntfyAdapter } from "./ntfy.js";
 import { raftAdapter } from "./raft.js";
+import { sendConfiguredRelay, startConfiguredRelay } from "./relay.js";
 import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
@@ -27,7 +28,15 @@ import { zaloPersonalAdapter } from "./zalo-personal.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
 import { tlonAdapter } from "./tlon.js";
 
+/** The relay connector adapter: switch OMC_RELAY=1, settings in adapters.relay (see relay.ts). */
+const relayAdapter: PlatformAdapter = {
+  id: "relay",
+  send: sendConfiguredRelay,
+  startInbound: startConfiguredRelay,
+};
+
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
+  relayAdapter,
   ntfyAdapter,
   ircAdapter,
   mattermostAdapter,

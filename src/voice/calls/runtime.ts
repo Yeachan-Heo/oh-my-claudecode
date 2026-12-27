@@ -5,6 +5,7 @@
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
 import { startIngress, type IngressRoute, type IngressServer } from '../../ingress/http.js';
 import { getCurrentHerdrPaneId } from '../../notifications/tmux.js';
 import { herdrSendPrompt } from '../../team/herdr-session.js';
@@ -22,9 +23,16 @@ export interface VoiceRuntime {
   readonly manager: CallManager;
   /** Starts the webhook receiver once. The mock provider needs none. */
   ensureReceiver(): Promise<void>;
-  /** Writes the report of a finished call and gives it to the owner's pane when there is one. Returns notes for the reply. */
-  report(record: CallRecord, pane: string | undefined): Promise<string[]>;
+  /** Writes the report of a finished call and gives it to the owner's pane. A report not given stays retryable. */
+  report(record: CallRecord, pane: string | undefined): Promise<ReportDelivery>;
   close(): Promise<void>;
+}
+
+export interface ReportDelivery {
+  /** True when the owner's pane got the report. */
+  delivered: boolean;
+  /** What the reply says about a report that was not given. */
+  notes: string[];
 }
 
 export interface VoiceRuntimeOptions {
@@ -42,6 +50,13 @@ export interface VoiceRuntimeOptions {
 
 export function defaultVoiceStateDir(): string {
   return join(getClaudeConfigDir(), '.omc', 'voice');
+}
+
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+/** The report as the owner's pane gets it: the callee's words are untrusted data inside the envelope, control characters are dropped. */
+export function reportDeliveryText(text: string): string {
+  return untrustedEnvelopeAround(text.replace(CONTROL_CHARS, ''), 'transcript-text');
 }
 
 export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
@@ -83,14 +98,20 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
     async report(record, pane) {
       const text = formatCallReport(record);
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(stateDir, `${record.callId}.report.md`), `${text}\n`, { mode: 0o600 });
+      const file = join(stateDir, `${record.callId}.report.md`);
+      writeFileSync(file, `${text}\n`, { mode: 0o600 });
       const target = pane ?? getCurrentHerdrPaneId() ?? undefined;
-      if (target === undefined) return [];
+      if (target === undefined) {
+        return { delivered: false, notes: [`report not given: no pane. The report is in ${file}`] };
+      }
       try {
-        await deliver(target, text);
-        return [];
+        await deliver(target, reportDeliveryText(text));
+        return { delivered: true, notes: [] };
       } catch (error) {
-        return [`report not given to the pane: ${error instanceof Error ? error.message : String(error)}`];
+        return {
+          delivered: false,
+          notes: [`report not given to the pane: ${error instanceof Error ? error.message : String(error)}`],
+        };
       }
     },
     async close(): Promise<void> {
@@ -134,6 +155,7 @@ function buildProvider(config: CallsConfig, env: NodeJS.ProcessEnv): CallProvide
         from: requiredFrom(config, 'twilio'),
         publicBaseUrl,
         language: config.language,
+        voice: config.voice,
       });
     case 'telnyx':
       return new TelnyxProvider({
@@ -178,7 +200,11 @@ function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: Cal
           auth: 'signature',
           body: 'form',
           handle: (body, request) =>
-            handleTwilioWebhook({ manager, authToken, publicBaseUrl, language: config.language }, request, body as Record<string, string>),
+            handleTwilioWebhook(
+              { manager, authToken, publicBaseUrl, language: config.language, voice: config.voice },
+              request,
+              body as Record<string, string>,
+            ),
         },
       ];
     }
