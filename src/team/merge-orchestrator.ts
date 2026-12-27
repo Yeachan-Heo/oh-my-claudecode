@@ -731,8 +731,8 @@ export async function startMergeOrchestrator(
     }
     const pending = pendingFanOut.get(entry.workerName);
     const retrying = tips === pending;
-    // A retry for an earlier publication must not roll back a newer verified base.
-    if (!retrying || !entry.baseSha) entry.baseSha = tips.workerSha;
+    // On retry, preserve newer bases and leave unrelated tips unknown after restart.
+    if (!retrying || (!entry.baseSha && entry.lastObservedSha === tips.workerSha)) entry.baseSha = tips.workerSha;
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
     if (retrying && deadline === undefined) {
