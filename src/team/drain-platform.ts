@@ -4,7 +4,8 @@ import {
   realpathSync, statSync, unlinkSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { checkoutFile, commonDir, openLockIdentities, parseBatchTransactions, preparedTransaction, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
+import { checkoutFile, commonDir, DrainTimeout, openLockIdentities, processTreePids, sameFile, type PinBudget } from './drain-batch.js';
+import { parseBatchTransactions, preparedTransaction, readFileWithBudget } from './drain-batch-journal.js';
 
 const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
 
@@ -291,10 +292,11 @@ function parseGitInvocation(argv: string[]): GitInvocation | undefined {
   return undefined;
 }
 
-function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; deleteMode: boolean; positional: string[] } {
+function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; deleteMode: boolean; noDeref: boolean; positional: string[] } {
   let stdin = false;
   let nul = false;
   let deleteMode = false;
+  let noDeref = false;
   const positional: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -302,11 +304,12 @@ function parseUpdateRefArgs(args: string[]): { stdin: boolean; nul: boolean; del
     else if (arg === '-m') index++;
     else if (arg === '--') { positional.push(...args.slice(index + 1)); break; }
     else if (arg === '--stdin') stdin = true;
+    else if (arg === '--no-deref') noDeref = true;
     else if (arg === '-z') nul = true;
     else if (arg.startsWith('-')) continue;
     else positional.push(arg);
   }
-  return { stdin, nul, deleteMode, positional };
+  return { stdin, nul, deleteMode, noDeref, positional };
 }
 
 const CHILD_GIT_LOCATION_ENV = new Set([
@@ -363,6 +366,73 @@ function resolveChildCommonDir(pid: number, globalArgs: string[], deadline: numb
   });
   const dir = result.status === 0 ? result.stdout.trim() : '';
   return dir ? resolve(context.cwd, dir) : undefined;
+}
+
+function resolveChildGitDir(pid: number, globalArgs: string[], deadline: number): string | undefined {
+  const timeout = Math.min(500, Math.floor(deadline - Date.now()));
+  if (timeout <= 0) return undefined;
+  const context = childGitContext(pid);
+  if (!context) return undefined;
+  const result = nodeSpawnSync(context.executable, [...replayGlobalArgs(globalArgs), 'rev-parse', '--path-format=absolute', '--git-dir'], {
+    cwd: context.cwd, env: context.env, encoding: 'utf8', timeout, windowsHide: true,
+  });
+  const dir = result.status === 0 ? result.stdout.trim() : '';
+  return dir ? resolve(context.cwd, dir) : undefined;
+}
+
+interface HeadPinContext { writer: string; pseudoPrefix: string }
+
+// Map a child's worktree git dir onto the pin layout releaseReservation()
+// cleans: common-, worktrees/<name>/ and the drain worktree's bare prefix.
+function childHeadPinContext(gitDir: string, common: string, drainDir: string): HeadPinContext | undefined {
+  try {
+    const realGitDir = realpathSync(gitDir);
+    const realCommon = realpathSync(common);
+    const realDrain = realpathSync(drainDir);
+    if (realGitDir === realCommon) return { writer: common, pseudoPrefix: 'common-' };
+    if (realGitDir === realDrain) return { writer: drainDir, pseudoPrefix: '' };
+    if (dirname(realGitDir) === join(realCommon, 'worktrees')) {
+      const name = basename(realGitDir);
+      if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) return undefined;
+      return { writer: join(common, 'worktrees', name), pseudoPrefix: `worktrees/${name}/` };
+    }
+  } catch { /* An unresolved worktree is not safe to pin. */ }
+  return undefined;
+}
+
+const MAX_HEAD_SYMLINKS = 8;
+
+// Follow HEAD in the child's worktree. Empty means detached HEAD. Undefined
+// means the chain could not be verified, so no lock may be claimed.
+function resolveHeadChain(writer: string, common: string): string[] | undefined {
+  let content: string;
+  try {
+    const head = checkoutFile(writer, 'HEAD');
+    if (!head) return undefined;
+    content = readFileSync(head, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  for (;;) {
+    const trimmed = content.trim();
+    if (!trimmed.startsWith('ref:')) return chain;
+    if (!/^ref:\s+/.test(trimmed)) return undefined;
+    const target = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    if (!target.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(target)) return undefined;
+    if (seen.has(target) || chain.length >= MAX_HEAD_SYMLINKS) return undefined;
+    seen.add(target);
+    chain.push(target);
+    const ref = checkoutFile(common, target);
+    if (!ref) return undefined;
+    try {
+      content = readFileSync(ref, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return chain;
+      return undefined;
+    }
+  }
 }
 
 function resolveRevision(pid: number, globalArgs: string[], revision: string, deadline: number): string | undefined {
@@ -459,14 +529,10 @@ export function captureActiveGitLocks(
     if (!proc) return undefined;
     return proc.state === 'T' || proc.state === 't' || hasChild.has(pid) ? identity : undefined;
   };
-  const pin = (pid: number, name: string, expected: string, openOnly = false) => {
-    if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
+  const pinLock = (pid: number, lock: string, target: string, expected: string, openOnly = false) => {
     if (Date.now() >= deadline) return;
-    const lock = checkoutFile(common, name + '.lock');
-    if (!lock) return;
     const identity = ownsLock(pid, lock, expected, openOnly);
     if (!identity) return;
-    const target = join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock');
     if (sameFile(lock, target)) return;
     try {
       mkdirSync(dirname(target), { recursive: true });
@@ -485,6 +551,13 @@ export function captureActiveGitLocks(
       }
       budget.pins++;
     } catch { /* Never pin a lock that vanished, changed or cannot be linked. */ }
+  };
+  const pin = (pid: number, name: string, expected: string, openOnly = false) => {
+    if (!name.startsWith('refs/') || /^refs\/(bisect|worktree|rewritten)\//.test(name)) return;
+    if (Date.now() >= deadline) return;
+    const lock = checkoutFile(common, name + '.lock');
+    if (!lock) return;
+    pinLock(pid, lock, join(scratch, name === leaderRef ? 'leader-pin' : name + '.lock'), expected, openOnly);
   };
   // A child scanned before it applies -C still has its parent's cwd. Key each
   // lookup by cwd so that early result is not reused after the child moves.
@@ -507,6 +580,36 @@ export function captureActiveGitLocks(
       return false;
     }
   };
+  const headContexts = new Map<number, { key: string; value: HeadPinContext | undefined }>();
+  const childHeadContext = (pid: number, invocation: GitInvocation): HeadPinContext | undefined => {
+    const key = lookupKey(pid, invocation);
+    if (!key) return undefined;
+    const cached = headContexts.get(pid);
+    if (cached?.key === key) return cached.value;
+    const gitDir = cachedLookup(resolvedCache, `gitdir:${key}`, () => resolveChildGitDir(pid, invocation.globalArgs, deadline));
+    const value = gitDir ? childHeadPinContext(gitDir, common, dirname(scratch)) : undefined;
+    headContexts.set(pid, { key, value });
+    return value;
+  };
+  const captureHead = (
+    pid: number, invocation: GitInvocation, expectedOid: string, noDeref: boolean, openOnly = false,
+  ) => {
+    if (Date.now() >= deadline) return;
+    const context = childHeadContext(pid, invocation);
+    if (!context) return;
+    const chain = resolveHeadChain(context.writer, common);
+    if (!chain) return;
+    const headLock = checkoutFile(context.writer, 'HEAD.lock');
+    if (!headLock) return;
+    // A symbolic HEAD lock stays empty; detached HEAD and --no-deref write the OID.
+    const headExpected = noDeref || chain.length === 0 ? expectedOid : '';
+    pinLock(pid, headLock, join(scratch, context.pseudoPrefix + 'HEAD-pin'), headExpected, openOnly);
+    if (noDeref) return;
+    for (let index = 0; index < chain.length; index++) {
+      if (Date.now() >= deadline) return;
+      pin(pid, chain[index], index === chain.length - 1 ? expectedOid : '', openOnly);
+    }
+  };
   for (const pid of pids) {
     if (Date.now() >= deadline) return;
     let argv: string[];
@@ -523,17 +626,32 @@ export function captureActiveGitLocks(
     // A child can target another clone with -C or --git-dir while asking for the
     // same ref and OID. Only pin locks in the drain's own repository.
     if (!sameRepository(pid, invocation)) continue;
-    const { stdin, nul, deleteMode, positional } = parseUpdateRefArgs(invocation.args);
+    const { stdin, nul, deleteMode, noDeref, positional } = parseUpdateRefArgs(invocation.args);
     if (stdin) {
       try {
+        const checkDeadline = () => { if (Date.now() >= deadline) throw new DrainTimeout(); };
         const input = readlinkSync(`/proc/${pid}/fd/0`);
         if (input.startsWith('pipe:') || input.startsWith('socket:') || input.includes(' (deleted)')) continue;
-        const transactions = parseBatchTransactions(readFileSync(input, 'utf8'), nul ? 'nul' : 'text');
+        const transactions = parseBatchTransactions(readFileWithBudget(input, checkDeadline), nul ? 'nul' : 'text', checkDeadline);
         const prepared = transactions.length > 1
-          ? preparedTransaction(transactions, [pid], pids, name => checkoutFile(common, name + '.lock'))
+          ? preparedTransaction(transactions, [pid], pids, name => {
+              if (name === 'HEAD') {
+                const context = childHeadContext(pid, invocation);
+                return context ? checkoutFile(context.writer, 'HEAD.lock') : undefined;
+              }
+              return checkoutFile(common, name + '.lock');
+            }, checkDeadline)
           : transactions[0];
         for (const transaction of transactions) {
-          for (const [name, expected] of transaction.refs) pin(pid, name, expected, transaction !== prepared);
+          if (Date.now() >= deadline) return;
+          for (const [name, expected] of transaction.refs) {
+            if (Date.now() >= deadline) return;
+            if (name === 'HEAD') {
+              captureHead(pid, invocation, expected, noDeref || Boolean(transaction.noDeref), transaction !== prepared);
+            } else {
+              pin(pid, name, expected, transaction !== prepared);
+            }
+          }
         }
       } catch { /* stdin may be unreadable. */ }
       continue;
@@ -541,6 +659,19 @@ export function captureActiveGitLocks(
     const name = positional[0];
     const value = deleteMode ? '' : positional[1];
     if (!name || value === undefined) continue;
+    if (name === 'HEAD') {
+      let expected: string | undefined;
+      if (value === '' || /^0+$/.test(value)) expected = '';
+      else if (/^[0-9a-fA-F]{40,64}$/.test(value)) expected = value.toLowerCase();
+      else {
+        if (Date.now() >= deadline) continue;
+        const key = lookupKey(pid, invocation);
+        if (!key) continue;
+        expected = cachedLookup(resolvedCache, `revision:${key}\0${value}`, () => resolveRevision(pid, invocation.globalArgs, value, deadline));
+      }
+      if (expected !== undefined) captureHead(pid, invocation, expected, noDeref);
+      continue;
+    }
     if (value === '' || /^0+$/.test(value)) {
       pin(pid, name, '');
     } else if (/^[0-9a-fA-F]{40,64}$/.test(value)) {

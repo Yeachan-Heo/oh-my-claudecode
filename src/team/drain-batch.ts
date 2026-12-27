@@ -1,4 +1,5 @@
 import { operationRefs } from './drain-hook-proxy.js';
+import { parseBatchTransactions, preparedTransaction, readFileWithBudget } from './drain-batch-journal.js';
 import {
   existsSync, linkSync, lstatSync, mkdirSync, opendirSync, readdirSync, readFileSync, readlinkSync,
   renameSync, statSync, unlinkSync, writeFileSync,
@@ -220,117 +221,6 @@ export function captureBatches(scratch: string, leader: string, deadline: number
   }
 }
 
-export interface BatchTransaction {
-  /** The value Git will write into each lock file, for refs where it is known. */
-  refs: Map<string, string>;
-  /** Every ref the transaction locks, including verified ones. */
-  locked: Set<string>;
-}
-
-// Split the input at transaction boundaries. Git may have read only part of it,
-// so a later transaction in the same stream proves nothing about its locks.
-export function parseBatchTransactions(input: string, format = 'text'): BatchTransaction[] {
-  const transactions: BatchTransaction[] = [];
-  let current: BatchTransaction | undefined;
-  const open = () => {
-    if (!current) transactions.push(current = { refs: new Map(), locked: new Set() });
-    return current;
-  };
-  const boundary = (command: string) => {
-    if (command === 'prepare') return;
-    current = undefined;
-    if (command === 'start') open();
-  };
-  const record = (command: string, name: string, value?: string) => {
-    const { refs, locked } = open();
-    if (!name) return;
-    locked.add(name);
-    if (command === 'delete') {
-      refs.set(name, '');
-      return;
-    }
-    if (command !== 'update' && command !== 'create') return;
-    if (!value || !/^[0-9a-fA-F]{40,64}$/.test(value)) return;
-    refs.set(name, /^0+$/.test(value) ? '' : value.toLowerCase());
-  };
-  if (format === 'nul') {
-    const tokens = input.split('\0');
-    if (tokens.at(-1) === '') tokens.pop();
-    const startsCommand = (token: string) =>
-      /^(?:update|create|delete|verify|option|start|prepare|commit|abort)(?: |$)/.test(token);
-    for (let index = 0; index < tokens.length;) {
-      const head = tokens[index++];
-      if (head === 'start' || head === 'prepare' || head === 'commit' || head === 'abort') {
-        boundary(head);
-        continue;
-      }
-      if (head.startsWith('option ')) continue;
-      const separator = head.indexOf(' ');
-      const command = separator === -1 ? head : head.slice(0, separator);
-      const name = separator === -1 ? '' : head.slice(separator + 1);
-      if (command === 'update') {
-        const value = tokens[index++];
-        if (index < tokens.length && !startsCommand(tokens[index])) index++; // oldvalue
-        record('update', name, value);
-      } else if (command === 'create') {
-        record('create', name, tokens[index++]);
-      } else if (command === 'delete' || command === 'verify') {
-        if (index < tokens.length && !startsCommand(tokens[index])) index++; // oldvalue
-        record(command, name);
-      } else {
-        break; // Unknown command; do not guess where the next record starts.
-      }
-    }
-    return transactions;
-  }
-  for (const raw of input.split('\n')) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const [command, name, value] = line.split(/\s+/);
-    if (command === 'start' || command === 'prepare' || command === 'commit' || command === 'abort') {
-      boundary(command);
-      continue;
-    }
-    if (command !== 'option') record(command, name, value);
-  }
-  return transactions;
-}
-
-// Git holds every lock of a transaction while its prepared hook runs. Other
-// phases, and other children of Git, prove nothing about its locks.
-function preparedHook(gitPids: number[], pids: number[]): number | undefined {
-  return pids.find(pid => {
-    try {
-      const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-      if (argv.at(-1) !== 'prepared' || !argv.some(arg => basename(arg) === 'reference-transaction')) return false;
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      return fields[0] !== 'Z' && gitPids.includes(Number(fields[1]));
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * The transaction Git is holding in its prepared hook. A transaction with a
- * missing lock cannot be it. When more than one remains, a foreign writer may
- * hold the locks of a transaction Git has not read or has finished, so none is
- * returned.
- */
-export function preparedTransaction(
-  transactions: BatchTransaction[], gitPids: number[], pids: number[], lockFor: (name: string) => string | undefined,
-): BatchTransaction | undefined {
-  const hook = preparedHook(gitPids, pids);
-  if (hook === undefined) return undefined;
-  const candidates = transactions.filter(({ locked }) => [...locked].every(name => {
-    const lock = lockFor(name);
-    return !lock || lstatSync(lock, { throwIfNoEntry: false });
-  }));
-  // The same hook must span the lock checks, or they may describe two transactions.
-  return candidates.length === 1 && preparedHook(gitPids, [hook]) === hook ? candidates[0] : undefined;
-}
-
 function intentWriterPids(intent: string): number[] | undefined {
   let owner: string;
   try {
@@ -498,8 +388,8 @@ function captureIntentFile(scratch: string, leader: string, intent: string, chec
     const own = operationRefs.includes(name) || /^refs\/(bisect|worktree|rewritten)\//.test(name);
     return checkoutFile(own ? writer : common, name + '.lock');
   };
-  const transactions = parseBatchTransactions(readFileSync(intent, 'utf8'), format);
-  const prepared = preparedTransaction(transactions, gitPids, pids, lockFor);
+  const transactions = parseBatchTransactions(readFileWithBudget(intent, checkBudget), format, checkBudget);
+  const prepared = preparedTransaction(transactions, gitPids, pids, lockFor, checkBudget);
   for (const transaction of transactions) {
     const reachedHook = transaction === prepared;
     let hasDelete = false;

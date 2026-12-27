@@ -207,6 +207,14 @@ describe('Team drain Darwin platform probes', () => {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
   }
 
+  function commitForHead(repo: string, base: string): string {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    git('-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'head target');
+    const sha = git('rev-parse', 'HEAD');
+    git('reset', '-q', '--hard', base);
+    return sha;
+  }
+
   it.skipIf(process.platform !== 'linux')('keeps a foreign empty loose-ref lock for an active delete writer', async () => {
     const { repo, common, scratch, start } = activeFixture();
     execFileSync('git', ['update-ref', 'refs/heads/gone', 'HEAD'], { cwd: repo });
@@ -582,6 +590,155 @@ fi
       stopChild(first.child);
       stopChild(second.child);
       await Promise.all([first.closed, second.closed]);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('pins a detached HEAD lock without a branch lock', async () => {
+    const { repo, common, scratch, sha, start } = activeFixture();
+    const newSha = commitForHead(repo, sha);
+    execFileSync('git', ['checkout', '-q', '--detach', sha], { cwd: repo });
+    const hooks = join(root!, 'detached-head-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; kill -STOP "$PPID"; sleep 60; fi\n', { mode: 0o755 });
+    const writer = start(['update-ref', 'HEAD', newSha], hooks);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(common, 'HEAD.lock'))).toBe(true);
+        expect(readFileSync(join(common, 'HEAD.lock'), 'utf8')).toBe(`${newSha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(budget.pins).toBe(1);
+      expect(lstatSync(join(scratch, 'common-HEAD-pin'), { bigint: true }).ino)
+        .toBe(lstatSync(join(common, 'HEAD.lock'), { bigint: true }).ino);
+      expect(existsSync(join(scratch, 'leader-pin'))).toBe(false);
+      expect(existsSync(join(scratch, 'refs/heads/main.lock'))).toBe(false);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('pins every lock in a symbolic HEAD chain', async () => {
+    const { repo, common, sha, start, scratch } = activeFixture();
+    const newSha = commitForHead(repo, sha);
+    execFileSync('git', ['symbolic-ref', 'refs/heads/alias', 'refs/heads/main'], { cwd: repo });
+    execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/alias'], { cwd: repo });
+    const hooks = join(root!, 'chain-head-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'reference-transaction'),
+      '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; kill -STOP "$PPID"; sleep 60; fi\n', { mode: 0o755 });
+    const writer = start(['update-ref', 'HEAD', newSha], hooks);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(common, 'HEAD.lock'))).toBe(true);
+        expect(existsSync(join(common, 'refs/heads/alias.lock'))).toBe(true);
+        expect(readFileSync(join(common, 'refs/heads/main.lock'), 'utf8')).toBe(`${newSha}\n`);
+      }, { timeout: 5000, interval: 10 });
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, writer.child.pid);
+      expect(budget.pins).toBe(3);
+      expect(lstatSync(join(scratch, 'common-HEAD-pin'), { bigint: true }).ino)
+        .toBe(lstatSync(join(common, 'HEAD.lock'), { bigint: true }).ino);
+      expect(lstatSync(join(scratch, 'refs/heads/alias.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(join(common, 'refs/heads/alias.lock'), { bigint: true }).ino);
+      expect(lstatSync(join(scratch, 'leader-pin'), { bigint: true }).ino)
+        .toBe(lstatSync(join(common, 'refs/heads/main.lock'), { bigint: true }).ino);
+    } finally {
+      stopChild(writer.child);
+      await writer.closed;
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('pins only our linked HEAD and keeps a foreign HEAD.lock', async () => {
+    const { repo, common, scratch, sha } = activeFixture();
+    const linked = join(root!, 'linked-head');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-head-branch', linked, sha], { cwd: repo });
+    const newSha = commitForHead(repo, sha);
+    const foreignHooks = join(root!, 'foreign-head-hooks');
+    const ourHooks = join(root!, 'our-head-hooks');
+    mkdirSync(foreignHooks);
+    mkdirSync(ourHooks);
+    const transaction = '#!/bin/sh\nif [ "$1" = prepared ]; then touch "$0.ready"; sleep 60; fi\n';
+    writeFileSync(join(foreignHooks, 'reference-transaction'), transaction, { mode: 0o755 });
+    writeFileSync(join(ourHooks, 'reference-transaction'), transaction, { mode: 0o755 });
+    const env = { ...process.env };
+    delete env.OMC_DRAIN_RESERVATION;
+    const spawnWriter = (cwd: string, hooks: string) => {
+      const child = spawn('git', [
+        '-c', `core.hooksPath=${hooks}`, '-c', 'core.filesRefLockTimeout=10000', 'update-ref', 'HEAD', newSha,
+      ], { cwd, stdio: 'ignore', detached: true, env });
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      return { child, closed };
+    };
+    const foreign = spawnWriter(repo, foreignHooks);
+    const ours = spawnWriter(linked, ourHooks);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(foreignHooks, 'reference-transaction.ready'))).toBe(true);
+        expect(existsSync(join(ourHooks, 'reference-transaction.ready'))).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const foreignHead = join(common, 'HEAD.lock');
+      const foreignBranch = join(common, 'refs/heads/main.lock');
+      const linkedDir = join(common, 'worktrees', 'linked-head');
+      const ourHead = join(linkedDir, 'HEAD.lock');
+      const ourBranch = join(common, 'refs/heads/linked-head-branch.lock');
+      await vi.waitFor(() => {
+        expect(existsSync(foreignHead)).toBe(true);
+        expect(existsSync(foreignBranch)).toBe(true);
+        expect(existsSync(ourHead)).toBe(true);
+        expect(existsSync(ourBranch)).toBe(true);
+      }, { timeout: 5000, interval: 10 });
+      const foreignHeadInode = lstatSync(foreignHead, { bigint: true }).ino;
+      const foreignBranchInode = lstatSync(foreignBranch, { bigint: true }).ino;
+      const budget = { pins: 0, exhausted: false };
+      captureActiveGitLocks(scratch, 'refs/heads/main', Date.now() + 5000, budget, ours.child.pid);
+      expect(budget.pins).toBe(2);
+      expect(lstatSync(join(scratch, 'worktrees/linked-head/HEAD-pin'), { bigint: true }).ino)
+        .toBe(lstatSync(ourHead, { bigint: true }).ino);
+      expect(lstatSync(join(scratch, 'refs/heads/linked-head-branch.lock'), { bigint: true }).ino)
+        .toBe(lstatSync(ourBranch, { bigint: true }).ino);
+      expect(existsSync(join(scratch, 'common-HEAD-pin'))).toBe(false);
+      expect(existsSync(join(scratch, 'leader-pin'))).toBe(false);
+      expect(lstatSync(foreignHead, { bigint: true }).ino).toBe(foreignHeadInode);
+      expect(lstatSync(foreignBranch, { bigint: true }).ino).toBe(foreignBranchInode);
+    } finally {
+      stopChild(foreign.child);
+      stopChild(ours.child);
+      await Promise.all([foreign.closed, ours.closed]);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('bounds stdin batch parsing by the capture deadline', async () => {
+    const { repo, common, scratch, sha } = activeFixture();
+    mkdirSync(join(common, 'refs/heads'), { recursive: true });
+    writeFileSync(join(common, 'refs/heads/blocked.lock'), 'foreign\n');
+    const inputFile = join(root!, 'large-head-stdin.batch');
+    const lines = [`update refs/heads/blocked ${sha}`];
+    for (let index = 1; index < 400000; index++) lines.push(`update refs/heads/stdin-large/${index} ${sha}`);
+    writeFileSync(inputFile, lines.join('\n') + '\n');
+    const inputFd = openSync(inputFile, 'r');
+    const child = spawn('git', [
+      '-c', `core.hooksPath=${join(root!, 'missing-head-hooks')}`,
+      '-c', 'core.filesRefLockTimeout=10000', 'update-ref', '--stdin',
+    ], { cwd: repo, detached: true, stdio: [inputFd, 'ignore', 'ignore'] });
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    try {
+      await vi.waitFor(() => expect(existsSync(`/proc/${child.pid}/fd/0`)).toBe(true),
+        { timeout: 5000, interval: 10 });
+      expect(child.exitCode).toBeNull();
+      const budget = { pins: 0, exhausted: false };
+      const started = Date.now();
+      captureActiveGitLocks(scratch, 'refs/heads/main', started + 150, budget, child.pid);
+      expect(Date.now() - started).toBeLessThan(400);
+      expect(budget.pins).toBe(0);
+      expect(existsSync(join(scratch, 'refs/heads/blocked.lock'))).toBe(false);
+      expect(child.exitCode).toBeNull();
+    } finally {
+      stopChild(child);
+      await closed;
+      closeSync(inputFd);
     }
   });
 });

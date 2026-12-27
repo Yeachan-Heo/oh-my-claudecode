@@ -743,4 +743,139 @@ describe('Team drain Git helper writers', () => {
       await runner.dispose();
     }
   }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('reclaims HEAD and leader locks after a killed update-ref HEAD in the main worktree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'head-main-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const oldSha = git(repoRoot, 'rev-parse', 'HEAD');
+    const newSha = git(repoRoot, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'head target');
+    const altHooks = join(repoRoot, 'head-main-hooks');
+    mkdirSync(altHooks);
+    const validator = join(altHooks, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('REAL_GIT', execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('ALT_HOOKS', altHooks);
+    vi.stubEnv('MAIN_DIR', repoRoot);
+    vi.stubEnv('HEAD_SHA', newSha);
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'exec "$REAL_GIT" -C "$MAIN_DIR" -c core.hooksPath="$ALT_HOOKS" update-ref HEAD "$HEAD_SHA"',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(validator + '.ready')).toBe(true);
+      expect(existsSync(join(common, 'HEAD.lock'))).toBe(true);
+      expect(existsSync(join(common, leaderRef + '.lock'))).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(join(common, 'HEAD.lock'))).toBe(false);
+    expect(existsSync(join(common, leaderRef + '.lock'))).toBe(false);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(oldSha);
+    git(repoRoot, 'update-ref', 'HEAD', newSha);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(newSha);
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(newSha);
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('reclaims linked-worktree HEAD and branch locks after a killed update-ref --stdin HEAD', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'head-linked-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const linked = join(repoRoot, '..', 'head-linked-target');
+    git(repoRoot, 'worktree', 'add', '--force', '-b', 'head-linked-branch', linked, leaderBranch);
+    const linkedDir = git(linked, 'rev-parse', '--absolute-git-dir');
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const oldSha = git(linked, 'rev-parse', 'HEAD');
+    const newSha = git(repoRoot, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'linked head target');
+    const batch = join(repoRoot, 'head-linked-batch');
+    writeFileSync(batch, `update HEAD ${newSha}\n`);
+    const altHooks = join(repoRoot, 'head-linked-hooks');
+    mkdirSync(altHooks);
+    const validator = join(altHooks, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('REAL_GIT', execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('ALT_HOOKS', altHooks);
+    vi.stubEnv('LINKED_DIR', linked);
+    vi.stubEnv('HEAD_BATCH', batch);
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'exec "$REAL_GIT" -C "$LINKED_DIR" -c core.hooksPath="$ALT_HOOKS" update-ref --stdin < "$HEAD_BATCH"',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(validator + '.ready')).toBe(true);
+      expect(existsSync(join(linkedDir, 'HEAD.lock'))).toBe(true);
+      expect(existsSync(join(common, 'refs/heads/head-linked-branch.lock'))).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(join(linkedDir, 'HEAD.lock'))).toBe(false);
+    expect(existsSync(join(common, 'refs/heads/head-linked-branch.lock'))).toBe(false);
+    expect(git(linked, 'rev-parse', 'HEAD')).toBe(oldSha);
+    git(linked, 'update-ref', 'HEAD', newSha);
+    expect(git(linked, 'rev-parse', 'HEAD')).toBe(newSha);
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('reclaims a --no-deref HEAD lock without changing the branch', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'head-noderef-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const oldSha = git(repoRoot, 'rev-parse', 'HEAD');
+    const newSha = git(repoRoot, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'head no-deref');
+    const altHooks = join(repoRoot, 'head-noderef-hooks');
+    mkdirSync(altHooks);
+    const validator = join(altHooks, 'reference-transaction');
+    writeFileSync(validator, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('REAL_GIT', execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('ALT_HOOKS', altHooks);
+    vi.stubEnv('MAIN_DIR', repoRoot);
+    vi.stubEnv('HEAD_SHA', newSha);
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'exec "$REAL_GIT" -C "$MAIN_DIR" -c core.hooksPath="$ALT_HOOKS" update-ref --no-deref HEAD "$HEAD_SHA"',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 1500, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(validator + '.ready')).toBe(true);
+      expect(existsSync(join(common, 'HEAD.lock'))).toBe(true);
+      expect(existsSync(join(common, leaderRef + '.lock'))).toBe(false);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(join(common, 'HEAD.lock'))).toBe(false);
+    expect(existsSync(join(common, leaderRef + '.lock'))).toBe(false);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(oldSha);
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(oldSha);
+    git(repoRoot, 'update-ref', 'HEAD', newSha);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(newSha);
+  }, 10000);
 });

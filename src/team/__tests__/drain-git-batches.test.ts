@@ -1196,4 +1196,47 @@ describe('Team drain Git batch recovery', () => {
     git(repoRoot, 'update-ref', oldRef, sha);
     expect(git(repoRoot, 'rev-parse', oldRef)).toBe(sha);
   }, 15000);
+
+  it.skipIf(process.platform !== 'linux')('bounds large batch intent parsing by the capture deadline and resumes later', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-drain-large-intent-'));
+    try {
+      const dir = join(root, 'gitdir');
+      const common = join(dir, 'common');
+      const scratch = join(dir, 'omc-drain-LARGE');
+      mkdirSync(common, { recursive: true });
+      mkdirSync(scratch, { recursive: true });
+      writeFileSync(join(dir, 'commondir'), 'common\n');
+      const sha = git(config.repoRoot, 'rev-parse', 'HEAD');
+      const old = '0'.repeat(40);
+      const lines = Array.from({ length: 400000 }, (_, index) => `update refs/heads/large/${index % 50000} ${sha} ${old}`);
+      const intent = join(scratch, 'transaction-1.input');
+      writeFileSync(intent, lines.join('\n') + '\n');
+      writeFileSync(intent + '.prefix', '');
+      writeFileSync(intent + '.format', 'text');
+      writeFileSync(intent + '.start', '0');
+      const stat = readFileSync('/proc/self/stat', 'utf8');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      writeFileSync(intent + '.owner', `${process.pid} ${start}`);
+
+      const shortBudget = { pins: 0, exhausted: false };
+      const started = Date.now();
+      captureBatchIntents(scratch, 'refs/heads/leader', started + 150, shortBudget, true);
+      const elapsed = Date.now() - started;
+
+      expect(shortBudget.exhausted).toBe(true);
+      expect(elapsed).toBeLessThan(400);
+      expect(existsSync(intent)).toBe(true);
+      expect(existsSync(intent + '.format')).toBe(true);
+      expect(existsSync(intent + '.owner')).toBe(true);
+
+      const fullBudget = { pins: 0, exhausted: false };
+      captureBatchIntents(scratch, 'refs/heads/leader', Date.now() + 60000, fullBudget, true);
+      expect(fullBudget.exhausted).toBe(false);
+      expect(existsSync(intent)).toBe(false);
+      expect(existsSync(intent + '.format')).toBe(false);
+      expect(existsSync(intent + '.owner')).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
 });
