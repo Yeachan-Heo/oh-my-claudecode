@@ -617,10 +617,14 @@ interface CommandRun {
   featureId?: string;
 }
 
+/** Lets the event loop pass one poll phase, so that a key or a signal that came during the last command is seen before the next one. */
+const turnOfLoop = (): Promise<void> => new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+
 async function applyWith(
   deps: PanelDeps,
   changes: readonly Change[],
   onResult: ((result: ChangeResult) => void) | undefined,
+  shouldStop: (() => boolean) | undefined,
 ): Promise<ChangeResult[]> {
   const { model } = buildPanel(deps);
   const results: Array<ChangeResult | undefined> = changes.map(() => undefined);
@@ -747,6 +751,11 @@ async function applyWith(
   };
   for (const run of commandRuns) {
     if (results[run.index] !== undefined) continue;
+    await turnOfLoop();
+    if (shouldStop?.()) {
+      finish(run.index, 'skipped', `The save was stopped before this change was made.${writtenNote(run.index)}`);
+      continue;
+    }
     if (envFailed || configFailed) {
       finish(run.index, 'skipped', `A settings file could not be written; the command did not run.${writtenNote(run.index)}`);
       continue;
@@ -778,13 +787,15 @@ async function applyWith(
 /**
  * Applies a batch of changes and returns one result per change, in order. `onResult` is called as each result is known. A change
  * is made only when the revision it was made on still matches (`expected`) and its state allows it: a `custom` value needs
- * `force`. Nothing runs after a failed write to settings.json or a config file.
+ * `force`. Nothing runs after a failed write to settings.json or a config file. `shouldStop` is asked before each command: once it
+ * says yes, the commands that did not start are skipped, and each skipped command names the variable that is already saved.
  */
 export function applyChanges(
   changes: readonly Change[],
   onResult?: (result: ChangeResult) => void,
+  shouldStop?: () => boolean,
 ): Promise<ChangeResult[]> {
-  return applyWith(defaultDeps(), changes, onResult);
+  return applyWith(defaultDeps(), changes, onResult, shouldStop);
 }
 
 /** `applyChanges` with explicit dependencies: the tests point it at their own project, home and adapters. */
@@ -792,7 +803,8 @@ export function applyChangesWith(
   deps: PanelDeps,
   changes: readonly Change[],
   onResult?: (result: ChangeResult) => void,
+  shouldStop?: () => boolean,
 ): Promise<ChangeResult[]> {
-  return applyWith(deps, changes, onResult);
+  return applyWith(deps, changes, onResult, shouldStop);
 }
 
