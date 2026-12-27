@@ -210,6 +210,7 @@ describe('Plivo answer webhook', () => {
     ['completed', { state: 'completed', hungUp: true }],
     ['busy', { state: 'failed', failure: 'busy', hungUp: true }],
     ['timeout', { state: 'failed', failure: 'timeout', hungUp: true }],
+    [undefined, { state: 'completed', hungUp: true }],
   ])('ends the record when Plivo reports the hangup as %s', async (status, expected) => {
     const manager = new CallManager({
       provider: new MockProvider('plivo'),
@@ -223,7 +224,7 @@ describe('Plivo answer webhook', () => {
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
     const deps = { manager, authToken: 'plivo-token', publicBaseUrl: 'https://voice.example.com', language: 'pl-PL' };
     const target = '/voice/plivo?callId=call-1';
-    const params = { CallUUID: 'u1', Event: 'Hangup', CallStatus: status };
+    const params = { CallUUID: 'u1', Event: 'Hangup', ...(status === undefined ? {} : { CallStatus: status }) };
     const signature = plivoSignature('plivo-token', `https://voice.example.com${target}`, 'n1', params);
     const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
     expect(result).toEqual({ status: 200 });
