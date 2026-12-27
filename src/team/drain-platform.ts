@@ -543,14 +543,13 @@ export function captureActiveGitLocks(
     if (!stat) continue;
     stats.set(pid, stat);
   }
-  const preparedChecks = new Map<number, boolean>();
+  const preparedHooks = new Map<number, { pid: number; start: string } | undefined>();
   // A closed lock can prove ownership only while the writer is paused in its
   // reference-transaction prepared callback. A committed/aborted callback or
   // another child can outlive the locks that transaction already released.
-  const inPreparedHook = (pid: number): boolean => {
-    const cached = preparedChecks.get(pid);
-    if (cached !== undefined) return cached;
-    const found = pids.some(candidate => {
+  const preparedHook = (pid: number): { pid: number; start: string } | undefined => {
+    if (preparedHooks.has(pid)) return preparedHooks.get(pid);
+    const found = pids.find(candidate => {
       const proc = stats.get(candidate);
       if (!proc || proc.ppid !== pid || proc.state === 'Z' || proc.state === 'X') return false;
       try {
@@ -560,8 +559,16 @@ export function captureActiveGitLocks(
         return false;
       }
     });
-    preparedChecks.set(pid, found);
-    return found;
+    const hook = found === undefined ? undefined : { pid: found, start: stats.get(found)!.start };
+    preparedHooks.set(pid, hook);
+    return hook;
+  };
+  // The hook can end during this scan, so check the same process again.
+  const inPreparedHook = (pid: number): boolean => {
+    const hook = preparedHook(pid);
+    if (!hook) return false;
+    const now = processStat(hook.pid);
+    return now !== undefined && now !== null && now.start === hook.start && now.state !== 'Z' && now.state !== 'X';
   };
   let openLocks: Set<string> | undefined;
   const ownsOpen = (identity: LockIdentity): boolean => {
@@ -594,7 +601,9 @@ export function captureActiveGitLocks(
       if (!current?.isFile() || current.ino !== identity.ino || current.dev !== identity.dev) return;
       linkSync(lock, target);
       const pinned = lstatSync(target, { bigint: true, throwIfNoEntry: false });
-      if (!pinned?.isFile() || pinned.ino !== identity.ino || pinned.dev !== identity.dev) {
+      // The hook must outlive the link: only then was the linked lock still held.
+      if (!pinned?.isFile() || pinned.ino !== identity.ino || pinned.dev !== identity.dev ||
+          (!ownsOpen(identity) && !inPreparedHook(pid))) {
         unlinkSync(target);
         return;
       }
