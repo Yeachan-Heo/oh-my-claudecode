@@ -105,7 +105,8 @@ import {
 } from "./worker-launch-ack.js";
 import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
-import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
+import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
+import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
 
@@ -946,15 +947,18 @@ export type TeamPaneProvider = "tmux" | "cmux" | "herdr";
  * then team.ops.multiplexer from the plugin config, then tmux.
  */
 export function resolveTeamMultiplexer(
-  explicit?: "tmux" | "herdr",
+  explicit?: "tmux" | "herdr" | "herdr-core",
   env: NodeJS.ProcessEnv = process.env,
-): "tmux" | "herdr" {
+): "tmux" | "herdr" | "herdr-core" {
+  if (explicit === "herdr-core") return explicit;
   if (explicit === "herdr" || explicit === "tmux") return explicit;
   const raw = (env.OMC_TEAM_MULTIPLEXER ?? "").trim().toLowerCase();
+  if (raw === "herdr-core") return raw;
   if (raw === "herdr") return "herdr";
   if (raw === "tmux") return "tmux";
   try {
     const pluginConfig = loadConfig();
+    if (pluginConfig.team?.ops?.multiplexer === "herdr-core") return "herdr-core";
     if (pluginConfig.team?.ops?.multiplexer === "herdr") return "herdr";
   } catch {
     // Config problems surface through the config loading path itself.
@@ -1668,7 +1672,7 @@ export class TeamSessionCreationError extends Error {
 export interface CreateTeamSessionOptions {
   newWindow?: boolean;
   /** Team multiplexer backend; defaults to config/env resolution inside. */
-  multiplexer?: "tmux" | "herdr";
+  multiplexer?: "tmux" | "herdr" | "herdr-core";
 }
 
 export interface WorkerPaneConfig {
@@ -2948,10 +2952,11 @@ export async function createTeamSession(
   cwd: string,
   options: CreateTeamSessionOptions = {},
 ): Promise<TeamSession> {
-  const multiplexerContext = detectTeamMultiplexerContext();
+  const backend = resolveTeamMultiplexer(options.multiplexer);
+  const herdrBackend = backend === "herdr" || backend === "herdr-core";
+  const multiplexerContext = herdrBackend ? "none" : detectTeamMultiplexerContext();
   const inTmux = multiplexerContext === "tmux";
   const inCmux = multiplexerContext === "cmux";
-  const herdrBackend = resolveTeamMultiplexer(options.multiplexer) === "herdr";
   const useDedicatedWindow = Boolean(
     options.newWindow && inTmux && !herdrBackend,
   );
@@ -3004,7 +3009,11 @@ export async function createTeamSession(
       : {}),
   });
 
-  if (herdrBackend) {
+  if (backend === "herdr-core") {
+    sessionAndWindow = `herdr:${await createCoreWorkspace()}`;
+    leaderPaneId = "";
+    sessionMode = "split-pane";
+  } else if (herdrBackend) {
     // Herdr teams elect their backend from config (they are not ambient like
     // cmux): create the workspace up front; workers become tabs inside it and
     // the leader keeps its own pane wherever `omc` was invoked.
@@ -4270,6 +4279,31 @@ export async function sendTeamPaneKey(
   key: string,
   tmuxServerIdentity?: TmuxServerIdentity,
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    const coreKey = new Map<string, string>([
+      ["Enter", "enter"],
+      ["Return", "enter"],
+      ["C-m", "enter"],
+      ["enter", "enter"],
+      ["Escape", "esc"],
+      ["Esc", "esc"],
+      ["esc", "esc"],
+      ["C-c", "ctrl+c"],
+      ["Down", "down"],
+      ["down", "down"],
+      ["Up", "up"],
+      ["up", "up"],
+      ["Left", "left"],
+      ["left", "left"],
+      ["Right", "right"],
+      ["right", "right"],
+      ["Tab", "tab"],
+      ["tab", "tab"],
+    ]).get(key);
+    if (!coreKey) throw new Error("core_unsupported_send_key");
+    await coreCommand(paneId, "keys", [coreKey], {});
+    return;
+  }
   if (isHerdrPaneId(paneId)) {
     // Herdr accepts only its logical keys; tmux key names are translated and
     // any other name is refused rather than forwarded as an unknown key.

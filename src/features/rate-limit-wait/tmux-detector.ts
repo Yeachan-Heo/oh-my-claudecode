@@ -26,6 +26,7 @@ import {
   captureHerdrWorkerPane,
   herdrSendKey,
   listHerdrAgents,
+  listHerdrCoreAgents,
   herdrWorkspaceIdFromPaneId,
   type HerdrAgentLikeInfo,
 } from '../../team/herdr-session.js';
@@ -858,7 +859,14 @@ export function sendToPane(paneId: string, text: string, pressEnter = true): boo
  * behavior is unchanged.
  */
 export function isHerdrDetectorEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolveTeamMultiplexer(undefined, env) === 'herdr';
+  const backend = resolveTeamMultiplexer(undefined, env);
+  return backend === 'herdr' || backend === 'herdr-core';
+}
+
+async function listDetectorAgents(): Promise<HerdrAgentLikeInfo[]> {
+  return resolveTeamMultiplexer() === 'herdr-core'
+    ? listHerdrCoreAgents()
+    : listHerdrAgents();
 }
 
 /** BlockedPane view of a live herdr agent pane. Pane ids are stable and never
@@ -893,7 +901,7 @@ function herdrBlockedPane(agent: HerdrAgentLikeInfo, analysis: PaneAnalysisResul
 export async function scanForBlockedHerdrPanes(lines = 15): Promise<BlockedPane[]> {
   let agents: HerdrAgentLikeInfo[];
   try {
-    agents = await listHerdrAgents();
+    agents = await listDetectorAgents();
   } catch {
     return [];
   }
@@ -930,7 +938,7 @@ export async function revalidateBlockedHerdrPanes(
 
   let agents: HerdrAgentLikeInfo[];
   try {
-    agents = await listHerdrAgents();
+    agents = await listDetectorAgents();
   } catch {
     return null;
   }
