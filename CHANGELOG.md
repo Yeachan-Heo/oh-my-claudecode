@@ -2,7 +2,7 @@
 
 ## Release Notes
 
-Release with **15 new features**, **1 security improvement**, **16 bug fixes**, **7 other changes** across **55 merged PRs**.
+Release with **15 new features**, **1 security improvement**, **17 bug fixes**, **7 other changes** across **56 merged PRs**.
 
 ### Highlights
 
@@ -53,6 +53,7 @@ Release with **15 new features**, **1 security improvement**, **16 bug fixes**, 
 - **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
 - **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
 - **fix: pair and reconnect WhatsApp, show the Zalo QR, and keep early call webhooks** (#6245)
+- **fix(team): start detached teams on tmux servers without a current target** (#6044)
 
 ### Documentation
 
@@ -75,7 +76,7 @@ Release with **15 new features**, **1 security improvement**, **16 bug fixes**, 
 
 ### Stats
 
-- **55 PRs merged** | **15 new features** | **16 bug fixes** | **1 security/hardening improvement** | **7 other changes**
+- **56 PRs merged** | **15 new features** | **17 bug fixes** | **1 security/hardening improvement** | **7 other changes**
 
 # oh-my-claudecode v5.29.2: add the /cut, add opt-in top-of-mind, recommend a secret
 

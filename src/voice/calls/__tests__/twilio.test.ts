@@ -61,6 +61,31 @@ describe('Twilio classic voice', () => {
       params,
     );
 
+  it.each(['classic', 'realtime'] as const)('can hang up a %s call that was answered before the reply that places it was lost', async (mode) => {
+    const early = new MockProvider('twilio');
+    const calls = new CallManager({
+      provider: early,
+      store: new CallStore(join(root, `early-${mode}.jsonl`)),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Halo',
+      newId: () => 'call-3',
+    });
+    const place = early.initiate.bind(early);
+    early.initiate = async (request) => {
+      const { providerCallId } = await place(request);
+      const target = '/voice/twilio?callId=call-3';
+      const params = { CallSid: providerCallId };
+      const deps = { manager: calls, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' };
+      const answer = await handleTwilioWebhook(deps, { target, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + target, params) } }, params);
+      expect(answer.status).toBe(200);
+      throw new Error('timeout');
+    };
+    expect(await calls.initiate({ to: '+48500000000', task: 'umów wizytę', mode })).toMatchObject({ state: 'answered', providerCallId: 'mock-call-3' });
+    await calls.end('call-3');
+    expect(early.calls.get('mock-call-3')?.hungUp).toBe(true);
+  });
+
   it('computes the signature over the URL and the sorted parameters, and compares it in constant time', () => {
     const params = { To: '+48500000000', CallSid: 'CA1', Digits: '1' };
     const url = `${PUBLIC}/voice/twilio?callId=call-1`;

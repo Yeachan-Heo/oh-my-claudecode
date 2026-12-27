@@ -162,7 +162,7 @@ export async function handleTwilioWebhook(
   if (record.provider !== 'twilio') return { status: 404 };
   if (record.state === 'completed' || record.state === 'failed') return xml(hangupTwiml());
   if (record.mode === 'realtime') {
-    deps.manager.setState(callId, 'answered');
+    deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
   const action = deps.publicBaseUrl + twilioAnswerPath(callId);
@@ -172,7 +172,8 @@ export async function handleTwilioWebhook(
   const heard: string | null | undefined = speech !== '' ? speech : firstHit ? null : undefined;
   let spoken = '';
   try {
-    if (firstHit) deps.manager.setState(callId, 'answered');
+    // The webhook can overtake the reply that places the call, and that reply can be lost; the signed CallSid names the call.
+    if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     if (heard !== undefined) spoken = await deps.manager.hear(callId, heard);
   } catch (error) {
     deps.manager.setState(callId, 'failed', { failure: `turn: ${errorText(error)}`, hungUp: true });
