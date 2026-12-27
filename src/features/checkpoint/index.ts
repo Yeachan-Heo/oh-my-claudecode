@@ -22,7 +22,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -510,8 +510,8 @@ function snapshotTree(
   return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets));
 }
 
-/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<time>.<random>.tmp`, with `.lock` when git holds it. */
-const INDEX_COPY_NAME = /^omc-checkpoint-index\..+\.tmp(?:\.lock)?$/;
+/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
+const INDEX_COPY_NAME = /^omc-checkpoint-index\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
 /** A copy older than this was left by a killed snapshot; a live snapshot finishes in seconds (its timeout is 8 s). */
 const STALE_INDEX_COPY_MS = 10 * 60 * 1000;
 
@@ -520,9 +520,14 @@ function removeStaleIndexCopies(persisted: string): void {
   const dir = dirname(persisted);
   const now = Date.now();
   for (const name of readdirSync(dir)) {
-    if (!INDEX_COPY_NAME.test(name)) continue;
+    const match = INDEX_COPY_NAME.exec(name);
+    if (!match) continue;
+    // A copy keeps the persisted index's mtime, which can be arbitrarily old, so its age comes from the creation time in its
+    // name. A name whose time cannot be parsed is left alone: removing it could delete a live copy.
+    const createdAt = Number.parseInt(match[1], 36);
+    if (!Number.isFinite(createdAt) || now - createdAt <= STALE_INDEX_COPY_MS) continue;
     const stats = lstatSync(join(dir, name), { throwIfNoEntry: false });
-    if (stats && !stats.isDirectory() && now - stats.mtimeMs > STALE_INDEX_COPY_MS) rmSync(join(dir, name), { force: true });
+    if (stats && !stats.isDirectory()) rmSync(join(dir, name), { force: true });
   }
 }
 
@@ -539,7 +544,12 @@ function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
     if (existsSync(persisted)) {
+      // Git decides which entries are racily clean from the index file's mtime. copyFileSync stamps the copy with now, which
+      // would hide a same-size edit made in the same second as the snapshot; keep the persisted time, rounded down so the copy
+      // is never later than the original, before git reads it.
+      const { atimeMs, mtimeMs } = statSync(persisted);
       copyFileSync(persisted, copy);
+      utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
       if (!stageZeroOnly(repo, indexEnv)) rmSync(copy, { force: true });
     }
     const result = run(indexEnv);
