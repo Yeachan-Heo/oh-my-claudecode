@@ -62,7 +62,7 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 
 ## Per-Role Provider & Model Routing
 
-> **Scope:** Applies to `/team` only. `delegationRouting` is retired and has no effect on Task calls; the retired-settings notice names it. Codex/Gemini CLI workers: `team.roleRouting`. A route to Claude: `agents.<name>.model` (plugin only).
+> **Scope:** Applies to `/team` only. `delegationRouting` is retired and has no effect on Task calls; the retired-settings notice names it. Codex/Gemini CLI workers: `team.roleRouting`. A route to Claude: `agents.<name>.model` (plugin only, not while `routing.forceInherit` is on).
 
 Declare which provider (`claude`, `codex`, `gemini`, `antigravity`, `grok`, `cursor`) and which model tier should back each canonical role. Routing is resolved **once** at team creation and persisted in `TeamConfig.resolved_routing` — spawn and restart read from the snapshot, so a role's worker CLI and model are stable for the lifetime of the team.
 

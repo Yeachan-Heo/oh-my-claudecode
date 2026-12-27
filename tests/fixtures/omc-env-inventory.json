@@ -902,6 +902,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HOST_LOAD_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_HOST_LOAD_GATE_DISABLED",
       "class": "public"
     },
@@ -999,6 +1003,10 @@
     },
     {
       "name": "OMC_JEV_EXCERPT_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_FAILURE_SERIES_NUDGE",
       "class": "public"
     },
     {
@@ -1787,6 +1795,10 @@
     },
     {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROFILE",
       "class": "public"
     },
     {

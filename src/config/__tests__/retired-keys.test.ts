@@ -88,10 +88,12 @@ describe("retiredKeyNotice", () => {
     expect(notice).toContain("agents.<name>.model");
   });
 
-  it("names routing.forceInherit as the replacement for routing.enabled, not agents.<name>.model", () => {
+  it("says there is no single routing switch and that forceInherit sets no agent model in the plugin", () => {
     const notice = retiredKeyNotice({ env: { OMC_ROUTING_ENABLED: "false" } });
-    expect(notice).toContain("OMC_ROUTING_ENABLED: use routing.forceInherit: true");
-    expect(notice).not.toContain("agents.<name>.model");
+    expect(notice).toContain("OMC_ROUTING_ENABLED: use agents.<name>.model");
+    expect(notice).toContain("No single switch turns routing off");
+    expect(notice).toContain("routing.forceInherit does not give agents the session model in the plugin");
+    expect(notice).not.toContain("use routing.forceInherit");
   });
 
   it("says in the entry when a replacement works only in the plugin", () => {
