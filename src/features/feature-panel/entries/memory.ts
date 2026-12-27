@@ -157,7 +157,7 @@ const memory: GroupFile = {
       id: 'memory-recall',
       group: 'memory',
       title: 'Recall past notes into prompts',
-      summary: 'Add approved notes about past decisions to a prompt that asks about them.',
+      summary: 'Plugin only. Add approved notes about past decisions to a prompt that asks about them.',
       switch: {
         kind: 'env',
         env: 'OMC_MEMORY_RECALL',
@@ -173,7 +173,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With a judge or reranker URL set, or OMC_MEMORY_EXTERNAL_CONFIG naming a claude-mem provider, the question is sent there.',
+          text: 'The search words of a prompt can go to any judge, reranker, embedding or external memory server that is set; judge and reranker also get note text.',
         },
         {
           kind: 'writes-files',
@@ -195,8 +195,8 @@ const memory: GroupFile = {
     {
       id: 'auto-memory',
       group: 'memory',
-      title: 'Autonomous memory per project',
-      summary: 'Build memory from your sessions on its own, in projects you have allowed.',
+      title: 'Autonomous memory from past sessions',
+      summary: 'Build memory from past sessions; turning it on covers every project, not only those you allowed.',
       switch: { kind: 'env', env: 'OMC_AUTO_MEMORY', on: '1', off: '0', offAlso: ['false'] },
       whenUnset: { state: 'depends', note: 'On only in a project you said yes to. Setting 0 turns it off everywhere.' },
       reader: 'AUTO_MEMORY',
@@ -242,7 +242,7 @@ const memory: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs a speech recognizer on each audio file: the command in OMC_VOICE_STT_CMD, else parakeet-mlx or whisper when on the PATH.',
+          text: 'Runs tesseract on images, ffprobe on audio and video, and speech-to-text only with OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL.',
         },
         {
           kind: 'sends-data',
@@ -252,7 +252,7 @@ const memory: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/HOOKS.md',
+      docs: 'docs/REFERENCE.md#media-memory-opt-in',
     },
     {
       id: 'recall-search',
@@ -372,7 +372,7 @@ const memory: GroupFile = {
       id: 'stored-source',
       group: 'memory',
       title: 'Sandbox runs on stored output',
-      summary: 'Let a sandbox run take stored tool output as its input source.',
+      summary: 'Let sandbox_run read a saved result; needs sandbox-run, and OMC_OUTPUT_INDEX=1 for compressed tool output.',
       switch: { kind: 'env', env: 'OMC_STORED_SOURCE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -383,7 +383,7 @@ const memory: GroupFile = {
         },
       ],
       surface: 'both',
-      needs: [{ kind: 'feature', anyOf: ['output-index'] }],
+      needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'sandbox-run' }],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -406,7 +406,7 @@ const memory: GroupFile = {
       id: 'references',
       group: 'memory',
       title: 'Reference other repositories',
-      summary: 'Let notes point at other repositories, which OMC fetches with git.',
+      summary: 'Let notes point at repositories that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
       switch: { kind: 'env', env: 'OMC_REFERENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -415,6 +415,11 @@ const memory: GroupFile = {
           kind: 'runs-program',
           when: 'on',
           text: 'A detached child fetches each due repository once a day, when a session starts.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Read, Grep and Glob inside a cloned repository are approved without asking you; deny rules still apply.',
         },
       ],
       surface: 'session',
@@ -436,8 +441,8 @@ const memory: GroupFile = {
     {
       id: 'project-memory-frame',
       group: 'memory',
-      title: 'Project memory block at start',
-      summary: 'Add the project memory block to the context at session start.',
+      title: 'Frame project memory as reference',
+      summary: 'Mark the project memory shown at session start as reference only; the block is added either way.',
       switch: { kind: 'env', env: 'OMC_PROJECT_MEMORY_FRAME', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -594,12 +599,16 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_RECALL_DELIVERY',
       feature: 'memory-recall',
-      title: 'Add slower notes when they are ready',
-      summary: 'Answer at once, and add the notes of the background search when they are ready.',
+      title: 'Pick recall notes in the background',
+      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker adds notes later.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_DELIVERY', on: 'async', off: 'sync' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Starts one background worker process for each prompt.' },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Only with OMC_MEMORY_RECALL=on (not shadow): starts one background worker process for each prompt.',
+        },
       ],
     },
     {
@@ -607,14 +616,14 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_RECALL_GATE',
       feature: 'memory-recall',
       title: 'Search every prompt, not only questions',
-      summary: 'Search the notes for every prompt you type, not only for questions about the past.',
+      summary: 'Search the notes for prompts you type, not only for questions about the past.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_GATE', on: 'always', off: 'escalate' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With a judge or external source URL set, every prompt is sent to it, not only the questions about the past.',
+          text: 'With a judge, reranker, embedding or external memory server set, the search words of each prompt can go there, not only for questions about the past.',
         },
       ],
     },
@@ -735,8 +744,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_RECALL',
       feature: 'media-memory',
-      title: 'Read related media files too',
-      summary: 'Also read the media files related to one you read, and list their handles.',
+      title: 'List related media handles',
+      summary: 'For a new file version, a Claude model picks matching stored entries of other files and lists their handles.',
       switch: { kind: 'env', env: 'OMC_MEDIA_RECALL', on: 'side', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
@@ -745,7 +754,11 @@ const memory: GroupFile = {
           when: 'on',
           text: 'The name of a new media file and the text of the stored entries of other files go to a model call.',
         },
-        { kind: 'runs-program', when: 'on', text: 'Starts a Claude child process for the side read of each new media file.' },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'Only with OMC_MEDIA_MEMORY=1: starts a Claude child process for the side read of each new media file.',
+        },
         { kind: 'costs-money', when: 'on', text: 'Each new media file version starts one model call, which uses your Claude usage.' },
       ],
     },
@@ -764,16 +777,14 @@ const memory: GroupFile = {
       name: 'OMC_ALIAS_WARNINGS_DISABLED',
       feature: 'alias-resolver',
       title: 'Hide alias warnings',
-      summary: 'Stop the warnings about old skill names that the resolver rewrites.',
-      switch: { kind: 'env', env: 'OMC_ALIAS_WARNINGS_DISABLED', on: '1', off: '0' },
+      summary: 'Hides alias warnings; no old alias shows one today, so nothing changes.',
+      switch: {
+        kind: 'manual',
+        env: 'OMC_ALIAS_WARNINGS_DISABLED',
+        howTo: 'Set OMC_ALIAS_WARNINGS=0 in the shell or settings.json (OMC_QUIET=1 also hides them).',
+      },
       whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'on',
-          text: 'Notices about old skill names are not added to the context.',
-        },
-      ],
+      effects: [],
     },
   ],
   internal: [
