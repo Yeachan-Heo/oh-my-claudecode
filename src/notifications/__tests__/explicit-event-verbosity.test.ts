@@ -20,6 +20,7 @@ vi.mock("../config.js", () => ({
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
   getEnabledPlatforms: () => ["webhook"],
+  isEventWatchEvent: () => false,
   getVerbosity: () => "session",
   getTmuxTailLines: () => 15,
   isEventAllowedByVerbosity: (verbosity: unknown, event: unknown) =>

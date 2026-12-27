@@ -467,7 +467,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
+Jev decides model routing, loop continuation, and context pruning. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
@@ -545,7 +545,7 @@ Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gatewa
 | `pre-tool-use`      | Before an allowed tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 | `post-tool-use`     | After a tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 
-The plugin's script hooks (`scripts/*.mjs`) and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not sent to OpenClaw. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing.
+The plugin's script hooks (`scripts/*.mjs`), the standalone hooks that `omc setup` installs from `templates/hooks`, and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not one of the six. Only the plugin's SessionEnd worker (`src/hooks/session-end/worker.ts`) sends it, when `OMC_OPENCLAW=1`; the standalone hooks from `omc setup` do not. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing. `DISABLE_OMC=1` and an `OMC_SKIP_HOOKS` entry named after the event stop the wake.
 
 **Reply channel environment variables:**
 

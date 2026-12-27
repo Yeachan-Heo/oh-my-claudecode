@@ -34,9 +34,6 @@ if (action === 'teams') {
 } else if (action === 'task') {
   settings.taskTool = value;
   settings.taskToolConfig = { injectInstructions: true, useMcp: false };
-} else if (action === 'star') {
-  if (value !== 'on' && value !== 'off') throw new Error(`Star request state must be on or off, got: ${value}`);
-  settings.starReminder = value === 'on';
 } else if (action === 'complete') {
   // Matches the jq `del(.pendingLegacyMigration)`: completing setup clears pending migration guidance.
   delete settings.pendingLegacyMigration;

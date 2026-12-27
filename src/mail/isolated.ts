@@ -1,7 +1,8 @@
 /**
  * The isolated mail run: one `claude -p` process per admitted mail, with no built-in tools, no MCP servers and no
- * permission bypass. The mail goes to stdin inside the untrusted-data envelope, never into argv. The reply is written
- * to a file named after the dedupe key, mode 0600.
+ * permission bypass. The run has DISABLE_OMC=1, so the OMC hooks do not read the mail as a prompt. The mail goes to stdin
+ * inside the untrusted-data envelope, never into argv. The reply is written to a file named after the hash of the dedupe
+ * key, mode 0600.
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -58,8 +59,8 @@ export function replyPath(outDir: string, key: string): string {
 }
 
 /**
- * Runs claude once with the prompt on stdin and writes its reply to the reply file of the key. Resolves with the file path.
- * A failed run rejects and writes nothing.
+ * Runs claude once with the prompt on stdin and writes its reply to the file that replyPath names. Resolves with the file
+ * path. A failed run rejects and writes nothing.
  */
 export async function runIsolated(input: { key: string; prompt: string; outDir: string }): Promise<string> {
   const reply = await claudeReply(input.prompt);
@@ -75,7 +76,7 @@ export function claudeReply(prompt: string): Promise<string> {
     const child = execFile(
       'claude',
       [...CLAUDE_ARGS],
-      { encoding: 'utf8', maxBuffer: MAX_REPLY_BYTES, timeout: RUN_TIMEOUT_MS },
+      { encoding: 'utf8', maxBuffer: MAX_REPLY_BYTES, timeout: RUN_TIMEOUT_MS, env: { ...process.env, DISABLE_OMC: '1' } },
       (error, stdout, stderr) => {
         if (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') {

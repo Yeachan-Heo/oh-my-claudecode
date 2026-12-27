@@ -40,8 +40,10 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
   'dist/lib/presence.js',
+  'dist/notifications/outbox.js',
   'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',
+  'dist/tools/oc-path/oc-path.js',
   'dist/tools/wiki-root.js',
   'dist/voice/reply.js',
 ]);

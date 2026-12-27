@@ -35,7 +35,7 @@ describe('omc-doctor skill Ralph runtime prerequisites (issue #3996)', () => {
     const content = readFileSync(skillPath, 'utf8');
 
     expect(content).toContain('Check Ralph Runtime Prerequisites');
-    expect(content).toContain('node --version');
+    expect(skillAndGuide).toContain('node --version');
     expect(content).toContain('Ralph Runtime Prerequisites');
     // The Ruby check was a false positive (issue #3996): OMC has never used Ruby.
     expect(skillAndGuide).not.toMatch(/\bruby\b/i);

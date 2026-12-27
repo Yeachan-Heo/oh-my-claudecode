@@ -87,6 +87,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
     expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
     expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.supersedes).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.lifecycle_at).toBeDefined();
   });
 
   it('refuses an expected revision that is not the current one, and changes nothing', () => {

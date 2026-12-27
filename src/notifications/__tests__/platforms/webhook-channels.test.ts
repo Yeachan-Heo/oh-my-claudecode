@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
 import { nextcloudTalkRoute, nextcloudTalkSettings, sendNextcloudTalk } from "../../platforms/nextcloud-talk.js";
@@ -18,7 +18,10 @@ interface Harness {
   received: InboundMessage[];
 }
 
-async function serve(route: Parameters<typeof startWebhookChannel>[0]["route"], allowed = () => true): Promise<Harness> {
+async function serve(
+  route: Parameters<typeof startWebhookChannel>[0]["route"],
+  allowed: (message: InboundMessage) => boolean = () => true,
+): Promise<Harness> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
     route,
@@ -163,11 +166,16 @@ describe("synology chat webhook", () => {
 describe("zalo bot webhook", () => {
   const secret = "zalo-secret-0123456789abcdef";
   const route = zaloBotRoute(secret);
+  // The body as the Zalo Bot webhook documentation sends it: event_name and message on the top level.
   const body = JSON.stringify({
-    ok: true,
-    result: {
-      event_name: "message.text.received",
-      message: { message_id: "m-9", from: { id: "u-5", display_name: "Eve" }, chat: { id: "c-5" }, text: "ping" },
+    event_name: "message.text.received",
+    message: {
+      message_id: "2d758cb5e222177a4e35",
+      date: 1750316131602,
+      message_type: "CHAT_TEXT",
+      from: { id: "6ede9afa66b88fe6d6a9", display_name: "Ted", is_bot: false },
+      chat: { id: "c-5", chat_type: "PRIVATE" },
+      text: "ping",
     },
   });
 
@@ -193,7 +201,7 @@ describe("zalo bot webhook", () => {
     expect((await send()).status).toBe(200);
     expect((await send()).status).toBe(200);
     expect(harness.received).toEqual([
-      { platform: "zalo-bot", chat: "c-5", senderId: "u-5", sender: "Eve", messageId: "m-9", text: "ping" },
+      { platform: "zalo-bot", chat: "c-5", senderId: "6ede9afa66b88fe6d6a9", sender: "Ted", messageId: "2d758cb5e222177a4e35", text: "ping" },
     ]);
   });
 
@@ -208,6 +216,31 @@ describe("zalo bot webhook", () => {
     expect(result.success).toBe(true);
     expect(calls[0].url).toBe("https://bot-api.zaloplatforms.com/bot123:abc/sendMessage");
     expect(JSON.parse(calls[0].body)).toEqual({ chat_id: "c-5", text: "pong" });
+  });
+});
+
+describe("send timeout", () => {
+  const payload = { platform: "x", event: "e", message: "reply", sessionId: "s" } as never;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["nextcloud-talk", sendNextcloudTalk, { OMC_NEXTCLOUD_TALK_SECRET: "k", OMC_NEXTCLOUD_TALK_BASE_URL: "https://cloud.example", OMC_NEXTCLOUD_TALK_ROOM: "r" }],
+    ["synology-chat", sendSynologyChat, { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/hook" }],
+    ["zalo-bot", sendZaloBot, { OMC_ZALO_BOT_TOKEN: "123:abc", OMC_ZALO_BOT_HOME_CHANNEL: "c-5" }],
+  ])("%s reports a failed send when the server never answers", async (_id, send, env) => {
+    const expired = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(expired.signal);
+    const stalled = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("timed out")));
+      })) as typeof fetch;
+    const result = send(payload, env, stalled);
+    expect(timeout).toHaveBeenCalledWith(10_000);
+    expired.abort();
+    expect(await result).toMatchObject({ success: false, error: expect.stringContaining("timed out") });
   });
 });
 

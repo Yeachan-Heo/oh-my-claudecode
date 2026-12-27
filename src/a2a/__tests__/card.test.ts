@@ -101,6 +101,46 @@ describe('fetchWithAuthRetry', () => {
     expect(seen).toHaveLength(1);
     expect(seen[0].authorization).toBeUndefined();
   });
+
+  it('follows a same-origin 303 by hand with a GET and the credential', async () => {
+    respond = (req, res) => {
+      if (req.url === '/task') {
+        res.writeHead(303, { location: '/done' });
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    };
+    const entry = agent({ auth: { type: 'http', scheme: 'Bearer', token: 'tok' } });
+    const response = await fetchWithAuthRetry(entry, `${baseUrl}/task`, { method: 'POST', body: 'x' });
+    expect(response.status).toBe(200);
+    expect(seen.map((s) => s.method)).toEqual(['POST', 'GET']);
+    expect(seen[1].authorization).toBe('Bearer tok');
+  });
+});
+
+describe('fetchWithAuthRetry redirects', () => {
+  it('refuses a redirect to a non-loopback http address before it is sent, even without a credential', async () => {
+    respond = (_req, res) => {
+      res.writeHead(307, { location: 'http://192.0.2.10/rpc' });
+      res.end();
+    };
+    await expect(fetchWithAuthRetry(agent({}), `${baseUrl}/task`, { method: 'GET' })).rejects.toMatchObject({ code: 'a2a_url_not_https' });
+    expect(seen).toHaveLength(1);
+  });
+
+  it('does not send a request with a body to another origin on a redirect', async () => {
+    const port = new URL(baseUrl).port;
+    respond = (_req, res) => {
+      res.writeHead(307, { location: `http://localhost:${port}/rpc` });
+      res.end();
+    };
+    await expect(fetchWithAuthRetry(agent({}), `${baseUrl}/rpc`, { method: 'POST', body: '{"text":"hi"}' })).rejects.toMatchObject({
+      code: 'cross_origin_redirect',
+    });
+    expect(seen).toHaveLength(1);
+  });
 });
 
 describe('fetchAgentCard', () => {

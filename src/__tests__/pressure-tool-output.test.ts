@@ -62,10 +62,10 @@ const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
 // The anchor the hook passes in: the HUD's input tokens and the window the user set with OMC_PRESSURE_WINDOW_TOKENS.
 const anchor = (totalInputTokens: number) => ({ totalInputTokens, windowTokens: 200000 });
 
-const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>) =>
+const pressureCall = (session: string, stdout: string, total: number, env: Record<string, string>, command?: string) =>
   withEnv({ OMC_PRESSURE_OUTPUT: '1', ...env }, () =>
     composeToolOutput(
-      { tool_name: 'Bash', tool_response: bashResult(stdout), session_id: session },
+      { tool_name: 'Bash', tool_input: { command }, tool_response: bashResult(stdout), session_id: session },
       '',
       { stateRoot, pressure: anchor(total) },
     ),
@@ -247,7 +247,8 @@ describe('pressure stage in composeToolOutput', () => {
 
   it('budgets and accounts the unchanged raw result when a masking-only change is not published', () => {
     const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
-    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    // The masking, when on, and the default compression set each publish a masking change, so this case keeps both off.
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' };
     // Under the budget: no replacement, so the raw result is what the accepted count must record.
     const underSession = 'pressure-masked-under';
     const under = Array.from({ length: 60 }, () => token).join(' ');
@@ -280,7 +281,7 @@ describe('pressure stage in composeToolOutput', () => {
 
   it('skips the pressure stage when masking ran out of time', () => {
     const session = 'pressure-unscanned';
-    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_REDACT_TOOL_OUTPUT: '0', OMC_COMPRESS_OUTPUT: '0' }, () =>
       composeToolOutput(
         { tool_name: 'Bash', tool_response: bashResult(distinctText(100000, 'u')), session_id: session },
         '',
@@ -346,9 +347,11 @@ describe('pressure stage: static limit, accepted count and compressed results', 
   });
 
   it('cuts a compressed result to the budget and names the masked text before compression as the original', () => {
-    const text = distinctText(40000, 'k');
+    // A vitest run: the filter drops the passing lines and keeps the program output lines.
+    const passed = Array.from({ length: 600 }, (_, i) => `✓ src/module-${i}.test.ts (3 tests) ${'x'.repeat(40)}`);
+    const text = [...passed, distinctText(2000, 'k')].join('\n');
     // 179900 input tokens: (180000 - 179900) / 1.25 x 4 = 320 characters, less than the compressed result.
-    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' });
+    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' }, 'npx vitest run');
     expect(composed.savings.some((row: { kind: string }) => row.kind !== 'pressure')).toBe(true);
     const out = composed.updatedToolOutput.stdout as string;
     expect(out).toContain('full output: ');
@@ -435,5 +438,23 @@ describe('pressure stage through the PostToolUse hook', () => {
     );
     expect(out).toBeUndefined();
     expect(existsSync(join(stateRoot, 'state', 'compress', hookSession))).toBe(false);
+  });
+});
+
+describe('a secret store that cannot be read', () => {
+  it('leaves the result uncut, because the stored original would keep the stored values unmasked', () => {
+    const composeWith = (session: string, secretStoreUnreadable: boolean) =>
+      withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+        composeToolOutput(
+          { tool_name: 'Bash', tool_response: bashResult(distinctText(40000)), session_id: session },
+          '',
+          { stateRoot, pressure: anchor(176000), secretStoreUnreadable },
+        ),
+      );
+
+    expect(composeWith('store-readable', false).updatedToolOutput.stdout).toContain(MARKER);
+    const unreadable = composeWith('store-unreadable', true);
+    expect(unreadable.updatedToolOutput).toBeUndefined();
+    expect(unreadable.savings).toEqual([]);
   });
 });

@@ -146,6 +146,26 @@ function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
     .filter((argv) => argv[0] === name && argv.includes(sub));
 }
 
+/** A plain session (no OMC mode): a recover record with the host gone, and the state of its turn. */
+function plainSession(f: Fixture, sid: string, turn: 'started' | 'ended'): void {
+  const dir = join(f.omcRoot, 'state', 'sessions', sid);
+  mkdirSync(dir, { recursive: true });
+  const transcript = join(f.project, `${sid}.jsonl`);
+  writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'go on' } })}\n`);
+  writeFileSync(join(dir, 'recover.json'), JSON.stringify({
+    cwd: f.project,
+    transcript_path: transcript,
+    bootTime: 1000,
+    permission_mode: 'default',
+    pluginRoot: null,
+    hostPid: 4242,
+    hostStart: 'HOST',
+    machineId: machineIdNow(),
+    hostname: hostnameNow(),
+  }));
+  writeFileSync(join(dir, 'turn.json'), JSON.stringify({ state: turn, ts: '2026-12-16T08:00:00Z' }));
+}
+
 function captured(): { lines: string[]; out: (line: string) => void } {
   const lines: string[] = [];
   return { lines, out: (line: string) => lines.push(line) };
@@ -169,6 +189,17 @@ function useFake(f: Fixture): void {
 const BOOT = 5000;
 
 describe('omc recover', () => {
+  it('lists the killed ralph session and the plain session killed mid-turn, not a plain session whose turn ended', async () => {
+    const f = fixture();
+    sessionRow(f, 'ralph1');
+    plainSession(f, 'mid', 'started');
+    plainSession(f, 'done', 'ended');
+    const io = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, json: true }, io.out)).toBe(0);
+    const listed = (JSON.parse(io.lines.join('\n')) as Array<{ sessionId: string; kind: string }>).map((c) => c.sessionId).sort();
+    expect(listed).toEqual(['mid', 'ralph1']);
+  });
+
   it('an unknown session is listed as unknown, and neither resume nor auto takes it', async () => {
     const f = fixture();
     sessionRow(f, 'abc', { hostPid: null, hostStart: null, hostUnreadable: true, bootTime: BOOT });

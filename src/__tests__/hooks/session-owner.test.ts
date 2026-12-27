@@ -71,7 +71,7 @@ function killSandboxProcesses(): void {
 }
 
 // One hook, so the order of hooks does not matter: the hosts go first, then the sandbox processes, then the sandbox is removed.
-// A SessionStart host leaves a rescan child running: runAbsorbedStep disconnects the rescan and wiki children instead of killing
+// A SessionStart host leaves a rescan child running: absorbedRescan and absorbedWikiIndex disconnect the rescan and wiki children instead of killing
 // them, and the rescan writes into OMC_HOME until its 1000 ms budget ends. A SessionEnd hook leaves a detached session-end worker
 // (src/hooks/session-end/worker.ts) that waits out its producer grace (30 s by default, cleanup-manifest.ts PRODUCER_GRACE_MS) and
 // then writes into OMC_HOME, so it outlives the test by design. Its own limit is longer than this hook, so it is stopped here by

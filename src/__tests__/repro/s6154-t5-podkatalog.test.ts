@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -26,21 +26,22 @@ function repoWithDirtyRoot(subHasTrackedFile: boolean): string {
   return root;
 }
 
-describe('wholeWorktree snapshots the work tree that holds a subdirectory', () => {
+describe('a subdirectory snapshot covers the whole work tree that holds it', () => {
   it.each([true, false])('keeps the change outside sub (sub tracked file: %s)', (subHasTrackedFile) => {
     const root = repoWithDirtyRoot(subHasTrackedFile);
-    const result = preserveDirtyWorktree(join(root, 'sub'), { wholeWorktree: true });
+    const result = preserveDirtyWorktree(join(root, 'sub'));
     expect(result.dirty).toBe(true);
     expect(result.snapshotComplete).toBe(true);
     if (result.path === null) throw new Error('a dirty worktree has no snapshot');
-    expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(root);
+    // The work tree is recorded by its real path (git resolves symbolic links, so a symlinked temporary directory differs from root).
+    expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(realpathSync(root));
     expect(readFileSync(join(result.path, 'diff.patch'), 'utf8')).toContain('+two');
   });
 
-  it('keeps the subdirectory copy without the option (clean and other plain targets)', () => {
+  it('copies only the subdirectory with workTreeRoot (the tree around it is not its state)', () => {
     const root = repoWithDirtyRoot(true);
-    const result = preserveDirtyWorktree(join(root, 'sub'));
+    const result = preserveDirtyWorktree(join(root, 'sub'), { workTreeRoot: true });
     if (result.path === null) throw new Error('a dirty worktree has no snapshot');
-    expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(join(root, 'sub'));
+    expect(JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8')).worktree).toBe(realpathSync(join(root, 'sub')));
   });
 });

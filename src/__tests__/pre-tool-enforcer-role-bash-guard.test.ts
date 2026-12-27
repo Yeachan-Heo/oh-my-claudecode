@@ -3,7 +3,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -117,11 +117,16 @@ function resetLog() {
 }
 
 describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
-  it('does nothing when OMC_ROLE_BASH_GUARD is off or unset, and writes no row', () => {
+  it('off: does nothing and writes no row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'off' }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('unset: the guard is shadow, so an explore rm passes with a would-deny row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: undefined }))).toBe('allow');
-    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'on' }))).toBe('allow');
-    expect(logRows()).toEqual([]);
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny' })]);
   });
 
   it('shadow: lets an explore rm through and leaves one would-deny row', () => {
@@ -152,6 +157,42 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     const reason = parseOutput(result)?.hookSpecificOutput?.permissionDecisionReason as string;
     expect(reason).toMatch(/^\[ROLE BASH\] oh-my-claudecode:explore runs with a read-only shell: rm is not read-only\. Allowed: /);
     expect(logRows()[0]).toMatchObject({ decision: 'deny' });
+  });
+
+  it('deny: a PowerShell call passes with a would-deny row, though its text is not read', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, EXPLORE))).toBe('allow');
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' })]);
+  });
+
+  it.skipIf(process.platform === 'win32')('deny: a /tmp redirect is allowed only to a plain file that resolves under /tmp', () => {
+    const scratch = mkdtempSync('/tmp/omc-role-guard-');
+    try {
+      const plain = join(scratch, 'review.diff');
+      writeFileSync(plain, '');
+      const hardSource = join(scratch, 'hard-source.diff');
+      writeFileSync(hardSource, '');
+      const hardLink = join(scratch, 'hard-link.diff');
+      linkSync(hardSource, hardLink);
+      const symlinkFile = join(scratch, 'symlink-file.diff');
+      symlinkSync(SCRIPT_PATH, symlinkFile);
+      const symlinkDir = join(scratch, 'symlink-dir');
+      symlinkSync(process.cwd(), symlinkDir);
+      expect(verdictOf(callBash(`git diff > ${plain}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff >> ${join(scratch, 'new.diff')}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff > ${symlinkFile}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${hardLink}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${symlinkDir}/x.diff`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${scratch}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${join(process.cwd(), 'out.diff')}`, EXPLORE))).toBe('deny');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('deny: a brace expansion that turns into find options is refused', () => {
+    expect(verdictOf(callBash('find . {-delete,-print}', EXPLORE))).toBe('deny');
+    expect(verdictOf(callBash("find . -name '*.{ts,js}' -print", EXPLORE))).toBe('allow');
   });
 
   it('deny: a parse error is refused', () => {
@@ -245,14 +286,35 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__debug', { action: 'launch', program: 'x' }, VERIFIER))).toBe('allow');
   });
 
+  it('deny: refuses the tools that always write, for the read-only profile only', () => {
+    for (const tool of ['apply_patch', 'apply_patch_undo', 'text_edit', 'edit_file', 'store_add', 'github_publish', 'message_channel', 'room_send', 'telegram_send_file', 'ha_call_service']) {
+      expect(verdictOf(callTool(`mcp__t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
+      expect(verdictOf(callTool(`mcp__plugin_oh-my-claudecode_t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
+      expect(verdictOf(callTool(`mcp__t__${tool}`, {}, SCIENTIST)), tool).toBe('allow');
+    }
+  });
+
+  it('deny: refuses conflict_resolve, which rewrites a conflict block, for the read-only profile only', () => {
+    const resolve = { path: 'a.ts', block: 1, hash: 'h', take: 'ours' };
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__conflict_resolve', { ...resolve, content: 'x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__conflict_list', { path: 'a.ts' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
   });
 
-  it('deny: PowerShell is refused in both profiles', () => {
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('deny');
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('deny');
+  it('deny: PowerShell passes in both profiles and is only logged as would-deny', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('allow');
+    expect(logRows()).toEqual([
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+    ]);
   });
 
   it('deny: the Monitor command is read like a Bash command', () => {
@@ -271,5 +333,77 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(sandbox('bash', 'rm -rf src', VERIFIER))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['rm -rf src'] }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['ls'] }, EXPLORE))).toBe('allow');
+  });
+});
+
+// A team worker of a read role: OMC_TEAM_ROLE names it, OMC_TEAM_WORKER and OMC_TEAM_STATE_ROOT place its worker directory, and OMC_TEAM_READ_GUARD=1
+// (set by the launch under the guarded or probe switch) makes the check judge it. OMC_ROLE_BASH_GUARD is unset in these calls. worker null leaves
+// OMC_TEAM_WORKER unset (a default parameter would not: it replaces undefined).
+function teamEnv(role: string, worker: string | null = 'team-a/w1'): Record<string, string | undefined> {
+  return {
+    OMC_ROLE_BASH_GUARD: undefined,
+    OMC_TEAM_READ_GUARD: '1',
+    OMC_TEAM_ROLE: role,
+    OMC_TEAM_WORKER: worker ?? undefined,
+    OMC_TEAM_STATE_ROOT: join(projectDir, 'team-state'),
+  };
+}
+
+describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
+  const ownStatus = () => join(projectDir, 'team-state', 'workers', 'w1', 'status.json');
+
+  it('refuses Edit and Write outside the worker directory, and logs the refusal with the team role', () => {
+    resetLog();
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'n.ipynb') }, null, teamEnv('architect')))).toBe('deny');
+    expect(logRows()).toEqual([
+      expect.objectContaining({ point: 'role-bash-guard', team_role: 'architect', profile: 'readonly', decision: 'deny' }),
+      expect.objectContaining({ team_role: 'architect', decision: 'deny' }),
+      expect.objectContaining({ team_role: 'architect', decision: 'deny' }),
+    ]);
+  });
+
+  it('lets Edit of its own status file through', () => {
+    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('refuses Edit when the worker name is missing, since there is no worker directory', () => {
+    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect', null)))).toBe('deny');
+  });
+
+  it('refuses Bash writes and lets the team API and the read commands through', () => {
+    expect(verdictOf(callBash('rm -rf x', null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callBash('ls > out.txt', null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callBash('omc team api claim-task --json', null, teamEnv('architect')))).toBe('allow');
+    expect(verdictOf(callBash('git status && rg foo src', null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('refuses Monitor and PowerShell writes', () => {
+    expect(verdictOf(callTool('Monitor', { command: 'rm x' }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, null, teamEnv('architect')))).toBe('deny');
+  });
+
+  it('reads the Read, Grep and Glob tools as allowed', () => {
+    expect(verdictOf(callTool('Read', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('allow');
+    expect(verdictOf(callTool('Grep', { pattern: 'x' }, null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('judges a role that may write (executor) and a missing role not at all', () => {
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('executor')))).toBe('allow');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('')))).toBe('allow');
+  });
+
+  it('lets a read-role worker run Write, Edit and plain Bash when the launch did not guard it (bypass)', () => {
+    const bypass = { ...teamEnv('critic'), OMC_TEAM_READ_GUARD: undefined };
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, bypass))).toBe('allow');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, bypass))).toBe('allow');
+    expect(verdictOf(callBash('ls', null, bypass))).toBe('allow');
+  });
+
+  it('refuses the same role when the launch guarded it (guarded or probe)', () => {
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
+    expect(verdictOf(callBash('rm -rf x', null, teamEnv('critic')))).toBe('deny');
   });
 });

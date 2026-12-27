@@ -45,7 +45,41 @@ describe('voice call manager', () => {
     expect(manager.get('call-1').state).toBe('initiated');
     expect(provider.calls.get('mock-call-1')?.to).toBe('+48500000000');
     expect(statSync(join(root, 'calls.jsonl')).mode & 0o777).toBe(0o600);
-    expect(readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('knows the call while the provider places it, and keeps what a webhook stored meanwhile', async () => {
+    const manager = build();
+    vi.spyOn(provider, 'initiate').mockImplementation(async ({ callId }) => {
+      manager.setState(callId, 'answered', { providerCallId: 'call-uuid' });
+      await manager.hear(callId, 'Halo');
+      return { providerCallId: 'request-uuid' };
+    });
+    const record = await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    expect(record).toMatchObject({ state: 'answered', providerCallId: 'call-uuid' });
+    expect(manager.get('call-1').transcript).toHaveLength(2);
+  });
+
+  it('keeps an answered call when the reply of the provider is lost', async () => {
+    const manager = build();
+    vi.spyOn(provider, 'initiate').mockImplementation(async ({ callId }) => {
+      manager.setState(callId, 'answered', { providerCallId: 'call-uuid' });
+      throw new Error('timeout');
+    });
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'answered', providerCallId: 'call-uuid' });
+  });
+
+  it('hangs up a call that was ended before its provider id was known, and lets end retry a failed hangup', async () => {
+    const manager = build();
+    const place = provider.initiate.bind(provider);
+    vi.spyOn(provider, 'initiate').mockImplementation(async (request) => {
+      await manager.end(request.callId);
+      return place(request);
+    });
+    vi.spyOn(provider, 'hangup').mockRejectedValueOnce(new Error('busy'));
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'failed', failure: 'hangup: busy' });
+    expect(await manager.end('call-1')).toMatchObject({ hungUp: true });
+    expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
   });
 
   it('marks a call that nobody answers within the reaper time as failed:stale', async () => {
@@ -136,6 +170,16 @@ describe('voice call manager', () => {
     await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
     await manager.end('call-1');
     expect(manager.setState('call-1', 'failed', { failure: 'late' }).state).toBe('completed');
+  });
+
+  it('refuses to speak a line on a realtime call and leaves the call and its transcript alone', async () => {
+    const manager = build();
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime' });
+    manager.setState('call-1', 'answered');
+    await expect(manager.speak('call-1', 'Dzień dobry.')).rejects.toThrow('is realtime');
+    await expect(manager.hear('call-1', null)).rejects.toThrow('is realtime');
+    expect(provider.calls.get('mock-call-1')?.said).toEqual([]);
+    expect(manager.get('call-1')).toMatchObject({ state: 'answered', transcript: [] });
   });
 
   it('records the owner line verbatim, and speaks it through the provider', async () => {

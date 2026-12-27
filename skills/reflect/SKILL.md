@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "Mine the session transcript for durable lessons. Propose skill edits, fix missed activations or suggest new skills via skillify. For banking marathon-session lessons."
+description: "Mine the session transcript for durable lessons; propose skill edits or new skills via skillify."
 aliases: []
 metadata:
   credits:

@@ -388,7 +388,12 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'worker.txt', 'discarded work\n');
-    const hook = installGitHook('post-merge', 'git symbolic-ref HEAD refs/heads/unborn');
+    const hook = installGitHook('post-merge', [
+      // Only the detached merger is still reading its merge result; the leader worktree keeps its branch.
+      'if ! git symbolic-ref -q HEAD >/dev/null; then',
+      '  git symbolic-ref HEAD refs/heads/unborn',
+      'fi',
+    ].join('\n'));
     await drain(handle);
     expect(ancestryStatus(sha)).toBe(0);
     rmSync(hook);
@@ -486,6 +491,20 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
+  // commit it checked out, and a merge moves it to the leader before merging; the prune starts from that state.
+  function pruneSuperseded(repoRoot: string, leaderSha: string): void {
+    const worktrees = git(repoRoot, 'worktree', 'list', '--porcelain')
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length));
+    for (const path of worktrees) {
+      git(path, 'reflog', 'expire', '--expire=all', '--all');
+      if (/[\\/]merger$/.test(path)) git(path, 'checkout', '--detach', leaderSha);
+    }
+    git(repoRoot, 'gc', '--prune=now');
+  }
+
   it('does not infer an inherited base after an actual Git prune', async () => {
     const { repoRoot, leaderBranch, teamName } = config;
     const reset = fixture.getBranchSha(leaderBranch);
@@ -501,8 +520,7 @@ describe('M6: restart recovery', () => {
     expect(savedState().lastShas[worker.workerName]).toBe(discarded);
 
     git(repoRoot, 'reset', '--hard', reset);
-    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
-    git(repoRoot, 'gc', '--prune=now');
+    pruneSuperseded(repoRoot, reset);
     expect(spawnSync('git', ['cat-file', '-e', creation], { cwd: repoRoot, stdio: 'pipe' }).status)
       .toBeGreaterThan(0);
     const restarted = await start();
@@ -591,6 +609,28 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(resolved)).toBe(0);
   });
 
+  it('retires a peer persisted base before its fan-out rebase and saves only the verified replacement', async () => {
+    config.instanceId = randomUUID();
+    const [first, second] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(first.name);
+    await handle.registerWorker(second.name);
+    const merged = await fixture.commitFile(first.name, 'first.txt', 'first worker work\n');
+    const snapshotPath = join(config.repoRoot, 'bases-during-rebase.json');
+    const hook = installGitHook('pre-rebase', `cat "${persistedPath}" > "${snapshotPath}"`);
+
+    await handle.pollOnce();
+    rmSync(hook);
+    const duringRebase = JSON.parse(readFileSync(snapshotPath, 'utf-8')) as {
+      verified?: { bases: Record<string, string> };
+    };
+    expect(duringRebase.verified?.bases[second.name]).toBeUndefined();
+    const leaderAfterMerge = fixture.getBranchSha(config.leaderBranch);
+    expect(leaderAfterMerge).not.toBe(merged);
+    expect(savedState().verified?.bases[second.name]).toBe(leaderAfterMerge);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
   it('merges the worker tip rewritten by a clean fan-out rebase', async () => {
     const [first, second] = fixture.workers;
     const handle = await start();
@@ -629,8 +669,7 @@ describe('M6: restart recovery', () => {
     git(second.worktreePath, 'reset', '--hard', reset);
     await handle.pollOnce();
     expect(savedState().lastShas[second.name]).toBe(reset);
-    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
-    git(repoRoot, 'gc', '--prune=now');
+    pruneSuperseded(repoRoot, reset);
     expect(spawnSync('git', ['cat-file', '-e', inherited], { cwd: repoRoot, stdio: 'pipe' }).status)
       .toBeGreaterThan(0);
 
@@ -722,7 +761,11 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    installGitHook('post-checkout', 'git reset --hard ' + reset);
+    // The merger's checkout runs this hook; the leader's worktree is the one that gets reset.
+    installGitHook('post-checkout', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      'git -C "' + repoRoot + '" reset --hard ' + reset,
+    ].join('\n'));
 
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
@@ -777,7 +820,8 @@ describe('M6: restart recovery', () => {
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'discarded.txt', 'worker work withdrawn from the leader\n');
     const hook = installGitHook('post-merge', [
-      'if test ! -f "$0.merged"; then',
+      // Only the leader's worktree holds its branch; the detached merger must not run the reset.
+      'if test "$(git symbolic-ref -q HEAD)" = "refs/heads/' + config.leaderBranch + '" && test ! -f "$0.merged"; then',
       '  git rev-parse HEAD > "$0.merged"',
       '  git reset --hard ' + reset,
       'fi',

@@ -19,12 +19,24 @@ export interface ShadowRow {
   bytes: number;
 }
 
+/** A selector run of the async mode that gave no usable answer; no item is injected for it. */
+export interface RecallFailedRow {
+  ts: string;
+  session_id: string;
+  event: 'recall_failed';
+  reason: string;
+}
+
 function logDir(root: string): string {
   return join(getOmcRoot(root), 'state', 'memory-recall');
 }
 
 export function shadowPath(root: string): string {
   return join(logDir(root), 'shadow.jsonl');
+}
+
+export function recallFailedLogPath(root: string): string {
+  return join(logDir(root), 'recall-failed.jsonl');
 }
 
 function appendLine(path: string, value: unknown): void {
@@ -34,6 +46,10 @@ function appendLine(path: string, value: unknown): void {
 
 export function appendShadow(root: string, row: ShadowRow): void {
   appendLine(shadowPath(root), row);
+}
+
+export function appendRecallFailed(root: string, row: RecallFailedRow): void {
+  appendLine(recallFailedLogPath(root), row);
 }
 
 /** The last `count` shadow rows, oldest first. Lines that do not parse are skipped. */

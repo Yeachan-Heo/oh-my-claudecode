@@ -155,17 +155,13 @@ function filesTouchedOf(entries) {
   return [...paths];
 }
 
-// Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
-// With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
-// host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries also keep their
-// serialized input in `inputJson`.
-export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false } = {}) {
+// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Each entry carries `line`, the
+// number of its record. Returns the counts of records and of skipped lines. Throws the file system error when the file cannot be read
+// (ENOENT for a missing file).
+export async function forEachTranscriptEntry(file, visit, { agent = null, withInput = false } = {}) {
   await stat(file);
-  const entries = [];
-  const seen = new Set();
   let skipped = 0;
   let records = 0;
-  let duplicates = 0;
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const raw of lines) {
     if (!raw.trim()) continue;
@@ -173,15 +169,27 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
     records += 1;
-    for (const entry of entriesOf(record, agent, withInput)) {
-      if (dedupeUserPrompts && entry.kind === 'user') {
-        const key = `${entry.ts}\n${entry.text}`;
-        if (seen.has(key)) { duplicates += 1; continue; }
-        seen.add(key);
-      }
-      entries.push({ ...entry, line: records });
-    }
+    for (const entry of entriesOf(record, agent, withInput)) visit({ ...entry, line: records });
   }
+  return { skipped, records };
+}
+
+// Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
+// With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
+// host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries also keep their
+// serialized input in `inputJson`.
+export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false } = {}) {
+  const entries = [];
+  const seen = new Set();
+  let duplicates = 0;
+  const { skipped, records } = await forEachTranscriptEntry(file, (entry) => {
+    if (dedupeUserPrompts && entry.kind === 'user') {
+      const key = `${entry.ts}\n${entry.text}`;
+      if (seen.has(key)) { duplicates += 1; return; }
+      seen.add(key);
+    }
+    entries.push(entry);
+  }, { agent, withInput });
   return { entries, skipped, records, duplicates, lastAssistantText: lastAssistantTextOf(entries), filesTouched: filesTouchedOf(entries) };
 }
 

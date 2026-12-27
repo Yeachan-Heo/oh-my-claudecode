@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 
 hardenWindowsExeSearch();
 
@@ -59,6 +60,8 @@ async function main() {
   const { isBackgroundToolInvocation } = await import('./post-tool-verifier.mjs');
 
   const data = parsePayload(await readStdin());
+  // An off-record session records nothing, as the project memory does.
+  if (offRecordMarkedSync(data.session_id)) return console.log(SILENT);
   const toolName = typeof data.tool_name === 'string' ? data.tool_name : '';
   // A failed Bash call arrives as PostToolUseFailure, with its output in the error field and no tool_response.
   const failed = data.hook_event_name === 'PostToolUseFailure';

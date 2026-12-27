@@ -1,6 +1,6 @@
 ---
 name: babysit
-description: "Capture one explicit repository/PR observation with native watch-pr (or classify a supplied one), fix the reported blockers, and stop at merge-readiness. Never merges, rebases, or force-pushes."
+description: "Watch one repo/PR, fix reported blockers, stop at merge-readiness. Never merges or force-pushes."
 aliases: []
 metadata:
   credits:
@@ -14,6 +14,8 @@ metadata:
 ---
 
 # Babysit
+
+> **Deprecated.** This skill is removed in the next major release; see [docs/MIGRATION.md](../../docs/MIGRATION.md). Use the replacements instead: `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts, and `stacked-delivery` for queued stacks. The observation and verdict code stays in `src/features/watch-pr`.
 
 Move the requested PR or stack toward merge-readiness using complete, identity-pinned observations. A clear verdict is readiness, not permission to merge or evidence that the change was verified.
 
@@ -42,7 +44,7 @@ Repeated `--pr` flags define the stack order and every PR must be listed. Omit `
 Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
 
 With `OMC_PR_WATCH=1`, you can hand the polling to the opt-in watch: run `omc pr-watch add <url>` for the PR
-(add `--session <id>` for this session) and wait. The watch reads the PR for you and delivers `[omc pr-watch]`
+(add `--session <id>` for this session). `add` starts the watch daemon when it is not running, so no separate `daemon start` is needed; then wait. The watch reads the PR for you and delivers `[omc pr-watch]`
 events (CI failure, merge conflict, new head, state change, new comments) to this session, waking it when idle.
 Act on each event with the steps under "Act and report", and stop the watch with `omc pr-watch rm <url>` once the
 PR is merged or closed. Without the switch, the one-shot observation rule above applies.
@@ -87,12 +89,12 @@ Exit codes are 0 for clear or allMerged, 1 for invalid input, 2 for conflicts, 3
 Verify the exact repository, PR, base, head branch, and SHA before any mutation. Pass that identity to each fix lane. Use one fix lane at a time and wait for its result before accepting another observation.
 
 - CI blocker. Use `fix-ci` to classify real, flaky, or environmental failures and run the relevant checks.
-- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread. Fix real bugs and dismiss non-issues with a concrete reason. Approval does not resolve threads.
+- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread, then `execute` makes the fixes. Dismiss non-issues with a concrete reason. Reply in a thread or resolve it only when the PR owner authorizes it. Approval does not resolve threads.
 - Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher other than the opt-in `omc pr-watch`.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
 
-When a host driver records rounds of this skill with the opt-in fleet (`OMC_FLEET=1`), record a round only after a fix lane actually ran, never for a bare observation: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`. `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed, `failed` means a lane errored; `blocked` and `failed` both count as failed rounds. `omc:needs-human` and a comment appear after three failed rounds in a row or `OMC_FLEET_MAX_ROUNDS` records (default 8) — stop and report the escalation. A person clears it with `omc fleet rearm`; `omc fleet list` shows the takeovers and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record. None of this starts a poller: the host still owns observation timing.
+When a host driver records rounds of this skill with the opt-in fleet (`OMC_FLEET=1`), record a round only after a fix lane actually ran, never for a bare observation, and only for the review-thread and conflict lanes. A CI lane is recorded by `fix-ci`, so no round counts twice. Use `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, with K as `fix-ci` defines it. `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed, `failed` means a lane errored; `blocked` and `failed` both count as failed rounds. `omc:needs-human` and a comment appear after three failed rounds in a row or `OMC_FLEET_MAX_ROUNDS` records (default 8) — stop and report the escalation. A person clears it with `omc fleet rearm`; `omc fleet list` shows the takeovers and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record. None of this starts a poller: the host still owns observation timing.
 
 Never merge, rebase, force-push, or approve a review through this skill.
 

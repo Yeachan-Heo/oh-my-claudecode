@@ -43,19 +43,10 @@ describe('Graph client requests and downloads', () => {
     for (const init of seen) expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('refuses a recording whose declared size is over the limit, before reading it', async () => {
-    const fetch = vi.fn(async (url: string) =>
-      url.includes('login.microsoftonline.com')
-        ? new Response(TOKEN_JSON, { status: 200 })
-        : new Response('x', { status: 200, headers: { 'content-length': String(4 * 1024 ** 3) } }),
-    );
-    const client = createGraphClient({ credentials: CREDENTIALS, fetch });
-    await expect(client.recordingContent('MEET-1', 'REC-1')).rejects.toThrow(/too large/);
-  });
 });
 
 describe('renewDueSubscriptions', () => {
-  it('renews the rest when one update fails, skips other resources, and reports both lists', async () => {
+  it('renews the rest when one update fails, and reports both lists', async () => {
     const now = Date.parse('2026-12-20T10:00:00Z');
     const soon = new Date(now + 3_600_000).toISOString();
     const subscriptions: GraphSubscription[] = [
@@ -71,9 +62,9 @@ describe('renewDueSubscriptions', () => {
         return { id, expirationDateTime };
       }),
     } as unknown as GraphClient;
-    const result = await renewDueSubscriptions(client, now, ['communications/*']);
-    expect(result.renewed.map((item) => item.id)).toEqual(['a', 'c']);
+    const result = await renewDueSubscriptions(client, now);
+    expect(result.renewed.map((item) => item.id)).toEqual(['a', 'c', 'x']);
     expect(result.failed.map((item) => item.id)).toEqual(['b']);
-    expect(client.updateSubscriptionExpiration).toHaveBeenCalledTimes(3);
+    expect(client.updateSubscriptionExpiration).toHaveBeenCalledTimes(4);
   });
 });

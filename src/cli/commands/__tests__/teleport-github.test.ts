@@ -190,7 +190,7 @@ describe('teleport GitHub PR worktrees', () => {
       expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toEqual({
         success: false, error: expect.stringContaining(prRef),
       });
-      expect(console.error).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('omc teleport is removed'));
       expect(git('branch', '--list', 'topic')).toBe('');
       expect(existsSync(join(worktreePath, 'pr/repo-42'))).toBe(false);
     } finally {

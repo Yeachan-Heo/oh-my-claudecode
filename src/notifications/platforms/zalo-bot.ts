@@ -13,6 +13,8 @@ import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-chann
 
 export const ZALO_BOT_PATH = "/zalo-bot-webhook";
 const API_BASE = "https://bot-api.zaloplatforms.com";
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 const TEXT_EVENT = "message.text.received";
 const DEFAULT_PORT = 8649;
 const DEFAULT_HOST = "127.0.0.1";
@@ -36,15 +38,14 @@ export function zaloBotSettings(env: NodeJS.ProcessEnv = process.env): ZaloBotSe
   };
 }
 
+/** The webhook body of Zalo Bot: the event name and the message sit on the top level, as the platform documents them. */
 interface ZaloUpdate {
-  result?: {
-    event_name?: unknown;
-    message?: {
-      message_id?: unknown;
-      from?: { id?: unknown; display_name?: unknown };
-      chat?: { id?: unknown };
-      text?: unknown;
-    };
+  event_name?: unknown;
+  message?: {
+    message_id?: unknown;
+    from?: { id?: unknown; display_name?: unknown };
+    chat?: { id?: unknown };
+    text?: unknown;
   };
 }
 
@@ -58,9 +59,8 @@ export function zaloBotRoute(secret: string): WebhookRoute {
     },
     parse(body) {
       const update = JSON.parse(body) as ZaloUpdate;
-      const event = update.result;
-      const message = event?.message;
-      if (!event || !message || (event.event_name !== undefined && event.event_name !== TEXT_EVENT)) return [];
+      const message = update.message;
+      if (update.event_name !== TEXT_EVENT || !message) return [];
       const text = typeof message.text === "string" ? message.text.trim() : "";
       const senderId = message.from?.id === undefined ? "" : String(message.from.id);
       const chat = message.chat?.id === undefined ? "" : String(message.chat.id);
@@ -94,6 +94,7 @@ export async function sendZaloBot(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: homeChannel, text: payload.message }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!response.ok) {
       return { platform: "zalo-bot", success: false, error: `Zalo Bot send failed: HTTP ${response.status}` };

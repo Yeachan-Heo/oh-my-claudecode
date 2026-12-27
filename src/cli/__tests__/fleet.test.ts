@@ -134,7 +134,7 @@ describe('omc fleet', () => {
     expect(existsSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'))).toBe(true);
   });
 
-  it('escalates a PR at OMC_FLEET_MAX_ROUNDS and tells babysit to stop the loop', async () => {
+  it('escalates a PR at OMC_FLEET_MAX_ROUNDS and tells the fix loop to stop', async () => {
     process.env.OMC_FLEET = '1';
     process.env.OMC_FLEET_MAX_ROUNDS = '1';
     try {

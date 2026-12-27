@@ -5,17 +5,18 @@
  * The source runs only when OMC_CHANNEL_SOURCES names it, and it is a singleton: one session holds the port.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
-import { createGraphClient, readGraphCredentials } from '../../integrations/msgraph/client.js';
+import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
+import { handleRecordingNotification, parseRecordingResource, sttTemplateFrom } from '../../integrations/msgraph/recording.js';
 import {
   enqueueTranscriptNotification,
   handleTranscriptNotification,
+  interruptedJobs,
+  isTransient,
   parseTranscriptResource,
-  resumeTranscriptJobs,
   TRANSCRIPT_RETRY_DELAYS_MS,
-  type TranscriptDeps,
 } from '../../integrations/msgraph/transcript.js';
 import { type ChannelSourceContext, type ChannelSourceFactory, registerChannelSource } from '../channel-sources.js';
 
@@ -32,11 +33,13 @@ export interface MsgraphReceiverConfig {
   maxBodyBytes: number;
 }
 
-export interface GraphNotification {
-  id: string;
-  resource: string;
-  changeType: string;
-}
+/**
+ * One item of a batch. A change notification names a resource; a lifecycle notification names a subscription and one of
+ * the events in LIFECYCLE_EVENTS. The id is Graph's, or a digest of the item's own fields when Graph sends none.
+ */
+export type GraphNotification =
+  | { kind: 'change'; id: string; subscriptionId: string; resource: string; changeType: string }
+  | { kind: 'lifecycle'; id: string; subscriptionId: string; lifecycleEvent: string };
 
 export interface MsgraphReceiverOptions {
   config: MsgraphReceiverConfig;
@@ -46,6 +49,8 @@ export interface MsgraphReceiverOptions {
 
 export interface MsgraphReceiver {
   readonly port: number;
+  /** Takes the id out of the remembered ones, so its next delivery is taken again. */
+  forget(id: string): void;
   close(): Promise<void>;
 }
 
@@ -129,7 +134,9 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
     const notifications = parseNotifications(body, config.clientState);
     if (notifications === 'forbidden') return reject(res, 403);
     if (notifications === null) return reject(res, 400);
-    if (notifications.some((item) => !acceptedResource(item.resource, config.acceptedResources))) return reject(res, 400);
+    if (notifications.some((item) => item.kind === 'change' && !acceptedResource(item.resource, config.acceptedResources))) {
+      return reject(res, 400);
+    }
 
     for (const notification of notifications) {
       if (!seen.add(notification.id)) {
@@ -161,6 +168,7 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
       const { port } = server.address() as AddressInfo;
       resolve({
         port,
+        forget: (id) => seen.forget(id),
         close: () =>
           new Promise<void>((done) => {
             server.close(() => done());
@@ -174,39 +182,108 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
 /**
  * Registers the source. It refuses to start, with a message, unless the receiver settings and the app registration are
  * complete. Events carry no sender, so the source is trusted: the clientState check is the authentication. A transcript
- * notification runs its transcript job; any other notification is one plain event.
+ * notification runs its transcript job; a recording notification runs its recording job when OMC_MSGRAPH_STT_CMD is set;
+ * any other notification is one plain event.
  */
 export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactory {
   return async (ctx: ChannelSourceContext) => {
     const config = readReceiverConfig(env);
     const graph = createGraphClient({ credentials: readGraphCredentials(env) });
-    const retryDelaysMs = env.OMC_MSGRAPH_TRANSCRIPT_RETRY === '1' ? TRANSCRIPT_RETRY_DELAYS_MS : [];
-    const transcriptDeps: TranscriptDeps = {
-      omcRoot: ctx.omcRoot,
-      graph,
-      env,
-      retryDelaysMs,
-      signal: ctx.signal,
-      emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
-    };
-    const runTranscript = async (notification: GraphNotification): Promise<void> => {
+    const sttTemplate = sttTemplateFrom(env);
+    const retryDelaysMs = retryDelaysFrom(env);
+    const emit = (eventId: string, event: { content: string; meta: Record<string, string> }) =>
+      ctx.emit({ eventId, content: event.content, meta: event.meta });
+    const runJob = async (notification: { id: string; resource: string }): Promise<void> => {
       if (parseTranscriptResource(notification.resource)) {
-        const outcome = await handleTranscriptNotification(notification, transcriptDeps);
+        const outcome = await handleTranscriptNotification(notification, {
+          omcRoot: ctx.omcRoot,
+          graph,
+          retryDelaysMs,
+          signal: ctx.signal,
+          emit,
+        });
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
+      } else if (parseRecordingResource(notification.resource)) {
+        // Without OMC_MSGRAPH_STT_CMD the job fails at once, after it has removed the media a killed process left behind.
+        const outcome = await handleRecordingNotification(notification, {
+          omcRoot: ctx.omcRoot,
+          graph,
+          sttTemplate,
+          retryDelaysMs,
+          signal: ctx.signal,
+          env,
+          emit,
+        });
+        if (outcome === 'failed') {
+          console.error(`[omc-channel] msgraph recording of notification ${notification.id} failed; see msgraph/jobs.json`);
+        }
+      }
+    };
+    // Graph asks for a new expiry when a subscription needs reauthorization. The renewal runs after the lifecycle event is
+    // taken and after Graph's 202, so the answer does not wait for it. A failed renewal is logged and reported to the session
+    // under its own event id. A transient failure forgets the Graph id, so Graph's next reminder is taken and renews again.
+    // That reminder is a new delivery: every accepted lifecycle delivery has its own event id, so it is not swallowed by the
+    // still pending entry of the first one. A refused renewal keeps the id, and the subscription ends at its expiry.
+    // The run id is new at each start of the source: a delivery pending from an earlier start keeps its old id and is
+    // redelivered, so a reminder of this start never matches it.
+    const run = randomUUID();
+    const lifecycleAttempts = new Map<string, number>();
+    const lifecycleEventId = (notificationId: string): string =>
+      `${notificationId}:${run}:${lifecycleAttempts.get(notificationId) ?? 1}`;
+    const renewSubscription = async (subscriptionId: string, notificationId: string, eventId: string): Promise<void> => {
+      try {
+        await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not renewed: ${reason}`);
+        if (isTransient(error)) {
+          receiver.forget(notificationId);
+          lifecycleAttempts.set(notificationId, (lifecycleAttempts.get(notificationId) ?? 1) + 1);
+        }
+        await ctx
+          .emit({
+            eventId: `${eventId}:renewal-failed`,
+            content: `Microsoft Graph subscription ${subscriptionId} was not renewed: ${reason}`,
+            meta: { lifecycle_event: 'reauthorizationRequired' },
+          })
+          .catch(() => false);
       }
     };
     const receiver = await startReceiver({
       config,
       onNotification: async (notification) => {
-        if (parseTranscriptResource(notification.resource)) {
-          // The pending job is written before Graph gets 202, so a restart can resume it. A job can wait minutes between
-          // retries, so it runs on its own and does not hold Graph's answer.
+        if (notification.kind === 'lifecycle') {
+          const eventId = lifecycleEventId(notification.id);
+          const delivered = await ctx.emit({
+            eventId,
+            content: `Microsoft Graph lifecycle event ${notification.lifecycleEvent} for subscription ${notification.subscriptionId}`,
+            meta: { lifecycle_event: notification.lifecycleEvent },
+          });
+          if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
+          if (notification.lifecycleEvent === 'reauthorizationRequired') {
+            void renewSubscription(notification.subscriptionId, notification.id, eventId);
+          }
+          return;
+        }
+        if (parseTranscriptResource(notification.resource) || (sttTemplate !== undefined && parseRecordingResource(notification.resource))) {
+          // The pending transcript job is written before Graph gets 202, so a restart can resume it. A job can wait minutes
+          // between retries or download a long recording, so it runs on its own and does not hold Graph's answer.
           enqueueTranscriptNotification(notification, ctx.omcRoot);
-          runTranscript(notification).catch((error: unknown) => {
+          runJob(notification).catch((error: unknown) => {
             console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
           });
+          return;
+        }
+        if (parseRecordingResource(notification.resource)) {
+          // Without OMC_MSGRAPH_STT_CMD nothing is downloaded. The session is told that the recording was not transcribed.
+          const delivered = await ctx.emit({
+            eventId: notification.id,
+            content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}: not downloaded or transcribed, OMC_MSGRAPH_STT_CMD is not set`,
+            meta: { change_type: notification.changeType },
+          });
+          if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
           return;
         }
         // A plain notification gets 202 only once the channel has taken it; otherwise Graph sends it again.
@@ -218,13 +295,24 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
         if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
       },
     });
+    // A job that a restart interrupted runs again. A state file that cannot be read is logged; the source still starts.
+    try {
+      for (const job of interruptedJobs(ctx.omcRoot)) {
+        runJob(job).catch((error: unknown) => {
+          console.error(`[omc-channel] msgraph job ${job.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    } catch (error) {
+      console.error(`[omc-channel] msgraph jobs.json cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
     if (ctx.signal.aborted) await receiver.close();
     else ctx.signal.addEventListener('abort', () => void receiver.close(), { once: true });
-    // Transcript jobs left pending by an earlier process are resumed now that the source is listening again.
-    void resumeTranscriptJobs(transcriptDeps).catch((error: unknown) => {
-      console.error(`[omc-channel] msgraph transcript resume failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
   };
+}
+
+/** The retry waits of transcript jobs: the default three with OMC_MSGRAPH_TRANSCRIPT_RETRY=1, none otherwise. */
+export function retryDelaysFrom(env: NodeJS.ProcessEnv): readonly number[] {
+  return env.OMC_MSGRAPH_TRANSCRIPT_RETRY === '1' ? TRANSCRIPT_RETRY_DELAYS_MS : [];
 }
 
 registerChannelSource('msgraph', createMsgraphSource(process.env), { singleton: true, durable: true, trusted: true });
@@ -272,15 +360,60 @@ function parseNotifications(body: string, clientState: string): GraphNotificatio
   }
   const out: GraphNotification[] = [];
   for (const item of items as Record<string, unknown>[]) {
-    if (typeof item.id !== 'string' || item.id.length === 0) return null;
+    const subscriptionId = typeof item.subscriptionId === 'string' ? item.subscriptionId : '';
+    if (typeof item.lifecycleEvent === 'string') {
+      if (!LIFECYCLE_EVENTS.has(item.lifecycleEvent) || subscriptionId.length === 0) return null;
+      const id =
+        nonEmpty(item.id) ??
+        notificationKey(['lifecycle', subscriptionId, item.lifecycleEvent, String(item.subscriptionExpirationDateTime ?? '')]);
+      out.push({ kind: 'lifecycle', id, subscriptionId, lifecycleEvent: item.lifecycleEvent });
+      continue;
+    }
     if (typeof item.resource !== 'string' || typeof item.changeType !== 'string') return null;
-    out.push({ id: item.id, resource: item.resource, changeType: item.changeType });
+    const id = nonEmpty(item.id) ?? changeKey(item, ['change', subscriptionId, item.resource, item.changeType]);
+    out.push({ kind: 'change', id, subscriptionId, resource: item.resource, changeType: item.changeType });
   }
   return out;
 }
 
+/** The lifecycle events Graph sends. Any other value is refused, because the event text reaches the session. */
+const LIFECYCLE_EVENTS = new Set(['reauthorizationRequired', 'subscriptionRemoved', 'missed']);
+
+/** Graph's id when it sends one. The id is optional in the change notification schema. */
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** A key for an item without an id, from its own fields: the same item always gives the same key. */
+function notificationKey(fields: string[]): string {
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+/**
+ * The key of a change notification without an id. A redelivery gets the same key. An update without an etag looks the same
+ * as the next update of its resource, so it gets a new key: a repeat is better than a loss.
+ */
+function changeKey(item: Record<string, unknown>, fields: string[]): string {
+  const etag = isRecord(item.resourceData) ? item.resourceData['@odata.etag'] : undefined;
+  if (etag !== undefined) return notificationKey([...fields, String(etag)]);
+  return item.changeType === 'updated' ? randomUUID() : notificationKey(fields);
+}
+
+/**
+ * Whether the list covers the resource. A transcript notification names the transcript under its organizer, not the resource
+ * that was subscribed to, so an entry for a subscription that sends it covers it too.
+ */
 function acceptedResource(resource: string, accepted: readonly string[]): boolean {
-  return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
+  const names = [resource];
+  const transcript = parseTranscriptResource(resource);
+  if (transcript) {
+    names.push(
+      'communications/onlineMeetings/getAllTranscripts',
+      `communications/onlineMeetings/${transcript.meetingId}/transcripts`,
+      `users/${transcript.userId}/onlineMeetings/getAllTranscripts`,
+    );
+  }
+  return accepted.some((entry) => names.some((name) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry)));
 }
 
 /** Compares two secrets through their digests, so the comparison takes the same time for any length. */

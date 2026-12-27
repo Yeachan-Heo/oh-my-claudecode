@@ -151,13 +151,8 @@ function extractDeclarations(relativePath: string, names: string[]): Record<stri
 
 // --- script-side question sources (the literals the hook scripts pass on) ---
 
-const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-  'SKILL_TRIGGER_QUESTIONS',
-  'TASK_SIZE_QUESTIONS',
-]);
 const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS', 'LEARNER_EXTRACTION_QUESTIONS']);
 const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
-  'SLOP_WARNING_QUESTIONS',
   'MODEL_ROUTING_QUESTIONS_BASE',
   'MODEL_ROUTING_HINT_EFFORT',
   'MODEL_ROUTING_HINT_HAIKU',
@@ -208,7 +203,6 @@ const loopStateTs = {
 const states: Record<string, unknown> = {
   'ts/loop-continuation#noul': loopStateTs,
   'ts/loop-continuation#score': loopStateTs,
-  'ts/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
   'ts/model-routing': { tool_name: 'Task', subagent_type: 'executor', task: PROMPT },
   'ts/context-pruning': {
     action: 'keep',
@@ -216,21 +210,12 @@ const states: Record<string, unknown> = {
     candidateCount: 1,
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
-  'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
-  'ts/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'ts/learner-extraction': {
     assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
     user_message: null,
     source: 'learner-detection',
   },
-  'ts/slop-warning': {
-    tool_name: 'Write',
-    tool_input: { file_path: 'src/a.ts', content: 'return null; // fallback for now' },
-    source: 'pre-tool-enforcer',
-  },
   'ts/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
-  'script/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'script/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/loop-continuation': loopStateScript,
   'script/learner-extraction': {
     assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
@@ -242,7 +227,6 @@ const states: Record<string, unknown> = {
     candidateCount: 1,
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
-  'script/slop-warning': { toolName: 'Write', toolInput: { file_path: 'src/a.ts', content: 'return null; // fallback for now' } },
   'script/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
   'script/delegation': delegationStateOf({
     toolName: 'Task',
@@ -372,13 +356,9 @@ describe('golden request bodies: TypeScript paths', () => {
   });
 
   it('captures every TypeScript sending path', async () => {
-    await captureTs('ts/skill-trigger', 'skill-trigger');
-    await captureTs('ts/task-size', 'task-size');
     await captureTs('ts/model-routing', 'model-routing');
     await captureTs('ts/context-pruning', 'context-pruning');
-    await captureTs('ts/ralph-verdict', 'ralph-verdict');
     await captureTs('ts/learner-extraction', 'learner-extraction');
-    await captureTs('ts/slop-warning', 'slop-warning');
     await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
     await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
     await captureTs('ts/loop-continuation#score', 'loop-continuation', { questionSet: 1 });
@@ -387,8 +367,6 @@ describe('golden request bodies: TypeScript paths', () => {
 
 describe('golden request bodies: script paths (static questions)', () => {
   it('captures every script path with static question literals', async () => {
-    await captureScript('script/skill-trigger', 'skill-trigger', states['script/skill-trigger'], keywordDetector.SKILL_TRIGGER_QUESTIONS as QuestionSet);
-    await captureScript('script/task-size', 'task-size', states['script/task-size'], keywordDetector.TASK_SIZE_QUESTIONS as QuestionSet);
     await captureScript(
       'script/loop-continuation',
       'loop-continuation',
@@ -407,7 +385,6 @@ describe('golden request bodies: script paths (static questions)', () => {
       states['script/context-pruning'],
       postToolVerifier.CONTEXT_PRUNING_QUESTIONS as QuestionSet,
     );
-    await captureScript('script/slop-warning', 'slop-warning', states['script/slop-warning'], preToolEnforcer.SLOP_WARNING_QUESTIONS as QuestionSet);
     await captureScript(
       'script/simplifier-trigger',
       'simplifier-trigger',
@@ -511,7 +488,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(42);
+    expect(Object.keys(fixture.pairs)).toHaveLength(35);
     expect(fixture.pairs).not.toHaveProperty('ts/intent');
     expect(fixture.pairs).not.toHaveProperty('script/intent');
   }

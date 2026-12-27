@@ -35,13 +35,18 @@ describe('parseChecksResult', () => {
 
 describe('PR references', () => {
   it('parses owner, repo and number from a pull request URL', () => {
-    expect(parsePrUrl(URL_12)).toEqual({ url: URL_12, owner: 'acme', repo: 'app', number: 12 });
+    expect(parsePrUrl(URL_12)).toEqual({ url: URL_12, host: 'github.com', owner: 'acme', repo: 'app', number: 12 });
     expect(parsePrUrl('https://github.com/acme/app/issues/12')).toBeUndefined();
+  });
+
+  it('keeps the host of a GitHub Enterprise pull request URL', () => {
+    const url = 'https://ghe.example.com/Acme/App/pull/7';
+    expect(parsePrUrl(url)).toEqual({ url, host: 'ghe.example.com', owner: 'Acme', repo: 'App', number: 7 });
   });
 
   it('resolves a bare number through gh pr view in the given directory', async () => {
     const gh = fakeGh({ 'pr view 12 --json url': { code: 0, stdout: JSON.stringify({ url: URL_12 }) } });
-    await expect(resolvePrRef('12', gh, '/tmp/x')).resolves.toEqual({ url: URL_12, owner: 'acme', repo: 'app', number: 12 });
+    await expect(resolvePrRef('12', gh, '/tmp/x')).resolves.toEqual({ url: URL_12, host: 'github.com', owner: 'acme', repo: 'app', number: 12 });
     expect(gh.calls).toEqual(['pr view 12 --json url']);
   });
 });

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { link, mkdir, open, readFile, unlink } from 'node:fs/promises';
@@ -892,24 +892,55 @@ function readShutdownMessage(cwd: string, path: string): ShutdownMessage | null 
   return JSON.parse(readFileSync(path, 'utf8')) as ShutdownMessage;
 }
 
-function linuxOwnerGroupStopped(groupId: number): boolean {
+function ownerProcessGroupId(pid: number): number | undefined {
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'pgid='], {
+      encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
+    }).trim();
+    const group = Number(out);
+    return Number.isInteger(group) && group > 0 ? group : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function ownerGroupStopped(groupId: number): boolean {
   try {
     process.kill(-groupId, 0);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
   // An unreaped zombie keeps the group visible even after all work has stopped.
-  for (const pid of readdirSync('/proc')) {
-    if (!/^\d+$/.test(pid)) continue;
+  if (process.platform === 'linux') {
+    for (const pid of readdirSync('/proc')) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (Number(group) === groupId && state !== 'Z' && state !== 'X') return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      }
+    }
+    return true;
+  }
+  if (process.platform === 'darwin') {
     try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      if (Number(group) === groupId && state !== 'Z' && state !== 'X') return false;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      const listing = execFileSync('ps', ['-ax', '-o', 'pgid=,stat='], {
+        encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
+      });
+      for (const line of listing.split('\n')) {
+        const fields = line.trim().split(/\s+/);
+        if (fields.length < 2 || Number(fields[0]) !== groupId) continue;
+        const state = fields[1] ?? '';
+        if (!state.startsWith('Z') && !state.startsWith('X')) return false;
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
-  return true;
+  return false;
 }
 
 async function retireStalledServiceOwner(
@@ -949,10 +980,20 @@ async function retireStalledServiceOwner(
         deadlineAt: new Date(deadline).toISOString(), force: true,
       });
       if (result !== 'terminated' && result !== 'already-dead') throw new Error('runtime_owner_fence_lost');
+    } else if (process.platform === 'darwin') {
+      // A synchronous Git or hook child inherited the detached owner's process group.
+      const group = ownerProcessGroupId(owner.pid);
+      if (group !== undefined && group !== owner.pid) throw new Error('runtime_owner_fence_lost');
+      try {
+        process.kill(-owner.pid, 'SIGKILL');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('runtime_owner_fence_lost');
+      }
     } else {
       process.kill(owner.pid, 'SIGKILL');
     }
-    while (!isProcessIdentityDead(owner) || (process.platform === 'linux' && !linuxOwnerGroupStopped(owner.pid))) {
+    const checkGroup = process.platform === 'linux' || process.platform === 'darwin';
+    while (!isProcessIdentityDead(owner) || (checkGroup && !ownerGroupStopped(owner.pid))) {
       if (Date.now() >= deadline) throw new Error('runtime_owner_unavailable');
       await new Promise(resolve => setTimeout(resolve, 50));
     }

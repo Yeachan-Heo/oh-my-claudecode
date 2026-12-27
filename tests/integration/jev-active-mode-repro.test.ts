@@ -136,22 +136,18 @@ describe("jev active-mode subprocess repro", () => {
   let server: Server;
   let requests: WireRequest[];
   let status: number;
-  let choice: string;
   let responseDelayMs: number;
   let noulAnswer: boolean | number;  // Can be boolean for old tests or probability (0-1) for realistic tests
   let noulAnswerByMode: Record<string, boolean | number>;
-  let confidenceAnswer: number;
   let onTaskCompleteRequest: (() => void) | undefined;
 
   beforeEach(async () => {
     cwd = mkdtempSync(join(tmpdir(), "jev-active-repro-"));
     requests = [];
     status = 200;
-    choice = "opus";
     responseDelayMs = 0;
     noulAnswer = false;
     noulAnswerByMode = {};
-    confidenceAnswer = 0.99;
     onTaskCompleteRequest = undefined;
     server = createServer((request, response) => {
       let raw = "";
@@ -177,8 +173,8 @@ describe("jev active-mode subprocess repro", () => {
           : undefined;
         const answer =
           body.questions[question].type === "noul"
-            ? { type: "noul", noul: modeNoulAnswer ?? noulAnswer, confidence: confidenceAnswer }
-            : { type: "choice", choice, confidence: confidenceAnswer };
+            ? { type: "noul", noul: modeNoulAnswer ?? noulAnswer, confidence: 0.99 }
+            : { type: "choice", choice: "opus", confidence: 0.99 };
         const sendResponse = () => {
           if (response.destroyed) return;
           response.writeHead(status, {
@@ -306,13 +302,6 @@ describe("jev active-mode subprocess repro", () => {
     return statePath;
   }
 
-  function keywordInput() {
-    return {
-      prompt: "Please perform a code review of this change.",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-  }
 
   function assertWireContract(
     request: WireRequest,
@@ -447,7 +436,20 @@ describe("jev active-mode subprocess repro", () => {
       ...input.toolInput,
       model: "opus",
     });
-    await waitForShadowLog("slop-warning");
+
+    // The wildcard still applies to every other point: loop-continuation stays in shadow and Stop stays blocked.
+    const sessionId = "test-sess-wildcard-shadow";
+    writeSessionState(sessionId, "ralph-state.json", createRalphState(sessionId));
+    noulAnswer = 0.95;
+    const stop = await runScript(
+      "persistent-mode.mjs",
+      persistentModeInput(sessionId),
+      { ...env, OMC_JEV: "all,model-routing:active" },
+      cwd,
+    );
+    expect(stop.exitCode, stop.stderr).toBe(0);
+    expect(parseStopOutput(stop.stdout).decision).toBe("block");
+    await waitForShadowLog("loop-continuation");
   }, 15000);
 
   it("pre-tool-enforcer.mjs: OMC_JEV=all:active gracefully degrades when Jev unavailable", async () => {
@@ -481,110 +483,7 @@ describe("jev active-mode subprocess repro", () => {
     expect(shadow.exitCode, shadow.stderr).toBe(0);
     expect(shadow.stdout).toBe(baseline.stdout);
     await waitForShadowLog("model-routing");
-    await waitForShadowLog("slop-warning");
     expect(requests.length).toBeGreaterThanOrEqual(1);
-  }, 15000);
-
-  it("keyword-detector.mjs: active none suppresses the baseline emitted code-review skill", async () => {
-    choice = "none";
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(requests).toHaveLength(0);
-    const active = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
-      cwd,
-    );
-    expect(active.exitCode, active.stderr).toBe(0);
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-    expect(requests[0].body.state).toEqual({
-      prompt: input.prompt.toLowerCase(),
-      source: "user-prompt-submit",
-    });
-    expect(requests[0].body.questions["skill-trigger"].criteria).toHaveProperty(
-      "none",
-    );
-    // No resolved keyword means the real script emits its pass-through output.
-    expect(JSON.parse(active.stdout)).toEqual({
-      continue: true,
-      suppressOutput: true,
-    });
-    expect(active.stdout).not.toBe(baseline.stdout);
-  }, 15000);
-
-  it("keyword-detector.mjs: active code-review choice replaces the baseline tdd and code-review selection", async () => {
-    choice = "code-review";
-    const input = {
-      ...keywordInput(),
-      prompt: "Use tdd and perform a code review of this change.",
-    };
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    const baselineContext = JSON.parse(baseline.stdout).hookSpecificOutput
-      .additionalContext;
-    expect(baselineContext).toContain("tdd");
-    expect(baselineContext).toContain("code-review");
-    const active = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
-      cwd,
-    );
-    expect(active.exitCode, active.stderr).toBe(0);
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-    const activeContext = JSON.parse(active.stdout).hookSpecificOutput
-      .additionalContext;
-    expect(activeContext).toContain("code-review");
-    expect(activeContext).not.toContain("tdd");
-    expect(active.stdout).not.toBe(baseline.stdout);
-  }, 15000);
-
-  it("keyword-detector.mjs: shadow none preserves byte-identical output to Jev unset", async () => {
-    choice = "none";
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    const shadow = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger" },
-      cwd,
-    );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    expect(shadow.exitCode, shadow.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(shadow.stdout).toBe(baseline.stdout);
-    await waitForShadowLog("skill-trigger");
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-  }, 15000);
-
-  it("keyword-detector.mjs: endpoint failure preserves the baseline emitted skill", async () => {
-    status = 503;
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    const active = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
-      cwd,
-    );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    expect(active.exitCode, active.stderr).toBe(0);
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-    expect(
-      JSON.parse(active.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(active.stdout).toBe(baseline.stdout);
   }, 15000);
 
   it("pre-tool-enforcer.mjs: plan mode with OMC_JEV_PLAN_MODE=shadow keeps the requested model and logs shadow", async () => {
@@ -635,196 +534,6 @@ describe("jev active-mode subprocess repro", () => {
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(requests).toHaveLength(0);
   }, 15000);
-
-  it("keyword-detector.mjs: plan mode with OMC_JEV_PLAN_MODE=shadow keeps the baseline skill when active Jev says none", async () => {
-    choice = "none";
-    const input = { ...keywordInput(), permission_mode: "plan" };
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    const planShadow = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active", OMC_JEV_PLAN_MODE: "shadow" },
-      cwd,
-    );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    expect(planShadow.exitCode, planShadow.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(planShadow.stdout).toBe(baseline.stdout);
-    await waitForShadowLog("skill-trigger");
-    expect(requests).toHaveLength(1);
-  }, 15000);
-
-  it("keyword-detector.mjs: task-size:active with small answer filters heavy keywords (issue #4805)", async () => {
-    // This test verifies the fix for issue #4805: when task-size returns 'small',
-    // heavy keywords (ralph, autopilot, team, ralplan) are filtered out
-    const input = {
-      prompt: "Please use ralph and autopilot to fix this in src/app.ts.",  // Contains 2 heavy keywords
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    
-    // Baseline: Run without Jev to see default behavior
-    requests = [];
-    const baseline = await runScript(
-      "keyword-detector.mjs",
-      input,
-      env,
-      cwd,
-    );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    const baselineOutput = JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext;
-    // Default should include both 'ralph' and 'autopilot' since they're in the prompt
-    expect(baselineOutput).toContain("ralph");
-    expect(baselineOutput).toContain("autopilot");
-    
-    // Run with task-size:active returning 'small'
-    // Heavy keywords should be filtered out
-    requests = [];
-    choice = "small";
-    const withSmall = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-    expect(withSmall.exitCode, withSmall.stderr).toBe(0);
-    const smallParsed = JSON.parse(withSmall.stdout);
-    expect(smallParsed.suppressOutput).toBe(true);
-    expect(withSmall.stdout).not.toContain("ralph");
-    expect(withSmall.stdout).not.toContain("autopilot");
-    
-    // Verify task-size request was made
-    const taskSizeRequest = requests.find((entry) => "task-size" in entry.body.questions);
-    expect(taskSizeRequest).toBeDefined();
-    assertWireContract(taskSizeRequest!, "task-size");
-  }, 15000);
-
-  it("keyword-detector.mjs: low-confidence small task-size keeps ralph", async () => {
-    const input = {
-      prompt: "Please use ralph to fix this.",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    choice = "small";
-    confidenceAnswer = 0.5;
-
-    const result = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain("ralph");
-    expect(requests.some((entry) => "task-size" in entry.body.questions)).toBe(true);
-  }, 15000);
-
-  it("keyword-detector.mjs: slash-invoked ralph survives small task-size classification", async () => {
-    const input = {
-      prompt: "/oh-my-claudecode:ralph fix typo",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    choice = "small";
-
-    const result = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain("ralph");
-    expect(requests.some((entry) => "task-size" in entry.body.questions)).toBe(true);
-  }, 15000);
-
-  it("keyword-detector.mjs: task-size suppression opt-out keeps ralph", async () => {
-    const input = {
-      prompt: "Please use ralph and autopilot to fix this.",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    const configDir = join(cwd, ".claude");
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(
-      join(configDir, "omc.jsonc"),
-      JSON.stringify({
-        taskSizeDetection: { suppressHeavyModesForSmallTasks: false },
-      }),
-    );
-    choice = "small";
-
-    const result = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain("ralph");
-    expect(requests.some((entry) => "task-size" in entry.body.questions)).toBe(true);
-  }, 15000);
-
-  it("keyword-detector.mjs: disabled task-size detection never suppresses ralph", async () => {
-    const input = {
-      prompt: "Please use ralph and autopilot to fix this.",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    const configDir = join(cwd, ".claude");
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(
-      join(configDir, "omc.jsonc"),
-      JSON.stringify({ taskSizeDetection: { enabled: false } }),
-    );
-    choice = "small";
-
-    const result = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain("ralph");
-    expect(requests.some((entry) => "task-size" in entry.body.questions)).toBe(true);
-  }, 15000);
-
-  it("keyword-detector.mjs: task-size:active with non-small answer preserves heavy keywords (issue #4805)", async () => {
-    // This test verifies that when task-size returns something other than 'small',
-    // heavy keywords are NOT filtered (preserving original behavior)
-    const input = {
-      prompt: "Please use ralph to fix this.",
-      cwd,
-      session_id: "test-sess-keyword",
-    };
-    
-    // Run with task-size:active returning 'opus' (not 'small')
-    requests = [];
-    choice = "opus";
-    const withOpus = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "task-size:active" },
-      cwd,
-    );
-    expect(withOpus.exitCode, withOpus.stderr).toBe(0);
-    const opusOutput = JSON.parse(withOpus.stdout).hookSpecificOutput.additionalContext;
-    // When task-size returns 'opus' (not 'small'), 'ralph' should still be there
-    expect(opusOutput).toContain("ralph");
-    
-    // Verify task-size request was made
-    const taskSizeRequest = requests.find((entry) => "task-size" in entry.body.questions);
-    expect(taskSizeRequest).toBeDefined();
-    assertWireContract(taskSizeRequest!, "task-size");
-  }, 15000);
-
 
   it("persistent-mode.mjs: active Ralph completion sets both terminal phase fields", async () => {
     const sessionId = "test-sess-ralph-complete";

@@ -1,19 +1,34 @@
 /**
  * WhatsApp adapter over Baileys, an unofficial multi-device client. It is optional: the package is an optionalDependency
  * and is loaded only when OMC_WHATSAPP=1. The session is stored under OMC_WHATSAPP_AUTH_DIR (default: the OMC state
- * directory); the first run prints a QR code to the terminal for pairing. Inbound: messages from allowed numbers that
- * contain text. Outbound: text to OMC_WHATSAPP_HOME_CHANNEL (a JID such as 15551234567@s.whatsapp.net or a group JID).
+ * directory). A session without credentials pairs by QR code: the code is drawn with text blocks to pairing-qr.txt in
+ * that directory (owner-only) and the log names the path; the file is removed when the connection opens or closes. Inbound:
+ * text messages from one-to-one chats, handed to the listener, whose sender gate and pairing decide who gets an answer.
+ * Group, status, broadcast and newsletter messages are dropped: their author is not someone who wrote to the bot, and a
+ * pairing code must not be sent for that author.
+ * Outbound: text to OMC_WHATSAPP_HOME_CHANNEL (a JID such as 15551234567@s.whatsapp.net or a group JID).
  * Baileys is not an official WhatsApp API; the account can be restricted for automation, and this is stated in the
- * setup notes of the channel.
+ * setup notes of the channel (docs/NOTIFICATIONS.md).
+ *
+ * Limit of sending: a send opens a second socket on the same auth directory. Baileys maps the stream "conflict" to
+ * connectionReplaced (440), so while the send socket is open the inbound socket is replaced and closed. The inbound
+ * side then reconnects after a pause, which replaces the send socket if it is still open. Inbound is down for that
+ * pause. This is read from the Baileys 7.0.0-rc14 source and was not checked on a live account. The adapter adds no
+ * IPC between the send and the listener; the limit is documented in docs/NOTIFICATIONS.md.
  */
 
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { removePairingQr, writePairingQr } from "./pairing-qr.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 
 const OPEN_TIMEOUT_MS = 30_000;
+const QR_FILE = "pairing-qr.txt";
+const RECONNECT_BASE_MS = 1_000;
+const RECONNECT_MAX_MS = 60_000;
 
 export interface WhatsAppSettings {
   authDir: string;
@@ -31,22 +46,43 @@ export function whatsAppSettings(env: NodeJS.ProcessEnv = process.env): WhatsApp
 export interface BaileysModule {
   makeWASocket(options: Record<string, unknown>): BaileysSocket;
   useMultiFileAuthState(folder: string): Promise<{ state: unknown; saveCreds: () => Promise<void> }>;
-  DisconnectReason: { loggedOut: number };
+  DisconnectReason: { loggedOut: number; restartRequired: number };
 }
 
 export interface BaileysSocket {
-  ev: { on(event: string, listener: (payload: unknown) => void): void };
+  ev: { on(event: string, listener: (payload: unknown) => void): void; removeAllListeners(event: string): void };
   sendMessage(jid: string, content: { text: string }): Promise<unknown>;
   end(reason?: unknown): void;
 }
 
 interface RawWhatsAppMessage {
-  key?: { remoteJid?: unknown; fromMe?: unknown; id?: unknown; participant?: unknown };
+  key?: { remoteJid?: unknown; fromMe?: unknown; id?: unknown };
   message?: { conversation?: unknown; extendedTextMessage?: { text?: unknown } };
   pushName?: unknown;
 }
 
-/** The inbound message of one Baileys message, or null for messages that are not text from another account. */
+interface ConnectionUpdate {
+  connection?: unknown;
+  qr?: unknown;
+  lastDisconnect?: { error?: { output?: { statusCode?: number } } };
+}
+
+/** How one socket ended: whether it reached open, and the close code when it closed on its own. */
+interface ConnectionEnd {
+  opened: boolean;
+  statusCode?: number;
+}
+
+/**
+ * One-to-one chats: a phone number (s.whatsapp.net), a privacy identifier (lid) or a hosted address (hosted, hosted.lid).
+ * A group (g.us), status (status@broadcast), broadcast list or newsletter names another author in the message, so it would
+ * make that author a pairing candidate.
+ */
+function isDirectChat(jid: string): boolean {
+  return ["@s.whatsapp.net", "@lid", "@hosted", "@hosted.lid"].some((suffix) => jid.endsWith(suffix));
+}
+
+/** The inbound message of one Baileys message, or null for own messages, non-text content and chats other than one-to-one. */
 export function whatsAppInbound(raw: RawWhatsAppMessage): InboundMessage | null {
   if (!raw.key || raw.key.fromMe === true) return null;
   const jid = typeof raw.key.remoteJid === "string" ? raw.key.remoteJid : "";
@@ -57,12 +93,12 @@ export function whatsAppInbound(raw: RawWhatsAppMessage): InboundMessage | null 
       : typeof raw.message?.extendedTextMessage?.text === "string"
         ? raw.message.extendedTextMessage.text
         : "";
-  if (jid === "" || id === "" || text.trim() === "") return null;
-  const sender = typeof raw.key.participant === "string" && raw.key.participant !== "" ? raw.key.participant : jid;
+  if (jid === "" || !isDirectChat(jid) || id === "" || text.trim() === "") return null;
+  const sender = jid.replace(/:\d+@/, "@");
   return {
     platform: "whatsapp",
     chat: jid,
-    senderId: sender.replace(/:\d+@/, "@"),
+    senderId: sender,
     sender: typeof raw.pushName === "string" && raw.pushName !== "" ? raw.pushName : sender,
     messageId: id,
     text: text.trim(),
@@ -80,36 +116,158 @@ async function loadBaileys(): Promise<BaileysModule> {
   }
 }
 
-/** Opens the Baileys session and routes its messages to onMessage. Returns when the session ends. */
+/** The pause before a reconnect after `failures` failed connections in a row: 1 s, 2 s, 4 s, ... capped at one minute. */
+export function whatsAppReconnectDelay(failures: number): number {
+  return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** failures);
+}
+
+/** Detaches this adapter's listeners from a socket and closes it, so a replaced socket does nothing further. */
+function closeSocket(socket: BaileysSocket): void {
+  for (const event of ["connection.update", "messages.upsert", "creds.update"]) socket.ev.removeAllListeners(event);
+  socket.end();
+}
+
+const QR_PACKAGE = "qrcode-terminal";
+
+/** Draws a QR code with text blocks, so that it can be scanned from any terminal that prints the file. */
+async function renderQrText(data: string): Promise<string> {
+  const { default: qr } = (await import(QR_PACKAGE)) as {
+    default: { generate(input: string, options: { small: boolean }, callback: (text: string) => void): void };
+  };
+  return new Promise((resolve) => qr.generate(data, { small: true }, resolve));
+}
+
+/** Runs the credential writes in order. A failed write is reported: a rejection nobody handles would end the process. */
+function credentialWriter(saveCreds: () => Promise<void>, onError: (error: unknown) => void) {
+  let pending = Promise.resolve();
+  return {
+    save: (): void => {
+      pending = pending.then(saveCreds).catch(onError);
+    },
+    settled: (): Promise<void> => pending,
+  };
+}
+
+/** Resolves after `ms`, or at once when the signal aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Opens one socket and routes its messages to onMessage. Resolves when it closes, or closes it when the signal aborts. */
+async function connectOnce(
+  baileys: BaileysModule,
+  settings: WhatsAppSettings,
+  onMessage: InboundHandler,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  renderQr: (data: string) => Promise<string>,
+): Promise<ConnectionEnd> {
+  const { state, saveCreds } = await baileys.useMultiFileAuthState(settings.authDir);
+  const socket = baileys.makeWASocket({ auth: state });
+  const qrFile = join(settings.authDir, QR_FILE);
+  const credentials = credentialWriter(saveCreds, (error) => log(`ERROR: WhatsApp credentials were not saved: ${String(error)}`));
+  let qrLogged = false;
+  // The code that waits for a scan. A drawing that ends after the code was replaced, scanned or stopped is not written.
+  let waiting: string | undefined;
+  const showQr = async (qr: string): Promise<void> => {
+    waiting = qr;
+    try {
+      const drawn = await renderQr(qr);
+      if (waiting !== qr) return;
+      writePairingQr(qrFile, drawn);
+      if (!qrLogged) log(`WhatsApp is not paired: print ${qrFile} in a terminal and scan the QR code with WhatsApp (Linked devices)`);
+      qrLogged = true;
+    } catch (error) {
+      log(`ERROR: WhatsApp pairing QR code failed: ${String(error)}`);
+    }
+  };
+  const dropQr = (): void => {
+    waiting = undefined;
+    removePairingQr(qrFile);
+  };
+  const end = await new Promise<ConnectionEnd>((resolve) => {
+    let opened = false;
+    const finish = (result: ConnectionEnd) => {
+      signal.removeEventListener("abort", onAbort);
+      dropQr();
+      closeSocket(socket);
+      resolve(result);
+    };
+    const onAbort = () => finish({ opened });
+    socket.ev.on("creds.update", credentials.save);
+    socket.ev.on("connection.update", (update) => {
+      const status = update as ConnectionUpdate;
+      if (typeof status.qr === "string") void showQr(status.qr);
+      if (status.connection === "open") {
+        opened = true;
+        dropQr();
+      }
+      if (status.connection === "close") {
+        finish({ opened, statusCode: status.lastDisconnect?.error?.output?.statusCode });
+      }
+    });
+    socket.ev.on("messages.upsert", (payload) => {
+      const upsert = payload as { messages?: RawWhatsAppMessage[]; type?: unknown };
+      if (upsert.type !== "notify") return;
+      for (const raw of upsert.messages ?? []) {
+        const message = whatsAppInbound(raw);
+        if (message) void onMessage(message);
+      }
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  // The next socket reads the credentials from disk, so the writes of this one finish first.
+  await credentials.settled();
+  return end;
+}
+
+/**
+ * Keeps the Baileys session connected until the signal aborts or WhatsApp logs the session out. A close with any other
+ * code reconnects after a pause that doubles with each failed connection; a logout is not retried. Baileys closes the
+ * socket after a scan and expects a new one at once, so the first of such closes in a row has no pause.
+ */
 export async function runWhatsAppInbound(options: {
   settings: WhatsAppSettings;
   onMessage: InboundHandler;
   signal: AbortSignal;
   log: (message: string) => void;
-  senderAllowed: (senderId: string) => boolean;
   loadModule?: () => Promise<BaileysModule>;
+  renderQr?: (data: string) => Promise<string>;
 }): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log } = options;
   const baileys = await (options.loadModule ?? loadBaileys)();
-  const { state, saveCreds } = await baileys.useMultiFileAuthState(join(settings.authDir));
-  const socket = baileys.makeWASocket({ auth: state, printQRInTerminal: true });
-  socket.ev.on("creds.update", () => void saveCreds());
-  socket.ev.on("connection.update", (update) => {
-    const status = update as { connection?: unknown; lastDisconnect?: { error?: { output?: { statusCode?: number } } } };
-    if (status.connection === "close" && status.lastDisconnect?.error?.output?.statusCode === baileys.DisconnectReason.loggedOut) {
-      log("ERROR: WhatsApp session was logged out; pair again");
+  mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
+  // Synchronous on abort: the daemon exits right after an abort, so the finally below may not run.
+  signal.addEventListener("abort", () => removePairingQr(join(settings.authDir, QR_FILE)), { once: true });
+  let failures = 0;
+  let restarted = false;
+  try {
+    while (!signal.aborted) {
+      const end = await connectOnce(baileys, settings, onMessage, signal, log, options.renderQr ?? renderQrText);
+      if (end.opened) failures = 0;
+      if (signal.aborted) return;
+      if (end.statusCode === baileys.DisconnectReason.loggedOut) {
+        log("ERROR: WhatsApp session was logged out; not reconnecting. Delete the session files in OMC_WHATSAPP_AUTH_DIR and restart to pair again");
+        return;
+      }
+      restarted = end.statusCode === baileys.DisconnectReason.restartRequired && !restarted;
+      if (restarted) continue;
+      const delay = whatsAppReconnectDelay(failures++);
+      log(`WARN: WhatsApp connection closed (status ${end.statusCode ?? "unknown"}); reconnecting in ${delay / 1000} s`);
+      await pause(delay, signal);
     }
-  });
-  socket.ev.on("messages.upsert", (payload) => {
-    const upsert = payload as { messages?: RawWhatsAppMessage[]; type?: unknown };
-    if (upsert.type !== "notify") return;
-    for (const raw of upsert.messages ?? []) {
-      const message = whatsAppInbound(raw);
-      if (message && senderAllowed(message.senderId)) void onMessage(message);
-    }
-  });
-  signal.addEventListener("abort", () => socket.end(), { once: true });
-  await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+  } finally {
+    removePairingQr(join(settings.authDir, QR_FILE));
+  }
 }
 
 /** Resolves when the socket reports an open connection; a send before that is refused by Baileys. */
@@ -142,11 +300,14 @@ export async function sendWhatsApp(
   let socket: BaileysSocket | undefined;
   try {
     const baileys = await loadModule();
-    const { state, saveCreds } = await baileys.useMultiFileAuthState(join(settings.authDir));
-    socket = baileys.makeWASocket({ auth: state, printQRInTerminal: false });
-    socket.ev.on("creds.update", () => void saveCreds());
+    const { state, saveCreds } = await baileys.useMultiFileAuthState(settings.authDir);
+    // The message may still go out when a write fails, so the failure does not change the result: a resend would repeat it.
+    const credentials = credentialWriter(saveCreds, (error) => console.warn(`[notifications] WhatsApp credentials were not saved: ${String(error)}`));
+    socket = baileys.makeWASocket({ auth: state });
+    socket.ev.on("creds.update", credentials.save);
     await whenOpen(socket, OPEN_TIMEOUT_MS);
     await socket.sendMessage(settings.homeChannel, { text: payload.message });
+    await credentials.settled();
     return { platform: "whatsapp", success: true };
   } catch (error) {
     return { platform: "whatsapp", success: false, error: `WhatsApp send failed: ${String(error)}` };
@@ -159,14 +320,6 @@ export const whatsAppAdapter: PlatformAdapter = {
   id: "whatsapp",
   send: (payload) => sendWhatsApp(payload),
   async startInbound(onMessage, signal, log) {
-    // Loaded here, not imported: inbound.ts reaches this adapter through the registry, so a static import is a cycle.
-    const { senderAllowed } = await import("./inbound.js");
-    await runWhatsAppInbound({
-      settings: whatsAppSettings(),
-      onMessage,
-      signal,
-      log,
-      senderAllowed: (senderId) => senderAllowed("whatsapp", senderId),
-    });
+    await runWhatsAppInbound({ settings: whatsAppSettings(), onMessage, signal, log });
   },
 };

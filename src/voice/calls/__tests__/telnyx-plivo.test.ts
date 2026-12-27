@@ -2,7 +2,7 @@ import { createHmac, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CallManager, CallStore, MockProvider } from '../core.js';
 import { PlivoProvider, handlePlivoWebhook, plivoSignature, verifyPlivoSignature } from '../plivo.js';
 import { handleTelnyxWebhook, verifyTelnyxSignature } from '../telnyx.js';
@@ -41,6 +41,44 @@ describe('Telnyx call control', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('a repeated answered event after the opening line is spoken starts no second turn', async () => {
+    const pair = generateKeyPairSync('ed25519');
+    const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
+    const provider = new MockProvider('telnyx');
+    let consults = 0;
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => {
+        consults += 1;
+        return 'Witam';
+      },
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
+    const timestamp = String(NOW_SECONDS);
+    const headers = {
+      'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
+    };
+    const request = { target: '/voice/telnyx?callId=call-1', headers };
+
+    expect((await handleTelnyxWebhook(deps, request, answered)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
+
+    // Telnyx sends the same event again after the line was spoken: the call is answered, so no turn starts.
+    expect((await handleTelnyxWebhook(deps, request, answered)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(consults).toBe(1);
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
+  });
+
   it('speaks the opening line when the call is answered, and marks it completed on hangup', async () => {
     const pair = generateKeyPairSync('ed25519');
     const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
@@ -71,6 +109,7 @@ describe('Telnyx call control', () => {
     expect(result.status).toBe(200);
     expect(manager.get('call-1').state).toBe('answered');
     expect(manager.get('call-1').providerCallId).toBe('mock-call-1');
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
 
     const hangup = JSON.stringify({ data: { event_type: 'call.hangup', payload: { call_control_id: 'mock-call-1' } } });
@@ -80,6 +119,37 @@ describe('Telnyx call control', () => {
     };
     await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers: hangupHeaders }, hangup);
     expect(manager.get('call-1').state).toBe('completed');
+  });
+
+  it('answers a call whose webhook arrives before the reply that carries its id', async () => {
+    const pair = generateKeyPairSync('ed25519');
+    const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
+    const provider = new MockProvider('telnyx');
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'early.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => 'Dzień dobry',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
+    const timestamp = String(NOW_SECONDS);
+    const headers = {
+      'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
+    };
+    const place = provider.initiate.bind(provider);
+    provider.initiate = async (request) => {
+      const placed = await place(request);
+      const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+      expect(await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered)).toMatchObject({ status: 200 });
+      return placed;
+    };
+    expect(await manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).toMatchObject({ state: 'answered', providerCallId: 'mock-call-1' });
+    // The line is spoken after the webhook is answered.
+    await vi.waitFor(() => expect(provider.calls.get('mock-call-1')?.said).toEqual(['Dzień dobry']));
   });
 
   it('hangs up the call when the opening turn fails', async () => {
@@ -105,7 +175,8 @@ describe('Telnyx call control', () => {
     const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
     const result = await handleTelnyxWebhook(deps, { target: '/voice/telnyx?callId=call-1', headers }, answered);
     expect(result.status).toBe(200);
-    expect(manager.get('call-1')).toMatchObject({ state: 'failed', failure: 'turn: no reply', hungUp: true });
+    // The turn runs after the webhook is answered.
+    await vi.waitFor(() => expect(manager.get('call-1')).toMatchObject({ state: 'failed', failure: 'turn: no reply', hungUp: true }));
     expect(provider.calls.get('mock-call-1')?.hungUp).toBe(true);
   });
 });
@@ -167,12 +238,43 @@ describe('Plivo answer webhook', () => {
     const signature = plivoSignature('plivo-token', url, 'n1', params);
     const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
     expect(result.status).toBe(200);
-    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak>');
+    // Plivo hangs up at the end of the instructions, so a wait must follow the opening line.
+    expect(result.body).toContain('<Speak language="pl-PL">Witam</Speak><Wait length="14400"/></Response>');
     expect(manager.get('call-1')).toMatchObject({ state: 'answered', providerCallId: 'u1' });
+
+    // Plivo can send the same callback again. The call stays open and the line is not repeated.
+    const again = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
+    expect(again.body).toContain('<Response><Wait length="14400"/></Response>');
+  });
+
+  it.each([
+    ['completed', { state: 'completed', hungUp: true }],
+    ['busy', { state: 'failed', failure: 'busy', hungUp: true }],
+    ['timeout', { state: 'failed', failure: 'timeout', hungUp: true }],
+    [undefined, { state: 'completed', hungUp: true }],
+  ])('ends the record when Plivo reports the hangup as %s', async (status, expected) => {
+    const manager = new CallManager({
+      provider: new MockProvider('plivo'),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const deps = { manager, authToken: 'plivo-token', publicBaseUrl: 'https://voice.example.com', language: 'pl-PL' };
+    const target = '/voice/plivo?callId=call-1';
+    const params = { CallUUID: 'u1', Event: 'Hangup', ...(status === undefined ? {} : { CallStatus: status }) };
+    const signature = plivoSignature('plivo-token', `https://voice.example.com${target}`, 'n1', params);
+    const result = await handlePlivoWebhook(deps, { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } }, params);
+    expect(result).toEqual({ status: 200 });
+    expect(manager.get('call-1')).toMatchObject(expected);
   });
 
   it('builds the REST calls of the provider from the account settings', async () => {
     const requests: Array<{ url: string; method: string | undefined }> = [];
+    const bodies: unknown[] = [];
     const provider = new PlivoProvider({
       authId: 'MA1',
       authToken: 'plivo-token',
@@ -182,12 +284,15 @@ describe('Plivo answer webhook', () => {
       apiBase: 'https://api.test',
       fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
         requests.push({ url: String(url), method: init?.method });
+        bodies.push(init?.body === undefined ? undefined : JSON.parse(String(init.body)));
         return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
       }) as typeof fetch,
     });
     const placed = await provider.initiate({ callId: 'call-1', to: '+48500000000' });
     expect(placed.providerCallId).toBe('req-1');
     expect(requests[0]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/', method: 'POST' });
+    const webhook = 'https://voice.example.com/voice/plivo?callId=call-1';
+    expect(bodies[0]).toMatchObject({ answer_url: webhook, answer_method: 'POST', hangup_url: webhook, hangup_method: 'POST' });
     await provider.hangup({ callId: 'call-1', providerCallId: 'u1' });
     expect(requests[1]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/u1/', method: 'DELETE' });
   });

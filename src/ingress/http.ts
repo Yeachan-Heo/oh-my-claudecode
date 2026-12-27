@@ -55,9 +55,10 @@ export interface IngressServer {
 }
 
 export async function startIngress(options: IngressOptions): Promise<IngressServer> {
-  const bearerRoutes = options.routes.some((route) => (route.auth ?? 'bearer') === 'bearer');
+  // Only a receiver whose every route checks its own signature starts without a token.
+  const signatureOnly = options.routes.length > 0 && options.routes.every((route) => route.auth === 'signature');
   let expected: Buffer | undefined;
-  if (bearerRoutes) {
+  if (!signatureOnly) {
     if (options.token === undefined || options.token.length < MIN_TOKEN_LENGTH) {
       throw new Error(`ingress token must be at least ${MIN_TOKEN_LENGTH} characters`);
     }
@@ -65,7 +66,8 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   }
   const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const server = createServer((request, response) => {
-    void serve(request, response, options.routes, expected, maxBytes);
+    // A rejection drops that one socket and the server keeps running.
+    serve(request, response, options.routes, expected, maxBytes).catch(() => response.destroy());
   });
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
@@ -75,7 +77,12 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
         socket.destroy();
         return;
       }
-      upgrade(pathname, request, socket, head);
+      // A failing upgrade closes that one socket; the server keeps running.
+      try {
+        upgrade(pathname, request, socket, head);
+      } catch {
+        socket.destroy();
+      }
     });
   }
   return new Promise((resolve, reject) => {

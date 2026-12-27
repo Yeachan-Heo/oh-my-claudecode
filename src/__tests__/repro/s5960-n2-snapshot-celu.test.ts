@@ -1,77 +1,115 @@
-// s5960-n2: a shell text (bash -c, sh -c) runs in the directory of the command that holds it. Its target is certain when no command before it, at any
-// level, and not the text itself, moves the directory or sets a GIT_ variable; otherwise it is uncertain, as the directory is not known.
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only; the import is untyped, so destructiveCommandTargets is any.
-import { destructiveCommandTargets } from '../../../scripts/git-guardrails.mjs';
+import { join, resolve } from 'node:path';
 
-let repo = '';
+// Repro of the git guardrails snapshot gaps (zakres PR, linie 105-137). Each case runs the real hook process with a JSON payload on stdin.
+// The command text is data: it is never executed. Exit 2 means the guard refused the command; the preserved-note is the context line on stdout.
+const REPO_ROOT = resolve(__dirname, '..', '..', '..');
+const GUARD = join(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
+const DENY_STATUS = 2;
+const PRESERVED = 'Dirty worktree preserved';
+
+let root: string;
+let home: string;
+
+function git(cwd: string, args: string[]): void {
+  const r = spawnSync('git', ['-C', cwd, ...args], { stdio: 'pipe', encoding: 'utf8', timeout: 20_000 });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${String(r.stderr)}`);
+}
+
+// A repository with one committed file; dirty adds a tracked change and an untracked file.
+function makeRepo(name: string, dirty: boolean, untrackedBytes = 0): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-q']);
+  writeFileSync(join(dir, 'a.txt'), 'committed\n');
+  git(dir, ['add', 'a.txt']);
+  git(dir, ['-c', 'user.email=repro@example.invalid', '-c', 'user.name=repro', 'commit', '-q', '-m', 'init']);
+  if (dirty) {
+    writeFileSync(join(dir, 'a.txt'), 'changed\n');
+    if (untrackedBytes > 0) writeFileSync(join(dir, 'untracked.txt'), 'u'.repeat(untrackedBytes));
+  }
+  return dir;
+}
 
 beforeAll(() => {
-  vi.stubEnv('OMC_GIT_GUARDRAILS', '1');
-  repo = mkdtempSync(join(tmpdir(), 'git-guardrails-target-'));
-  const git = (args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
-  git(['init', '-q']);
-  git(['config', 'user.name', 'test']);
-  git(['config', 'user.email', 'test@example.com']);
-  writeFileSync(join(repo, 't.txt'), 'one\n');
-  git(['add', 't.txt']);
-  git(['commit', '-q', '-m', 'one']);
-  writeFileSync(join(repo, 't.txt'), 'two\n');
-  mkdirSync(join(repo, 'sub'));
+  root = mkdtempSync(join(tmpdir(), 's5960-n2-snap-'));
+  home = join(root, 'home');
+  mkdirSync(home, { recursive: true });
 });
 
 afterAll(() => {
-  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
 });
 
-function targetOf(command: string): { label?: string; dir?: string; targetUncertain?: boolean } | undefined {
-  return destructiveCommandTargets(command, repo).find((target: { label?: string }) => target.label);
+// The guard as the hook starts it. Only the variables a case sets are passed; nothing is inherited from the test process.
+function runGuard(cwd: string, command: string, env: Record<string, string>) {
+  const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd, session_id: 'repro-s5960-n2' });
+  return spawnSync(process.execPath, [GUARD], {
+    input: payload,
+    env: { PATH: process.env.PATH ?? '', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env },
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 20_000,
+  });
 }
 
-describe('destructive targets of shell texts (s5960-n2)', () => {
-  it.each([
-    ["bash -c 'git reset --hard'", () => repo],
-    ["sh -c 'git reset --hard'", () => repo],
-    ["bash -c \"bash -c 'git reset --hard'\"", () => repo],
-    ["git status; bash -c 'git reset --hard'", () => repo],
-  ])('%s is certain and runs in the directory that holds it', (command, expectedDir) => {
-    const target = targetOf(command);
-    expect(target?.targetUncertain).toBe(false);
-    expect(target?.dir).toBe(expectedDir());
-  });
+// The additionalContext line the hook prints when it lets a command through with a snapshot note.
+function contextNote(stdout: string): string {
+  try {
+    const parsed = JSON.parse(stdout) as { hookSpecificOutput?: { additionalContext?: unknown } };
+    const note = parsed.hookSpecificOutput?.additionalContext;
+    return typeof note === 'string' ? note : '';
+  } catch {
+    return '';
+  }
+}
 
-  it.each([
-    "cd sub && bash -c 'git reset --hard'",
-    "cd sub; echo ok && bash -c 'git reset --hard'",
-    "test -d nie && cd sub; bash -c 'git reset --hard'",
-    "source e.sh; bash -c 'git reset --hard'",
-    ". ./e.sh && sh -c 'git reset --hard'",
-    "x=cd; $x sub; bash -c 'git reset --hard'",
-    "eval \"$X\"; bash -c 'git reset --hard'",
-    "bash -c 'cd sub && git reset --hard'",
-    "bash -c 'bash -c \"cd sub && git reset --hard\"'",
-    "bash -c 'git -C $d reset --hard'",
-  ])('%s stays uncertain', (command) => {
-    expect(targetOf(command)?.targetUncertain).toBe(true);
-  });
+// [D00916] preservedNote ma podawać, że kopia jest niepełna i czego brakuje.
+describe('[D00916] the preserved note states an incomplete copy', () => {
+  it('[D00916] note on an incomplete snapshot says the copy is incomplete and why', () => {
+    const dir = makeRepo('d00916', true, 64);
+    const r = runGuard(dir, 'git reset --hard', {
+      OMC_GIT_GUARDRAILS: '0',
+      OMC_PRESERVE_DIRTY: '1',
+      OMC_PRESERVE_MAX_BYTES: '1',
+    });
+    const note = contextNote(String(r.stdout));
+    expect(note, `a note with the preserved path must be printed, stdout: ${String(r.stdout)}`).toContain(PRESERVED);
+    expect(note, `note must say the copy is incomplete: ${note}`).toMatch(/incomplete|niepe[łl]n/i);
+  }, 30_000);
+});
 
-  it.each([
-    "env -C sub bash -c 'git reset --hard'",
-    "GIT_DIR=sub/.git bash -c 'git reset --hard'",
-    "sudo bash -c 'git reset --hard'",
-    "eval 'cd sub'; bash -c 'git reset --hard'",
-    "cd sub & bash -c 'git reset --hard'",
-    "cd sub || bash -c 'git reset --hard'",
-    "false && cd sub; bash -c 'git reset --hard'",
-    "bash -c 'eval \"cd sub\"; git reset --hard'",
-    "bash -c '. e.sh; git reset --hard'",
-    "f(){ bash -c 'git reset --hard'; }; cd sub; f",
-    "git -C sub -c alias.x='!git reset --hard' x",
-  ])('%s is uncertain: the shell does not run in a known directory', (command) => {
-    expect(targetOf(command)?.targetUncertain).toBe(true);
-  });
+// [D00919] Decyzję o odmowie podjąć przed migawką: odmowana komenda nie zostawia kopii.
+describe('[D00919] refusal is decided before the snapshot', () => {
+  it('[D00919] a refused command leaves no preserved snapshot', () => {
+    const dir = makeRepo('d00919', true);
+    const r = runGuard(dir, 'git reset --hard', { OMC_GIT_GUARDRAILS: '1', OMC_PRESERVE_DIRTY: '1' });
+    expect(r.status, `the command must be refused, stderr: ${String(r.stderr)}`).toBe(DENY_STATUS);
+    expect(String(r.stderr), 'a refused command writes no snapshot, so the refusal names none').not.toContain(PRESERVED);
+  }, 30_000);
+});
+
+// [D00905, D00915, D00918] Cel migawki to repozytorium, które polecenie niszczące faktycznie zmienia.
+describe('[D00905, D00915, D00918] snapshot target follows the destructive command', () => {
+  it('[D00905] a destructive command after git push in the same line is snapshotted', () => {
+    const dir = makeRepo('d00905', true);
+    const r = runGuard(dir, 'git push origin HEAD && git reset --hard', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' });
+    expect(contextNote(String(r.stdout)), `reset after push must be snapshotted, stdout: ${String(r.stdout)}`).toContain(PRESERVED);
+  }, 30_000);
+
+  it('[D00915] a destructive command inside bash -c is snapshotted', () => {
+    const dir = makeRepo('d00915', true);
+    const r = runGuard(dir, "bash -c 'git reset --hard'", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' });
+    expect(contextNote(String(r.stdout)), `bash -c reset must be snapshotted, stdout: ${String(r.stdout)}`).toContain(PRESERVED);
+  }, 30_000);
+
+  it('[D00918] a destructive command after cd is snapshotted in the directory it acts on', () => {
+    const clean = makeRepo('d00918-root', false);
+    const sub = makeRepo('d00918-sub', true);
+    const r = runGuard(clean, `cd ${sub} && git reset --hard`, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' });
+    expect(contextNote(String(r.stdout)), `reset in ${sub} must be snapshotted, stdout: ${String(r.stdout)}`).toContain(PRESERVED);
+  }, 30_000);
 });

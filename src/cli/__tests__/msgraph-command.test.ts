@@ -69,6 +69,7 @@ describe('omc msgraph', () => {
     const post = fetch.mock.calls.find(([url]) => String(url).endsWith('/subscriptions'));
     expect(JSON.parse(String((post?.[1] as RequestInit | undefined)?.body ?? ''))).toMatchObject({
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       clientState: CLIENT_STATE,
       changeType: 'created',
     });
@@ -86,7 +87,7 @@ describe('omc msgraph', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('maintain renews only the subscription that expires within 24 hours', async () => {
+  it('maintain renews each subscription that expires within 24 hours, whatever its resource', async () => {
     const fetch = graphFetch((url, init) => {
       if (init?.method === 'PATCH') return new Response(JSON.stringify({ id: 'soon' }), { status: 200 });
       if (url.endsWith('/subscriptions')) {
@@ -97,6 +98,11 @@ describe('omc msgraph', () => {
                 id: 'soon',
                 resource: 'communications/onlineMeetings/getAllTranscripts',
                 expirationDateTime: new Date(NOW + 10 * HOUR).toISOString(),
+              },
+              {
+                id: 'other',
+                resource: 'chats/1/messages',
+                expirationDateTime: new Date(NOW + 5 * HOUR).toISOString(),
               },
               {
                 id: 'later',
@@ -112,9 +118,24 @@ describe('omc msgraph', () => {
     });
     await run(['maintain']);
     const patches = fetch.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'PATCH');
-    expect(patches.map(([url]) => String(url))).toEqual(['https://graph.microsoft.com/v1.0/subscriptions/soon']);
+    expect(patches.map(([url]) => String(url))).toEqual([
+      'https://graph.microsoft.com/v1.0/subscriptions/soon',
+      'https://graph.microsoft.com/v1.0/subscriptions/other',
+    ]);
     expect(out.join('\n')).toContain('soon');
     expect(out.join('\n')).not.toContain('later');
+  });
+
+  it('maintain names a failed renewal and exits 1', async () => {
+    graphFetch((url, init) => {
+      if (init?.method === 'PATCH') return new Response(JSON.stringify({ error: { code: 'NotFound' } }), { status: 404 });
+      return new Response(JSON.stringify({ value: [{ id: 'soon', expirationDateTime: new Date(NOW + HOUR).toISOString() }] }), {
+        status: 200,
+      });
+    });
+    await run(['maintain']);
+    expect(process.exitCode).toBe(1);
+    expect(out.join('\n')).toContain('soon');
   });
 
   it('list prints the subscriptions and never the client state', async () => {

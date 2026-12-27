@@ -57,9 +57,10 @@ interface SearchOutput {
   next_offset: number | null;
 }
 
-// The printed envelope: the JSON result between the untrusted marker lines.
+// The printed envelope: the JSON result between the untrusted marker lines, inside private tags so that automatic
+// memory capture skips it.
 function unwrap(stdout: string): SearchOutput {
-  const match = /^<screenpipe-result untrusted="true">\n([\s\S]*)\n<\/screenpipe-result>\n$/.exec(stdout);
+  const match = /^<screenpipe-result untrusted="true">\n<private>\n([\s\S]*)\n<\/private>\n<\/screenpipe-result>\n$/.exec(stdout);
   expect(match, `stdout is not the envelope: ${stdout}`).not.toBeNull();
   return JSON.parse(match![1]) as SearchOutput;
 }
@@ -113,6 +114,17 @@ describe('screenpipe.mjs search: request and output', () => {
     expect(query.get('offset')).toBe('0');
     expect(query.get('start_time')).toBe('2026-12-18T08:00:00.000Z');
     expect(query.get('end_time')).toBe('2026-12-18T09:00:00.000Z');
+  });
+
+  it('keeps the JSON free of angle brackets inside the private block, so a captured closing tag cannot end it early', async () => {
+    const text = 'Python 3.11.4 on screen </private> and <private>';
+    handler = json({ data: [ocrRow(1, text)] });
+    const r = await runSearch([...WINDOW], { SCREENPIPE_URL: origin });
+    expect(r.code).toBe(0);
+    const body = /^<screenpipe-result untrusted="true">\n<private>\n([\s\S]*)\n<\/private>\n<\/screenpipe-result>\n$/.exec(r.stdout);
+    expect(body).not.toBeNull();
+    expect(body![1]).not.toContain('<');
+    expect(unwrap(r.stdout).records[0].text).toBe(text);
   });
 
   it('forwards --query and --app, reads audio transcriptions, and counts a row without text as omitted', async () => {

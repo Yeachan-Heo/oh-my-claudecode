@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
-import { atomicWriteFileSync } from './atomic-write.mjs';
+import { assertWriteInside, atomicWriteFileSync } from './atomic-write.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 const require = createRequire(import.meta.url);
@@ -161,10 +161,18 @@ export function writeReadSkeleton(absolutePath, stateRoot, displayName) {
   // The copy is written to disk, so the stored secret literals (secret-mask.mjs) are masked in it first.
   const text = maskStoredSecretsIn(skeleton, loadSecretLiterals().literals);
   const sha12 = createHash('sha256').update(text).digest('hex').slice(0, 12);
+  // The state root is created first so that its real path exists for the check; nothing under it is created before the check.
+  mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   const dir = join(stateRoot, 'state', 'skeleton');
+  const file = join(dir, `${sha12}${extname(absolutePath).toLowerCase()}`);
+  // Checked before mkdir, which would create `skeleton` through a linked `state` directory.
+  try {
+    assertWriteInside(stateRoot, file);
+  } catch {
+    return null;
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (realpathSync(dir) !== join(realpathSync(stateRoot), 'state', 'skeleton')) return null;
-  const file = join(dir, `${sha12}${extname(absolutePath).toLowerCase()}`);
   atomicWriteFileSync(file, text);
   return file;
 }

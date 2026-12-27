@@ -32,7 +32,7 @@ vi.mock('../git-worktree.js', async (importOriginal) => {
     autoCommitWorkerWorktree: (...args: Parameters<typeof actual.autoCommitWorkerWorktree>) => {
       if (commitRace.stageThenLock) {
         // The first attempt stages the work, then git's unstage fails on an index lock another process holds. The worker writes
-        // a new .claude file while that attempt fails: the retry must leave it out of the commit as well.
+        // a new .claude file while that attempt fails: the retry must commit it as well.
         commitRace.stageThenLock = false;
         execFileSync('git', ['add', '-A', '--', '.'], { cwd: args[0], stdio: 'pipe' });
         mkdirSync(join(args[0], '.claude'), { recursive: true });
@@ -332,17 +332,20 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
 
-    it('does not count the leader overlay as uncommitted work at completion', async () => {
+    it('counts the worker .claude/settings.json as uncommitted work at completion', async () => {
       await completedBaseWithDependent((base) => {
         mkdirSync(join(base.path, '.claude'), { recursive: true });
         writeFileSync(join(base.path, '.claude', 'settings.json'), '{}\n');
         return git(base.path, ['rev-parse', 'HEAD']);
       });
-      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
-        metadata: { worktree_completion_commit: expect.any(String) },
+      const base = await teamReadTask(teamName, '1', repo);
+      expect(base?.metadata?.worktree_completion_commit).toBeUndefined();
+      expect(base?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
       });
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
-      expect(claimed).toMatchObject({ ok: true });
+      expect(claimed.ok).toBe(false);
+      expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
     });
 
     it('records the reason instead of a base commit when the base worktree has uncommitted work', async () => {
@@ -360,7 +363,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
     });
 
-    it('commits the pending work at completion when auto-merge is enabled, but not the overlay', async () => {
+    it('commits the pending work and the worker .claude/settings.json at completion when auto-merge is enabled', async () => {
       let before = '';
       const { base } = await completedBaseWithDependent((worker) => {
         writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
@@ -371,12 +374,42 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       }, { autoMerge: true });
       const completion = git(base.path, ['rev-parse', 'HEAD']);
       expect(completion).not.toBe(before);
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json\nnotes.txt');
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
         metadata: { worktree_completion_commit: completion },
       });
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
+    });
+
+    it('commits the worker edits to .claude/settings.json at completion and leaves the OMC hook file out', async () => {
+      const { base } = await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"theme":"dark"}\n');
+        writeFileSync(join(worker.path, '.claude', 'settings.local.json'), JSON.stringify({
+          hooks: {
+            PostToolUse: [{
+              matcher: 'Write|Edit|MultiEdit',
+              hooks: [{ type: 'command', command: 'git commit -m "auto-commit by worker worker-1 at 2026-01-01"' }],
+            }],
+          },
+        }, null, 2) + '\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json');
+      expect(JSON.parse(git(base.path, ['show', 'HEAD:.claude/settings.json']))).toEqual({ theme: 'dark' });
+    });
+
+    it('refuses completion when the worker edited .claude/settings.json and auto-merge is off', async () => {
+      await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"theme":"dark"}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      const base = await teamReadTask(teamName, '1', repo);
+      expect(base?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
+      });
     });
 
     it('refuses a claim by the base owner whose HEAD no longer holds the completion commit', async () => {
@@ -501,10 +534,10 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     });
 
     it('refuses a base whose worker changed a tracked file under .claude', async () => {
-      mkdirSync(join(repo, '.claude'), { recursive: true });
-      commitFile(repo, '.claude/settings.json', '{}\n', 'Project settings');
+      mkdirSync(join(repo, '.claude', 'commands'), { recursive: true });
+      commitFile(repo, '.claude/commands/review.md', 'review\n', 'Project command');
       await completedBaseWithDependent((worker) => {
-        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"edited":true}\n');
+        writeFileSync(join(worker.path, '.claude', 'commands', 'review.md'), 'edited\n');
         return git(worker.path, ['rev-parse', 'HEAD']);
       });
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
@@ -568,16 +601,20 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       });
     });
 
-    it('commits a tracked .claude change under auto-merge, but not the installed overlay AGENTS.md', async () => {
+    it('commits worker .claude files under auto-merge, but not the OMC hook file settings.local.json or the installed overlay AGENTS.md', async () => {
       commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
-      mkdirSync(join(repo, '.claude'), { recursive: true });
+      mkdirSync(join(repo, '.claude', 'commands'), { recursive: true });
       commitFile(repo, '.claude/settings.json', '{}\n', 'Project settings');
+      commitFile(repo, '.claude/commands/review.md', 'review\n', 'Project command');
       const { base } = await completedBaseWithDependent((worker) => {
         writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"edited":true}\n');
+        writeFileSync(join(worker.path, '.claude', 'settings.local.json'), '{"hooks":{}}\n');
+        writeFileSync(join(worker.path, '.claude', 'commands', 'review.md'), 'edited\n');
+        writeFileSync(join(worker.path, '.claude', 'commands', 'new.md'), 'new\n');
         installWorktreeRootAgents(teamName, 'worker-1', repo, worker.path, '# managed overlay\n');
         return git(worker.path, ['rev-parse', 'HEAD']);
       }, { autoMerge: true });
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/commands/new.md\n.claude/commands/review.md\n.claude/settings.json');
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
         metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
       });
@@ -649,7 +686,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(Object.keys(task?.metadata ?? {}).filter((key) => key.startsWith('worktree_completion'))).toEqual([]);
     });
 
-    it('keeps the new .claude files of every attempt out of the completion commit when a retry follows a stale index lock', async () => {
+    it('commits the new .claude files of every attempt when a retry follows a stale index lock', async () => {
       writeTeamConfig(repo, 'named');
       enableAutoMerge(repo);
       const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
@@ -663,7 +700,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       commitRace.stageThenLock = true;
       await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
       expect(git(base.path, ['rev-parse', 'HEAD'])).not.toBe(before);
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/late.json\n.claude/notes.json\nnotes.txt');
     });
   });
 

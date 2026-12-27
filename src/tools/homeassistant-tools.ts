@@ -8,7 +8,8 @@ import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { haConnection, haRest, type HaConnection } from '../integrations/homeassistant.js';
 import { defaultChannelHttp } from '../notifications/channel-transports.js';
-import { redactTokens } from '../notifications/redact.js';
+import { redactReplyTokens, redactTokens } from '../notifications/redact.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const RESULT_CAP_BYTES = 16384;
@@ -24,7 +25,7 @@ const BLOCKED_DOMAINS = new Set([
   'homeassistant',
 ]);
 /** Keys that name a target. A target goes in the entity_id argument, where it is checked, and not in data. */
-const TARGET_KEYS = ['entity_id', 'device_id', 'area_id'];
+const TARGET_KEYS = ['entity_id', 'device_id', 'area_id', 'floor_id', 'label_id'];
 const ENTITY_ID = /^[a-z_]+\.[a-z0-9_]+$/;
 const NAME = /^[a-z_0-9]+$/;
 const NOT_CONFIGURED = 'Home Assistant is not configured: set HASS_TOKEN (a long-lived access token) and HASS_URL.';
@@ -38,6 +39,16 @@ interface HaState {
 interface HaService {
   domain: string;
   services: Record<string, unknown>;
+}
+
+/** Whole words of an object id that make the state a secret. The object id is split at `_`, so keypad and compass stay readable. */
+const SECRET_WORDS = ['password', 'passwd', 'pwd', 'secret', 'token', 'credential', 'api_key'];
+const HIDDEN_STATE = '****';
+
+/** The state to show: masked when the object id (the part after the dot) names a secret. */
+function shownState(entityId: string, state: string): string {
+  const object = `_${entityId.split('.')[1] ?? ''}_`;
+  return SECRET_WORDS.some((word) => object.includes(`_${word}_`)) ? HIDDEN_STATE : state;
 }
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -105,7 +116,9 @@ async function handleListEntities(args: unknown): Promise<Reply> {
         const name = typeof state.attributes?.friendly_name === 'string' ? state.attributes.friendly_name : '';
         return name.toLowerCase().includes(wanted);
       })
-      .map((state) => `${state.entity_id}: ${state.state}`);
+      // "entity -> state", not "entity: state": redactTokens reads "name: value" as an assignment, so an entity id that
+      // holds KEY or PASS (binary_sensor.front_door_keypad) would mask the state after it.
+      .map((state) => `${state.entity_id} -> ${shownState(state.entity_id, state.state)}`);
     return lines.length > 0 ? lines.join('\n') : 'No entities match.';
   });
 }
@@ -115,8 +128,8 @@ async function handleGetState(args: unknown): Promise<Reply> {
   if (!parsed.success) return invalid('ha_get_state', 'entity_id is required');
   if (!ENTITY_ID.test(parsed.data.entity_id)) return invalid('ha_get_state', 'entity_id must look like light.kitchen');
   return withConnection('ha_get_state', async (conn) => {
-    const state = await haRest(defaultChannelHttp, conn, 'GET', `/api/states/${parsed.data.entity_id}`);
-    return JSON.stringify(state);
+    const state = (await haRest(defaultChannelHttp, conn, 'GET', `/api/states/${parsed.data.entity_id}`)) as HaState;
+    return JSON.stringify({ ...state, state: shownState(parsed.data.entity_id, state.state) });
   });
 }
 
@@ -133,9 +146,23 @@ async function handleListServices(args: unknown): Promise<Reply> {
   });
 }
 
+/** Masks the reply tokens in every string of the service data, so text the model wrote leaves masked. Keys are kept. */
+function redactTextFields(value: unknown): unknown {
+  if (typeof value === 'string') return redactReplyTokens(value);
+  if (Array.isArray(value)) return value.map(redactTextFields);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactTextFields(entry)]));
+  }
+  return value;
+}
+
 async function handleCallService(args: unknown): Promise<Reply> {
   const parsed = callService.safeParse(args);
   if (!parsed.success) return invalid('ha_call_service', 'domain and service are required');
+  // A service call can post a notification or a message on Home Assistant, so an off-record session sends none.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('ha_call_service', 'Not sent: this session is off-record.', true);
+  }
   const { domain, service, entity_id, data } = parsed.data;
   if (!NAME.test(domain) || !NAME.test(service)) return invalid('ha_call_service', 'domain and service are names');
   if (BLOCKED_DOMAINS.has(domain)) return reply('ha_call_service', `Service domain ${domain} is blocked.`, true);
@@ -144,9 +171,12 @@ async function handleCallService(args: unknown): Promise<Reply> {
   }
   if (entity_id !== undefined && !ENTITY_ID.test(entity_id)) return invalid('ha_call_service', 'entity_id is malformed');
   return withConnection('ha_call_service', async (conn) => {
-    const body = { ...(data ?? {}), ...(entity_id !== undefined ? { entity_id } : {}) };
+    const serviceData = data === undefined ? {} : (redactTextFields(data) as Record<string, unknown>);
+    const masked = data !== undefined && JSON.stringify(serviceData) !== JSON.stringify(data);
+    const body = { ...serviceData, ...(entity_id !== undefined ? { entity_id } : {}) };
     await haRest(defaultChannelHttp, conn, 'POST', `/api/services/${domain}/${service}`, body);
-    return `Called ${domain}.${service}${entity_id !== undefined ? ` on ${entity_id}` : ''}.`;
+    const note = masked ? ' Some text in the data was masked before sending.' : '';
+    return `Called ${domain}.${service}${entity_id !== undefined ? ` on ${entity_id}` : ''}.${note}`;
   });
 }
 
