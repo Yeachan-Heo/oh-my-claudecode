@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +7,8 @@ import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } fr
 import { readTunerState, setTunerMode } from '../../src/features/tuner/state.js';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { SCHEMA_VERSION } from '../../src/hooks/project-memory/constants.js';
-import { loadProjectMemory, saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
+import { lockPathFor } from '../../src/lib/file-lock.js';
 import type { ProjectMemory, UserDirective } from '../../src/hooks/project-memory/types.js';
 
 const script = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
@@ -105,26 +107,30 @@ describe('SessionStart hooks: offline tuner', () => {
     });
     const message = 'From now on use spaces, not tabs.';
     writeTranscript(box, 'tuner-run', [{ role: 'user', text: message, ts: new Date(now - HOUR).toISOString() }]);
-    // The answer proposes the correction, so the run's last write is the saved proposal.
     setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: message }));
 
     const result = startSession('tuner-run');
 
     expect(result.status).toBe(0);
-    // The run is a detached child: wait until its model call is logged and its last write (the proposal) is saved, so
-    // the child has finished writing before afterEach removes the sandbox.
+    // The run is a detached child. tuneSkills runs before tunePreferences and the per-call tuner lock is released
+    // inside the model call; after the proposal is saved the project-memory lock is still held, so its release is the
+    // run's last write. Wait for it before afterEach removes the sandbox.
+    const memoryLock = lockPathFor(getMemoryPath(box.project));
     const deadline = Date.now() + 25_000;
     let called = false;
     let proposalSaved = false;
+    let lockReleased = false;
     while (Date.now() < deadline) {
       called = readCalls(box).some((call) => call.prompt.includes(message));
       const directive = (await loadProjectMemory(box.project))?.userDirectives.find((d) => d.id === 'dir-tabs');
       proposalSaved = directive?.provisional?.text === 'Use spaces';
-      if (called && proposalSaved) break;
+      lockReleased = proposalSaved && !existsSync(memoryLock);
+      if (called && lockReleased) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(called).toBe(true);
     expect(proposalSaved).toBe(true);
+    expect(lockReleased).toBe(true);
   }, 30_000);
 
   it('with the tuner off, a session start shows the directive without the provisional marker and records no run', async () => {

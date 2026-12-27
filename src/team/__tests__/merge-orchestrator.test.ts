@@ -465,6 +465,22 @@ describe('commit watcher + auto-merge', () => {
         args: ['merge-tree', '--write-tree', leaderHeadSha, 'sha-B'],
       }));
 
+      // Let two more poll cycles observe the branch before checking that no second merge fired.
+      await vi.waitFor(() => {
+        const calls = mocks.calls;
+        const mergeIndex = calls.findIndex(
+          (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
+        );
+        expect(mergeIndex).toBeGreaterThanOrEqual(0);
+        const laterPolls = calls.slice(mergeIndex + 1).filter(
+          (c) => c.cmd === 'git' && c.args[0] === 'rev-parse' && c.args[1] === `refs/heads/${branchName}`,
+        );
+        expect(laterPolls.length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5000, interval: 20 });
+      expect(
+        mocks.calls.filter((c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff'),
+      ).toHaveLength(1);
+
       await handle.drainAndStop();
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
@@ -562,6 +578,29 @@ describe('commit watcher + auto-merge', () => {
         expect(aliceMerges.length).toBeGreaterThanOrEqual(1);
       }, { timeout: 5000, interval: 20 });
 
+      // Wait until Bob's own poll after Alice's merge has read Bob's branch and finished its worker pass.
+      await vi.waitFor(() => {
+        const calls = mocks.calls.filter((c) => c.cmd === 'git');
+        const aliceMergeIndex = calls.findIndex(
+          (c) => c.args[0] === 'merge' && c.args[1] === '--no-ff' && c.args.some((a) => a.includes('alice')),
+        );
+        expect(aliceMergeIndex).toBeGreaterThanOrEqual(0);
+        const afterAlice = calls.slice(aliceMergeIndex + 1);
+        const bobPollStart = afterAlice.findIndex(
+          (c) => c.args[0] === 'rev-parse' && c.args[1] === '--git-common-dir',
+        );
+        expect(bobPollStart).toBeGreaterThanOrEqual(0);
+        const bobBranchRead = afterAlice.findIndex(
+          (c, i) => i > bobPollStart && c.args[0] === 'rev-parse' && c.args[1] === `refs/heads/${branchB}`,
+        );
+        expect(bobBranchRead).toBeGreaterThan(bobPollStart);
+        expect(
+          afterAlice.findIndex(
+            (c, i) => i > bobBranchRead && c.args[0] === 'rev-parse' && c.args[1] === '--git-common-dir',
+          ),
+        ).toBeGreaterThan(bobBranchRead);
+      }, { timeout: 5000, interval: 20 });
+
       const mergeAttempts = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
       );
@@ -618,11 +657,9 @@ describe('commit watcher + auto-merge', () => {
   it('serialises concurrent merges via the mutex', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000, drainTimeoutMs: 5000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
-      // Both workers advance concurrently. Merges must not interleave —
-      // each merge sequence is preflight-reset → merge-tree → checkout → merge.
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
       let aCount = 0;
@@ -650,28 +687,40 @@ describe('commit watcher + auto-merge', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      // Wait for a concurrent merge to run.
+      // Two concurrent drains enter processWorker for both workers; the mutex must run each merge sequence whole.
+      const drains = [handle.drainAndStop(), handle.drainAndStop()];
       await vi.waitFor(() => {
         const merges = mocks.calls.filter(
           (c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff',
         );
-        expect(merges.length).toBeGreaterThanOrEqual(1);
+        expect(merges.some((c) => c.args.some((a) => a.includes('alice')))).toBe(true);
+        expect(merges.some((c) => c.args.some((a) => a.includes('bob')))).toBe(true);
       }, { timeout: 5000, interval: 20 });
+      expect(await Promise.all(drains)).toEqual([{ unmerged: [] }, { unmerged: [] }]);
 
-      // Inspect the call order — for each merge, we expect a preflight reset
-      // before the actual merge call. With a working mutex the pattern should
-      // be: reset, [merge-tree, ...], merge, ...reset, [merge-tree...], merge.
-      const sequence = mocks.calls
-        .filter((c) => c.cmd === 'git')
-        .map((c) => c.args[0]);
-      // We don't assert exact ordering, but we DO assert that the number of
-      // 'merge' (--no-ff) calls equals the number of preceding 'reset --hard'
-      // calls (within tolerance) — i.e. one preflight per merge.
-      const merges = sequence.filter((s) => s === 'merge').length;
-      const resets = sequence.filter((s) => s === 'reset').length;
-      expect(resets).toBeGreaterThanOrEqual(merges);
-
-      await handle.drainAndStop();
+      const calls = mocks.calls.filter((c) => c.cmd === 'git');
+      const isReset = (c: GitCall): boolean => c.args[0] === 'reset' && c.args[1] === '--hard';
+      const isMerge = (c: GitCall): boolean => c.args[0] === 'merge' && c.args[1] === '--no-ff';
+      const milestones = calls
+        .map((c, index) => ({ c, index }))
+        .filter(({ c }) => isReset(c) || isMerge(c));
+      expect(milestones.map(({ c }) => (isReset(c) ? 'reset' : 'merge'))).toEqual([
+        'reset', 'merge', 'reset', 'merge',
+      ]);
+      const merges = calls.filter(isMerge);
+      expect(merges).toHaveLength(2);
+      for (let i = 0; i < milestones.length; i += 2) {
+        const reset = milestones[i];
+        const merge = milestones[i + 1];
+        expect(reset.index).toBeLessThan(merge.index);
+        const sequence = calls.slice(reset.index + 1, merge.index + 1);
+        const workerSha = merge.c.args.at(-1);
+        const mergeBase = String(merge.c.args[3]).split(' into ').pop();
+        expect(reset.c.args[2]).toBe(mergeBase);
+        expect(sequence.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === workerSha)).toBe(true);
+        expect(sequence.some((c) => c.args[0] === 'checkout')).toBe(true);
+        expect(sequence.filter(isMerge)).toHaveLength(1);
+      }
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
