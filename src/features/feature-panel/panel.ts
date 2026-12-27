@@ -612,7 +612,8 @@ function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 
   const found = layers.lookup(variable);
   if (found === undefined) return [];
   const state = classify(found.value, onOff).state;
-  if (wanted === 'off' && state !== 'on') return [];
+  // A value the registry does not know keeps the state away from `off` too: it is named without its value.
+  if (wanted === 'off' && state === 'off') return [];
   if (wanted === 'on' && state === 'on') return [];
   // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
   const shown = state === 'custom' ? variable : `${variable}=${String(found.value)}`;
