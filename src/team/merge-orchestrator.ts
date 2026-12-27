@@ -129,7 +129,6 @@ interface PersistedState {
   lastShas: Record<string, string>;
   service?: { generation: number; attemptId: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
-  pendingHookPublish?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingHookPublication> };
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -153,13 +152,7 @@ interface WorkerEntry {
   publicationBlocker?: string;
 }
 
-type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string>; checkoutRequired?: boolean };
-type PendingHookPublication = WorkerTips & { candidate: string; hookTip: string };
-
-type HookPublishOutcome =
-  | { status: 'published' }
-  | { status: 'blocked'; detail: string }
-  | { status: 'moved'; detail: string };
+type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string> };
 
 interface WorkerTips {
   workerSha: string;
@@ -233,6 +226,7 @@ function assertRuntimeV2Gate(): void {
 export type OrchestratorEventType =
   | 'commit_observed'
   | 'publication_blocked'
+  | 'hook_commit_rejected'
   | 'merge_attempted'
   | 'merge_succeeded'
   | 'merge_conflict'
@@ -530,10 +524,9 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
 
 /** Outcome of moving the leader branch. Only `advanced` moves it. */
 type LeaderAdvance =
-  | { status: 'advanced' }
+  | { status: 'advanced'; rejectedHookTip?: string }
   | { status: 'moved' }
-  | { status: 'blocked'; worktreePath?: string; detail: string }
-  | { status: 'hook-blocked'; hookTip: string; detail: string };
+  | { status: 'blocked'; worktreePath?: string; detail: string };
 
 function gitErrorText(err: unknown): string {
   const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
@@ -541,23 +534,44 @@ function gitErrorText(err: unknown): string {
 }
 
 /**
- * Publication through update-ref has no merge step, so run the leader's
- * post-merge hook once after the fast-forward ref update. Git's `hook run`
- * supplies the hook environment and configuration; older Git falls back to
- * executing the resolved hook directly.
+ * Git gained `git hook` in 2.36. Probe the command itself so a hook that
+ * fails with its own "is not a git command" diagnostic is not mistaken for
+ * an unsupported Git and executed a second time.
  */
-function runPostMergeHook(cwd: string, settings: string[]): void {
-  const configArgs = settings.flatMap(setting => ['-c', setting]);
+function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
   try {
-    execFileSync('git', [...configArgs, 'hook', 'run', 'post-merge', '--', '0'], {
+    execFileSync('git', [...configArgs, 'hook', '-h'], {
       cwd,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
     });
-    return;
+    return true;
   } catch (err) {
-    if (!/is not a git command/i.test(String((err as { stderr?: unknown }).stderr ?? ''))) return;
+    const diagnostic = `${String((err as { stdout?: unknown }).stdout ?? '')}\n${String((err as { stderr?: unknown }).stderr ?? '')}`;
+    return !/git: 'hook' is not a git command/i.test(diagnostic);
+  }
+}
+
+/**
+ * Run the leader's post-merge hook once. Git's `hook run` supplies the hook
+ * environment and configuration; older Git falls back to executing the
+ * resolved hook directly.
+ */
+function runPostMergeHook(cwd: string, settings: string[]): void {
+  const configArgs = settings.flatMap(setting => ['-c', setting]);
+  if (supportsGitHookCommand(cwd, configArgs)) {
+    try {
+      execFileSync('git', [...configArgs, 'hook', 'run', 'post-merge', '--', '0'], {
+        cwd,
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+    } catch {
+      // A post-merge hook cannot change the result of the candidate merge.
+    }
+    return;
   }
   let hookPath: string;
   try {
@@ -574,18 +588,16 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
       execFileSync(hookPath, ['0'], { cwd, stdio: 'pipe', windowsHide: true });
     }
   } catch {
-    // A post-merge hook cannot change the result of an already published merge.
+    // A post-merge hook cannot change the result of the merge.
   }
 }
 
 /**
- * Move the leader branch from `leaderSha` to `mergeCommit`, or move nothing.
- * `moved`: the branch no longer points at `leaderSha` (it was reset or moved during the merge), or the
- * compare-and-swap lost a race. `blocked`: the leader cannot take the commit. With a leader worktree,
+ * Fast-forward an existing leader checkout from `leaderSha` to `mergeCommit`.
  * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
  * `mergeCommit`; the leader branch is also blocked while it is being rebased or several worktrees hold it.
- * With a leader worktree, `merge --ff-only` also refreshes its files and index. Without one, the ref
- * moves alone through a compare-and-swap.
+ * On success it refreshes the checkout's files and index. With `suppressHooks`, Git runs no hooks during
+ * the fast-forward (used when post-merge already ran against the candidate in the scratch tree).
  */
 function fastForwardLeaderWorktree(
   leaderWt: string,
@@ -633,6 +645,12 @@ function fastForwardLeaderWorktree(
   return { status: 'advanced' };
 }
 
+/**
+ * Publish `mergeCommit` from `leaderSha`, or move nothing. With a leader checkout, fast-forward it with
+ * hooks enabled so post-merge runs once on the checkout. Without one, run post-merge against the candidate
+ * tree, keep a valid hook tip (or fall back to the plain merge), re-resolve the checkout in case the hook
+ * created one, and publish the final tip in one step.
+ */
 function advanceLeader(
   repoRoot: string,
   leaderBranch: string,
@@ -641,7 +659,6 @@ function advanceLeader(
   hookConfig: string[] = [],
   publishedTree = repoRoot,
   workerSha?: string,
-  onHookTip?: (hookTip: string) => void,
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -661,64 +678,61 @@ function advanceLeader(
   };
   // Read the ref again right before the update: a reset during the merge must not be carried forward.
   if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
-  if (!leaderWt) {
-    try {
-      gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
-    } catch (err) {
-      let currentTip: string | undefined;
-      try {
-        currentTip = gitRevParseHead(repoRoot, leaderBranch);
-      } catch {
-        // Unknown ref state; report the update failure below.
-      }
-      if (currentTip !== undefined && currentTip !== leaderSha) return { status: 'moved' };
-      return { status: 'blocked', detail: gitErrorText(err) };
-    }
-    // The ref-only path has no checkout update, so run the hook against the
-    // candidate tree instead of repoRoot's stale or unrelated files.
-    runPostMergeHook(publishedTree, hookConfig);
-    // A post-merge hook can commit generated files on the detached scratch
-    // tree. Revalidate that tip and publish it so the next refresh keeps it.
-    let hookTip: string | undefined;
-    try {
-      hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
-    } catch {
-      hookTip = undefined;
-    }
-    const validHookTip = hookTip !== undefined && hookTip !== mergeCommit && keepsHistory(hookTip)
-      ? hookTip
-      : undefined;
-    if (validHookTip !== undefined) {
-      // Persist the hook tip before checking or updating the leader so a crash
-      // or a locked ref keeps it for retry before the scratch tree is refreshed.
-      onHookTip?.(validHookTip);
-    }
-    const currentTip = gitRevParseHead(repoRoot, leaderBranch);
-    if (currentTip !== mergeCommit) {
-      if (validHookTip !== undefined && currentTip === validHookTip) {
-        return { status: 'advanced' };
-      }
-      return { status: 'moved' };
-    }
-    if (validHookTip === undefined) {
-      return { status: 'advanced' };
-    }
-    try {
-      gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, validHookTip, mergeCommit);
-      return { status: 'advanced' };
-    } catch (err) {
-      let after: string | undefined;
-      try {
-        after = gitRevParseHead(repoRoot, leaderBranch);
-      } catch {
-        // Unknown ref state; keep the pending hook tip for a later retry.
-      }
-      if (after === validHookTip) return { status: 'advanced' };
-      if (after !== undefined && after !== mergeCommit) return { status: 'moved' };
-      return { status: 'hook-blocked', hookTip: validHookTip, detail: gitErrorText(err) };
-    }
+  if (leaderWt) return fastForwardLeaderWorktree(leaderWt, leaderBranch, leaderSha, mergeCommit);
+
+  // Without a leader checkout, run post-merge against the candidate tree and
+  // publish its valid result in the same compare-and-swap. The hook sees the
+  // old leader ref; a refused publication leaves the leader untouched for retry.
+  runPostMergeHook(publishedTree, hookConfig);
+  let hookTip: string | undefined;
+  try {
+    hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
+  } catch {
+    hookTip = undefined;
   }
-  return fastForwardLeaderWorktree(leaderWt, leaderBranch, leaderSha, mergeCommit);
+  let finalTip = mergeCommit;
+  let rejectedHookTip: string | undefined;
+  if (hookTip !== undefined && hookTip !== mergeCommit) {
+    if (keepsHistory(hookTip)) finalTip = hookTip;
+    else rejectedHookTip = hookTip;
+  }
+
+  // The hook can create a worktree for the leader, so re-resolve the checkout
+  // before publishing the final tip.
+  let leaderWtAfter: string | undefined;
+  try {
+    leaderWtAfter = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
+  let currentTip: string;
+  try {
+    currentTip = gitRevParseHead(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
+  if (currentTip !== leaderSha) return { status: 'moved' };
+  const advanced: LeaderAdvance = rejectedHookTip === undefined
+    ? { status: 'advanced' }
+    : { status: 'advanced', rejectedHookTip };
+  if (leaderWtAfter) {
+    const landed = fastForwardLeaderWorktree(leaderWtAfter, leaderBranch, leaderSha, finalTip, true);
+    return landed.status === 'advanced' ? advanced : landed;
+  }
+  try {
+    gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, finalTip, leaderSha);
+    return advanced;
+  } catch (err) {
+    let after: string | undefined;
+    try {
+      after = gitRevParseHead(repoRoot, leaderBranch);
+    } catch {
+      // Unknown ref state; report the update failure below.
+    }
+    if (after === finalTip) return advanced;
+    if (after !== undefined && after !== leaderSha) return { status: 'moved' };
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
 }
 
 function formatLeaderBlockedMessage(input: {
@@ -808,7 +822,6 @@ export async function startMergeOrchestrator(
   // Registration writes state one worker at a time. Keep pending publications
   // independently so registering a receiver first cannot erase the sender.
   const pendingFanOut = new Map<string, PendingPublication>();
-  const pendingHookPublish = new Map<string, PendingHookPublication>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -818,14 +831,6 @@ export async function startMergeOrchestrator(
           if (tips && [tips.leaderSha, tips.workerSha, tips.candidate, ...Object.values(tips.receiverBases ?? {})].every(
             sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
           )) pendingFanOut.set(name, tips);
-        }
-      }
-      const pendingHooks = saved.pendingHookPublish;
-      if (pendingHooks?.leaderBranch === leaderBranchName && pendingHooks.instanceId === config.instanceId) {
-        for (const [name, hook] of Object.entries(pendingHooks.workers ?? {})) {
-          if (hook && [hook.leaderSha, hook.workerSha, hook.candidate, hook.hookTip].every(
-            sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
-          )) pendingHookPublish.set(name, hook);
         }
       }
     } catch {
@@ -845,9 +850,6 @@ export async function startMergeOrchestrator(
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
-      } : {}),
-      ...(pendingHookPublish.size ? {
-        pendingHookPublish: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingHookPublish) },
       } : {}),
     };
     try {
@@ -909,152 +911,6 @@ export async function startMergeOrchestrator(
   function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string): void {
     pendingFanOut.set(workerName, { ...tips, candidate, receiverBases: collectReceiverBases(workerName) });
     persistState();
-  }
-
-  function publishPendingHookTip(pending: PendingHookPublication): HookPublishOutcome {
-    let current: string;
-    try {
-      current = gitRevParseHead(config.repoRoot, leaderBranchName);
-    } catch (err) {
-      return { status: 'blocked', detail: gitErrorText(err) };
-    }
-    if (current === pending.hookTip) return { status: 'published' };
-    if (current !== pending.candidate) {
-      let contains = false;
-      try {
-        contains = isAncestor(pending.hookTip, current);
-      } catch {
-        contains = false;
-      }
-      if (contains) return { status: 'published' };
-      return {
-        status: 'moved',
-        detail: `Leader branch ${leaderBranchName} moved from ${pending.candidate} to ${current} before post-merge hook commit ${pending.hookTip} could be published.`,
-      };
-    }
-    let valid = false;
-    try {
-      valid = isAncestor(pending.leaderSha, pending.hookTip) && isAncestor(pending.workerSha, pending.hookTip);
-    } catch {
-      valid = false;
-    }
-    if (!valid) {
-      return {
-        status: 'moved',
-        detail: `Post-merge hook commit ${pending.hookTip} no longer retains the merged history of ${leaderBranchName}.`,
-      };
-    }
-    let leaderWt: string | undefined;
-    try {
-      leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
-    } catch (err) {
-      return { status: 'blocked', detail: gitErrorText(err) };
-    }
-    if (leaderWt) {
-      // The hook already ran for this publication. Fast-forward the checkout
-      // that now holds the leader without running it a second time.
-      const landed = fastForwardLeaderWorktree(leaderWt, leaderBranchName, pending.candidate, pending.hookTip, true);
-      if (landed.status === 'blocked') return { status: 'blocked', detail: landed.detail };
-      if (landed.status !== 'advanced') {
-        return { status: 'moved', detail: `Leader branch ${leaderBranchName} moved before post-merge hook commit ${pending.hookTip} could be published.` };
-      }
-      let after: string | undefined;
-      try {
-        after = gitRevParseHead(config.repoRoot, leaderBranchName);
-      } catch {
-        return { status: 'blocked', detail: `Could not verify ${leaderBranchName} after publishing ${pending.hookTip}.` };
-      }
-      if (after === pending.hookTip) return { status: 'published' };
-      let contains = false;
-      try {
-        contains = isAncestor(pending.hookTip, after);
-      } catch {
-        contains = false;
-      }
-      if (contains) return { status: 'published' };
-      if (after === pending.candidate) {
-        return { status: 'blocked', detail: `Leader checkout at ${leaderWt} did not advance to post-merge hook commit ${pending.hookTip}.` };
-      }
-      return {
-        status: 'moved',
-        detail: `Leader branch ${leaderBranchName} moved from ${pending.candidate} to ${after} before post-merge hook commit ${pending.hookTip} could be published.`,
-      };
-    }
-    try {
-      gitOutput(config.repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranchName}`, pending.hookTip, pending.candidate);
-      return { status: 'published' };
-    } catch (err) {
-      let after: string | undefined;
-      try {
-        after = gitRevParseHead(config.repoRoot, leaderBranchName);
-      } catch {
-        // Unknown ref state; keep the pending hook tip for a later retry.
-      }
-      if (after === pending.hookTip) return { status: 'published' };
-      if (after !== undefined && after !== pending.candidate) {
-        return {
-          status: 'moved',
-          detail: `Leader branch ${leaderBranchName} moved from ${pending.candidate} to ${after} before post-merge hook commit ${pending.hookTip} could be published.`,
-        };
-      }
-      return { status: 'blocked', detail: gitErrorText(err) };
-    }
-  }
-
-  async function flushPendingHookPublishes(deadline?: number): Promise<PendingReason | undefined> {
-    for (const [workerName, pending] of Array.from(pendingHookPublish.entries())) {
-      if (!ownsService()) return undefined;
-      const outcome = publishPendingHookTip(pending);
-      const owner = workers.get(workerName);
-      if (outcome.status === 'blocked') {
-        const reason = `Post-merge hook commit could not be published: ${outcome.detail}`;
-        if (owner) return reportBlocked(owner, reason);
-        await logEvent({ type: 'publication_blocked', worker: workerName, reason });
-        return 'publication-blocked';
-      }
-      if (outcome.status === 'moved') {
-        pendingHookPublish.delete(workerName);
-        persistState();
-        if (owner) owner.consecutiveFailures += 1;
-        await logEvent({ type: 'publication_blocked', worker: workerName, reason: outcome.detail });
-        await appendToLeaderInbox(
-          config.teamName,
-          `## Auto-merge post-merge hook commit was not published\n\n${outcome.detail}`,
-          config.cwd,
-        ).catch(() => undefined);
-        continue;
-      }
-      const receiverBases = collectReceiverBases(workerName);
-      const publication: PendingPublication = {
-        workerSha: pending.workerSha,
-        leaderSha: pending.leaderSha,
-        candidate: pending.candidate,
-      };
-      if (Object.keys(receiverBases).length > 0) {
-        publication.receiverBases = receiverBases;
-        publication.checkoutRequired = false;
-        pendingFanOut.set(workerName, publication);
-      }
-      pendingHookPublish.delete(workerName);
-      persistState();
-      if (owner) {
-        const result = await finishPublication(owner, publication, publication.candidate, deadline);
-        if (result) return result;
-      } else {
-        await logEvent({
-          type: 'merge_succeeded',
-          worker: workerName,
-          data: { mergeCommit: pending.candidate, targetSha: pending.workerSha },
-        });
-        if (deadline === undefined) await fanOutRebase(workerName, publication.receiverBases);
-        if (pendingFanOut.get(workerName) === publication
-          && (!publication.receiverBases || Object.keys(publication.receiverBases).length === 0)) {
-          pendingFanOut.delete(workerName);
-          persistState();
-        }
-      }
-    }
-    return undefined;
   }
 
   function readTips(entry: WorkerEntry): WorkerTips {
@@ -1381,9 +1237,6 @@ export async function startMergeOrchestrator(
   async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
-      // Retry any persisted ref-only hook publication before touching the scratch tree.
-      const hookFailure = await flushPendingHookPublishes(deadline);
-      if (hookFailure) return hookFailure;
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
       const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
       if (foreign) {
@@ -1414,15 +1267,13 @@ export async function startMergeOrchestrator(
         // Resume before idle/integrated checks can skip the already published worker.
         const pending = pendingFanOut.get(entry.workerName);
         if (pending && !draining) {
-          if (pending.checkoutRequired !== false) {
-            let leaderWt: string | undefined;
-            try {
-              leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
-            } catch {
-              return 'publication-blocked';
-            }
-            if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
+          let leaderWt: string | undefined;
+          try {
+            leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+          } catch {
+            return 'publication-blocked';
           }
+          if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           const result = await finishPublication(entry, pending, pending.candidate);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
           // A blocked receiver must not prevent publication of newer sender work.
@@ -1554,23 +1405,9 @@ export async function startMergeOrchestrator(
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
-        let hookTipPersisted = false;
         const landed = advanceLeader(
           config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig, mergerPath, tips.workerSha,
-          (hookTip) => {
-            pendingHookPublish.set(entry.workerName, {
-              workerSha: tips.workerSha, leaderSha: tips.leaderSha, candidate, hookTip,
-            });
-            hookTipPersisted = true;
-            persistState();
-          },
         );
-        if (landed.status === 'advanced' || landed.status === 'moved') {
-          if (hookTipPersisted && pendingHookPublish.delete(entry.workerName)) persistState();
-        }
-        if (landed.status === 'hook-blocked') {
-          return reportBlocked(entry, `Post-merge hook commit could not be published: ${landed.detail}`);
-        }
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
@@ -1580,6 +1417,16 @@ export async function startMergeOrchestrator(
         }
         entry.leaderBlockedKey = undefined;
         entry.baseSha = undefined;
+        if (landed.rejectedHookTip) {
+          const reason = `Post-merge hook produced ${landed.rejectedHookTip}, which does not retain leader ${tips.leaderSha} ` +
+            `and worker ${tips.workerSha} history; published the plain merge ${candidate} instead.`;
+          await logEvent({ type: 'hook_commit_rejected', worker: entry.workerName, reason });
+          await appendToLeaderInbox(
+            config.teamName,
+            `## Auto-merge post-merge hook result was discarded\n\n${reason}`,
+            config.cwd,
+          ).catch(() => undefined);
+        }
 
         // A post-merge hook can move the leader checkout before publication returns.
         let leaderWtAfterPublish: string | undefined;

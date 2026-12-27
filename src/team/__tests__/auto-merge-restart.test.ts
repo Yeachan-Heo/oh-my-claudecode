@@ -647,32 +647,41 @@ describe('M6: restart recovery', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it('retries a persisted ref-only post-merge hook commit after restart', async () => {
+  it('fans out a legacy receiver after restart without losing its verified base', async () => {
     const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
     commit(repoRoot, 'counter.txt', '0\n');
     git(repoRoot, 'checkout', '--detach');
+    const metadata = JSON.parse(readFileSync(
+      join(repoRoot, '.omc', 'state', 'team', config.teamName, 'worktrees.json'), 'utf-8',
+    )) as Array<{ workerName: string; baseCommit?: string }>;
+    expect(metadata.find((w) => w.workerName === receiver.name)?.baseCommit).toBeUndefined();
+
     const handle = await start();
-    await handle.registerWorker('worker-1');
-    await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
     const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
     installGitHook('post-merge', [
+      `if [ "$(git rev-parse refs/heads/${leaderBranch})" = "$(git rev-parse HEAD)" ]; then`,
+      `  : > "${lock}"`,
+      'fi',
       'echo 1 > counter.txt',
       'git add counter.txt',
       'git commit -m "hook counter"',
-      `: > "${lock}"`,
     ].join('\n'));
 
     await handle.pollOnce();
-    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('0');
-    expect(await drain(handle)).toEqual({
-      unmerged: [{ workerName: 'worker-1', reason: 'publication-blocked' }],
-    });
-    rmSync(lock);
+    await drain(handle);
+    rmSync(lock, { force: true });
+
     const restarted = await start();
-    await restarted.registerWorker('worker-1');
-    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    await restarted.registerWorker(receiver.name);
+    await restarted.registerWorker(sender.name);
+    await restarted.pollOnce();
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(senderSha, receiver.branch)).toBe(0);
   });
 
   it('keeps a merge reversed by a post-merge hook pending through poll and drain', async () => {
