@@ -22,7 +22,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -539,7 +539,12 @@ function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
     if (existsSync(persisted)) {
+      // Git decides which entries are racily clean from the index file's mtime. copyFileSync stamps the copy with now, which
+      // would hide a same-size edit made in the same second as the snapshot; keep the persisted time, rounded down so the copy
+      // is never later than the original, before git reads it.
+      const { atimeMs, mtimeMs } = statSync(persisted);
       copyFileSync(persisted, copy);
+      utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
       if (!stageZeroOnly(repo, indexEnv)) rmSync(copy, { force: true });
     }
     const result = run(indexEnv);

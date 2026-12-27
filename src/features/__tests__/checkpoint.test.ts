@@ -32,6 +32,11 @@ function commit(cwd: string, message: string): void {
   git(cwd, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message]);
 }
 
+/** The persisted snapshot index file of `dir`. */
+function checkpointIndex(dir: string): string {
+  return join(dir, git(dir, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
+}
+
 /** Create a real git repo with one commit and a .gitignore. */
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
@@ -833,6 +838,22 @@ describe("diffCheckpoint", () => {
     expect(paths).toEqual(expect.arrayContaining(["a.txt", "b.txt"]));
     expect(paths).not.toContain("base.txt");
   });
+
+  it("detects a same-size edit made in the same second as the checkpoint", () => {
+    const dir = makeRepo();
+    const second = 1_700_000_000;
+    writeFileSync(join(dir, "a.txt"), "v1\n");
+    utimesSync(join(dir, "a.txt"), second, second);
+    git(dir, ["add", "a.txt"]);
+    commit(dir, "add a");
+    const id = createCheckpoint(dir, "P");
+    // The checkpoint was taken in the same second as the file's cached mtime.
+    utimesSync(checkpointIndex(dir), second, second);
+    writeFileSync(join(dir, "a.txt"), "v2\n");
+    utimesSync(join(dir, "a.txt"), second, second);
+
+    expect(diffCheckpoint(dir, id).map((entry) => entry.path)).toContain("a.txt");
+  });
 });
 
 describe("partial and full rollback with a pre-rollback point", () => {
@@ -868,6 +889,29 @@ describe("partial and full rollback with a pre-rollback point", () => {
     rollbackToCheckpoint(dir, preRollback!.id, true);
     expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v2\n");
     expect(readFileSync(join(dir, "b.txt"), "utf8")).toBe("new\n");
+  });
+
+  it("restores a same-size edit made in the same second and keeps it in the pre-rollback point", () => {
+    const dir = makeRepo();
+    const second = 1_700_000_000;
+    writeFileSync(join(dir, "a.txt"), "v1\n");
+    utimesSync(join(dir, "a.txt"), second, second);
+    git(dir, ["add", "a.txt"]);
+    commit(dir, "add a");
+    const id = createCheckpoint(dir, "P");
+    utimesSync(checkpointIndex(dir), second, second);
+    // The real index was written in that second too, as it is when a file is staged and checkpointed in one second.
+    utimesSync(join(dir, ".git", "index"), second, second);
+    writeFileSync(join(dir, "a.txt"), "v2\n");
+    utimesSync(join(dir, "a.txt"), second, second);
+
+    rollbackToCheckpoint(dir, id, true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v1\n");
+    const preRollback = listCheckpoints(dir).find((entry) => entry.label === `pre-rollback ${id}`);
+    expect(preRollback).toBeDefined();
+    expect(git(dir, ["show", `${preRollback!.id}:a.txt`])).toBe("v2");
+    rollbackToCheckpoint(dir, preRollback!.id, true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v2\n");
   });
 });
 
