@@ -53,7 +53,7 @@ Release with **15 new features**, **1 security improvement**, **18 bug fixes**, 
 - **fix: hang up failed calls, separate mail replies and bound auto-memory sources** (#6243)
 - **fix: keep local edits on prune, mail replies after a restart, and closed connections closed** (#6244)
 - **fix: make Teams transcripts, WhatsApp pairing and phone calls work with the real services** (#6245)
-- **fix(voice): keep Plivo calls open and realtime calls connected** (#6246)
+- **fix: keep phone calls connected, watch reopened PRs and survive session-file errors** (#6246)
 - **fix(team): start detached teams on tmux servers without a current target** (#6044)
 
 ### Documentation

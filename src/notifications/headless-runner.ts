@@ -46,7 +46,8 @@ export function routeSessionId(routeKey: string): string {
 
 /**
  * Runs one event of a route. The session is recorded before the run, so a run that stops midway leaves the next
- * event resuming it. A first run that fails leaves no record, because that session never started.
+ * event resuming it. A first run that fails leaves no record, because that session never started. If that record cannot be
+ * removed, the promise rejects with both errors.
  *
  * Throws before any run for an unreadable sessions file or a tool name that is empty or contains a comma.
  */
@@ -66,21 +67,28 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
   }
 
   const args = ["--print", "--permission-prompts", "none", "--allowedTools", tools.join(","), ...sessionArgs, options.prompt];
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     execFile(
       options.claudeCommand,
       args,
       { cwd: options.cwd, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: CLAUDE_MAX_BUFFER },
       (error, stdout, stderr) => {
-        if (error && known === undefined) {
-          delete sessions[options.routeKey];
-          writeSessions(options.sessionsFile, sessions);
-        }
         if (!error) {
           resolve({ ok: true, exitCode: 0, stdout: stdout.trim() });
           return;
         }
         const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+        if (known === undefined) {
+          delete sessions[options.routeKey];
+          // An exception thrown in this callback would not reject the promise: it would end the whole channel process.
+          try {
+            writeSessions(options.sessionsFile, sessions);
+          } catch (cleanupError) {
+            const reason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+            reject(new Error(`headless run failed: ${detail}; the session record of ${options.routeKey} could not be removed: ${reason}`));
+            return;
+          }
+        }
         resolve({ ok: false, exitCode: typeof error.code === "number" ? error.code : null, error: detail });
       },
     );
