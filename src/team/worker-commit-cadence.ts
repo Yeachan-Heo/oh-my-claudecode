@@ -339,7 +339,7 @@ export function startFallbackPoller(
   const debounceMs = opts?.intervalMs ?? DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
-  let initialSweep = opts?.initialSweep;
+  let initialSweep = opts?.initialSweep && { ...opts.initialSweep, claudeNewFiles: new Set<string>() };
 
   const runAutoCommit = (): void => {
     if (stopped || (opts?.ownsService && !opts.ownsService())) return;
@@ -348,14 +348,25 @@ export function startFallbackPoller(
     if (initialSweep) {
       // A launched worktree can contain leader-installed instructions. Only commit worker output.
       if (workerWorktreeCommitBlock(worktreePath)) return;
-      const { repoRoot, teamName } = initialSweep;
+      const { repoRoot, teamName, claudeNewFiles } = initialSweep;
       const overlay = isInstalledRootAgentsOverlay(repoRoot, teamName, workerName, worktreePath);
       const untracked = untrackedFilesUnder(worktreePath, ['.claude']);
-      const error = 'error' in untracked ? untracked.error : autoCommitWorkerWorktree(
-        worktreePath, overlay ? ['AGENTS.md'] : [], untracked.files, `${AUTO_COMMIT_MARKER}${workerName} at ${new Date().toISOString()}`,
-      );
-      if (error) process.stderr.write(`[worker-commit-cadence] initial sweep failed for ${workerName}: ${error}\n`);
-      initialSweep = undefined;
+      let error: string | undefined;
+      if ('error' in untracked) {
+        error = untracked.error;
+      } else {
+        // A failed unstage leaves these files staged and invisible to the next untracked listing.
+        for (const file of untracked.files) claudeNewFiles.add(file);
+        error = autoCommitWorkerWorktree(
+          worktreePath, overlay ? ['AGENTS.md'] : [], [...claudeNewFiles], `${AUTO_COMMIT_MARKER}${workerName} at ${new Date().toISOString()}`,
+        );
+      }
+      if (error) {
+        process.stderr.write(`[worker-commit-cadence] initial sweep failed for ${workerName}: ${error}\n`);
+        scheduleDebounce(debounceMs > 0 ? debounceMs : DEFAULT_POLL_DEBOUNCE_MS);
+      } else {
+        initialSweep = undefined;
+      }
       return;
     }
     const cmd = buildHookCommand(workerName);
@@ -366,7 +377,7 @@ export function startFallbackPoller(
     });
   };
 
-  const scheduleDebounce = (): void => {
+  const scheduleDebounce = (delayMs = debounceMs): void => {
     if (stopped) return;
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
@@ -374,7 +385,7 @@ export function startFallbackPoller(
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       runAutoCommit();
-    }, debounceMs);
+    }, delayMs);
   };
 
   // Watch the worktree root recursively (node:fs.watch with recursive flag).

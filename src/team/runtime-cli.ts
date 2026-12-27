@@ -652,15 +652,19 @@ export async function runPersistentRecoveryOwnerLoop(
       try {
         let evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
         const config = afterIntents.config;
-        if (!outstanding && input.requestId === undefined && config.service_descriptor?.auto_merge_enabled
+        if (!outstanding && !bootstrapBindingRequired && config.service_descriptor?.auto_merge_enabled
           && !config.active_recovery && !config.active_scale_down
           && (!config.active_scale_up || config.active_scale_up.phase === 'committed')
           && config.leader_pane_id && config.tmux_server_identity && refresh.allWorkerPaneIdsKnown
           && panes.length > 0 && panes.length === snapshot.workers.length
           && snapshot.workers.every(worker => worker.liveness === 'dead' && worker.providerLiveness === 'dead')) {
+          // Successors have no launch options. Use the same recorded target and ownership as shutdown.
+          const recordedMode = input.bootstrap && config.tmux_session.includes(':')
+            ? (config.tmux_window_owned === true ? 'dedicated-window' : 'split-pane')
+            : 'detached-session';
           const target = await observeTeamSessionTargetPresence({
             sessionName: config.tmux_session,
-            sessionMode: options.sessionMode ?? 'detached-session',
+            sessionMode: options.sessionMode ?? recordedMode,
             leaderPaneId: config.leader_pane_id, tmuxServerIdentity: config.tmux_server_identity,
           });
           if (target.kind === 'absent') evidence = 'all_dead';

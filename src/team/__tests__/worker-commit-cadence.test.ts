@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync
 import { join } from 'path';
 import { readFile as readFileAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'os';
+import * as worktree from '../git-worktree.js';
 import {
   installPostToolUseHook,
   installCommitCadence,
@@ -242,6 +243,30 @@ describe('startFallbackPoller – debounce', () => {
     expect(handle).toHaveProperty('stop');
     expect(typeof handle.stop).toBe('function');
     handle.stop();
+  });
+
+  it('retries a failed initial sweep on the debounce without another filesystem event', () => {
+    const list = vi.spyOn(worktree, 'untrackedFilesUnder')
+      .mockReturnValueOnce({ error: 'index locked' })
+      .mockReturnValueOnce({ files: ['.claude/settings.json'] })
+      .mockReturnValue({ files: [] });
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree')
+      .mockReturnValueOnce('unstage failed')
+      .mockReturnValue(undefined);
+    const handle = startFallbackPoller(worktreePath, 'writer', {
+      intervalMs: 100,
+      initialSweep: { repoRoot: worktreePath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(300);
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(commit.mock.calls[1][2]).toEqual(['.claude/settings.json']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      handle.stop();
+      list.mockRestore();
+      commit.mockRestore();
+    }
   });
 
   it('does not commit immediately on fs event — waits for debounce', async () => {

@@ -145,22 +145,39 @@ describe('runtime-v2 committed service reconciliation', () => {
 
   it('fences both pollers when the owner epoch or service attempt changes between iterations', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'service-fence-'));
+    const name = 'fenced';
+    const workerName = 'worker-1';
+    const branch = worktrees.getBranchName(name, workerName);
+    const path = worktrees.getWorktreePath(cwd, name, workerName);
+    const baseCommit = 'a'.repeat(40);
+    const metadata = vi.spyOn(worktrees, 'listTeamWorktrees').mockReturnValue([{
+      teamName: name, workerName, path, branch, baseCommit, createdAt: new Date().toISOString(),
+    }]);
+    const registered = vi.spyOn(worktrees, 'getRegisteredWorktreeBranch').mockReturnValue(branch);
     try {
-      const name = 'fenced';
-      const team = config({ name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1) });
-      const path = absPath(cwd, TeamPaths.config(name));
-      writeFileSync(path, JSON.stringify(team));
+      const team = config({
+        name, lifecycle_state: 'active', runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
+        worker_count: 1, workers: [{ ...config().workers[0], worktree_created: true, worktree_branch: branch, worktree_path: path }],
+      });
+      team.service_descriptor!.workspace_root = cwd;
+      const configPath = absPath(cwd, TeamPaths.config(name));
+      writeFileSync(configPath, JSON.stringify(team));
       cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
       await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
       const guard = mergeMocks.startMergeOrchestrator.mock.calls[0]![0].ownsService;
-      expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledWith(team.workers[0]!.worktree_path, 'worker-1', { ownsService: guard });
+      expect(mergeMocks.registerWorker).toHaveBeenCalledWith(workerName, baseCommit);
+      expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledWith(path, workerName, {
+        ownsService: guard, initialSweep: { repoRoot: cwd, teamName: name },
+      });
       expect(guard()).toBe(true);
-      writeFileSync(path, JSON.stringify({ ...team, service_descriptor: { ...team.service_descriptor, service_attempt_id: 'new' } }));
+      writeFileSync(configPath, JSON.stringify({ ...team, service_descriptor: { ...team.service_descriptor, service_attempt_id: 'new' } }));
       expect(guard()).toBe(false);
-      writeFileSync(path, JSON.stringify(team));
+      writeFileSync(configPath, JSON.stringify(team));
       publishOwnerEpoch(cwd, name, 2);
       expect(guard()).toBe(false);
     } finally {
+      metadata.mockRestore();
+      registered.mockRestore();
       rmSync(cwd, { recursive: true, force: true });
     }
   });

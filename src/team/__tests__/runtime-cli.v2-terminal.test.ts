@@ -274,6 +274,40 @@ describe('runtime-cli persistent owner bootstrap', () => {
     expect(shutdown).toHaveBeenCalledExactlyOnceWith(TEAM, cwd, { force: true, instanceId: INSTANCE_ID });
   });
 
+  function successorInput() {
+    return {
+      teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'bootstrap-intent', instanceId: INSTANCE_ID,
+      bootstrap: {
+        expectedEpoch: 2, predecessorEpoch: 1, predecessorNonce: 'dead-owner', predecessorPid: 99,
+        predecessorProcessStartedAt: 'linux:99', pid: process.pid, processStartedAt: 'linux:1',
+        nonce: 'successor', recoveryId: 'bootstrap-recovery',
+      },
+    };
+  }
+
+  it.each(['dedicated-window', 'split-pane'] as const)('starts completed-team grace for a %s successor only after recovery', async mode => {
+    const path = await writeServiceOwner();
+    const config = JSON.parse(readFileSync(path, 'utf8'));
+    config.tmux_window_owned = mode === 'dedicated-window';
+    writeFileSync(path, JSON.stringify({ ...config, active_recovery: JSON.parse(ownerConfig(1)).active_recovery }));
+    const observe = vi.spyOn(tmux, 'observeTeamSessionTargetPresence').mockResolvedValue({ kind: 'absent' });
+    const completed = snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 1, failed: 0 }, 'completed');
+
+    await runPersistentRecoveryOwnerLoop(successorInput(), {
+      expectedEpoch: 2, verifyFence: () => true, execute: vi.fn(),
+      processIntents: vi.fn().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+        writeFileSync(path, JSON.stringify({ ...config, state_revision: 2 }));
+      }),
+      reconcileServices: async () => 'synced',
+      monitor: async () => ({ ...completed, workers: [{ liveness: 'dead', providerLiveness: 'dead' }] } as TeamSnapshotV2),
+      shouldContinue: iteration => iteration < 2,
+      sleep: async () => { expect(observe).not.toHaveBeenCalled(); },
+    });
+
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionMode: mode }));
+    expect(JSON.parse(readFileSync(path, 'utf8')).all_dead_recovery?.deadline_at).toBeDefined();
+  });
+
   it('reconciles services from the config committed by the bootstrap effect', async () => {
     await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
     const configPath = absPath(cwd, TeamPaths.config(TEAM));
@@ -285,14 +319,7 @@ describe('runtime-cli persistent owner bootstrap', () => {
       return 'synced';
     };
 
-    await runPersistentRecoveryOwnerLoop({
-      teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'bootstrap-intent', instanceId: INSTANCE_ID,
-      bootstrap: {
-        expectedEpoch: 2, predecessorEpoch: 1, predecessorNonce: 'dead-owner', predecessorPid: 99,
-        predecessorProcessStartedAt: 'linux:99', pid: process.pid, processStartedAt: 'linux:1',
-        nonce: 'successor', recoveryId: 'bootstrap-recovery',
-      },
-    }, {
+    await runPersistentRecoveryOwnerLoop(successorInput(), {
       expectedEpoch: 2,
       execute: async input => {
         writeFileSync(configPath, ownerConfig(2));

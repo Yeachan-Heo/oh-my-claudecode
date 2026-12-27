@@ -218,6 +218,7 @@ import {
   getBranchName,
   getWorktreePath,
   getRegisteredWorktreeBranch,
+  listTeamWorktrees,
   isStackBaseEnabled,
 } from "./git-worktree.js";
 export { resolveLeaderBranch } from "./git-worktree.js";
@@ -877,18 +878,18 @@ export async function reconcileCommittedTeamServices(
   } : undefined;
   if (ownsService && !ownsService()) return "repair_required";
   try {
+    const matchesCheckout = (worker: WorkerInfo): boolean => {
+      const branch = getBranchName(config.name, worker.name);
+      return descriptor.workspace_root === cwd &&
+        worker.worktree_path === getWorktreePath(cwd, config.name, worker.name) &&
+        worker.worktree_branch === branch &&
+        getRegisteredWorktreeBranch(cwd, worker.worktree_path) === branch;
+    };
     for (const worker of config.workers) {
       const launch = validateWorkerLaunchDescriptor(worker.launch_descriptor);
-      if (worker.worker_cli !== launch.provider || !worker.worktree_path)
+      if (worker.worker_cli !== launch.provider || !worker.worktree_path ||
+          (startupBases && !matchesCheckout(worker)))
         return "repair_required";
-      if (startupBases) {
-        const branch = getBranchName(config.name, worker.name);
-        if (descriptor.workspace_root !== cwd ||
-            worker.worktree_path !== getWorktreePath(cwd, config.name, worker.name) ||
-            worker.worktree_branch !== branch ||
-            getRegisteredWorktreeBranch(cwd, worker.worktree_path) !== branch)
-          return "repair_required";
-      }
     }
     const localService = orchestratorByTeam.get(config.name);
     if (
@@ -952,9 +953,18 @@ export async function reconcileCommittedTeamServices(
       config.name,
       expectedContexts,
     );
+    let recorded: ReturnType<typeof listTeamWorktrees> | undefined;
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        const base = worker.worktree_created && startupBases?.[worker.name];
+        let base = worker.worktree_created && startupBases?.[worker.name];
+        if (!startupBases && owner && worker.worktree_created) {
+          // Successors have no launch IPC. Recover the creation commit for this checkout only.
+          if (!matchesCheckout(worker)) return "repair_required";
+          recorded ??= listTeamWorktrees(config.name, cwd);
+          const sha = recorded.find(entry => entry.teamName === config.name && entry.workerName === worker.name &&
+            entry.path === worker.worktree_path && entry.branch === worker.worktree_branch)?.baseCommit;
+          if (sha && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) base = sha;
+        }
         if (base) await orchestrator.registerWorker(worker.name, base);
         else await orchestrator.registerWorker(worker.name);
         local.registeredWorkers.add(worker.name);
@@ -976,7 +986,7 @@ export async function reconcileCommittedTeamServices(
         installedCadence.method === "fallback-poll"
           ? startFallbackPoller(context.worktreePath, context.workerName, {
               ownsService,
-              ...(startupBases !== undefined
+              ...(startupBases || owner
                 ? { initialSweep: { repoRoot: cwd, teamName: config.name } } : {}),
             })
           : undefined,
