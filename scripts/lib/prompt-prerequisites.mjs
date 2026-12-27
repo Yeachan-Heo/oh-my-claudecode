@@ -77,8 +77,8 @@ function explicitSettings(directory) {
 }
 
 // The built package of CLAUDE_PLUGIN_ROOT, else the one beside this script. Each loader spells its dist path out in join(...) with literal
-// segments: the shipping scanner (scripts/plugin-shipping-surface.mjs) finds the generated modules only that way. A module that is missing
-// gives null.
+// segments, so that the shipping check (scripts/plugin-shipping-surface.mjs) can see which built modules a script needs. A module that is
+// missing gives null.
 function pluginRoot() {
   return process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 }

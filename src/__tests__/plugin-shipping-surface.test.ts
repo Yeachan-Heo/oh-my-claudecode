@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -126,6 +126,7 @@ afterEach(() => {
 
 type ShippingSurfaceModule = {
   inspectPluginShippingSurface(root: string): { requiredPaths: string[] };
+  collectSkillScriptPaths(root: string): Set<string>;
 };
 
 // bridge/ and dist/ hold build output, which a clean checkout lacks. The fixture writes a stand-in only at a path the
@@ -1004,5 +1005,67 @@ describe('dist loads in scripts keep their path literal', () => {
 
   it('spells the dist path with literal segments in every script that loads it', () => {
     expect(dynamicDistLoads()).toEqual([]);
+  });
+});
+
+describe('skill script references', () => {
+  // A skill, command or agent runs ${CLAUDE_PLUGIN_ROOT}/scripts/<file> with the file named in its markdown. The shipping
+  // closure starts from each such file, so it ships with the modules it imports, and a missing file fails verify.
+  const SKILL_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*\/scripts\/([A-Za-z0-9_./-]+)/g;
+  const SKILL_DIRECTORIES = ['skills', 'commands', 'agents'].filter(dir => existsSync(join(REPO_ROOT, dir)));
+
+  function namedScripts(dir: string): string[] {
+    return readdirSync(join(REPO_ROOT, dir), { withFileTypes: true }).flatMap(entry => {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) return namedScripts(path);
+      if (!entry.name.endsWith('.md')) return [];
+      const names: string[] = [];
+      for (const match of readFileSync(join(REPO_ROOT, path), 'utf8').matchAll(SKILL_REFERENCE)) {
+        names.push(`scripts/${match[1].replace(/\.+$/, '')}`);
+      }
+      return names;
+    });
+  }
+
+  function commitSkillFixture(root: string): void {
+    git(root, ['add', '.']);
+    git(root, ['commit', '--quiet', '-m', 'skill script']);
+  }
+
+  it('names only scripts that exist in this repository', () => {
+    const names = SKILL_DIRECTORIES.flatMap(namedScripts);
+    expect(names.length).toBeGreaterThan(0);
+    expect(names.filter(name => !existsSync(join(REPO_ROOT, name)))).toEqual([]);
+  });
+
+  it('makes every script that a skill names an entrypoint of the closure', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const named = [...new Set(SKILL_DIRECTORIES.flatMap(namedScripts))].sort();
+    expect([...module.collectSkillScriptPaths(REPO_ROOT)].sort()).toEqual(named);
+  });
+
+  it('puts a skill-named script and the modules it imports in the closure', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const fixture = createFixture();
+    mkdirSync(join(fixture.root, 'skills', 'demo'), { recursive: true });
+    mkdirSync(join(fixture.root, 'scripts', 'lib'), { recursive: true });
+    writeFileSync(join(fixture.root, 'skills', 'demo', 'SKILL.md'), 'Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/demo-tool.mjs"`.\n');
+    writeFileSync(join(fixture.root, 'scripts', 'demo-tool.mjs'), "import { helper } from './lib/demo-helper.mjs';\nconsole.log(helper);\n");
+    writeFileSync(join(fixture.root, 'scripts', 'lib', 'demo-helper.mjs'), 'export const helper = 1;\n');
+    commitSkillFixture(fixture.root);
+
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths)
+      .toEqual(expect.arrayContaining(['scripts/demo-tool.mjs', 'scripts/lib/demo-helper.mjs']));
+  });
+
+  it('fails verify and names the file when a skill names a missing script', () => {
+    const fixture = createFixture();
+    mkdirSync(join(fixture.root, 'skills', 'demo'), { recursive: true });
+    writeFileSync(join(fixture.root, 'skills', 'demo', 'SKILL.md'), 'Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/no-such-tool.mjs"`.\n');
+    commitSkillFixture(fixture.root);
+
+    const result = run(fixture.root, 'verify');
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('scripts/no-such-tool.mjs');
   });
 });
