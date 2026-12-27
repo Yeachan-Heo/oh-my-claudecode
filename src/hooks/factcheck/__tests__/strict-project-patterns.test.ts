@@ -1,7 +1,6 @@
 /**
  * guards.factcheck.strict_project_patterns: the mode a run takes when the caller names none.
- * Tested through runFactcheck (what the command and the team sentinel gate call) and
- * through factcheckClaimsCommand itself.
+ * Tested through runFactcheck (what the command calls) and through factcheckClaimsCommand itself.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +9,13 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { runFactcheck } from '../index.js';
 import { factcheckClaimsCommand } from '../../../cli/commands/factcheck.js';
+import { getWorktreeRoot } from '../../../lib/worktree-paths.js';
+
+// Wraps the real getWorktreeRoot so a test can assert whether a run probes git at all.
+vi.mock('../../../lib/worktree-paths.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/worktree-paths.js')>();
+  return { ...actual, getWorktreeRoot: vi.fn(actual.getWorktreeRoot) };
+});
 
 let root: string;
 let projectDir: string;
@@ -46,6 +52,7 @@ function modeOf(factcheck: unknown, options: { mode?: 'strict' | 'quick' | 'manu
 }
 
 beforeEach(() => {
+  vi.mocked(getWorktreeRoot).mockClear();
   root = mkdtempSync(join(tmpdir(), 'factcheck-strict-'));
   projectDir = join(root, 'my-app');
   mkdirSync(projectDir);
@@ -92,6 +99,11 @@ describe('guards.factcheck.strict_project_patterns', () => {
   it('non-string entries are skipped while string entries still match', () => {
     expect(modeOf({ mode: 'manual', strict_project_patterns: [42, null, 'my-*'] })).toBe('strict');
     expect(modeOf({ mode: 'manual', strict_project_patterns: [42, null] })).toBe('manual');
+  });
+
+  it('an empty list does not probe git for the project root', () => {
+    expect(modeOf({ mode: 'manual', strict_project_patterns: [] })).toBe('manual');
+    expect(getWorktreeRoot).not.toHaveBeenCalled();
   });
 
   it('omc factcheck --claims runs the same mode selection', () => {
