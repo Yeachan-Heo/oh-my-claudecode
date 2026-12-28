@@ -3327,6 +3327,52 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.stderr).toContain('target-unknown');
   });
 
+  // Neither a push nor a branch deletion makes a copy of the work tree, so neither may stand in for the command that discards it.
+  it.each([
+    'git push; git reset --hard>/dev/null',
+    'git push; >/dev/null git reset --hard',
+    'git reset --hard>/dev/null; git push',
+    'git push>/dev/null; git reset --hard>/dev/null',
+    'git push; git checkout .>/dev/null',
+    'git branch -D old; git reset --hard>/dev/null',
+    'git stash drop; git push>/dev/null; git reset --hard>/dev/null',
+    "bash -c 'git push; git reset --hard>/dev/null'",
+    'git push; git worktree remove --force>/dev/null ../gone; git reset --hard>/dev/null',
+    'find . -maxdepth 0 -exec git push \\; -exec git reset --hard \\;',
+  ])('keeps the dirty work tree before %s', async (command) => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'old']);
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+
+    expect(result.code).toBe(0);
+    const patches = snapshots(repo)
+      .map((name) => join(repo, '.git', 'omc-preserve', name, 'diff.patch'))
+      .filter((path) => existsSync(path))
+      .map((path) => readFileSync(path, 'utf8'));
+    expect(patches.join('\n')).toContain('+two');
+  });
+
+  it.each([
+    'git push; >/dev/null git worktree remove --force ../wt',
+    'git push; >/dev/null git branch -D old',
+    'git push; git stash clear>/dev/null',
+  ])('refuses %s when its target cannot be copied and OMC_PRESERVE_DIRTY=require', async (command) => {
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('takes no copy of the work tree for a push or a branch deletion alone', async () => {
+    for (const command of ['git push', 'git push>/dev/null', 'git push; echo done', 'git push; git branch -D old']) {
+      const repo = dirtyRepo();
+      git(repo, ['branch', 'old']);
+      const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(result.code, command).toBe(0);
+      expect(snapshots(repo).filter((name) => existsSync(join(repo, '.git', 'omc-preserve', name, 'diff.patch'))), command).toEqual([]);
+    }
+  });
+
   it('allows a force checkout of the whole tree on a clean tree', async () => {
     for (const command of ['git checkout -f .', 'git checkout -f HEAD -- .']) {
       const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
