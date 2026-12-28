@@ -41,8 +41,10 @@ class FakeAgent implements FastAgent {
   turn(input: FastTurnInput, onText: (chunk: string) => void): FastTurn {
     this.inputs.push(input);
     let cancelled = false;
+    let begun = false;
     const context: TurnContext = {
       say: (chunk) => {
+        begun = true;
         if (!cancelled) onText(chunk);
       },
       cancelled: () => cancelled,
@@ -51,6 +53,9 @@ class FakeAgent implements FastAgent {
     return {
       cancel: () => {
         cancelled = true;
+      },
+      get textStarted() {
+        return begun;
       },
       done,
     };
@@ -419,6 +424,130 @@ describe('fast call relay', () => {
       { who: 'callee', text: 'Ile kosztuje?' },
       { who: 'agent', text: 'Pierwsze zdanie.' },
     ]);
+  });
+
+  it('a turn cancelled before its text gives back the cut, the owner line and the notes it was given, once', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      if (input.heard === 'Ile?') {
+        context.say('Pierwsze zdanie.');
+        await sleep(300);
+        return reply('Pierwsze zdanie.');
+      }
+      await sleep(300);
+      if (context.cancelled()) return reply('');
+      context.say('Odpowiedź.');
+      return reply('Odpowiedź.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes('Pierwsze zdanie.'));
+    send(phone.client, { type: 'interrupt', utteranceUntilInterrupt: 'Pierwsze', durationUntilInterruptMs: 300 });
+    await sleep(50);
+    current.writer.get(CALL_ID).notes.push('Oddzwoń po południu.');
+
+    send(phone.client, prompt('Ile kosztuje?'));
+    await sleep(50);
+    phone.live.say('Chwila.');
+    send(phone.client, prompt('Halo?'));
+    await waitUntil(() => tokens(phone.messages).includes('Odpowiedź.'));
+
+    const [, , cancelled, next] = current.agents[0].inputs;
+    expect(cancelled).toMatchObject({ heard: 'Ile kosztuje?', previousHeard: 'Pierwsze', ownerLines: [] });
+    expect(cancelled?.notes).toEqual(['Oddzwoń po południu.']);
+    expect(next).toMatchObject({ heard: 'Ile kosztuje? Halo?', previousHeard: 'Pierwsze', ownerLines: ['Chwila.'] });
+    expect(next?.notes).toEqual(['Oddzwoń po południu.']);
+  });
+
+  it('a turn cancelled before its text, while the call is not connected, is not repeated: the callee words are recorded once', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.heard === 'Ile?') {
+        context.say('Odpowiedź.');
+        await sleep(300);
+        return reply('Odpowiedź.');
+      }
+      if (input.heard === 'Ile kosztuje?') {
+        context.say('Dobrze.');
+        return reply('Dobrze.');
+      }
+      return reply('');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    send(phone.client, prompt('Ile?'));
+    await sleep(50);
+    send(phone.client, prompt('Ile kosztuje?'));
+    await sleep(50);
+    await setUp(current, phone);
+    await waitUntil(() => tokens(phone.messages).includes(''));
+
+    const inputs = current.agents[0].inputs;
+    expect(inputs.map((input) => input.heard)).toEqual([null, 'Ile?', 'Ile kosztuje?']);
+    // The greeting was never spoken, so the next turn opens the conversation; the cut turn had begun, so it keeps its words.
+    expect(inputs.map((input) => input.opening)).toEqual([true, true, false]);
+    expect(inputs[2]?.previousHeard).toBe('');
+    expect(tokens(phone.messages)).toEqual(['Dobrze.', '']);
+    const callee = lineTurns(current.writer).flat().filter((line) => line.who === 'callee');
+    expect(callee.map((line) => line.text)).toEqual(['Ile?', 'Ile kosztuje?']);
+  });
+
+  it('two turns cancelled before their text in a row give back the callee words, the owner line and the notes once each', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      if (input.heard?.endsWith('Halo?')) {
+        context.say('Odpowiedź.');
+        return reply('Odpowiedź.');
+      }
+      await sleep(300);
+      return reply('');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    phone.live.say('Chwila.');
+
+    send(phone.client, prompt('Ile?'));
+    await sleep(50);
+    send(phone.client, prompt('Ile kosztuje?'));
+    await sleep(50);
+    send(phone.client, prompt('Halo?'));
+    await waitUntil(() => tokens(phone.messages).includes('Odpowiedź.'));
+
+    const inputs = current.agents[0].inputs.slice(1);
+    expect(inputs.map((input) => input.heard)).toEqual(['Ile?', 'Ile? Ile kosztuje?', 'Ile? Ile kosztuje? Halo?']);
+    expect(inputs.map((input) => input.ownerLines)).toEqual([['Chwila.'], ['Chwila.'], ['Chwila.']]);
+  });
+
+  it('a reply claude has begun and that was already sent is not repeated: its callee words are recorded with it', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      if (input.heard === 'Ile?') {
+        context.say('Pierwsze.');
+        await sleep(300);
+        return reply('Pierwsze.');
+      }
+      context.say('Dobrze.');
+      return reply('Dobrze.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    phone.live.say('Chwila.');
+
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes('Pierwsze.'));
+    send(phone.client, prompt('Ile kosztuje?'));
+    await waitUntil(() => tokens(phone.messages).includes('Dobrze.'));
+    await sleep(50);
+
+    const inputs = current.agents[0].inputs.slice(1);
+    expect(inputs[1]).toMatchObject({ heard: 'Ile kosztuje?', ownerLines: [] });
+    expect(inputs[1]?.previousHeard).toBeUndefined();
+    const callee = lineTurns(current.writer).flat().filter((line) => line.who === 'callee');
+    expect(callee.map((line) => line.text)).toEqual(['Ile?', 'Ile kosztuje?']);
   });
 
   it('joins two prompts in a row into one reply', async () => {

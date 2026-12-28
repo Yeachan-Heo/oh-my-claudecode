@@ -114,6 +114,10 @@ class Reply {
   totalMs: number | undefined = undefined;
   fast: FastTurn | undefined = undefined;
   readonly startedAt = Date.now();
+  /** What the agent was given with this turn. It goes back to the next turn if claude forgets the turn. */
+  notesFrom = 0;
+  ownerLines: string[] = [];
+  previousHeard: string | undefined = undefined;
 
   /** `heard` is what the callee said for this reply, or null for the greeting. `opening` marks the greeting. */
   constructor(
@@ -145,6 +149,8 @@ class FastSession implements LiveCall {
   private notesSeen = 0;
   /** What the callee heard of the last reply that was cut by an interruption. */
   private cutHeard: string | undefined = undefined;
+  /** The greeting was given up before claude began it: the next turn opens the conversation. */
+  private openingOwed = false;
   /** Twilio says the agent is speaking, until it says it has stopped. */
   private speaking = false;
   /** Set when Twilio's off event came after the last text sent; cleared when text goes out or the agent speaks again. */
@@ -352,21 +358,26 @@ class FastSession implements LiveCall {
     this.settleFailure();
   }
 
-  private startTurn(agent: FastAgent, heard: string | null, opening: boolean): void {
+  private startTurn(agent: FastAgent, heard: string | null, first: boolean): void {
     this.flushUnrecorded();
     const record = this.manager.get(this.callId);
+    const opening = first || this.openingOwed;
+    this.openingOwed = false;
     const input: FastTurnInput = {
       heard,
       opening,
       notes: record.notes.slice(this.notesSeen),
       ownerLines: this.ownerLines,
     };
+    const reply = new Reply(heard, opening);
+    reply.notesFrom = this.notesSeen;
+    reply.ownerLines = this.ownerLines;
+    reply.previousHeard = this.cutHeard;
     if (this.cutHeard !== undefined) input.previousHeard = this.cutHeard;
     this.notesSeen = record.notes.length;
     this.ownerLines = [];
     this.cutHeard = undefined;
     if (!opening) this.greetingOpen = false;
-    const reply = new Reply(heard, opening);
     this.turn = reply;
     const fast = agent.turn(input, (chunk) => this.onChunk(reply, chunk));
     reply.fast = fast;
@@ -431,17 +442,34 @@ class FastSession implements LiveCall {
     this.send({ type: 'text', token: '', last: true, interruptible: !reply.opening });
   }
 
-  /** Stops a reply: no more text goes out for it. What it said is recorded later, and what it did not say goes back to the owed words. */
+  /**
+   * Stops a reply: no more text goes out for it. What it said is recorded later. A reply that claude has not begun is forgotten
+   * by it, so what it was given goes back to the next turn. A reply that claude has begun stays in its memory: its callee words
+   * are recorded here once, and the next turn is told that the reply was not heard.
+   */
   private stop(reply: Reply, closing: boolean): void {
     reply.cancelled = true;
     if (reply.totalMs === undefined) reply.totalMs = Date.now() - reply.startedAt;
+    const begun = reply.fast?.textStarted === true;
     reply.fast?.cancel();
     reply.queue = [];
     if (this.turn === reply) this.turn = undefined;
     if (closing) this.closeStream(reply);
     if (reply.sent !== '') this.unrecorded = reply;
-    else this.owed = joinWords(this.owed, reply.heard);
+    else if (begun) {
+      if (reply.heard !== null) this.manager.recordTurn(this.callId, [{ who: 'callee', text: reply.heard }]);
+      this.cutHeard = '';
+    } else this.giveBack(reply);
     this.refresh();
+  }
+
+  /** Gives back what a reply that claude has not begun was given: its words, notes, owner lines, cut and greeting. */
+  private giveBack(reply: Reply): void {
+    this.owed = joinWords(this.owed, reply.heard);
+    this.ownerLines.unshift(...reply.ownerLines);
+    this.notesSeen = reply.notesFrom;
+    if (reply.previousHeard !== undefined) this.cutHeard = reply.previousHeard;
+    if (reply.opening) this.openingOwed = true;
   }
 
   private flushUnrecorded(): void {

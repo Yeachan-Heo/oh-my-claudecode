@@ -180,6 +180,8 @@ class FakeMouth implements Mouth {
 /** One turn of the fake agent. The test decides what it says and when it finishes. It says nothing after it is cancelled. */
 class FakeTurn implements FastTurn {
   cancelled = false;
+  /** Set by the first text of the turn, as claude writes it. */
+  private begun = false;
   private resolve: (value: FastReply | 'cancelled') => void = () => undefined;
   readonly done = new Promise<FastReply | 'cancelled'>((resolve) => {
     this.resolve = resolve;
@@ -190,7 +192,12 @@ class FakeTurn implements FastTurn {
     private readonly onText: (chunk: string) => void,
   ) {}
 
+  get textStarted(): boolean {
+    return this.begun;
+  }
+
   say(chunk: string): void {
+    this.begun = true;
     if (!this.cancelled) this.onText(chunk);
   }
 
@@ -466,6 +473,103 @@ describe('stream session', () => {
     await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
 
     expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet', 'Dwieście złotych.']);
+  });
+
+  it('a reply claude has not begun gives its words, notes and owner line back to the next turn once', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    rig.writer.get().notes.push('Zadzwoń po południu.');
+
+    rig.live?.say('Chwila.');
+    rig.events.ended('Ile kosztuje bilet?');
+    expect(rig.agent.turns[1]?.input.notes).toEqual(['Zadzwoń po południu.']);
+    expect(rig.agent.turns[1]?.input.ownerLines).toEqual(['Chwila.']);
+
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    rig.events.ended('Nie.');
+    const next = rig.agent.turns[2]?.input;
+    expect(next?.heard).toBe('Ile kosztuje bilet? Nie.');
+    expect(next?.notes).toEqual(['Zadzwoń po południu.']);
+    expect(next?.ownerLines).toEqual([]);
+    expect(next?.previousHeard).toBeUndefined();
+
+    rig.agent.turns[2]?.say('Dwieście.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Chwila.', 'Ile kosztuje bilet? Nie.', 'Dwieście.']);
+  });
+
+  it('a reply claude has begun keeps its words and notes, records the callee words once, and the next turn is told it was not heard', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    rig.writer.get().notes.push('Zadzwoń po południu.');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    expect(rig.agent.turns[1]?.input.notes).toEqual(['Zadzwoń po południu.']);
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie.');
+    const next = rig.agent.turns[2]?.input;
+    expect(next?.heard).toBe('Nie.');
+    expect(next?.notes).toEqual([]);
+    expect(next?.previousHeard).toBe('');
+
+    rig.agent.turns[2]?.say('Rozumiem.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Rozumiem.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?', 'Nie.', 'Rozumiem.']);
+  });
+
+  it('a given-back reply that claude has not begun passes on the earlier cut again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    const marks = twilio.count('mark');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    vi.setSystemTime(1_000_500);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('Dwieście');
+    rig.events.started();
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie, dziękuję.');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
+  });
+
+  it('a given-back reply that claude has begun replaces the earlier cut with an empty one', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    const marks = twilio.count('mark');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    vi.setSystemTime(1_000_500);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('Dwieście');
+    rig.agent.turns[2]?.say('Rozumiem.');
+    rig.events.started();
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie, dziękuję.');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('');
   });
 
   it('does not repeat the words of a line that resumed', async () => {

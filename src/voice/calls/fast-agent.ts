@@ -5,6 +5,7 @@
  * The process runs in a temporary directory of its own, removed when the process has exited.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { randomUUID } from 'crypto';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -31,7 +32,10 @@ export interface FastReply {
   hangup?: boolean;
 }
 export interface FastTurn {
-  cancel(): void; // no onText after this; the next turn waits for result
+  /** No onText after this. An interrupt goes to claude once; the next turn waits for the result and for the answer to it. */
+  cancel(): void;
+  /** True once claude has written any text for this turn. Claude keeps a turn it has begun in its memory; before that it forgets it. */
+  readonly textStarted: boolean;
   readonly done: Promise<FastReply | 'cancelled'>; // rejects on bad JSON, timeout or exit
 }
 export interface FastAgent {
@@ -75,6 +79,7 @@ interface StreamLine {
   event?: { type?: string; delta?: { type?: string; text?: unknown } };
   subtype?: string;
   is_error?: boolean;
+  response?: { subtype?: string; request_id?: string };
 }
 
 /** Processes still running, with their temporary directories. They are removed at exit if their session was never closed. */
@@ -309,6 +314,8 @@ class Exchange {
   readonly reader = new SpokenReader();
   settled = false;
   cancelled = false;
+  /** Set by the first text of the turn from claude, whether or not it is handed out. */
+  textStarted = false;
   writtenAt = 0;
   firstTextMs: number | undefined;
   private resolveDone: (value: FastReply | 'cancelled') => void = () => undefined;
@@ -339,12 +346,17 @@ class Exchange {
   }
 }
 
-/** One session on one process: turns are written in order, and a turn is written only after the previous result. */
+/**
+ * One session on one process: turns are written in order. A turn is written only after the previous result, and after the answer
+ * to the previous turn's interrupt when one was sent, so the interrupt cannot reach the next turn.
+ */
 class FastSession implements FastAgent {
   private readonly queue: Exchange[] = [];
   private current: Exchange | null = null;
   /** Results still due from turns given up after a complete reply. They are read and dropped. */
   private owed = 0;
+  /** Request id of the interrupt not yet answered by claude. */
+  private interrupt: string | undefined;
   private timer: NodeJS.Timeout | undefined;
   private killTimer: NodeJS.Timeout | undefined;
   private readonly listeners: Array<(reason: string) => void> = [];
@@ -385,7 +397,13 @@ class FastSession implements FastAgent {
       this.queue.push(exchange);
       this.pump();
     }
-    return { cancel: () => this.cancel(exchange), done: exchange.done };
+    return {
+      cancel: () => this.cancel(exchange),
+      get textStarted(): boolean {
+        return exchange.textStarted;
+      },
+      done: exchange.done,
+    };
   }
 
   onExit(listener: (reason: string) => void): void {
@@ -398,6 +416,7 @@ class FastSession implements FastAgent {
     this.terminate('the call has ended', false);
   }
 
+  /** Gives up a turn once. A turn being written is interrupted, and its result still ends it as cancelled. */
   private cancel(exchange: Exchange): void {
     if (exchange.settled || exchange.cancelled) return;
     exchange.cancelled = true;
@@ -406,19 +425,22 @@ class FastSession implements FastAgent {
       this.queue.splice(queued, 1);
       exchange.resolve('cancelled');
     } else if (exchange === this.current) {
+      this.interrupt = randomUUID();
+      this.child.stdin.write(
+        `${JSON.stringify({ type: 'control_request', request_id: this.interrupt, request: { subtype: 'interrupt' } })}\n`,
+      );
       this.arm(this.resultMs);
     }
   }
 
   private pump(): void {
-    if (this.current !== null || this.stopped !== undefined) return;
+    if (this.current !== null || this.interrupt !== undefined || this.stopped !== undefined) return;
     const exchange = this.queue.shift();
     if (exchange === undefined) return;
     this.current = exchange;
     exchange.writtenAt = Date.now();
+    // The task and the instructions stay due until claude has begun a turn: a turn it forgets is sent them again.
     const text = turnText(exchange.input, this.task, this.instructions);
-    this.task = undefined;
-    this.instructions = undefined;
     this.child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })}\n`);
     this.arm(this.firstTextMs);
   }
@@ -439,6 +461,7 @@ class FastSession implements FastAgent {
     }
     if (event === null || typeof event !== 'object') return;
     if (event.type === 'result') this.onResult(event);
+    else if (event.type === 'control_response') this.onControlResponse(event);
     else if (event.type === 'stream_event') {
       const delta = event.event?.delta;
       if (event.event?.type === 'content_block_delta' && delta?.type === 'text_delta' && typeof delta.text === 'string') {
@@ -450,6 +473,9 @@ class FastSession implements FastAgent {
   private onDelta(text: string): void {
     const exchange = this.current;
     if (exchange === null) return; // text of a turn that was given up
+    exchange.textStarted = true;
+    this.task = undefined;
+    this.instructions = undefined;
     if (exchange.firstTextMs === undefined) exchange.firstTextMs = Date.now() - exchange.writtenAt;
     this.arm(this.resultMs);
     if (exchange.settled || exchange.cancelled) return;
@@ -472,6 +498,7 @@ class FastSession implements FastAgent {
     this.timer = undefined;
     this.current = null;
     if (!exchange.settled) {
+      // A success that crossed the interrupt still ends the turn as cancelled.
       if (exchange.cancelled) exchange.resolve('cancelled');
       else if (event.is_error === true || event.subtype !== 'success') {
         exchange.reject(new Error(`claude ended the turn with ${event.subtype ?? 'an error'}`));
@@ -479,13 +506,31 @@ class FastSession implements FastAgent {
         exchange.reject(new Error('the reply ended before the JSON object was complete'));
       } else exchange.resolve(this.replyOf(exchange));
     }
+    // An answer to the interrupt may still come after the result. The timer waits for it.
+    if (this.interrupt !== undefined) this.arm(this.resultMs);
+    this.pump();
+  }
+
+  /** The answer to the interrupt. Only the answer to the interrupt sent last is waited for; any other one is skipped. */
+  private onControlResponse(event: StreamLine): void {
+    if (this.interrupt === undefined || event.response?.request_id !== this.interrupt) return;
+    this.interrupt = undefined;
+    // While the interrupted turn has no result, its timer keeps running.
+    if (this.current !== null) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
     this.pump();
   }
 
   private onTimeout(): void {
     this.timer = undefined;
     const exchange = this.current;
-    if (exchange === null) return;
+    if (exchange === null) {
+      if (this.interrupt !== undefined) {
+        this.terminate(`claude gave no answer to the interrupt ${this.resultMs} ms after the turn ended`, true);
+      }
+      return;
+    }
     if (!exchange.settled && !exchange.cancelled && exchange.reader.complete) {
       // The whole line has been spoken. A result that is late does not end the call: the next turn goes ahead.
       exchange.resolve(this.replyOf(exchange));

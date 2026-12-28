@@ -8,7 +8,11 @@ import { type FastAgent, type FastAgentOptions, type FastTurnInput, startFastAge
 
 // A stand-in for the claude CLI. It records its argv, its environment and its working directory, then reads one JSON
 // line per turn: it records the line in `stdin` and starts a responder for that turn. The responder prints `out-N`, waits
-// for `release-N` when `hold-N` exists, then prints `rest-N`. `exit-N` makes the process exit on the N-th line.
+// for `release-N` when `hold-N` exists, prints `rest-N`, then waits for `release-ack-N` when `hold-ack-N` exists and prints
+// `ack-N`. `exit-N` makes the process exit on the N-th line.
+// An interrupt (`control_request`) is recorded in `control`, not counted as a turn. It prints `on-interrupt-N` when that file
+// exists, and otherwise stops the responder of the current turn and prints its own answer and an error result. Test files
+// write REQUEST_ID where the answer must carry the id of the last interrupt.
 const FAKE_CLAUDE = `#!/bin/sh
 dir="$FAKE_CLAUDE_DIR"
 printf '%s\\0' "$@" > "$dir/argv"
@@ -17,21 +21,45 @@ printf '%s' "$CLAUDE_CODE_EFFORT_LEVEL" > "$dir/effort"
 printf '%s' "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" > "$dir/disable-claude-mds"
 pwd -P > "$dir/cwd"
 printf '%s\\n' "$$" >> "$dir/pids"
+emit() {
+  if [ -f "$1" ]; then sed "s/REQUEST_ID/$(cat "$dir/interrupt-id" 2>/dev/null)/g" "$1"; fi
+}
 respond() {
   n=$1
-  if [ -f "$dir/out-$n" ]; then cat "$dir/out-$n"; fi
+  emit "$dir/out-$n"
   if [ -f "$dir/hold-$n" ]; then
     i=0
     while [ ! -f "$dir/release-$n" ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i + 1)); done
   fi
-  if [ -f "$dir/rest-$n" ]; then cat "$dir/rest-$n"; fi
+  emit "$dir/rest-$n"
+  if [ -f "$dir/hold-ack-$n" ]; then
+    i=0
+    while [ ! -f "$dir/release-ack-$n" ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i + 1)); done
+  fi
+  emit "$dir/ack-$n"
 }
 n=0
+resp=
 while IFS= read -r line; do
+  case "$line" in
+    *'"control_request"'*)
+      printf '%s\\n' "$line" >> "$dir/control"
+      printf '%s' "$line" | sed 's/.*"request_id":"\\([^"]*\\)".*/\\1/' > "$dir/interrupt-id"
+      if [ -f "$dir/on-interrupt-$n" ]; then
+        emit "$dir/on-interrupt-$n"
+      else
+        [ -n "$resp" ] && kill "$resp" 2>/dev/null
+        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\\n' "$(cat "$dir/interrupt-id")"
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}\\n'
+      fi
+      continue
+      ;;
+  esac
   n=$((n + 1))
   printf '%s\\n' "$line" >> "$dir/stdin"
   if [ -f "$dir/exit-$n" ]; then exit 3; fi
   respond "$n" &
+  resp=$!
 done
 `;
 
@@ -40,7 +68,12 @@ const delta = (text: string): string =>
 const result = (subtype = 'success'): string =>
   `${JSON.stringify({ type: 'result', subtype, is_error: subtype !== 'success', result: '' })}\n`;
 
+const controlAnswer = (subtype = 'success'): string =>
+  `${JSON.stringify({ type: 'control_response', response: { subtype, request_id: 'REQUEST_ID' } })}\n`;
+
 const turnInput = (heard: string | null, opening = false): FastTurnInput => ({ heard, opening, notes: [], ownerLines: [] });
+
+const countOf = (text: string, part: string): number => text.split(part).length - 1;
 
 async function waitFor(check: () => boolean, ms = 3000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -324,7 +357,8 @@ describe('fast claude agent', () => {
   it('a cancelled turn says nothing more, and the next turn waits for its result', async () => {
     file('out-1', delta('{"spoken":"Ala ma '));
     file('hold-1', '');
-    file('rest-1', delta('kota"}') + result());
+    file('on-interrupt-1', '');
+    file('rest-1', delta('kota"}') + result() + controlAnswer());
     file('out-2', delta('{"spoken":"Tak."}') + result());
     const agent = await start();
 
@@ -343,6 +377,156 @@ describe('fast claude agent', () => {
     expect(firstHeard.join('')).toBe('Ala ma');
     await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
     expect(sentTexts()).toHaveLength(2);
+  });
+
+  it('interrupts a turn that is writing once, and writes the next turn after the result', async () => {
+    file('out-1', delta('{"spoken":"Ala ma '));
+    file('hold-1', '');
+    file('out-2', delta('{"spoken":"Tak."}') + result());
+    const agent = await start();
+
+    const firstHeard: string[] = [];
+    const first = agent.turn(turnInput('Halo', true), (chunk) => firstHeard.push(chunk));
+    await waitFor(() => firstHeard.length > 0);
+    first.cancel();
+    first.cancel();
+    expect(first.textStarted).toBe(true);
+
+    const second = agent.turn(turnInput('Jasne?'), () => undefined);
+    await expect(first.done).resolves.toBe('cancelled');
+    await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
+
+    expect(lines('control')).toHaveLength(1);
+    expect(JSON.parse(lines('control')[0])).toMatchObject({ type: 'control_request', request: { subtype: 'interrupt' } });
+    expect(sentTexts()).toHaveLength(2);
+  });
+
+  it('a success result that crosses the interrupt ends the turn as cancelled and speaks nothing more', async () => {
+    file('out-1', delta('{"spoken":"Ala ma '));
+    file('hold-1', '');
+    file('on-interrupt-1', '');
+    file('rest-1', delta('kota"}') + result());
+    file('hold-ack-1', '');
+    file('ack-1', controlAnswer());
+    file('out-2', delta('{"spoken":"Tak."}') + result());
+    const agent = await start();
+
+    const firstHeard: string[] = [];
+    const first = agent.turn(turnInput('Halo', true), (chunk) => firstHeard.push(chunk));
+    await waitFor(() => firstHeard.length > 0);
+    first.cancel();
+    const second = agent.turn(turnInput('Jasne?'), () => undefined);
+
+    file('release-1', '');
+    await expect(first.done).resolves.toBe('cancelled');
+    expect(firstHeard.join('')).toBe('Ala ma');
+    // The answer to the interrupt has not come yet, so the next turn is not written.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(sentTexts()).toHaveLength(1);
+
+    file('release-ack-1', '');
+    await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
+    expect(sentTexts()).toHaveLength(2);
+  });
+
+  it('ends the session when claude gives no result after an interrupt, after the limit', async () => {
+    file('out-1', delta('{"spoken":"Ala ma '));
+    file('hold-1', '');
+    file('on-interrupt-1', controlAnswer());
+    const agent = await start({ resultMs: 150 });
+    const reasons: string[] = [];
+    agent.onExit((reason) => reasons.push(reason));
+
+    const first = agent.turn(turnInput('Halo', true), () => undefined);
+    await waitFor(() => sentTexts().length === 1);
+    first.cancel();
+
+    await expect(first.done).rejects.toThrow(/no result 150 ms after the cancel/);
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toMatch(/no result 150 ms after the cancel/);
+  });
+
+  it('ends the session when no answer to an interrupt follows the result, after the limit', async () => {
+    file('out-1', delta('{"spoken":"Ala ma '));
+    file('hold-1', '');
+    file('on-interrupt-1', '');
+    file('rest-1', result());
+    const agent = await start({ resultMs: 150 });
+    const reasons: string[] = [];
+    agent.onExit((reason) => reasons.push(reason));
+
+    const first = agent.turn(turnInput('Halo', true), () => undefined);
+    await waitFor(() => sentTexts().length === 1);
+    first.cancel();
+    file('release-1', '');
+    await expect(first.done).resolves.toBe('cancelled');
+
+    const second = agent.turn(turnInput('Jasne?'), () => undefined);
+    await expect(second.done).rejects.toThrow(/no answer to the interrupt 150 ms/);
+    expect(reasons).toHaveLength(1);
+    expect(sentTexts()).toHaveLength(1);
+  });
+
+  it('a turn cancelled before its text sends the task and the instructions again with the next turn', async () => {
+    file('out-2', delta('{"spoken":"Dzień dobry."}') + result());
+    const instructions = 'Mówisz w imieniu Anny Kowalskiej.';
+    const agent = await start({ task: 'Umów wizytę u dentysty', instructions });
+
+    const first = agent.turn(turnInput('Kiedy Pan może?', true), () => undefined);
+    await waitFor(() => sentTexts().length === 1);
+    first.cancel();
+    expect(first.textStarted).toBe(false);
+    await expect(first.done).resolves.toBe('cancelled');
+
+    await expect(agent.turn(turnInput('Pasuje czwartek'), () => undefined).done).resolves.toMatchObject({
+      spoken: 'Dzień dobry.',
+    });
+    const [firstSent, secondSent] = sentTexts();
+    expect(countOf(firstSent, 'Task: Umów wizytę u dentysty')).toBe(1);
+    expect(countOf(secondSent, 'Task: Umów wizytę u dentysty')).toBe(1);
+    expect(countOf(secondSent, instructions)).toBe(1);
+  });
+
+  it('two turns cancelled before their text in a row each send the task and the instructions once', async () => {
+    file('out-3', delta('{"spoken":"Trzecie."}') + result());
+    const instructions = 'Mówisz w imieniu Anny Kowalskiej.';
+    const agent = await start({ task: 'Umów wizytę u dentysty', instructions });
+
+    const first = agent.turn(turnInput('Halo', true), () => undefined);
+    await waitFor(() => sentTexts().length === 1);
+    first.cancel();
+    await expect(first.done).resolves.toBe('cancelled');
+
+    const second = agent.turn(turnInput('Halo?'), () => undefined);
+    await waitFor(() => sentTexts().length === 2);
+    second.cancel();
+    await expect(second.done).resolves.toBe('cancelled');
+
+    await expect(agent.turn(turnInput('Jasne?'), () => undefined).done).resolves.toMatchObject({ spoken: 'Trzecie.' });
+    const sent = sentTexts();
+    expect(sent).toHaveLength(3);
+    for (const text of sent) {
+      expect(countOf(text, 'Task: Umów wizytę u dentysty')).toBe(1);
+      expect(countOf(text, instructions)).toBe(1);
+    }
+  });
+
+  it('a turn cancelled after its first text does not send the task or the instructions again', async () => {
+    file('out-1', delta('{"spoken":"Ala ma '));
+    file('hold-1', '');
+    file('out-2', delta('{"spoken":"Tak."}') + result());
+    const agent = await start({ task: 'Umów wizytę u dentysty', instructions: 'Mówisz w imieniu Anny.' });
+
+    const firstHeard: string[] = [];
+    const first = agent.turn(turnInput('Kiedy Pan może?', true), (chunk) => firstHeard.push(chunk));
+    await waitFor(() => firstHeard.length > 0);
+    first.cancel();
+    await expect(first.done).resolves.toBe('cancelled');
+
+    await expect(agent.turn(turnInput('Pasuje czwartek'), () => undefined).done).resolves.toMatchObject({ spoken: 'Tak.' });
+    const [, secondSent] = sentTexts();
+    expect(secondSent).not.toContain('Task:');
+    expect(secondSent).not.toContain('Mówisz w imieniu');
   });
 
   it('serves five turns in one claude process', async () => {

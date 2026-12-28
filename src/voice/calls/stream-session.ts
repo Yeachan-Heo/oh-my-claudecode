@@ -68,14 +68,14 @@ interface Limits {
  */
 interface Turn {
   readonly kind: TurnKind;
-  /** Words of earlier lines that ended without a reply. They are owed again if the turn is given back. */
+  /** Words of earlier lines that ended without a reply. They are owed again if the turn is given back before claude began it. */
   readonly carried: string | null;
   /** The callee line this turn answers, as the ears last gave it. Null for the greeting and owner lines. */
   readonly calleeLine: string | null;
   /** What the agent is told was heard: the carried words, then the callee line. */
   readonly heard: string | null;
   go: boolean;
-  /** Notes and owner lines given to the agent in this turn. They go back with the turn if it is stopped before it sounds. */
+  /** Notes and owner lines given to the agent in this turn. They go back with the turn if claude forgets it. */
   readonly notes: string[];
   readonly ownerLines: string[];
   readonly speech: Speech;
@@ -424,13 +424,21 @@ class StreamSession implements LiveCall {
   }
 
   /**
-   * Stops a reply that has not sounded. A reply to an ended line gives its words back to the owed words; a probe gives back only
-   * the words it carried, because its own line is still in progress. Its notes, owner lines and any earlier cut go back to the
-   * next turn: an agent that is told twice is better than one that is never told.
+   * Stops a reply that has not sounded. Claude forgets a turn it has not begun, so the turn's words, notes, owner lines and any
+   * earlier cut go back to the next turn: a reply to an ended line gives its words back to the owed words, while a probe gives
+   * back only the words it carried, since its own line is still in progress. A turn claude has begun stays in its memory, so
+   * nothing goes back to it: its words are recorded once here, and the next turn is told the reply was not heard.
    */
   private giveBack(turn: Turn): void {
+    const begun = turn.fast?.textStarted === true;
     stopTurn(turn);
     this.drop(turn);
+    if (begun) {
+      const words = turn.go ? turn.heard : turn.carried;
+      if (words !== null) this.deps.manager.recordTurn(this.callId, [{ who: 'callee', text: words }]);
+      this.cutHeard = '';
+      return;
+    }
     this.owed = joinWords(turn.go ? turn.heard : turn.carried, this.owed);
     this.ownerLines.unshift(...turn.ownerLines);
     this.pendingNotes.unshift(...turn.notes);
