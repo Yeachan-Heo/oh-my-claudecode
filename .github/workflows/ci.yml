@@ -489,13 +489,60 @@ jobs:
           path: dist/
           retention-days: 7
 
+  release-build-freshness:
+    name: Release Build Freshness
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Detect release version change
+        id: release-version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          BASE_VERSION=$(git show "$BASE_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
+          HEAD_VERSION=$(git show "$HEAD_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
+          if [ "$BASE_VERSION" != "$HEAD_VERSION" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Release version changed: $BASE_VERSION -> $HEAD_VERSION"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No release version change ($HEAD_VERSION); skipping release build freshness build."
+          fi
+
+      - name: Install dependencies
+        if: steps.release-version.outputs.changed == 'true'
+        run: npm ci
+
+      - name: Verify committed release build matches a fresh build
+        if: steps.release-version.outputs.changed == 'true'
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
+
   no-committed-build-artifacts:
     name: No Committed Build Artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: release-build-freshness
     # This candidate-side classifier is credential-free containment only; it
-    # never authorizes generated artifacts or supplies merge approval.
-    if: github.event_name == 'pull_request'
+    # never authorizes generated artifacts or supplies merge approval. This job
+    # checks out pull-request head code, so the release-freshness acceptance
+    # step below is likewise not an authorization.
+    if: github.event_name == 'pull_request' && always()
     steps:
       - uses: actions/checkout@v4
         with:
@@ -508,7 +555,21 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Decide whether Release Build Freshness proved the generated delta
+        id: release-freshness
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          FRESHNESS_RESULT: ${{ needs.release-build-freshness.result }}
+        run: node scripts/ci/release-artifact-acceptance.mjs
+
       - name: Hold candidate generated changes
+        if: steps.release-freshness.outputs.accept != 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -764,8 +825,12 @@ jobs:
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
 
+      # Build from source before tests and publishing, and fail when the committed
+      # plugin runtime closure differs from the fresh build or is missing.
       - name: Build
-        run: npm run build
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
 
       - name: Run functional tests
         run: npm test -- --run
