@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
@@ -6,13 +7,24 @@ const fault = vi.hoisted(() => ({
   statPid: 0,
   statReads: 0,
   failStatAfter: 0,
+  procEntries: null as string[] | null,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const realReadFileSync = actual.readFileSync;
+  const realReaddirSync = actual.readdirSync;
   return {
     ...actual,
+    readdirSync: ((...args: Parameters<typeof realReaddirSync>) => {
+      if (fault.procEntries && String(args[0]) === '/proc') {
+        // One stale list; the next read is the real one.
+        const stale = fault.procEntries;
+        fault.procEntries = null;
+        return stale;
+      }
+      return realReaddirSync(...args);
+    }) as typeof realReaddirSync,
     readFileSync: ((...args: Parameters<typeof realReadFileSync>) => {
       const path = String(args[0]);
       if (fault.environPid && path === `/proc/${fault.environPid}/environ`) {
@@ -57,6 +69,7 @@ afterEach(() => {
   fault.statPid = 0;
   fault.statReads = 0;
   fault.failStatAfter = 0;
+  fault.procEntries = null;
   for (const child of children.splice(0)) {
     try {
       child.kill('SIGKILL');
@@ -79,6 +92,21 @@ describe('scale-up descendant inspection', () => {
 
       const result = inspectScaleUpDescendants(marker, testStartIdentity());
       expect(result).toMatchObject({ status: 'unknown', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'finds a live descendant that the first /proc list left out when a listed PID has exited',
+    async () => {
+      const marker = `scale-up-snapshot-${process.pid}`;
+      const pid = spawnChild(marker);
+      await vi.waitFor(() => {
+        expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toContain(`${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`);
+      }, { timeout: 5_000 });
+      // The snapshot contains a PID that exited before its stat was read, while the marker child that
+      // process forked is not in the snapshot.
+      fault.procEntries = ['2147483647'];
+      expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
     },
   );
 

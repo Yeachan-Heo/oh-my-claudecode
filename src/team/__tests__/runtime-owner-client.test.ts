@@ -1196,7 +1196,8 @@ it('terminates the owner process group and its git hook before returning a start
     writeFileSync(join(cwd, '.git', 'hooks', 'pre-commit'), [
       '#!/bin/sh',
       `printf 'started\\n' > '${hookStarted}'`,
-      'sleep 1.5',
+      // Well past the startup timeout, so the hook cannot finish before the group is terminated.
+      'sleep 4',
       `printf 'finished\\n' > '${hookFinished}'`,
       '',
     ].join('\n'), { mode: 0o755 });
@@ -1216,7 +1217,7 @@ it('terminates the owner process group and its git hook before returning a start
     const pending = startServiceOwner(config, cwd, {}, undefined, { startupTimeoutMs: 1_500 });
     await vi.waitFor(() => expect(existsSync(hookStarted)).toBe(true), { timeout: 1_200, interval: 20 });
     await expect(pending).rejects.toThrow('service_owner_timeout');
-    await new Promise(resolve => setTimeout(resolve, 1_800));
+    await new Promise(resolve => setTimeout(resolve, 3_500));
     expect(existsSync(hookFinished)).toBe(false);
     expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()).toBe(initialHead);
   } finally {

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
-import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
+import { PROC_SCAN_PASSES, readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import { sanitizeName } from './team-name.js';
@@ -387,38 +387,55 @@ async function runWindowsOwnerTreeTermination(
   }
 }
 
+/** One scan of the group; null when a process that may have left a member behind exited during it. */
+function scanLinuxOwnerGroup(groupId: number, settled: Set<string>): OwnerGroupInspection | null {
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return { status: 'unknown' };
+  }
+  const members: OwnerGroupMember[] = [];
+  let skippedUnreadable = false;
+  let exited = false;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let stat: ReturnType<typeof readLinuxProcStat>;
+    try {
+      stat = readLinuxProcStat(Number(entry));
+    } catch {
+      // The entry may be a live member of our group (EACCES/EIO/malformed).
+      // Only ENOENT/ESRCH below proves the process exited, so an incomplete
+      // scan may not call the group stopped without an empty-group probe.
+      skippedUnreadable = true;
+      continue;
+    }
+    if (stat && stat.pgid === groupId && stat.state !== 'Z' && stat.state !== 'X') {
+      members.push({ pid: Number(entry), session: stat.session, startTicks: stat.startTicks });
+      continue;
+    }
+    // An unreaped zombie keeps the group visible even after all work has stopped.
+    if ((!stat || stat.pgid === groupId) && !settled.has(entry)) exited = true;
+    if (stat) settled.add(entry);
+  }
+  if (members.length > 0) return { status: 'alive', members };
+  if (!skippedUnreadable && !exited) return { status: 'stopped' };
+  // Unrelated hidepid entries must not block cleanup when the group itself is empty.
+  if (isProcessGroupConfirmedEmpty(groupId)) return { status: 'stopped' };
+  return exited ? null : { status: 'unknown' };
+}
+
 function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
-    let entries: string[];
-    try {
-      entries = readdirSync('/proc');
-    } catch {
-      return { status: 'unknown' };
+    // A member can fork after the PID list is read and exit before its stat is read, so the child is in no list.
+    // A scan that meets such an exit is repeated, unless an earlier scan settled the process.
+    const settled = new Set<string>();
+    for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
+      const state = scanLinuxOwnerGroup(groupId, settled);
+      if (state !== null) return state;
     }
-    const members: OwnerGroupMember[] = [];
-    let skippedUnreadable = false;
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      let stat: ReturnType<typeof readLinuxProcStat>;
-      try {
-        stat = readLinuxProcStat(Number(entry));
-      } catch {
-        // The entry may be a live member of our group (EACCES/EIO/malformed).
-        // Only ENOENT/ESRCH below proves the process exited, so an incomplete
-        // scan may not call the group stopped without an empty-group probe.
-        skippedUnreadable = true;
-        continue;
-      }
-      if (!stat || stat.pgid !== groupId) continue;
-      // An unreaped zombie keeps the group visible even after all work has stopped.
-      if (stat.state === 'Z' || stat.state === 'X') continue;
-      members.push({ pid: Number(entry), session: stat.session, startTicks: stat.startTicks });
-    }
-    if (members.length > 0) return { status: 'alive', members };
-    // Unrelated hidepid entries must not block cleanup when the group itself is empty.
-    if (skippedUnreadable && !isProcessGroupConfirmedEmpty(groupId)) return { status: 'unknown' };
-    return { status: 'stopped' };
+    return { status: 'unknown' };
   }
   if (process.platform === 'darwin') {
     try {

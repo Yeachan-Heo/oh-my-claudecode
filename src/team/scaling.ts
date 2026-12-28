@@ -122,7 +122,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
-import { SCALE_UP_DESCENDANT_ENV_KEY } from "./scale-up-descendants.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY, withDescendantMarkerTurn } from "./scale-up-descendants.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,
@@ -454,7 +454,7 @@ export async function scaleUpOwned(
   const sanitized = sanitizeName(teamName);
   const leaderCwd = resolve(cwd);
 
-  return await withScalingLock(
+  return await withDescendantMarkerTurn(() => withScalingLock(
     sanitized,
     leaderCwd,
     async (): Promise<ScaleUpResult | ScaleError> => {
@@ -1919,7 +1919,7 @@ export async function scaleUpOwned(
         else process.env[SCALE_UP_DESCENDANT_ENV_KEY] = previousDescendantMarker;
       }
     },
-  );
+  ));
 }
 
 // ── Scale Down ────────────────────────────────────────────────────────────────
@@ -1955,6 +1955,7 @@ export async function scaleDownOwned(
   const drainTimeoutMs = options.drainTimeoutMs ?? 30_000;
   // Children spawned during the effects phase (Git, hooks) inherit this token so shutdown
   // can prove them stopped even after this scaling process is killed.
+  return await withDescendantMarkerTurn(async () => {
   const previousDescendantMarker = process.env[SCALE_UP_DESCENDANT_ENV_KEY];
   const restoreDescendantMarker = (): void => {
     if (previousDescendantMarker === undefined) delete process.env[SCALE_UP_DESCENDANT_ENV_KEY];
@@ -2978,6 +2979,7 @@ export async function scaleDownOwned(
   } finally {
     restoreDescendantMarker();
   }
+  });
 }
 
 /**

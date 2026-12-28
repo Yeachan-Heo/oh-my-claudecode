@@ -3,14 +3,24 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
-  path: '', code: 'EACCES', procStatPath: '', procStatContent: '',
+  path: '', code: 'EACCES', procStatPath: '', procStatContent: '', procEntries: null as string[] | null,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const realReadFileSync = actual.readFileSync;
+  const realReaddirSync = actual.readdirSync;
   return {
     ...actual,
+    readdirSync: ((...args: Parameters<typeof realReaddirSync>) => {
+      if (fault.procEntries && String(args[0]) === '/proc') {
+        // One stale list; the next read is the real one.
+        const stale = fault.procEntries;
+        fault.procEntries = null;
+        return stale;
+      }
+      return realReaddirSync(...args);
+    }) as typeof realReaddirSync,
     readFileSync: ((...args: Parameters<typeof realReadFileSync>) => {
       if (fault.procStatPath && String(args[0]) === fault.procStatPath) {
         const content = fault.procStatContent;
@@ -35,6 +45,7 @@ afterEach(() => {
   fault.code = 'EACCES';
   fault.procStatPath = '';
   fault.procStatContent = '';
+  fault.procEntries = null;
   for (const pid of startedPids.splice(0)) {
     try {
       process.kill(pid, 'SIGKILL');
@@ -153,6 +164,18 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
       fault.code = 'EIO';
       expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict)).toEqual({ status: 'unknown' });
       expect(isServiceOwnerGroupConfirmedStopped(leaderPid, leaderStart, leaderStrict)).toBe(false);
+      expect(() => process.kill(childPid, 0)).not.toThrow();
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'finds a live group member that the first /proc list left out when the listed PID has exited',
+    async () => {
+      const { leaderPid, childPid, leaderStart, leaderStrict } = await spawnDeadLeaderWithLiveChild();
+      // The snapshot contains the dead leader but not the child it forked after that list was read.
+      fault.procEntries = [String(leaderPid)];
+      expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict)).toMatchObject({ status: 'ours-running', leaderAlive: false });
       expect(() => process.kill(childPid, 0)).not.toThrow();
     },
     20_000,

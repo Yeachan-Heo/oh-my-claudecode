@@ -33,6 +33,21 @@ export function uniquePids(pids: number[]): number[] {
 /** Environment entry a scale-up or scale-down operation puts on its process and that Git/hook descendants inherit. */
 export const SCALE_UP_DESCENDANT_ENV_KEY = 'OMC_TEAM_SCALE_UP_OPERATION';
 
+let descendantMarkerTurn: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs one scale-up or scale-down at a time in this process. The marker is set in the process environment so
+ * that every child inherits it, and per-team locks do not keep another team's operation from replacing it.
+ */
+export function withDescendantMarkerTurn<T>(operation: () => Promise<T>): Promise<T> {
+  const turn = descendantMarkerTurn.then(operation);
+  descendantMarkerTurn = turn.catch(() => undefined);
+  return turn;
+}
+
+/** How often a process scan is repeated when processes exit while it runs (see inspectScaleUpDescendants). */
+export const PROC_SCAN_PASSES = 5;
+
 /** Which scaling fence the inspected descendants belong to. */
 export type ScaleOperationKind = 'scale_up' | 'scale_down';
 
@@ -57,6 +72,9 @@ function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
  * reparented, so PID identity alone cannot prove the operation finished. Linux is
  * the only platform where /proc exposes another process's environment block; other
  * platforms return unknown (never a guessed kill on command-line evidence).
+ *
+ * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
+ * no list. A scan that meets such an exit is repeated, unless an earlier scan showed the process is unrelated.
  */
 export function inspectScaleUpDescendants(
   marker: string,
@@ -73,13 +91,33 @@ export function inspectScaleUpDescendants(
   }
   const startedTicksMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(operationStartedAt ?? '');
   const minTicks = startedTicksMatch ? Number(startedTicksMatch[1]) : undefined;
+  const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
+  const unrelated = new Set<number>();
+  for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
+    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated);
+    if (state !== null) return state;
+  }
+  return { status: 'unknown', reason: 'proc_entries_changing' };
+}
+
+/** One scan; null when a process that may have left a child behind exited during it. Adds the processes it rules out to `unrelated`. */
+function scanScaleUpDescendants(
+  expected: string,
+  minTicks: number | undefined,
+  operationPid: number | undefined,
+  unrelated: Set<number>,
+): ScaleUpDescendantState | null {
   let entries: string[];
   try {
     entries = readdirSync('/proc');
   } catch {
     return { status: 'unknown', reason: 'proc_unreadable' };
   }
-  const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
+  let exited = false;
+  // An exit is settled once: a zombie that an earlier scan saw cannot fork again.
+  const noteExit = (pid: number): void => {
+    if (!unrelated.has(pid)) exited = true;
+  };
   const alive: number[] = [];
   // One unreadable process must not hide a descendant that is known to be alive.
   const unknown: Array<{ pid: number; reason: string }> = [];
@@ -96,7 +134,11 @@ export function inspectScaleUpDescendants(
       unknown.push({ pid, reason: `proc_stat_unreadable:${pid}` });
       continue;
     }
-    if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
+    if (!stat || stat.state === 'Z' || stat.state === 'X') {
+      noteExit(pid);
+      if (stat) unrelated.add(pid);
+      continue;
+    }
     // A resumed operation keeps its marker under a newer process, so a child of the earlier attempt can
     // be older than the recorded process. It counts when its marker is readable; an older process that
     // cannot be read is not held against the operation.
@@ -106,7 +148,14 @@ export function inspectScaleUpDescendants(
       raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ESRCH' || olderThanOperation) continue;
+      if (code === 'ENOENT' || code === 'ESRCH') {
+        noteExit(pid);
+        continue;
+      }
+      if (olderThanOperation) {
+        unrelated.add(pid);
+        continue;
+      }
       // A process exiting between the stat and environ reads can make its
       // proc entry unreadable; only a still-living unreadable process is unknown.
       let recheck: ReturnType<typeof readLinuxProcStat>;
@@ -116,7 +165,10 @@ export function inspectScaleUpDescendants(
         unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
         continue;
       }
-      if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) continue;
+      if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) {
+        noteExit(pid);
+        continue;
+      }
       if (linuxProcOwnedByCurrentUser(pid) === false) continue;
       // A non-dumpable process (for example a setuid/system daemon) has a root-owned
       // environ file that cannot belong to a normal same-user Git/hook descendant.
@@ -130,12 +182,13 @@ export function inspectScaleUpDescendants(
       continue;
     }
     if (raw.split('\0').includes(expected)) alive.push(pid);
+    else unrelated.add(pid);
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
   if (unknown.length > 0) {
     return { status: 'unknown', pids: uniquePids(unknown.map(({ pid }) => pid)), reason: unknown[0]!.reason };
   }
-  return { status: 'stopped' };
+  return exited ? null : { status: 'stopped' };
 }
 
 export function readLinuxBootId(): string | null {
