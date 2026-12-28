@@ -97,6 +97,7 @@ export function inspectScaleUpDescendants(
   if (process.platform !== 'linux') {
     return { status: 'unknown', reason: `scale_up_descendants_unverifiable:${process.platform}` };
   }
+  if (startIdentityProvesReboot(operationStartedAt ?? '')) return { status: 'stopped' };
   if (!marker || /[\u0000-\u001f\u007f]/.test(marker)) {
     return { status: 'unknown', reason: 'scale_up_descendant_marker_invalid' };
   }
@@ -164,6 +165,14 @@ function readLinuxBootId(): string | null {
   } catch {
     return null;
   }
+}
+
+/** True only when a strict Linux start identity carries a different boot id than the running kernel. */
+export function startIdentityProvesReboot(processStartedAt: string): boolean {
+  if (process.platform !== 'linux' || !isValidStrictProcessStartIdentity(processStartedAt, 'linux')) return false;
+  const match = /^linux:([^:]+):([1-9]\d*)$/.exec(processStartedAt);
+  const bootId = readLinuxBootId();
+  return match !== null && bootId !== null && match[1] !== bootId;
 }
 
 function uniquePids(pids: number[]): number[] {

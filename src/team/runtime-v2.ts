@@ -11838,7 +11838,7 @@ async function runShutdownTeamV2(
             requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
           } else {
             // A dead owner still owns its detached group; local cleanup starts only after it is gone.
-            const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false);
+            const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false, force);
             if (retired !== true) {
               throw new Error(retired === "recovering" ? "runtime_owner_unavailable" : "shutdown_request_timeout");
             }
@@ -11851,7 +11851,7 @@ async function runShutdownTeamV2(
             owner.pid, owner.process_started_at, record.service_owner_started_at, ownerTeamTreePaths(cwd, current.config),
           );
           if (ownerGroup.status === "stopped" && owner.pid !== process.pid) {
-            const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false);
+            const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false, force);
             if (retired !== true) {
               throw new Error(retired === "recovering" ? "runtime_owner_unavailable" : "shutdown_request_timeout");
             }
@@ -11875,7 +11875,7 @@ async function runShutdownTeamV2(
         throw new Error("tmux_server_identity_missing");
       }
       const deadOwnerFences = deadOwnerGroupRetired && owner
-        ? decideDeadOwnerActiveFences(current.config, owner)
+        ? decideDeadOwnerActiveFences(current.config, owner, force)
         : undefined;
       if (deadOwnerFences) {
         if (deadOwnerFences.block.active_recovery && current.config.active_recovery)

@@ -1007,12 +1007,23 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     evidence: RetiredBaseEvidence | undefined,
     publicationUndone: boolean,
+    published: boolean,
+    publicationUnknown: boolean,
     committed: boolean,
   ): void {
     if (committed) return;
-    if (!evidence || publicationUndone) {
+    if (!evidence || publicationUndone || published) {
+      // Once the leader ref moved to the merge commit, never restore the old pre-merge base:
+      // a later rewind of the leader must not turn the removed worker history mergeable again.
       entry.baseSha = undefined;
       entry.retiredBase = undefined;
+      return;
+    }
+    if (publicationUnknown) {
+      // The leader ref may have moved, but a Git read failed before that could be proven.
+      // Keep the retirement evidence for a later poll instead of restoring the old base.
+      entry.baseSha = undefined;
+      entry.retiredBase = evidence;
       return;
     }
     try {
@@ -1295,6 +1306,8 @@ export async function startMergeOrchestrator(
       let mergeBaseEvidence: RetiredBaseEvidence | undefined;
       let mergeBaseCleared = false;
       let mergePublicationUndone = false;
+      let mergePublished = false;
+      let mergePublicationUnknown = false;
       let mergeCommitted = false;
       try {
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
@@ -1416,24 +1429,39 @@ export async function startMergeOrchestrator(
 
         if (!result.mergeCommit) return 'worker-base-unknown';
         const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
-        if (landed.status === 'moved') return 'worker-base-unknown';
-        if (landed.status === 'blocked') {
-          // Count it as a failure so the poll interval backs off while the leader stays blocked.
-          entry.consecutiveFailures += 1;
-          const key = `${tips.leaderSha}:${workerSha}`;
-          if (entry.leaderBlockedKey !== key) {
-            entry.leaderBlockedKey = key;
-            await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
-              workerName: entry.workerName,
-              workerBranch: entry.workerBranch,
-              leaderBranch: config.leaderBranch,
-              worktreePath: landed.worktreePath,
-              detail: landed.detail,
-            }), config.cwd).catch(() => undefined);
-            await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: landed.detail });
+        // A hook or checkout error can still leave the leader ref at the merge commit, and a
+        // compare-and-swap can lose to a concurrent update that already published this merge.
+        let leaderHoldsMerge = landed.status === 'advanced';
+        if (!leaderHoldsMerge) {
+          try {
+            leaderHoldsMerge = gitRevParseHead(config.repoRoot, leaderBranchName) === result.mergeCommit;
+          } catch {
+            mergePublicationUnknown = true;
           }
-          return 'leader-blocked';
         }
+        if (!leaderHoldsMerge) {
+          if (landed.status === 'moved') return 'worker-base-unknown';
+          if (landed.status === 'blocked') {
+            // Count it as a failure so the poll interval backs off while the leader stays blocked.
+            entry.consecutiveFailures += 1;
+            const key = `${tips.leaderSha}:${workerSha}`;
+            if (entry.leaderBlockedKey !== key) {
+              entry.leaderBlockedKey = key;
+              await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
+                workerName: entry.workerName,
+                workerBranch: entry.workerBranch,
+                leaderBranch: config.leaderBranch,
+                worktreePath: landed.worktreePath,
+                detail: landed.detail,
+              }), config.cwd).catch(() => undefined);
+              await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: landed.detail });
+            }
+            return 'leader-blocked';
+          }
+        }
+        // Record publication before any later bookkeeping read can fail. From here the old base
+        // must never be restored, even when these reads throw or the merge is later undone.
+        mergePublished = true;
         entry.leaderBlockedKey = undefined;
 
         // A post-merge hook can undo the merge before Git returns.
@@ -1474,7 +1502,9 @@ export async function startMergeOrchestrator(
         return 'worker-base-unknown';
       } finally {
         if (mergeBaseCleared) {
-          settleMergeBaseAfterAttempt(entry, mergeBaseEvidence, mergePublicationUndone, mergeCommitted);
+          settleMergeBaseAfterAttempt(
+            entry, mergeBaseEvidence, mergePublicationUndone, mergePublished, mergePublicationUnknown, mergeCommitted,
+          );
         }
         if (config.instanceId && isCurrentWorker(entry)
             && (bases.get(entry.workerName) !== entry.baseSha
