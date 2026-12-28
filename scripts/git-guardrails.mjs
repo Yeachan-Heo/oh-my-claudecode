@@ -108,9 +108,12 @@ const MAX_SHELL_TEXT = 2_000_000;
 const MAX_SHELL_TEXTS = 150_000;
 // The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
 const MAX_SCAN_WORK = 10_000_000;
+// The cap on the characters of texts and inherited variables that the second detector serializes: a line with many nested texts and many variables
+// carries every variable into every text, and the hook runner lets a guard that runs past its time limit through.
+const MAX_INHERITED_WORK = 50_000_000;
 let activeBudget = null;
 function freshBudget() {
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, read: new Map() };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map() };
 }
 // Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
 function chargeScan(words) {
@@ -1171,18 +1174,26 @@ function assignedValues(commands, inherited = new Map()) {
 }
 
 // The variables that a trap action assigns. A DEBUG action runs before each command after it, and a signal can arrive at any time. An EXIT action runs last,
-// but its own commands and every other handler read what it assigns, so it counts as well.
+// but its own commands and every other handler read what it assigns, so it counts as well. A here-document body is data, unless the action sources it.
 function handlerAssignedNames(commands) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
     return commands.flatMap((words) => {
       const command = commandStart(words);
-      return command?.trap ? shellCommands(command.text).flatMap(assigningWords).map((word) => assignmentOf(word).name) : [];
+      return command?.trap ? actionCommands(command.text).flatMap(assigningWords).map((word) => assignmentOf(word).name) : [];
     });
   } finally {
     activeBudget = previousBudget;
   }
+}
+
+// The commands of a trap action, without its here-document bodies. An action that sources a file may run a body in this shell (. /dev/stdin <<E), and one
+// with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments.
+function actionCommands(text) {
+  const parsed = tokenizeBash(text);
+  const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
+  return parsed.errors.length > 0 || commands.some((words) => words.includes('.') || words.includes('source')) ? shellCommands(text) : commands;
 }
 
 // Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, trap, env -S). The git commands after
@@ -3379,7 +3390,10 @@ function listBodies(source, lists, docAt) {
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
 function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
   // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
+  const budget = activeBudget ?? freshBudget();
+  if (budget.inherited < 0) return OVERSIZED_LABEL;
   const key = JSON.stringify([command, [...inherited]]);
+  budget.inherited -= key.length;
   if (seen.has(key)) return null;
   seen.add(key);
   const parsed = tokenizeBash(command);
@@ -3406,7 +3420,6 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
   // Each body is read again as text, so its length, and the length of the variables it inherits, is charged to the text budget, empty bodies
   // included: nested here-documents read at most the budget allows.
   // The body inherits the variables of the text, as the text of bash -c does, so the same aliases are read in it.
-  const budget = activeBudget ?? freshBudget();
   for (const { text, sourced } of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
     const child = sourced ? new Map(assigned).set(CONFIG_WRITTEN, ['']) : assigned;
     budget.remaining -= text.length + JSON.stringify([...child]).length;

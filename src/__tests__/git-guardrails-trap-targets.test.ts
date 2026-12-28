@@ -156,6 +156,24 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 30_000);
 
+  it.each([
+    ['a reset in an EXIT action', "trap 'git reset --hard' EXIT"],
+    ['a reset the splitter does not read', 'git reset --hard>/dev/null'],
+  ])('refuses %s in time after 8,000 trap actions that assign different variables', (_name, reset) => {
+    const command = `${Array.from({ length: 8_000 }, (_, index) => `trap X${index}= 0;`).join('')}${reset}`;
+    const started = Date.now();
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+
+  it.each([
+    ['a here-document that is only data', 'cat', 0],
+    ['a here-document the action sources', '. /dev/stdin', 2],
+  ])('reads %s in an EXIT action', (_name, reader, status) => {
+    const command = `export X=status\ntrap '${reader} <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(status);
+  });
+
   it('never hides a discard label the same line gives without the trap', () => {
     const pairs = [
       ['git reset --hard>/dev/null', "trap 'git push' EXIT; git reset --hard>/dev/null"],
